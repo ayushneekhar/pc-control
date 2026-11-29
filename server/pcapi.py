@@ -81,7 +81,7 @@ WATCH = None
 def _chat_manager():
     global CHAT
     if CHAT is None:
-        CHAT = chat_mod.ChatManager(notify=NOTIFY)
+        CHAT = chat_mod.ChatManager(notify=NOTIFY, watch_t3_events=True)
     return CHAT
 
 
@@ -7554,7 +7554,7 @@ def main():
     global HUB, PUSH, NOTIFY, DOWNLOADS, WATCHER, VPN, USAGE_ALERTS, KEYRING, CHAT
     PUSH = Push()
     NOTIFY = Notify(PUSH)
-    CHAT = chat_mod.ChatManager(notify=NOTIFY)
+    CHAT = chat_mod.ChatManager(notify=NOTIFY, watch_t3_events=True)
     DOWNLOADS = Downloads()
     VPN = VpnManager(NOTIFY, qbt=DOWNLOADS).start()
     USAGE_ALERTS = UsageAlertWatcher(NOTIFY, AGENT_USAGE, AGENT_SETTINGS)

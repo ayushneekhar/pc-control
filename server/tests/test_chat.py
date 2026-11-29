@@ -2934,5 +2934,916 @@ class QueuedMessageDeleteTests(unittest.TestCase):
         self.assertTrue(mgr.wait_idle(timeout=3.0))
 
 
+class _FakeEventStreamT3Client:
+    """Thread-safe fake T3Client supporting both `call_tool` and SEP-3415 `stream_events`."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.calls: list[tuple[str, dict]] = []
+        self.stream_subscriptions: list[tuple[str, dict, str | None]] = []
+        self.stream_connected = threading.Event()
+        self._event_q: queue.Queue[tuple[str, dict] | None] = queue.Queue()
+        self._tool_handler = None
+
+    def set_tool_handler(self, fn):
+        self._tool_handler = fn
+
+    def call_tool(self, name, arguments=None):
+        args = dict(arguments or {})
+        with self.lock:
+            self.calls.append((name, args))
+        if self._tool_handler is not None:
+            return self._tool_handler(name, args)
+        return {}
+
+    def push_event(self, method: str, params: dict) -> None:
+        self._event_q.put((method, params))
+
+    def push_run_settled(self, thread_id: str, run_id: str, outcome: str = "completed", cursor: str | None = None) -> None:
+        params: dict = {
+            "data": {
+                "type": "thread.run_settled",
+                "threadId": thread_id,
+                "runId": run_id,
+                "outcome": outcome,
+            }
+        }
+        if cursor is not None:
+            params["cursor"] = cursor
+        self._event_q.put(("notifications/events/event", params))
+
+    def stream_events(self, event_name, arguments, *, cursor=None, stop_event=None, timeout=90.0, on_open=None):
+        with self.lock:
+            self.stream_subscriptions.append((event_name, dict(arguments), cursor))
+        closed = threading.Event()
+
+        class _CloseHandle:
+            def close(self_inner):
+                closed.set()
+                self._event_q.put(None)
+
+        if on_open is not None:
+            on_open(_CloseHandle())
+        self.stream_connected.set()
+        yield "notifications/events/active", {"cursor": cursor or "cur-init-1"}
+        while not closed.is_set() and (stop_event is None or not stop_event.is_set()):
+            try:
+                item = self._event_q.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+            yield item
+
+
+class T3RunChainAndUnsolicitedDeliveryTests(unittest.TestCase):
+    """Tests for T3 continuation chains, event-driven unsolicited delivery, races, and dedup."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.hist_path = os.path.join(self.tmp.name, "chat-history.jsonl")
+        self.delivery_path = os.path.join(self.tmp.name, "chat-t3-delivery.json")
+        self.claude_thread_file = os.path.join(self.tmp.name, "claude-t3-thread.json")
+        self.gemini_thread_file = os.path.join(self.tmp.name, "gemini-t3-thread.json")
+        self.last_channel_file = os.path.join(self.tmp.name, "last-channel.json")
+
+    def _write_thread_file(self, path: str, thread_id: str) -> None:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"thread_id": thread_id, "project_id": "proj-1"}, f)
+
+    def _wait_for(self, predicate, timeout: float = 3.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.01)
+        return bool(predicate())
+
+    def test_continuation_run_chain_keeps_working_state_and_delivers_full_chain(self):
+        """Reproduces run 26 (user_message + DeX output) -> run 27 (no user_message, actual reply)."""
+        for engine, adapter_cls, tf_attr in (
+            ("claude", chat_mod.T3ClaudeAdapter, "claude_thread_file"),
+            ("gemini", chat_mod.T3GeminiAdapter, "gemini_thread_file"),
+        ):
+            with self.subTest(engine=engine), tempfile.TemporaryDirectory() as sub_tmp:
+                tid = f"mcp:{engine}-chain-thread"
+                tf = os.path.join(sub_tmp, f"{engine}-thread.json")
+                self._write_thread_file(tf, tid)
+                hist = os.path.join(sub_tmp, "chat-history.jsonl")
+                delivery = os.path.join(sub_tmp, "chat-t3-delivery.json")
+                last_ch = os.path.join(sub_tmp, "last-channel.json")
+
+                client = _FakeEventStreamT3Client()
+                run27_started = threading.Event()
+                release_run27 = threading.Event()
+                run27_active = [False]
+                run27_done = [False]
+
+                run26_id = f"run:thread:{tid}:ordinal:26"
+                run27_id = f"run:thread:{tid}:ordinal:27"
+
+                def handler(name, args):
+                    if name == "t3_thread_read" and args.get("limit") == 1:
+                        if run27_done[0]:
+                            return {
+                                "thread": {"status": "completed", "latestRunId": run27_id, "activeRunId": None},
+                                "recentRuns": [
+                                    {"runId": run27_id, "ordinal": 27, "status": "completed"},
+                                    {"runId": run26_id, "ordinal": 26, "status": "completed"},
+                                ],
+                                "items": [{"position": 270}],
+                            }
+                        if run27_active[0]:
+                            return {
+                                "thread": {"status": "running", "latestRunId": run27_id, "activeRunId": run27_id},
+                                "recentRuns": [
+                                    {"runId": run27_id, "ordinal": 27, "status": "running"},
+                                    {"runId": run26_id, "ordinal": 26, "status": "completed"},
+                                ],
+                                "items": [{"position": 266}],
+                            }
+                        return {
+                            "thread": {"status": "completed", "latestRunId": f"run:thread:{tid}:ordinal:25"},
+                            "items": [{"position": 264}],
+                        }
+
+                    if name == "t3_thread_send":
+                        return {"threadId": tid, "runId": run26_id}
+
+                    if name == "t3_thread_wait":
+                        rid = args.get("runId")
+                        if rid == run26_id:
+                            # Run 26 finishes; run 27 kicks off right after (simulating 0.15s later).
+                            def _start_run27():
+                                time.sleep(0.03)
+                                run27_active[0] = True
+                                client.push_run_settled(tid, run26_id, "completed", cursor="c-26")
+                            threading.Thread(target=_start_run27, daemon=True).start()
+                            return {"status": "completed", "run": {"runId": run26_id, "status": "completed"}}
+                        if rid == run27_id:
+                            run27_started.set()
+                            release_run27.wait(timeout=3.0)
+                            run27_done[0] = True
+                            client.push_run_settled(tid, run27_id, "completed", cursor="c-27")
+                            return {"status": "completed", "run": {"runId": run27_id, "status": "completed"}}
+
+                    if name == "t3_thread_read" and args.get("view") == "messages":
+                        after = args.get("afterPosition")
+                        items = [
+                            {
+                                "position": 265,
+                                "itemId": "ti-u26",
+                                "messageId": "msg-u26",
+                                "runId": run26_id,
+                                "type": "user_message",
+                                "text": "wdyt any this remote UI?",
+                            },
+                            {
+                                "position": 266,
+                                "itemId": "ti-a26",
+                                "messageId": "msg-a26",
+                                "runId": run26_id,
+                                "type": "assistant_message",
+                                "text": "The DeX update is out as v2.6.0 (41).",
+                            },
+                        ]
+                        if run27_done[0]:
+                            items.append(
+                                {
+                                    "position": 270,
+                                    "itemId": "ti-a27",
+                                    "messageId": "msg-a27",
+                                    "runId": run27_id,
+                                    "type": "assistant_message",
+                                    "text": "It's a strong screen. Add bottom padding to Stop playback.",
+                                }
+                            )
+                        filtered = [it for it in items if after is None or it["position"] > after]
+                        recent = [{"runId": run26_id, "ordinal": 26, "status": "completed"}]
+                        if run27_active[0]:
+                            recent.insert(
+                                0,
+                                {
+                                    "runId": run27_id,
+                                    "ordinal": 27,
+                                    "status": "completed" if run27_done[0] else "running",
+                                },
+                            )
+                        return {
+                            "thread": {
+                                "status": "completed" if not (run27_active[0] and not run27_done[0]) else "running",
+                                "latestRunId": run27_id if run27_active[0] else run26_id,
+                                "activeRunId": run27_id if (run27_active[0] and not run27_done[0]) else None,
+                            },
+                            "recentRuns": recent,
+                            "items": filtered,
+                            "hasMore": False,
+                            "nextPosition": filtered[-1]["position"] if filtered else after,
+                        }
+                    return {}
+
+                client.set_tool_handler(handler)
+                adapter = adapter_cls(
+                    client=client,
+                    thread_file=tf,
+                    poll_wait_ms=50,
+                    retry_delay=0.01,
+                    continuation_grace_s=0.15,
+                )
+                notify = FakeNotify()
+                mgr = chat_mod.ChatManager(
+                    store=chat_mod.ChatHistoryStore(hist),
+                    engine_fn=lambda e=engine: e,
+                    claude_adapter=adapter if engine == "claude" else FakeAdapter(),
+                    gemini_adapter=adapter if engine == "gemini" else FakeAdapter(),
+                    notify=notify,
+                    last_channel_file=last_ch,
+                    delivery_state_file=delivery,
+                    watch_t3_events=True,
+                )
+                self.addCleanup(mgr.stop)
+                self.assertTrue(client.stream_connected.wait(timeout=2.0))
+
+                code, sent = mgr.handle_send({"text": "wdyt any this remote UI?", "client_id": f"cid-{engine}"})
+                self.assertEqual(code, 202)
+                user_msg_id = sent["user_message"]["id"]
+
+                # Wait until continuation run 27 is actively running: chat must STILL be in working state!
+                self.assertTrue(run27_started.wait(timeout=3.0))
+                _, mid = mgr.handle_get_messages({})
+                self.assertTrue(mid["running"], "Message must stay in working state until continuation settles")
+                self.assertEqual([m["role"] for m in mid["messages"]], ["user"])
+
+                # Now let run 27 finish and settle.
+                release_run27.set()
+                self.assertTrue(mgr.wait_idle(timeout=3.0))
+                # Give watcher a moment to verify no duplicate standalone message is emitted.
+                time.sleep(0.08)
+
+                _, final = mgr.handle_get_messages({})
+                self.assertFalse(final["running"])
+                asst_msgs = [m for m in final["messages"] if m["role"] == "assistant"]
+                self.assertEqual(len(asst_msgs), 1, f"Expected 1 assistant reply, got: {asst_msgs}")
+                reply_msg = asst_msgs[0]
+                self.assertEqual(reply_msg.get("reply_to"), user_msg_id)
+                self.assertIn("The DeX update is out as v2.6.0 (41).", reply_msg["text"])
+                self.assertIn("It's a strong screen. Add bottom padding to Stop playback.", reply_msg["text"])
+                self.assertLess(
+                    reply_msg["text"].index("The DeX update is out"),
+                    reply_msg["text"].index("It's a strong screen"),
+                )
+                # Both messageIds persisted in delivery store to prevent duplicate delivery.
+                self.assertTrue(mgr.delivery_store.has_message(tid, "msg-a26"))
+                self.assertTrue(mgr.delivery_store.has_message(tid, "msg-a27"))
+                self.assertEqual(mgr.delivery_store.last_position(tid), 270)
+
+    def test_continuation_stops_when_next_run_has_user_message(self):
+        """A subsequent run that HAS a user_message must NOT be consumed as a continuation."""
+        tid = "mcp:claude-stop-chain"
+        self._write_thread_file(self.claude_thread_file, tid)
+        client = _FakeEventStreamT3Client()
+
+        def handler(name, args):
+            if name == "t3_thread_read" and args.get("limit") == 1:
+                return {
+                    "thread": {"status": "completed", "latestRunId": "run:thread:x:ordinal:10"},
+                    "items": [{"position": 10}],
+                }
+            if name == "t3_thread_send":
+                return {"threadId": tid, "runId": "run:thread:x:ordinal:11"}
+            if name == "t3_thread_wait":
+                return {"status": "completed", "run": {"runId": "run:thread:x:ordinal:11", "status": "completed"}}
+            if name == "t3_thread_read" and args.get("view") == "messages":
+                after = args.get("afterPosition")
+                items = [
+                    {"position": 11, "runId": "run:thread:x:ordinal:11", "type": "user_message", "text": "first"},
+                    {
+                        "position": 12,
+                        "messageId": "m-11",
+                        "runId": "run:thread:x:ordinal:11",
+                        "type": "assistant_message",
+                        "text": "First reply",
+                    },
+                    {"position": 13, "runId": "run:thread:x:ordinal:12", "type": "user_message", "text": "other user"},
+                    {
+                        "position": 14,
+                        "messageId": "m-12",
+                        "runId": "run:thread:x:ordinal:12",
+                        "type": "assistant_message",
+                        "text": "Other user reply",
+                    },
+                ]
+                filtered = [it for it in items if after is None or it["position"] > after]
+                return {
+                    "thread": {"status": "completed", "latestRunId": "run:thread:x:ordinal:12"},
+                    "recentRuns": [
+                        {"runId": "run:thread:x:ordinal:12", "ordinal": 12, "status": "completed"},
+                        {"runId": "run:thread:x:ordinal:11", "ordinal": 11, "status": "completed"},
+                    ],
+                    "items": filtered,
+                    "hasMore": False,
+                }
+            return {}
+
+        client.set_tool_handler(handler)
+        adapter = chat_mod.T3ClaudeAdapter(
+            client=client,
+            thread_file=self.claude_thread_file,
+            poll_wait_ms=50,
+            retry_delay=0.01,
+            continuation_grace_s=0.05,
+        )
+        reply = adapter.send("first")
+        self.assertEqual(reply, "First reply")
+
+    def test_unsolicited_run_while_idle_delivers_standalone_sse_and_notify(self):
+        """Provider-initiated run while idle pushes final assistant message with SSE + notify and no reply_to."""
+        tid = "mcp:claude-idle-thread"
+        self._write_thread_file(self.claude_thread_file, tid)
+        client = _FakeEventStreamT3Client()
+
+        def handler(name, args):
+            if name == "t3_thread_read" and args.get("view") == "messages":
+                return {
+                    "items": [
+                        {
+                            "position": 258,
+                            "itemId": "ti-25-interim",
+                            "messageId": "msg-25-interim",
+                            "runId": "run-25",
+                            "type": "assistant_message",
+                            "text": "Checking build status...",
+                        },
+                        {
+                            "position": 259,
+                            "itemId": "ti-25-final",
+                            "messageId": "msg-25-final",
+                            "runId": "run-25",
+                            "type": "assistant_message",
+                            "text": "Release v2.6.0 is live: https://github.com/example/releases/v2.6.0",
+                        },
+                    ],
+                    "hasMore": False,
+                    "nextPosition": 259,
+                }
+            return {}
+
+        client.set_tool_handler(handler)
+        adapter = chat_mod.T3ClaudeAdapter(
+            client=client,
+            thread_file=self.claude_thread_file,
+            poll_wait_ms=50,
+            retry_delay=0.01,
+            continuation_grace_s=0.05,
+        )
+        notify = FakeNotify()
+        mgr = chat_mod.ChatManager(
+            store=chat_mod.ChatHistoryStore(self.hist_path),
+            engine_fn=lambda: "claude",
+            claude_adapter=adapter,
+            gemini_adapter=FakeAdapter(),
+            notify=notify,
+            last_channel_file=self.last_channel_file,
+            delivery_state_file=self.delivery_path,
+            watch_t3_events=True,
+        )
+        self.addCleanup(mgr.stop)
+        self.assertTrue(client.stream_connected.wait(timeout=2.0))
+
+        q = mgr.subscribe()
+        self.addCleanup(mgr.unsubscribe, q)
+
+        # Non-completed outcomes (cancelled/interrupted/failed) must be ignored.
+        client.push_run_settled(tid, "run-24", "cancelled", cursor="c-24")
+        # Completed unsolicited run while idle.
+        client.push_run_settled(tid, "run-25", "completed", cursor="c-25")
+
+        self.assertTrue(
+            self._wait_for(lambda: len(mgr.store.get_messages()[0]) == 1),
+            "Unsolicited message should be delivered via events/stream",
+        )
+        self.assertTrue(mgr.wait_idle(timeout=2.0))
+
+        msgs, _ = mgr.store.get_messages()
+        self.assertEqual(len(msgs), 1)
+        m = msgs[0]
+        self.assertEqual(m["role"], "assistant")
+        self.assertEqual(m["engine"], "claude")
+        self.assertEqual(m["status"], "done")
+        self.assertIsNone(m["error"])
+        self.assertNotIn("reply_to", m)
+        self.assertEqual(m["text"], "Release v2.6.0 is live: https://github.com/example/releases/v2.6.0")
+
+        # SSE emitted matching message event.
+        ev_name, ev_payload = q.get(timeout=2.0)
+        self.assertEqual(ev_name, "message")
+        self.assertEqual(ev_payload["message"]["id"], m["id"])
+        self.assertNotIn("reply_to", ev_payload["message"])
+        self.assertEqual(ev_payload["engine"], "claude")
+
+        # Notification router / FCM called with same behavior as /pc/api/chat/push.
+        self.assertTrue(notify.event.wait(timeout=2.0))
+        cat, title, body, kw = notify.calls[-1]
+        self.assertEqual(cat, "chat")
+        self.assertEqual(title, "Claude")
+        self.assertIn("Release v2.6.0 is live", body)
+        self.assertEqual(kw.get("link"), "pccontrol://chat")
+
+    def test_unsolicited_run_racing_queued_user_send(self):
+        """Background run settles while a user's queued run is active: both delivered properly, no mis-attachment."""
+        tid = "mcp:claude-race-queued"
+        self._write_thread_file(self.claude_thread_file, tid)
+        client = _FakeEventStreamT3Client()
+
+        user_wait_entered = threading.Event()
+        release_user_run = threading.Event()
+        user_run_done = [False]
+
+        def handler(name, args):
+            if name == "t3_thread_read" and args.get("limit") == 1:
+                return {
+                    "thread": {"status": "running", "latestRunId": "run-bg", "activeRunId": "run-bg"},
+                    "items": [{"position": 100}],
+                }
+            if name == "t3_thread_send":
+                return {
+                    "threadId": tid,
+                    "queuedRunId": "run-user",
+                    "status": "queued",
+                    "activeRunId": "run-bg",
+                }
+            if name == "t3_thread_wait":
+                user_wait_entered.set()
+                release_user_run.wait(timeout=3.0)
+                user_run_done[0] = True
+                return {"status": "completed", "run": {"runId": "run-user", "status": "completed"}}
+            if name == "t3_thread_read" and args.get("view") == "messages":
+                items = [
+                    {
+                        "position": 101,
+                        "itemId": "ti-bg",
+                        "messageId": "msg-bg",
+                        "runId": "run-bg",
+                        "type": "assistant_message",
+                        "text": "Background build v2.6.0 passed!",
+                    }
+                ]
+                if user_run_done[0]:
+                    items.extend(
+                        [
+                            {
+                                "position": 102,
+                                "itemId": "ti-u",
+                                "messageId": "msg-u",
+                                "runId": "run-user",
+                                "type": "user_message",
+                                "text": "check disk space",
+                            },
+                            {
+                                "position": 103,
+                                "itemId": "ti-a",
+                                "messageId": "msg-user-reply",
+                                "runId": "run-user",
+                                "type": "assistant_message",
+                                "text": "Disk has 42% free.",
+                            },
+                        ]
+                    )
+                return {"items": items, "hasMore": False, "nextPosition": items[-1]["position"]}
+            return {}
+
+        client.set_tool_handler(handler)
+        adapter = chat_mod.T3ClaudeAdapter(
+            client=client,
+            thread_file=self.claude_thread_file,
+            poll_wait_ms=50,
+            retry_delay=0.01,
+            continuation_grace_s=0.05,
+        )
+        notify = FakeNotify()
+        mgr = chat_mod.ChatManager(
+            store=chat_mod.ChatHistoryStore(self.hist_path),
+            engine_fn=lambda: "claude",
+            claude_adapter=adapter,
+            gemini_adapter=FakeAdapter(),
+            notify=notify,
+            last_channel_file=self.last_channel_file,
+            delivery_state_file=self.delivery_path,
+            watch_t3_events=True,
+        )
+        self.addCleanup(mgr.stop)
+        self.assertTrue(client.stream_connected.wait(timeout=2.0))
+
+        code, sent = mgr.handle_send({"text": "check disk space", "client_id": "race-u1"})
+        self.assertEqual(code, 202)
+        user_id = sent["user_message"]["id"]
+        self.assertTrue(user_wait_entered.wait(timeout=2.0))
+
+        # Background run settles BEFORE user's queued run finishes!
+        client.push_run_settled(tid, "run-bg", "completed", cursor="c-bg")
+        self.assertTrue(
+            self._wait_for(
+                lambda: any(
+                    m.get("role") == "assistant" and "Background build" in m.get("text", "")
+                    for m in mgr.store.get_messages()[0]
+                )
+            ),
+            "Background run should be delivered immediately as standalone while user run is still running",
+        )
+        # User turn is still running!
+        self.assertTrue(mgr.is_running())
+
+        # Now user run finishes.
+        release_user_run.set()
+        client.push_run_settled(tid, "run-user", "completed", cursor="c-user")
+        self.assertTrue(mgr.wait_idle(timeout=3.0))
+        time.sleep(0.06)
+
+        msgs, _ = mgr.store.get_messages()
+        asst = [m for m in msgs if m["role"] == "assistant"]
+        self.assertEqual(len(asst), 2, msgs)
+        # First assistant message is standalone background run (no reply_to).
+        self.assertEqual(asst[0]["text"], "Background build v2.6.0 passed!")
+        self.assertNotIn("reply_to", asst[0])
+        # Second assistant message is paired reply to user message.
+        self.assertEqual(asst[1]["text"], "Disk has 42% free.")
+        self.assertEqual(asst[1]["reply_to"], user_id)
+
+    def test_unsolicited_run_racing_send_without_returned_run_id(self):
+        """If send returns no runId and first observed run has no user_message while next run has it, split cleanly."""
+        tid = "mcp:claude-race-norunid"
+        self._write_thread_file(self.claude_thread_file, tid)
+        client = _FakeEventStreamT3Client()
+
+        def handler(name, args):
+            if name == "t3_thread_read" and args.get("limit") == 1:
+                return {
+                    "thread": {"status": "completed", "latestRunId": "run:thread:r:ordinal:10"},
+                    "items": [{"position": 10}],
+                }
+            if name == "t3_thread_send":
+                # Simulate endpoint returning no runId.
+                return {"ok": True}
+            if name == "t3_thread_wait":
+                rid = args.get("runId")
+                if not rid:
+                    return {
+                        "status": "completed",
+                        "run": {"runId": "run:thread:r:ordinal:11", "status": "completed"},
+                        "recentRuns": [
+                            {"runId": "run:thread:r:ordinal:12", "ordinal": 12, "status": "running"},
+                            {"runId": "run:thread:r:ordinal:11", "ordinal": 11, "status": "completed"},
+                        ],
+                    }
+                return {"status": "completed", "run": {"runId": rid, "status": "completed"}}
+            if name == "t3_thread_read" and args.get("view") == "messages":
+                return {
+                    "thread": {"status": "completed", "latestRunId": "run:thread:r:ordinal:12"},
+                    "recentRuns": [
+                        {"runId": "run:thread:r:ordinal:12", "ordinal": 12, "status": "completed"},
+                        {"runId": "run:thread:r:ordinal:11", "ordinal": 11, "status": "completed"},
+                    ],
+                    "items": [
+                        {
+                            "position": 11,
+                            "messageId": "msg-bg-11",
+                            "runId": "run:thread:r:ordinal:11",
+                            "type": "assistant_message",
+                            "text": "Unsolicited background alert!",
+                        },
+                        {
+                            "position": 12,
+                            "messageId": "msg-u-12",
+                            "runId": "run:thread:r:ordinal:12",
+                            "type": "user_message",
+                            "text": "my question",
+                        },
+                        {
+                            "position": 13,
+                            "messageId": "msg-a-12",
+                            "runId": "run:thread:r:ordinal:12",
+                            "type": "assistant_message",
+                            "text": "Direct answer to user",
+                        },
+                    ],
+                    "hasMore": False,
+                    "nextPosition": 13,
+                }
+            return {}
+
+        client.set_tool_handler(handler)
+        adapter = chat_mod.T3ClaudeAdapter(
+            client=client,
+            thread_file=self.claude_thread_file,
+            poll_wait_ms=50,
+            retry_delay=0.01,
+            continuation_grace_s=0.05,
+        )
+        mgr = chat_mod.ChatManager(
+            store=chat_mod.ChatHistoryStore(self.hist_path),
+            engine_fn=lambda: "claude",
+            claude_adapter=adapter,
+            gemini_adapter=FakeAdapter(),
+            notify=FakeNotify(),
+            last_channel_file=self.last_channel_file,
+            delivery_state_file=self.delivery_path,
+            watch_t3_events=True,
+        )
+        self.addCleanup(mgr.stop)
+        self.assertTrue(client.stream_connected.wait(timeout=2.0))
+
+        code, sent = mgr.handle_send({"text": "my question", "client_id": "race-norunid"})
+        self.assertEqual(code, 202)
+        user_id = sent["user_message"]["id"]
+        self.assertTrue(mgr.wait_idle(timeout=3.0))
+
+        msgs, _ = mgr.store.get_messages()
+        asst = [m for m in msgs if m["role"] == "assistant"]
+        self.assertEqual(len(asst), 2, msgs)
+        standalone = [m for m in asst if "reply_to" not in m]
+        paired = [m for m in asst if m.get("reply_to") == user_id]
+        self.assertEqual(len(standalone), 1)
+        self.assertEqual(standalone[0]["text"], "Unsolicited background alert!")
+        self.assertEqual(len(paired), 1)
+        self.assertEqual(paired[0]["text"], "Direct answer to user")
+
+    def test_deduplication_by_t3_message_id_including_across_restart(self):
+        """Duplicate events, duplicate messageIds, and replays after pc-api restart never double-deliver."""
+        tid = "mcp:claude-dedup-thread"
+        self._write_thread_file(self.claude_thread_file, tid)
+
+        def make_handler(run_map):
+            def handler(name, args):
+                if name == "t3_thread_read" and args.get("view") == "messages":
+                    items = []
+                    for rid, (pos, mid, text) in run_map.items():
+                        items.append(
+                            {
+                                "position": pos,
+                                "itemId": f"ti-{mid}",
+                                "messageId": mid,
+                                "runId": rid,
+                                "type": "assistant_message",
+                                "text": text,
+                            }
+                        )
+                    return {"items": items, "hasMore": False, "nextPosition": max(it["position"] for it in items)}
+                return {}
+            return handler
+
+        run_map = {
+            "run-30": (300, "msg-30", "First build ready"),
+            "run-30-alias": (301, "msg-30", "First build ready"),
+            "run-31": (310, "msg-31", "Second build ready"),
+        }
+
+        # Instance 1: deliver run-30, then replay run-30 and run-30-alias (same messageId).
+        client1 = _FakeEventStreamT3Client()
+        client1.set_tool_handler(make_handler(run_map))
+        adapter1 = chat_mod.T3ClaudeAdapter(
+            client=client1,
+            thread_file=self.claude_thread_file,
+            poll_wait_ms=50,
+            retry_delay=0.01,
+        )
+        notify1 = FakeNotify()
+        mgr1 = chat_mod.ChatManager(
+            store=chat_mod.ChatHistoryStore(self.hist_path),
+            engine_fn=lambda: "claude",
+            claude_adapter=adapter1,
+            gemini_adapter=FakeAdapter(),
+            notify=notify1,
+            last_channel_file=self.last_channel_file,
+            delivery_state_file=self.delivery_path,
+            watch_t3_events=True,
+        )
+        self.assertTrue(client1.stream_connected.wait(timeout=2.0))
+
+        client1.push_run_settled(tid, "run-30", "completed", cursor="cur-30")
+        self.assertTrue(self._wait_for(lambda: len(mgr1.store.get_messages()[0]) == 1))
+        # Replay exact same run AND a different run sharing the same T3 messageId.
+        client1.push_run_settled(tid, "run-30", "completed", cursor="cur-30")
+        client1.push_run_settled(tid, "run-30-alias", "completed", cursor="cur-30b")
+        time.sleep(0.08)
+        self.assertTrue(mgr1.wait_idle(timeout=2.0))
+        self.assertEqual(len(mgr1.store.get_messages()[0]), 1)
+        self.assertEqual(len(notify1.calls), 1)
+        mgr1.stop()
+
+        # Instance 2 (simulated pc-api restart using same history & delivery state files):
+        client2 = _FakeEventStreamT3Client()
+        client2.set_tool_handler(make_handler(run_map))
+        adapter2 = chat_mod.T3ClaudeAdapter(
+            client=client2,
+            thread_file=self.claude_thread_file,
+            poll_wait_ms=50,
+            retry_delay=0.01,
+        )
+        notify2 = FakeNotify()
+        mgr2 = chat_mod.ChatManager(
+            store=chat_mod.ChatHistoryStore(self.hist_path),
+            engine_fn=lambda: "claude",
+            claude_adapter=adapter2,
+            gemini_adapter=FakeAdapter(),
+            notify=notify2,
+            last_channel_file=self.last_channel_file,
+            delivery_state_file=self.delivery_path,
+            watch_t3_events=True,
+        )
+        self.addCleanup(mgr2.stop)
+        self.assertTrue(client2.stream_connected.wait(timeout=2.0))
+        # Stream should resume with persisted cursor from instance 1.
+        self.assertEqual(client2.stream_subscriptions[0][2], "cur-30b")
+
+        # Replaying run-30 or same messageId after restart must NOT duplicate!
+        client2.push_run_settled(tid, "run-30", "completed", cursor="cur-30")
+        client2.push_run_settled(tid, "run-30-alias", "completed", cursor="cur-30b")
+        # New run-31 with new messageId MUST be delivered!
+        client2.push_run_settled(tid, "run-31", "completed", cursor="cur-31")
+
+        self.assertTrue(self._wait_for(lambda: len(mgr2.store.get_messages()[0]) == 2))
+        self.assertTrue(mgr2.wait_idle(timeout=2.0))
+        msgs, _ = mgr2.store.get_messages()
+        self.assertEqual([m["text"] for m in msgs], ["First build ready", "Second build ready"])
+        self.assertEqual(len(notify2.calls), 1)
+
+    def test_gemini_shared_thread_skips_bridge_user_runs_and_respects_last_channel(self):
+        """Shared Gemini thread skips Telegram/bridge user runs and checks last-channel for provider runs."""
+        tid = "mcp:gemini-shared-thread"
+        self._write_thread_file(self.gemini_thread_file, tid)
+        client = _FakeEventStreamT3Client()
+
+        run_items = {
+            "run-tg": [
+                {"position": 50, "runId": "run-tg", "type": "user_message", "text": "<wake>done</wake>"},
+                {
+                    "position": 51,
+                    "messageId": "msg-tg",
+                    "runId": "run-tg",
+                    "type": "assistant_message",
+                    "text": "Bridge already delivered this",
+                },
+            ],
+            "run-prov-tg": [
+                {
+                    "position": 52,
+                    "messageId": "msg-prov-tg",
+                    "runId": "run-prov-tg",
+                    "type": "assistant_message",
+                    "text": "Provider run while Telegram active",
+                },
+            ],
+            "run-prov-app": [
+                {
+                    "position": 53,
+                    "messageId": "msg-prov-app",
+                    "runId": "run-prov-app",
+                    "type": "assistant_message",
+                    "text": "Provider run while App active",
+                },
+            ],
+        }
+        all_items = [it for lst in run_items.values() for it in lst]
+
+        def handler(name, args):
+            if name == "t3_thread_read" and args.get("view") == "messages":
+                return {"items": all_items, "hasMore": False, "nextPosition": 53}
+            return {}
+
+        client.set_tool_handler(handler)
+        gem_adapter = chat_mod.T3GeminiAdapter(
+            client=client,
+            thread_file=self.gemini_thread_file,
+            poll_wait_ms=50,
+            retry_delay=0.01,
+        )
+        notify = FakeNotify()
+        mgr = chat_mod.ChatManager(
+            store=chat_mod.ChatHistoryStore(self.hist_path),
+            engine_fn=lambda: "gemini",
+            gemini_adapter=gem_adapter,
+            claude_adapter=FakeAdapter(),
+            notify=notify,
+            last_channel_file=self.last_channel_file,
+            delivery_state_file=self.delivery_path,
+            watch_t3_events=True,
+        )
+        self.addCleanup(mgr.stop)
+        self.assertTrue(client.stream_connected.wait(timeout=2.0))
+
+        # 1. last-channel = app, external run HAS user_message (bridge.py owns it) -> skipped.
+        with open(self.last_channel_file, "w", encoding="utf-8") as f:
+            json.dump({"channel": "app", "ts": 100.0}, f)
+        client.push_run_settled(tid, "run-tg", "completed")
+        time.sleep(0.06)
+        self.assertTrue(mgr.wait_idle(timeout=2.0))
+        self.assertEqual(mgr.store.get_messages()[0], [])
+
+        # 2. last-channel = telegram, provider-initiated run (no user_message) -> skipped.
+        with open(self.last_channel_file, "w", encoding="utf-8") as f:
+            json.dump({"channel": "telegram", "ts": 101.0}, f)
+        client.push_run_settled(tid, "run-prov-tg", "completed")
+        time.sleep(0.06)
+        self.assertTrue(mgr.wait_idle(timeout=2.0))
+        self.assertEqual(mgr.store.get_messages()[0], [])
+
+        # 3. last-channel = app, provider-initiated run (no user_message) -> delivered!
+        with open(self.last_channel_file, "w", encoding="utf-8") as f:
+            json.dump({"channel": "app", "ts": 102.0}, f)
+        client.push_run_settled(tid, "run-prov-app", "completed")
+        self.assertTrue(self._wait_for(lambda: len(mgr.store.get_messages()[0]) == 1))
+        self.assertTrue(mgr.wait_idle(timeout=2.0))
+        msgs, _ = mgr.store.get_messages()
+        self.assertEqual(msgs[0]["engine"], "gemini")
+        self.assertEqual(msgs[0]["text"], "Provider run while App active")
+        self.assertNotIn("reply_to", msgs[0])
+
+    def test_t3_client_stream_events_parses_sse_and_refreshes_401(self):
+        """T3Client.stream_events sends SEP-3415 headers, refreshes 401 token, and yields SSE notifications."""
+        from http.server import BaseHTTPRequestHandler
+
+        creds_path = os.path.join(self.tmp.name, "creds.json")
+        with open(creds_path, "w", encoding="utf-8") as f:
+            json.dump({"mcpOAuth": {"t3|local": {"accessToken": "stale-tok"}}}, f)
+
+        seen_requests = []
+
+        class _FakeMcpEventsHandler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt, *_args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                seen_requests.append(
+                    {
+                        "auth": self.headers.get("Authorization"),
+                        "mcp_method": self.headers.get("mcp-method"),
+                        "mcp_version": self.headers.get("mcp-protocol-version"),
+                        "mcp_name": self.headers.get("mcp-name"),
+                        "body": body,
+                    }
+                )
+                if self.headers.get("Authorization") == "Bearer stale-tok":
+                    # Update credentials file before returning 401 so force_reload reads fresh token.
+                    with open(creds_path, "w", encoding="utf-8") as cf:
+                        json.dump({"mcpOAuth": {"t3|local": {"accessToken": "fresh-tok"}}}, cf)
+                    self.send_response(401)
+                    self.end_headers()
+                    self.wfile.write(b"unauthorized")
+                    return
+
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                lines = [
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "notifications/events/active",
+                        "params": {"cursor": "c-100"},
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "notifications/events/event",
+                        "params": {
+                            "cursor": "c-101",
+                            "data": {"threadId": "thr-1", "runId": "run-9", "outcome": "completed"},
+                        },
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "notifications/events/terminated",
+                        "params": {"cursor": "c-101"},
+                    },
+                ]
+                for obj in lines:
+                    self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _FakeMcpEventsHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        client = chat_mod.T3Client(mcp_url=f"http://127.0.0.1:{port}/mcp", credentials_file=creds_path)
+        events = list(client.stream_events("thread.run_settled", {"threadIds": ["thr-1"]}, cursor="c-99", timeout=5.0))
+        self.assertEqual([m for m, _ in events], [
+            "notifications/events/active",
+            "notifications/events/event",
+            "notifications/events/terminated",
+        ])
+        self.assertEqual(events[1][1]["data"]["runId"], "run-9")
+        self.assertEqual(len(seen_requests), 2)
+        self.assertEqual(seen_requests[0]["auth"], "Bearer stale-tok")
+        self.assertEqual(seen_requests[1]["auth"], "Bearer fresh-tok")
+        self.assertEqual(seen_requests[1]["mcp_method"], "events/stream")
+        self.assertEqual(seen_requests[1]["mcp_version"], "2026-07-28")
+        self.assertEqual(seen_requests[1]["mcp_name"], "thread.run_settled")
+        self.assertEqual(seen_requests[1]["body"]["params"]["cursor"], "c-99")
+
+
 if __name__ == "__main__":
     unittest.main()

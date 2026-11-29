@@ -22,8 +22,10 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -34,6 +36,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -42,6 +45,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
@@ -58,8 +62,10 @@ import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -108,8 +114,13 @@ import com.neekhar.pccontrol.core.platform.SharedAttachment
 import com.neekhar.pccontrol.core.platform.SharedTarget
 import com.neekhar.pccontrol.core.theme.PcTheme
 import com.neekhar.pccontrol.core.theme.TabularNumStyle
+import com.neekhar.pccontrol.core.ui.AdaptiveLayoutMetrics
+import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcConfirmDialog
+import com.neekhar.pccontrol.core.ui.animatePcHoverColor
+import com.neekhar.pccontrol.core.ui.pcPointerHand
+import com.neekhar.pccontrol.core.ui.rememberPcWindowInfo
 import com.neekhar.pccontrol.feature.agent.AgentRuleScreen
 import com.neekhar.pccontrol.feature.agent.AgentSettingsScreen
 import com.neekhar.pccontrol.feature.agent.AgentSettingsViewModel
@@ -433,6 +444,75 @@ fun PcAppShell(
                     },
                     tvRemoteViewModel = tvRemoteViewModel,
                     onOpenTvRemote = { nav.navigate(PcRoute.TvRemote) { launchSingleTop = true } },
+                    mediaDetailPane = { mediaType, id, seed, onClosePane, onSelectMedia, onSelectPerson ->
+                        if (seed != null) seerrItemSeeds["$mediaType:$id"] = seed
+                        val resolvedSeed = seed ?: seerrItemSeeds["$mediaType:$id"]
+                        val detailVm: SeerrDetailViewModel = viewModel(
+                            key = "seerr_pane_detail_${mediaType}_${id}",
+                            factory = simpleViewModelFactory {
+                                SeerrDetailViewModel(
+                                    repository = container.seerrRepository,
+                                    mediaType = mediaType,
+                                    tmdbId = id,
+                                    seed = resolvedSeed,
+                                    downloadManager = container.watchDownloadManager,
+                                    transportManager = container.transportManager,
+                                    watchPlayerRepository = container.watchPlayerRepository,
+                                )
+                            },
+                        )
+                        SeerrDetailScreen(
+                            viewModel = detailVm,
+                            onBack = onClosePane,
+                            onOpenDetail = { nextType, nextId, nextSeed ->
+                                if (nextSeed != null) seerrItemSeeds["$nextType:$nextId"] = nextSeed
+                                onSelectMedia(nextType, nextId, nextSeed)
+                            },
+                            onOpenPerson = { personId, name, profilePath ->
+                                seerrPersonSeeds[personId] = name to profilePath
+                                onSelectPerson(personId, name, profilePath)
+                            },
+                            onPlayOnPhone = { jfId, tmdbId, mType, season, episode, preferOffline ->
+                                nav.navigate(
+                                    PcRoute.WatchPlayer(
+                                        jellyfinItemId = jfId,
+                                        tmdbId = tmdbId,
+                                        mediaType = mType,
+                                        season = season,
+                                        episode = episode,
+                                        preferOffline = preferOffline,
+                                    ),
+                                )
+                            },
+                            tvRemoteViewModel = tvRemoteViewModel,
+                            onOpenTvRemote = { nav.navigate(PcRoute.TvRemote) { launchSingleTop = true } },
+                            embeddedInPane = true,
+                        )
+                    },
+                    personDetailPane = { personId, seedName, seedProfile, onClosePane, onSelectMedia ->
+                        if (seedName != null) seerrPersonSeeds[personId] = seedName to seedProfile
+                        val resolvedSeed = seerrPersonSeeds[personId]
+                        val personVm: SeerrPersonViewModel = viewModel(
+                            key = "seerr_pane_person_$personId",
+                            factory = simpleViewModelFactory {
+                                SeerrPersonViewModel(
+                                    repository = container.seerrRepository,
+                                    personId = personId,
+                                    seedName = seedName ?: resolvedSeed?.first,
+                                    seedProfilePath = seedProfile ?: resolvedSeed?.second,
+                                )
+                            },
+                        )
+                        SeerrPersonScreen(
+                            viewModel = personVm,
+                            onBack = onClosePane,
+                            onOpenDetail = { nextType, nextId, nextSeed ->
+                                if (nextSeed != null) seerrItemSeeds["$nextType:$nextId"] = nextSeed
+                                onSelectMedia(nextType, nextId, nextSeed)
+                            },
+                            embeddedInPane = true,
+                        )
+                    },
                 )
             },
             seerrDetail = { nav, route ->
@@ -600,6 +680,7 @@ fun PcAppShell(
         )
     }
 
+    val windowInfo = rememberPcWindowInfo()
     var lastSelectedTab by remember { mutableStateOf(PcBottomTab.Home) }
     val activeTab = PcBottomTab.entries.firstOrNull { tab ->
         currentDestination?.hierarchy?.any { it.hasRoute(tab.routeClass) } == true
@@ -609,8 +690,11 @@ fun PcAppShell(
     }
 
     val isOnChat = activeTab == PcBottomTab.Chat
+    val isOnWatchPlayer = currentDestination?.hierarchy?.any { it.hasRoute(PcRoute.WatchPlayer::class) } == true
     val isImeVisible = WindowInsets.isImeVisible
-    val showBottomBar = !isInPictureInPictureMode && activeTab != null && !(isOnChat && isImeVisible)
+    val useRail = windowInfo.useNavigationRail
+    val showNavRail = useRail && !isInPictureInPictureMode && !isOnWatchPlayer
+    val showBottomBar = !useRail && !isInPictureInPictureMode && activeTab != null && !(isOnChat && isImeVisible)
 
     var pendingMagnet by remember { mutableStateOf<SharedTarget.Magnet?>(null) }
     var magnetBusy by remember { mutableStateOf(false) }
@@ -703,30 +787,14 @@ fun PcAppShell(
         }
     }
 
-    Scaffold(
-        modifier = modifier
-            .fillMaxSize()
-            .background(colors.bg),
-        containerColor = colors.bg,
-        contentColor = colors.text,
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        bottomBar = {
-            AnimatedVisibility(
-                visible = showBottomBar,
-                enter = expandVertically(
-                    expandFrom = Alignment.Top,
-                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
-                ) + fadeIn(
-                    animationSpec = tween(durationMillis = 160, easing = LinearOutSlowInEasing),
-                ),
-                exit = shrinkVertically(
-                    shrinkTowards = Alignment.Top,
-                    animationSpec = tween(durationMillis = 160, easing = FastOutLinearInEasing),
-                ) + fadeOut(
-                    animationSpec = tween(durationMillis = 120, easing = FastOutLinearInEasing),
-                ),
-            ) {
-                PcBottomNavBar(
+    CompositionLocalProvider(LocalPcWindowInfo provides windowInfo) {
+        Row(
+            modifier = modifier
+                .fillMaxSize()
+                .background(colors.bg),
+        ) {
+            if (showNavRail) {
+                PcNavigationRail(
                     tabs = PcBottomTab.entries,
                     isSelected = { tab -> tab == (activeTab ?: lastSelectedTab) },
                     badgeFor = { tab ->
@@ -737,43 +805,81 @@ fun PcAppShell(
                     },
                 )
             }
-        },
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .consumeWindowInsets(innerPadding),
-        ) {
-            AppNavHost(
-                navController = navController,
-                screens = screens,
-                modifier = Modifier.fillMaxSize(),
-            )
-            // Seamless flipped bottom fade scrim right above the nav bar on scrollable tabs
-            // (omitted on Chat so the pinned composer stays crisp and unobscured)
-            AnimatedVisibility(
-                visible = showBottomBar && !isOnChat,
-                enter = fadeIn(
-                    animationSpec = tween(durationMillis = 160, easing = LinearOutSlowInEasing),
-                ),
-                exit = fadeOut(
-                    animationSpec = tween(durationMillis = 120, easing = FastOutLinearInEasing),
-                ),
-                modifier = Modifier.align(Alignment.BottomCenter),
-            ) {
+
+            Scaffold(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .background(colors.bg),
+                containerColor = colors.bg,
+                contentColor = colors.text,
+                contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                bottomBar = {
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = showBottomBar,
+                        enter = expandVertically(
+                            expandFrom = Alignment.Top,
+                            animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                        ) + fadeIn(
+                            animationSpec = tween(durationMillis = 160, easing = LinearOutSlowInEasing),
+                        ),
+                        exit = shrinkVertically(
+                            shrinkTowards = Alignment.Top,
+                            animationSpec = tween(durationMillis = 160, easing = FastOutLinearInEasing),
+                        ) + fadeOut(
+                            animationSpec = tween(durationMillis = 120, easing = FastOutLinearInEasing),
+                        ),
+                    ) {
+                        PcBottomNavBar(
+                            tabs = PcBottomTab.entries,
+                            isSelected = { tab -> tab == (activeTab ?: lastSelectedTab) },
+                            badgeFor = { tab ->
+                                if (tab == PcBottomTab.Root && rootPendingCount > 0) rootPendingCount else null
+                            },
+                            onSelect = { tab ->
+                                navController.navigateToTopTab(tab.route)
+                            },
+                        )
+                    }
+                },
+            ) { innerPadding ->
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .height(24.dp)
-                        .background(
-                            Brush.verticalGradient(
-                                0.00f to Color.Transparent,
-                                0.50f to colors.bg.copy(alpha = 0.5f),
-                                1.00f to colors.bg,
-                            ),
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                        .consumeWindowInsets(innerPadding),
+                ) {
+                    AppNavHost(
+                        navController = navController,
+                        screens = screens,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    // Seamless flipped bottom fade scrim right above the nav bar on scrollable tabs
+                    // (omitted on Chat so the pinned composer stays crisp and unobscured)
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = showBottomBar && !isOnChat,
+                        enter = fadeIn(
+                            animationSpec = tween(durationMillis = 160, easing = LinearOutSlowInEasing),
                         ),
-                )
+                        exit = fadeOut(
+                            animationSpec = tween(durationMillis = 120, easing = FastOutLinearInEasing),
+                        ),
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(24.dp)
+                                .background(
+                                    Brush.verticalGradient(
+                                        0.00f to Color.Transparent,
+                                        0.50f to colors.bg.copy(alpha = 0.5f),
+                                        1.00f to colors.bg,
+                                    ),
+                                ),
+                        )
+                    }
+                }
             }
         }
     }
@@ -1023,6 +1129,13 @@ fun PcBottomNavBar(
                     val selected = isSelected(tab)
                     val badge = badgeFor(tab)
                     val interactionSource = remember { MutableInteractionSource() }
+                    val hovered by interactionSource.collectIsHoveredAsState()
+                    val hoverPillBg = animatePcHoverColor(
+                        base = Color.Transparent,
+                        hovered = !selected && hovered,
+                        isDark = colors.isDark,
+                        label = "bottomNavHoverBg",
+                    )
                     val iconScale = remember { Animatable(1f) }
                     var wasSelected by remember { mutableStateOf(selected) }
                     LaunchedEffect(selected) {
@@ -1067,6 +1180,8 @@ fun PcBottomNavBar(
                             .weight(1f)
                             .defaultMinSize(minHeight = 52.dp)
                             .semantics { this.selected = selected }
+                            .hoverable(interactionSource = interactionSource)
+                            .pcPointerHand()
                             .clickable(
                                 role = Role.Tab,
                                 interactionSource = interactionSource,
@@ -1082,6 +1197,7 @@ fun PcBottomNavBar(
                                     .width(pillWidth)
                                     .height(pillHeight)
                                     .clip(CircleShape)
+                                    .background(hoverPillBg)
                                     .indication(
                                         interactionSource = interactionSource,
                                         indication = ripple(),
@@ -1143,5 +1259,236 @@ fun PcBottomNavBar(
                 }
             }
         }
+    }
+}
+
+/**
+ * Material 3 Expressive left-side NavigationRail for Medium / Expanded windows (Samsung DeX,
+ * tablets, desktop freeform windows). Mirrors [PcBottomNavBar] with the exact same 5 destinations,
+ * smoothly sliding `accentSoft` pill indicator, mint active icon, Root pending badge, and subtle
+ * mouse hover feedback.
+ */
+@Composable
+fun PcNavigationRail(
+    tabs: List<PcBottomTab>,
+    isSelected: (PcBottomTab) -> Boolean,
+    badgeFor: (PcBottomTab) -> Int?,
+    onSelect: (PcBottomTab) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = PcTheme.colors
+    val type = PcTheme.type
+    if (tabs.isEmpty()) return
+
+    val selectedIndex = tabs.indexOfFirst { isSelected(it) }
+    val itemHeight = 62.dp
+    val itemGap = 8.dp
+    val pillWidth = 56.dp
+    val pillHeight = 32.dp
+    val targetPillOffsetY = if (selectedIndex >= 0) {
+        (itemHeight + itemGap) * selectedIndex
+    } else {
+        0.dp
+    }
+    val animatedPillOffsetY by animateDpAsState(
+        targetValue = targetPillOffsetY,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMediumLow,
+        ),
+        label = "navRailPillOffsetY",
+    )
+    val pillScaleY = remember { Animatable(1f) }
+    var previousSelectedIndex by remember { mutableIntStateOf(selectedIndex) }
+    LaunchedEffect(selectedIndex) {
+        if (selectedIndex >= 0 && previousSelectedIndex >= 0 && selectedIndex != previousSelectedIndex) {
+            pillScaleY.snapTo(0.76f)
+            pillScaleY.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                    stiffness = Spring.StiffnessMediumLow,
+                ),
+            )
+        }
+        previousSelectedIndex = selectedIndex
+    }
+
+    Row(
+        modifier = modifier
+            .fillMaxHeight()
+            .background(colors.bg),
+    ) {
+        Column(
+            modifier = Modifier
+                .width(AdaptiveLayoutMetrics.NAV_RAIL_WIDTH_DP.dp)
+                .fillMaxHeight()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(vertical = 18.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Box(
+                modifier = Modifier.fillMaxWidth(),
+                contentAlignment = Alignment.TopCenter,
+            ) {
+                if (selectedIndex >= 0) {
+                    Box(
+                        modifier = Modifier
+                            .offset { IntOffset(0, animatedPillOffsetY.roundToPx()) }
+                            .width(pillWidth)
+                            .height(pillHeight)
+                            .graphicsLayer { scaleY = pillScaleY.value }
+                            .clip(CircleShape)
+                            .background(colors.accentSoft),
+                    )
+                }
+
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(itemGap),
+                ) {
+                    tabs.forEach { tab ->
+                        val selected = isSelected(tab)
+                        val badge = badgeFor(tab)
+                        val interactionSource = remember { MutableInteractionSource() }
+                        val hovered by interactionSource.collectIsHoveredAsState()
+                        val hoverPillBg = animatePcHoverColor(
+                            base = Color.Transparent,
+                            hovered = !selected && hovered,
+                            isDark = colors.isDark,
+                            label = "navRailHoverBg",
+                        )
+                        val iconScale = remember { Animatable(1f) }
+                        var wasSelected by remember { mutableStateOf(selected) }
+                        LaunchedEffect(selected) {
+                            if (selected && !wasSelected) {
+                                iconScale.snapTo(1f)
+                                iconScale.animateTo(
+                                    targetValue = 0.88f,
+                                    animationSpec = tween(durationMillis = 60, easing = FastOutLinearInEasing),
+                                )
+                                iconScale.animateTo(
+                                    targetValue = 1.12f,
+                                    animationSpec = tween(durationMillis = 90, easing = LinearOutSlowInEasing),
+                                )
+                                iconScale.animateTo(
+                                    targetValue = 1f,
+                                    animationSpec = spring(
+                                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                                        stiffness = Spring.StiffnessMedium,
+                                    ),
+                                )
+                            } else if (!selected && wasSelected) {
+                                iconScale.animateTo(
+                                    targetValue = 1f,
+                                    animationSpec = tween(durationMillis = 120),
+                                )
+                            }
+                            wasSelected = selected
+                        }
+                        val iconTint by animateColorAsState(
+                            targetValue = if (selected) colors.accent else colors.textFaint,
+                            animationSpec = tween(durationMillis = 180),
+                            label = "navRailIconTint",
+                        )
+                        val labelColor by animateColorAsState(
+                            targetValue = if (selected) colors.text else colors.textFaint,
+                            animationSpec = tween(durationMillis = 180),
+                            label = "navRailLabelColor",
+                        )
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(itemHeight)
+                                .semantics { this.selected = selected }
+                                .hoverable(interactionSource = interactionSource)
+                                .pcPointerHand()
+                                .clickable(
+                                    role = Role.Tab,
+                                    interactionSource = interactionSource,
+                                    indication = null,
+                                    onClick = { onSelect(tab) },
+                                ),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Top,
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(pillWidth)
+                                        .height(pillHeight)
+                                        .clip(CircleShape)
+                                        .background(hoverPillBg)
+                                        .indication(
+                                            interactionSource = interactionSource,
+                                            indication = ripple(),
+                                        ),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Crossfade(
+                                        targetState = selected,
+                                        animationSpec = tween(durationMillis = 160),
+                                        label = "navRailIconCrossfade",
+                                        modifier = Modifier.graphicsLayer {
+                                            scaleX = iconScale.value
+                                            scaleY = iconScale.value
+                                        },
+                                    ) { isTabSelected ->
+                                        Icon(
+                                            imageVector = if (isTabSelected) tab.selectedIcon else tab.unselectedIcon,
+                                            contentDescription = tab.label,
+                                            tint = iconTint,
+                                            modifier = Modifier.size(22.dp),
+                                        )
+                                    }
+                                }
+                                if (badge != null && badge > 0) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .offset(x = (-2).dp, y = (-2).dp)
+                                            .clip(CircleShape)
+                                            .background(colors.warn)
+                                            .padding(horizontal = 4.dp, vertical = 1.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = if (badge > 99) "99+" else badge.toString(),
+                                            color = if (colors.isDark) colors.bg else colors.surface,
+                                            style = TabularNumStyle.copy(
+                                                fontSize = 11.sp,
+                                                lineHeight = 13.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                            ),
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = tab.label,
+                                color = labelColor,
+                                style = type.micro.copy(
+                                    fontSize = 11.5.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        VerticalDivider(
+            modifier = Modifier.fillMaxHeight(),
+            thickness = 0.5.dp,
+            color = colors.hairline,
+        )
     }
 }

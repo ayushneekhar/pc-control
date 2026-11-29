@@ -65,6 +65,7 @@ import com.neekhar.pccontrol.core.ui.PcListCard
 import com.neekhar.pccontrol.core.ui.PcListRow
 import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcScaffold
+import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
 import com.neekhar.pccontrol.core.ui.PcSegmentedControl
 import com.neekhar.pccontrol.core.ui.PcSwitch
@@ -175,10 +176,11 @@ fun AgentSettingsScreen(
                 },
                 modifier = Modifier.fillMaxSize(),
             ) {
+                val sidePad = rememberAdaptiveHorizontalPadding(maxWidth = 920.dp)
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = topPad, bottom = 32.dp + navBottom),
+                    contentPadding = PaddingValues(start = sidePad, end = sidePad, top = topPad, bottom = 32.dp + navBottom),
                     verticalArrangement = Arrangement.spacedBy(24.dp),
                 ) {
                     // ---- Harness Switcher ----

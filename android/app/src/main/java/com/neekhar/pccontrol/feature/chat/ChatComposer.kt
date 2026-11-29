@@ -85,6 +85,11 @@ import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.tabular
 import com.neekhar.pccontrol.core.ui.ProviderBrandIcon
+import com.neekhar.pccontrol.core.ui.onSecondaryClick
+import com.neekhar.pccontrol.core.ui.pcHorizontalWheelScroll
+import com.neekhar.pccontrol.core.ui.pcHoverHighlight
+import com.neekhar.pccontrol.core.ui.pcPointerHand
+import com.neekhar.pccontrol.core.ui.pcTextCursor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -295,6 +300,7 @@ fun ChatComposer(
                     modifier = Modifier
                         .size(44.dp)
                         .clip(CircleShape)
+                        .pcHoverHighlight()
                         .clickable(onClick = onCancelReply),
                 ) {
                     Icon(
@@ -347,6 +353,7 @@ fun ChatComposer(
                     modifier = Modifier
                         .size(44.dp)
                         .clip(CircleShape)
+                        .pcHoverHighlight()
                         .clickable(onClick = onCancelEdit),
                 ) {
                     Icon(
@@ -380,13 +387,17 @@ fun ChatComposer(
                 }
                 .padding(horizontal = 4.dp, vertical = 4.dp),
         ) {
-            // Direct attach button: tap = Photo Picker, long-press = File Picker (44dp touch target)
+            // Direct attach button: tap = Photo Picker, long-press / right-click = File Picker (44dp touch target)
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .size(44.dp)
                     .alpha(if (canAddAttachment) 1f else 0.4f)
                     .clip(CircleShape)
+                    .pcHoverHighlight(enabled = canAddAttachment)
+                    .onSecondaryClick(enabled = canAddAttachment) {
+                        filePickerLauncher.launch("*/*")
+                    }
                     .combinedClickable(
                         enabled = canAddAttachment,
                         onClickLabel = "Attach photo",
@@ -456,6 +467,7 @@ fun ChatComposer(
                     },
                     modifier = Modifier
                         .fillMaxWidth()
+                        .pcTextCursor(enabled = !sending)
                         .focusRequester(focusRequester)
                         .contentReceiver(receiveContentListener),
                 )
@@ -467,6 +479,7 @@ fun ChatComposer(
                 modifier = Modifier
                     .size(44.dp)
                     .clip(CircleShape)
+                    .pcHoverHighlight()
                     .clickable(onClick = onOpenModelPicker),
             ) {
                 Box(
@@ -496,6 +509,7 @@ fun ChatComposer(
                         modifier = Modifier
                             .size(44.dp)
                             .clip(CircleShape)
+                            .pcHoverHighlight()
                             .clickable(onClick = onStopGeneration),
                     ) {
                         Box(
@@ -521,6 +535,7 @@ fun ChatComposer(
                         modifier = Modifier
                             .size(44.dp)
                             .clip(CircleShape)
+                            .pcHoverHighlight(enabled = canSend)
                             .clickable(enabled = canSend, onClick = onSend),
                     ) {
                         Box(
@@ -568,12 +583,14 @@ fun PendingAttachmentsOverlay(
     if (pendingAttachments.isEmpty() && uploadingCount <= 0) return
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val scrollState = rememberScrollState()
     Row(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
         modifier = modifier
             .background(Color.Transparent)
-            .horizontalScroll(rememberScrollState()),
+            .pcHorizontalWheelScroll(scrollState)
+            .horizontalScroll(scrollState),
     ) {
         for (att in pendingAttachments) {
             if (att.isImage) {
@@ -661,6 +678,7 @@ private fun PendingImageChip(
                 .clip(RoundedCornerShape(12.dp))
                 .background(colors.surfaceRaised)
                 .border(0.5.dp, colors.hairline, RoundedCornerShape(12.dp))
+                .pcPointerHand()
                 .clickable(onClick = onPress),
         )
         Box(
@@ -671,6 +689,7 @@ private fun PendingImageChip(
                 .clip(CircleShape)
                 .background(colors.bg)
                 .border(0.5.dp, colors.hairline, CircleShape)
+                .pcHoverHighlight()
                 .clickable(onClick = onRemove),
         ) {
             Icon(
@@ -727,6 +746,7 @@ private fun PendingFileChip(
             modifier = Modifier
                 .size(24.dp)
                 .clip(CircleShape)
+                .pcHoverHighlight()
                 .clickable(onClick = onRemove),
         ) {
             Icon(
@@ -739,12 +759,12 @@ private fun PendingFileChip(
     }
 }
 
-private sealed interface LocalFileReadResult {
+internal sealed interface LocalFileReadResult {
     data class Ok(val file: PickedLocalFile) : LocalFileReadResult
     data class Error(val message: String) : LocalFileReadResult
 }
 
-private suspend fun readLocalFileFromUri(context: Context, uri: Uri): LocalFileReadResult =
+internal suspend fun readLocalFileFromUri(context: Context, uri: Uri): LocalFileReadResult =
     withContext(Dispatchers.IO) {
         try {
             val resolver = context.contentResolver

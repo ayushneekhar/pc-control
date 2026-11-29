@@ -18,6 +18,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -30,6 +31,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -60,6 +62,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
@@ -79,6 +82,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -102,10 +106,15 @@ import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.PcDimens
 import com.neekhar.pccontrol.core.theme.tabular
+import com.neekhar.pccontrol.core.ui.AdaptiveLayoutMetrics
+import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcCard
 import com.neekhar.pccontrol.core.ui.PcConfirmDialog
+import com.neekhar.pccontrol.core.ui.PcContextDropdownMenu
+import com.neekhar.pccontrol.core.ui.PcContextMenuItem
+import com.neekhar.pccontrol.core.ui.PcDesktopHorizontalCarousel
 import com.neekhar.pccontrol.core.ui.PcEmptyState
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcIconButton
@@ -113,6 +122,11 @@ import com.neekhar.pccontrol.core.ui.PcProgressBar
 import com.neekhar.pccontrol.core.ui.PcScaffold
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
 import com.neekhar.pccontrol.core.ui.PcTone
+import com.neekhar.pccontrol.core.ui.onSecondaryClick
+import com.neekhar.pccontrol.core.ui.pcHorizontalWheelScroll
+import com.neekhar.pccontrol.core.ui.pcHoverHighlight
+import com.neekhar.pccontrol.core.ui.pcPointerHand
+import com.neekhar.pccontrol.core.ui.pcTextCursor
 import com.neekhar.pccontrol.feature.tvremote.TvNowPlayingBar
 import com.neekhar.pccontrol.feature.tvremote.TvRemoteUiState
 import com.neekhar.pccontrol.feature.tvremote.TvRemoteViewModel
@@ -134,6 +148,21 @@ fun SeerrScreen(
     onPlayOnPhone: (jellyfinItemId: String?, tmdbId: Int?, mediaType: String?, season: Int?, episode: Int?, preferOffline: Boolean) -> Unit = { _, _, _, _, _, _ -> },
     tvRemoteViewModel: TvRemoteViewModel? = null,
     onOpenTvRemote: () -> Unit = {},
+    mediaDetailPane: (@Composable (
+        mediaType: String,
+        id: Int,
+        seed: SeerrItem?,
+        onClosePane: () -> Unit,
+        onSelectMedia: (String, Int, SeerrItem?) -> Unit,
+        onSelectPerson: (Int, String, String?) -> Unit,
+    ) -> Unit)? = null,
+    personDetailPane: (@Composable (
+        personId: Int,
+        seedName: String?,
+        seedProfilePath: String?,
+        onClosePane: () -> Unit,
+        onSelectMedia: (String, Int, SeerrItem?) -> Unit,
+    ) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -146,6 +175,7 @@ fun SeerrScreen(
     val tvConnected = tvState?.connected == true
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val windowInfo = LocalPcWindowInfo.current
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val listState = rememberLazyListState()
@@ -153,6 +183,31 @@ fun SeerrScreen(
     var wasSearchMode by remember { mutableStateOf(state.isSearchMode) }
     var pendingDeleteItem by remember { mutableStateOf<OfflineWatchItem?>(null) }
     var confirmDeleteAll by remember { mutableStateOf(false) }
+
+    // Two-pane selection state on Expanded windows (survives resize/DeX transitions)
+    var paneKind by rememberSaveable { mutableStateOf<String?>(null) } // "media" | "person" | null
+    var paneMediaType by rememberSaveable { mutableStateOf("movie") }
+    var paneMediaId by rememberSaveable { mutableIntStateOf(0) }
+    var panePersonId by rememberSaveable { mutableIntStateOf(0) }
+    var panePersonName by rememberSaveable { mutableStateOf<String?>(null) }
+    var panePersonProfile by rememberSaveable { mutableStateOf<String?>(null) }
+    var paneMediaSeed by remember { mutableStateOf<SeerrItem?>(null) }
+
+    val canShowInlineDetail = windowInfo.useTwoPane && mediaDetailPane != null
+    val openDetailAdaptive: (String, Int, SeerrItem?) -> Unit = { mediaType, id, seed ->
+        if (canShowInlineDetail) {
+            paneMediaSeed = seed
+            paneMediaType = mediaType
+            paneMediaId = id
+            paneKind = "media"
+        } else {
+            onOpenDetail(mediaType, id, seed)
+        }
+    }
+    val showDetailPane = canShowInlineDetail && (
+        (paneKind == "media" && paneMediaId > 0) ||
+            (paneKind == "person" && panePersonId > 0 && personDetailPane != null)
+        )
 
     val smartCast = rememberSmartCastController(
         tvRemoteViewModel = tvRemoteViewModel,
@@ -193,7 +248,7 @@ fun SeerrScreen(
 
     val openWatchItem: (WatchItem) -> Unit = { item ->
         if (item.id > 0) {
-            onOpenDetail(item.mediaType, item.id, item.toSeedItem(viewModel::resolveImageUrl))
+            openDetailAdaptive(item.mediaType, item.id, item.toSeedItem(viewModel::resolveImageUrl))
         } else if (!item.jellyfinItemId.isNullOrBlank()) {
             tryPlayOnlineOrOffline(item.jellyfinItemId, null, item.mediaType, null, null)
         }
@@ -235,39 +290,52 @@ fun SeerrScreen(
     }
     val statusTone = if (!state.playOnTvNotice.isNullOrBlank()) PcTone.Ok else PcTone.Bad
 
-    PcScaffold(
-        modifier = modifier,
-        title = "Watch",
-        statusText = statusText,
-        statusTone = statusTone,
-        showStatusDot = statusText != null,
-        onBack = onBack,
-        actions = {
-            PcIconButton(
-                icon = if (state.isSearchMode) Icons.Rounded.Close else Icons.Rounded.Search,
-                contentDescription = if (state.isSearchMode) "Close search" else "Search",
-                onClick = {
-                    if (state.isSearchMode) {
-                        focusManager.clearFocus()
-                        keyboard?.hide()
+    Row(
+        modifier = modifier
+            .fillMaxSize()
+            .background(colors.bg),
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .weight(if (showDetailPane) 0.54f else 1f)
+                .fillMaxHeight(),
+        ) {
+            val browsePaneWidthDp = maxWidth.value.toInt()
+            val gridColumns = AdaptiveLayoutMetrics.posterGridColumns(browsePaneWidthDp)
+
+            PcScaffold(
+                modifier = Modifier.fillMaxSize(),
+                title = "Watch",
+                statusText = statusText,
+                statusTone = statusTone,
+                showStatusDot = statusText != null,
+                onBack = onBack,
+                actions = {
+                    PcIconButton(
+                        icon = if (state.isSearchMode) Icons.Rounded.Close else Icons.Rounded.Search,
+                        contentDescription = if (state.isSearchMode) "Close search" else "Search",
+                        onClick = {
+                            if (state.isSearchMode) {
+                                focusManager.clearFocus()
+                                keyboard?.hide()
+                            }
+                            viewModel.toggleSearchExpanded()
+                        },
+                        tint = if (state.isSearchMode) colors.accent else colors.text,
+                        containerColor = if (state.isSearchMode) colors.accentSoft else Color.Transparent,
+                    )
+                    if (tvConnected) {
+                        PcIconButton(
+                            icon = Icons.Rounded.Tv,
+                            contentDescription = "Open TV Remote",
+                            onClick = onOpenTvRemote,
+                            tint = if (tvState?.isPlaying == true) colors.accent else colors.textDim,
+                            containerColor = if (tvState?.isPlaying == true) colors.accentSoft else colors.surface,
+                        )
                     }
-                    viewModel.toggleSearchExpanded()
                 },
-                tint = if (state.isSearchMode) colors.accent else colors.text,
-                containerColor = if (state.isSearchMode) colors.accentSoft else Color.Transparent,
-            )
-            if (tvConnected) {
-                PcIconButton(
-                    icon = Icons.Rounded.Tv,
-                    contentDescription = "Open TV Remote",
-                    onClick = onOpenTvRemote,
-                    tint = if (tvState?.isPlaying == true) colors.accent else colors.textDim,
-                    containerColor = if (tvState?.isPlaying == true) colors.accentSoft else colors.surface,
-                )
-            }
-        },
-        listState = listState,
-    ) { innerPadding ->
+                listState = listState,
+            ) { innerPadding ->
         val topPad = innerPadding.calculateTopPadding()
         val pullState = rememberPullToRefreshState()
         PullToRefreshBox(
@@ -411,7 +479,7 @@ fun SeerrScreen(
                             }
                         }
                     } else {
-                        val gridRows = filtered.chunked(3)
+                        val gridRows = filtered.chunked(gridColumns)
                         items(
                             items = gridRows,
                             key = { row ->
@@ -431,13 +499,13 @@ fun SeerrScreen(
                                             if (item.isCollection) {
                                                 viewModel.openCollection(item.id, item.title, item.poster)
                                             } else {
-                                                onOpenDetail(item.mediaType, item.id, item)
+                                                openDetailAdaptive(item.mediaType, item.id, item)
                                             }
                                         },
                                         modifier = Modifier.weight(1f),
                                     )
                                 }
-                                repeat(3 - rowItems.size) {
+                                repeat(gridColumns - rowItems.size) {
                                     Spacer(modifier = Modifier.weight(1f))
                                 }
                             }
@@ -545,56 +613,60 @@ fun SeerrScreen(
                                         }
                                     }
                                     item(key = "cw_rail") {
-                                        LazyRow(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            contentPadding = PaddingValues(horizontal = PcDimens.ScreenPad),
-                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                        ) {
-                                            items(
-                                                items = home.continueWatching,
-                                                key = { "cw:${it.jellyfinItemId}" },
-                                            ) { cw ->
-                                                WatchContinueCard(
-                                                    item = cw,
-                                                    resolveImageUrl = viewModel::resolveImageUrl,
-                                                    tvConnected = tvConnected,
-                                                    busyPlayOnTv = state.playingOnTvKey == "cw:${cw.jellyfinItemId}",
-                                                    onPlayOnPhone = {
-                                                        tryPlayOnlineOrOffline(
-                                                            cw.jellyfinItemId,
-                                                            cw.id.takeIf { it > 0 },
-                                                            if (cw.isTv) "episode" else "movie",
-                                                            cw.seasonNumber,
-                                                            cw.episodeNumber,
-                                                        )
-                                                    },
-                                                    onOpenDetail = {
-                                                        if (cw.id > 0) {
-                                                            onOpenDetail(
-                                                                cw.mediaType,
-                                                                cw.id,
-                                                                cw.toSeedItem(viewModel::resolveImageUrl),
-                                                            )
-                                                        } else {
+                                        val cwListState = rememberLazyListState()
+                                        PcDesktopHorizontalCarousel(listState = cwListState) {
+                                            LazyRow(
+                                                state = cwListState,
+                                                modifier = Modifier.fillMaxWidth(),
+                                                contentPadding = PaddingValues(horizontal = PcDimens.ScreenPad),
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            ) {
+                                                items(
+                                                    items = home.continueWatching,
+                                                    key = { "cw:${it.jellyfinItemId}" },
+                                                ) { cw ->
+                                                    WatchContinueCard(
+                                                        item = cw,
+                                                        resolveImageUrl = viewModel::resolveImageUrl,
+                                                        tvConnected = tvConnected,
+                                                        busyPlayOnTv = state.playingOnTvKey == "cw:${cw.jellyfinItemId}",
+                                                        onPlayOnPhone = {
                                                             tryPlayOnlineOrOffline(
                                                                 cw.jellyfinItemId,
-                                                                null,
+                                                                cw.id.takeIf { it > 0 },
                                                                 if (cw.isTv) "episode" else "movie",
                                                                 cw.seasonNumber,
                                                                 cw.episodeNumber,
                                                             )
-                                                        }
-                                                    },
-                                                    onPlayOnTv = { forcePicker ->
-                                                        smartCast.cast(forcePicker = forcePicker) { picked ->
-                                                            viewModel.playContinueOnTv(
-                                                                item = cw,
-                                                                sessionId = picked?.sessionId,
-                                                                deviceName = picked?.deviceName,
-                                                            )
-                                                        }
-                                                    },
-                                                )
+                                                        },
+                                                        onOpenDetail = {
+                                                            if (cw.id > 0) {
+                                                                openDetailAdaptive(
+                                                                    cw.mediaType,
+                                                                    cw.id,
+                                                                    cw.toSeedItem(viewModel::resolveImageUrl),
+                                                                )
+                                                            } else {
+                                                                tryPlayOnlineOrOffline(
+                                                                    cw.jellyfinItemId,
+                                                                    null,
+                                                                    if (cw.isTv) "episode" else "movie",
+                                                                    cw.seasonNumber,
+                                                                    cw.episodeNumber,
+                                                                )
+                                                            }
+                                                        },
+                                                        onPlayOnTv = { forcePicker ->
+                                                            smartCast.cast(forcePicker = forcePicker) { picked ->
+                                                                viewModel.playContinueOnTv(
+                                                                    item = cw,
+                                                                    sessionId = picked?.sessionId,
+                                                                    deviceName = picked?.deviceName,
+                                                                )
+                                                            }
+                                                        },
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -616,20 +688,43 @@ fun SeerrScreen(
                                         }
                                     }
                                     item(key = "recent_rail") {
-                                        LazyRow(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            contentPadding = PaddingValues(horizontal = PcDimens.ScreenPad),
-                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                        ) {
-                                            items(
-                                                items = home.recentlyAdded,
-                                                key = { "latest:${it.jellyfinItemId ?: it.id}" },
-                                            ) { item ->
-                                                WatchPosterRailCard(
-                                                    item = item,
-                                                    resolveImageUrl = viewModel::resolveImageUrl,
-                                                    onClick = { openWatchItem(item) },
-                                                )
+                                        val recentListState = rememberLazyListState()
+                                        PcDesktopHorizontalCarousel(listState = recentListState) {
+                                            LazyRow(
+                                                state = recentListState,
+                                                modifier = Modifier.fillMaxWidth(),
+                                                contentPadding = PaddingValues(horizontal = PcDimens.ScreenPad),
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            ) {
+                                                items(
+                                                    items = home.recentlyAdded,
+                                                    key = { "latest:${it.jellyfinItemId ?: it.id}" },
+                                                ) { item ->
+                                                    WatchPosterRailCard(
+                                                        item = item,
+                                                        resolveImageUrl = viewModel::resolveImageUrl,
+                                                        inWatchlist = "${item.mediaType}:${item.id}" in state.watchlistIds,
+                                                        onClick = { openWatchItem(item) },
+                                                        onPlay = if (item.status == SeerrStatus.AVAILABLE || !item.jellyfinItemId.isNullOrBlank()) {
+                                                            {
+                                                                tryPlayOnlineOrOffline(
+                                                                    item.jellyfinItemId,
+                                                                    item.id.takeIf { it > 0 },
+                                                                    item.mediaType,
+                                                                    null,
+                                                                    null,
+                                                                )
+                                                            }
+                                                        } else {
+                                                            null
+                                                        },
+                                                        onToggleWatchlist = if (item.id > 0) {
+                                                            { viewModel.toggleWatchlist(item) }
+                                                        } else {
+                                                            null
+                                                        },
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -643,23 +738,27 @@ fun SeerrScreen(
                                         }
                                     }
                                     item(key = "dl_rail") {
-                                        LazyRow(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            contentPadding = PaddingValues(horizontal = PcDimens.ScreenPad),
-                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                        ) {
-                                            items(
-                                                items = home.downloads,
-                                                key = { "dl:${it.mediaType}:${it.tmdbId}" },
-                                            ) { dl ->
-                                                WatchDownloadRailCard(
-                                                    item = dl,
-                                                    onClick = {
-                                                        if (dl.tmdbId > 0) {
-                                                            onOpenDetail(dl.mediaType, dl.tmdbId, dl.toSeedItem())
-                                                        }
-                                                    },
-                                                )
+                                        val dlListState = rememberLazyListState()
+                                        PcDesktopHorizontalCarousel(listState = dlListState) {
+                                            LazyRow(
+                                                state = dlListState,
+                                                modifier = Modifier.fillMaxWidth(),
+                                                contentPadding = PaddingValues(horizontal = PcDimens.ScreenPad),
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            ) {
+                                                items(
+                                                    items = home.downloads,
+                                                    key = { "dl:${it.mediaType}:${it.tmdbId}" },
+                                                ) { dl ->
+                                                    WatchDownloadRailCard(
+                                                        item = dl,
+                                                        onClick = {
+                                                            if (dl.tmdbId > 0) {
+                                                                openDetailAdaptive(dl.mediaType, dl.tmdbId, dl.toSeedItem())
+                                                            }
+                                                        },
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -686,20 +785,43 @@ fun SeerrScreen(
                                             }
                                         }
                                         item(key = "rail_row:${rail.id}") {
-                                            LazyRow(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                contentPadding = PaddingValues(horizontal = PcDimens.ScreenPad),
-                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                            ) {
-                                                items(
-                                                    items = rail.items,
-                                                    key = { "${rail.id}:${it.mediaType}:${it.id}" },
-                                                ) { item ->
-                                                    WatchPosterRailCard(
-                                                        item = item,
-                                                        resolveImageUrl = viewModel::resolveImageUrl,
-                                                        onClick = { openWatchItem(item) },
-                                                    )
+                                            val railListState = rememberLazyListState()
+                                            PcDesktopHorizontalCarousel(listState = railListState) {
+                                                LazyRow(
+                                                    state = railListState,
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    contentPadding = PaddingValues(horizontal = PcDimens.ScreenPad),
+                                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                ) {
+                                                    items(
+                                                        items = rail.items,
+                                                        key = { "${rail.id}:${it.mediaType}:${it.id}" },
+                                                    ) { item ->
+                                                        WatchPosterRailCard(
+                                                            item = item,
+                                                            resolveImageUrl = viewModel::resolveImageUrl,
+                                                            inWatchlist = "${item.mediaType}:${item.id}" in state.watchlistIds,
+                                                            onClick = { openWatchItem(item) },
+                                                            onPlay = if (item.status == SeerrStatus.AVAILABLE || !item.jellyfinItemId.isNullOrBlank()) {
+                                                                {
+                                                                    tryPlayOnlineOrOffline(
+                                                                        item.jellyfinItemId,
+                                                                        item.id.takeIf { it > 0 },
+                                                                        item.mediaType,
+                                                                        null,
+                                                                        null,
+                                                                    )
+                                                                }
+                                                            } else {
+                                                                null
+                                                            },
+                                                            onToggleWatchlist = if (item.id > 0) {
+                                                                { viewModel.toggleWatchlist(item) }
+                                                            } else {
+                                                                null
+                                                            },
+                                                        )
+                                                    }
                                                 }
                                             }
                                         }
@@ -944,7 +1066,7 @@ fun SeerrScreen(
                             when {
                                 state.loadingDiscover && items == null -> {
                                     items(3, key = { "disc_skel_$it" }) {
-                                        WatchGridRowSkeleton()
+                                        WatchGridRowSkeleton(columns = gridColumns)
                                     }
                                 }
                                 items.isNullOrEmpty() -> {
@@ -971,7 +1093,7 @@ fun SeerrScreen(
                                     }
                                 }
                                 else -> {
-                                    val gridRows = items.chunked(3)
+                                    val gridRows = items.chunked(gridColumns)
                                     items(
                                         items = gridRows,
                                         key = { row ->
@@ -988,11 +1110,30 @@ fun SeerrScreen(
                                                 WatchPosterGridCard(
                                                     item = item,
                                                     resolveImageUrl = viewModel::resolveImageUrl,
+                                                    inWatchlist = "${item.mediaType}:${item.id}" in state.watchlistIds,
                                                     onClick = { openWatchItem(item) },
+                                                    onPlay = if (item.status == SeerrStatus.AVAILABLE || !item.jellyfinItemId.isNullOrBlank()) {
+                                                        {
+                                                            tryPlayOnlineOrOffline(
+                                                                item.jellyfinItemId,
+                                                                item.id.takeIf { it > 0 },
+                                                                item.mediaType,
+                                                                null,
+                                                                null,
+                                                            )
+                                                        }
+                                                    } else {
+                                                        null
+                                                    },
+                                                    onToggleWatchlist = if (item.id > 0) {
+                                                        { viewModel.toggleWatchlist(item) }
+                                                    } else {
+                                                        null
+                                                    },
                                                     modifier = Modifier.weight(1f),
                                                 )
                                             }
-                                            repeat(3 - rowItems.size) {
+                                            repeat(gridColumns - rowItems.size) {
                                                 Spacer(modifier = Modifier.weight(1f))
                                             }
                                         }
@@ -1105,7 +1246,7 @@ fun SeerrScreen(
                                                 request = req,
                                                 dimmed = state.loadingFilter,
                                                 onClick = {
-                                                    onOpenDetail(
+                                                    openDetailAdaptive(
                                                         req.mediaType,
                                                         req.tmdbId,
                                                         req.toSeedItem(),
@@ -1121,6 +1262,65 @@ fun SeerrScreen(
                 }
             }
         }
+        }
+        }
+
+        if (showDetailPane) {
+            VerticalDivider(
+                modifier = Modifier.fillMaxHeight(),
+                thickness = 0.5.dp,
+                color = colors.hairline,
+            )
+            Box(
+                modifier = Modifier
+                    .weight(0.46f)
+                    .widthIn(min = 360.dp)
+                    .fillMaxHeight(),
+            ) {
+                when (paneKind) {
+                    "person" -> {
+                        personDetailPane?.invoke(
+                            panePersonId,
+                            panePersonName,
+                            panePersonProfile,
+                            {
+                                if (paneMediaId > 0) {
+                                    paneKind = "media"
+                                } else {
+                                    paneKind = null
+                                }
+                            },
+                            { nextType, nextId, nextSeed ->
+                                paneMediaSeed = nextSeed
+                                paneMediaType = nextType
+                                paneMediaId = nextId
+                                paneKind = "media"
+                            },
+                        )
+                    }
+                    "media" -> {
+                        mediaDetailPane?.invoke(
+                            paneMediaType,
+                            paneMediaId,
+                            paneMediaSeed,
+                            { paneKind = null },
+                            { nextType, nextId, nextSeed ->
+                                paneMediaSeed = nextSeed
+                                paneMediaType = nextType
+                                paneMediaId = nextId
+                                paneKind = "media"
+                            },
+                            { personId, name, profilePath ->
+                                panePersonId = personId
+                                panePersonName = name
+                                panePersonProfile = profilePath
+                                paneKind = "person"
+                            },
+                        )
+                    }
+                }
+            }
+        }
     }
 
     SeerrCollectionSheet(
@@ -1129,7 +1329,7 @@ fun SeerrScreen(
         onRequestAllMissing = viewModel::requestAllMissingInCollection,
         onSelectMovie = { movie ->
             viewModel.closeCollection()
-            onOpenDetail("movie", movie.id, movie)
+            openDetailAdaptive("movie", movie.id, movie)
         },
         onDismiss = viewModel::closeCollection,
     )
@@ -1562,7 +1762,7 @@ private fun WatchHeroSlideForeground(
                     }
                 }
 
-                // Play on TV / Cast button (always shown when available; long-press opens device picker)
+                // Play on TV / Cast button (always shown when available; long-press / right-click opens device picker)
                 if (isAvailable) {
                     Box(
                         modifier = Modifier
@@ -1570,6 +1770,8 @@ private fun WatchHeroSlideForeground(
                             .clip(RoundedCornerShape(PcDimens.RadiusSm))
                             .background(colors.mediaChip)
                             .border(0.5.dp, colors.mediaChipBorder, RoundedCornerShape(PcDimens.RadiusSm))
+                            .pcHoverHighlight(enabled = !busyPlayOnTv)
+                            .onSecondaryClick(enabled = !busyPlayOnTv) { onPlayOnTv(true) }
                             .combinedClickable(
                                 enabled = !busyPlayOnTv,
                                 onClick = { onPlayOnTv(false) },
@@ -1771,7 +1973,7 @@ private fun WatchContinueCard(
                 }
             }
 
-            // Secondary Play on TV / Cast button (tap = smart cast, long-press = pick TV)
+            // Secondary Play on TV / Cast button (tap = smart cast, long-press / right-click = pick TV)
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
@@ -1780,6 +1982,8 @@ private fun WatchContinueCard(
                     .clip(CircleShape)
                     .background(colors.mediaChip)
                     .border(0.5.dp, colors.mediaChipBorder, CircleShape)
+                    .pcHoverHighlight(enabled = !busyPlayOnTv)
+                    .onSecondaryClick(enabled = !busyPlayOnTv) { onPlayOnTv(true) }
                     .combinedClickable(
                         enabled = !busyPlayOnTv,
                         onClick = { onPlayOnTv(false) },
@@ -2152,6 +2356,9 @@ private fun WatchPosterRailCard(
     item: WatchItem,
     resolveImageUrl: (String?) -> String?,
     onClick: () -> Unit,
+    inWatchlist: Boolean = false,
+    onPlay: (() -> Unit)? = null,
+    onToggleWatchlist: (() -> Unit)? = null,
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
@@ -2160,37 +2367,84 @@ private fun WatchPosterRailCard(
         item.year?.let { add(it.toString()) }
         SeerrHelpers.formatVoteAverage(item.voteAverage)?.let { add("★ $it") }
     }.joinToString(" · ")
+    var menuExpanded by remember { mutableStateOf(false) }
+    var menuAnchor by remember { mutableStateOf(Offset.Zero) }
 
-    Column(
-        modifier = Modifier
-            .width(108.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick),
-    ) {
-        WatchPosterBox(
-            posterUrl = posterUrl,
-            title = item.title,
-            mediaType = item.mediaType,
-            status = item.status,
-        )
+    Box(modifier = Modifier.width(108.dp)) {
         Column(
-            modifier = Modifier.padding(top = 6.dp, start = 2.dp, end = 2.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .pcHoverHighlight()
+                .onSecondaryClick { offset ->
+                    menuAnchor = offset
+                    menuExpanded = true
+                }
+                .clickable(onClick = onClick),
         ) {
-            Text(
-                text = item.title,
-                color = colors.text,
-                style = type.caption.copy(fontWeight = FontWeight.Medium, lineHeight = 16.sp),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            WatchPosterBox(
+                posterUrl = posterUrl,
+                title = item.title,
+                mediaType = item.mediaType,
+                status = item.status,
             )
-            if (subLine.isNotEmpty()) {
+            Column(
+                modifier = Modifier.padding(top = 6.dp, start = 2.dp, end = 2.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
                 Text(
-                    text = subLine,
-                    color = colors.textFaint,
-                    style = type.micro.tabular(),
+                    text = item.title,
+                    color = colors.text,
+                    style = type.caption.copy(fontWeight = FontWeight.Medium, lineHeight = 16.sp),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                )
+                if (subLine.isNotEmpty()) {
+                    Text(
+                        text = subLine,
+                        color = colors.textFaint,
+                        style = type.micro.tabular(),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
+        PcContextDropdownMenu(
+            expanded = menuExpanded,
+            onDismissRequest = { menuExpanded = false },
+            anchorOffset = menuAnchor,
+            headerTitle = item.title,
+            headerSubtitle = subLine.takeIf { it.isNotBlank() },
+        ) {
+            PcContextMenuItem(
+                label = "Open details",
+                icon = Icons.Rounded.Info,
+                onClick = {
+                    menuExpanded = false
+                    onClick()
+                },
+            )
+            if (onPlay != null) {
+                PcContextMenuItem(
+                    label = "Play",
+                    icon = Icons.Rounded.PlayArrow,
+                    iconTint = colors.accent,
+                    onClick = {
+                        menuExpanded = false
+                        onPlay()
+                    },
+                )
+            }
+            if (onToggleWatchlist != null) {
+                PcContextMenuItem(
+                    label = if (inWatchlist) "Remove from My List" else "Add to My List",
+                    icon = if (inWatchlist) Icons.Rounded.Check else Icons.Rounded.Add,
+                    onClick = {
+                        menuExpanded = false
+                        onToggleWatchlist()
+                    },
                 )
             }
         }
@@ -2203,6 +2457,9 @@ private fun WatchPosterGridCard(
     resolveImageUrl: (String?) -> String?,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    inWatchlist: Boolean = false,
+    onPlay: (() -> Unit)? = null,
+    onToggleWatchlist: (() -> Unit)? = null,
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
@@ -2211,36 +2468,84 @@ private fun WatchPosterGridCard(
         item.year?.let { add(it.toString()) }
         if (item.isTv) add("TV")
     }.joinToString(" · ")
+    var menuExpanded by remember { mutableStateOf(false) }
+    var menuAnchor by remember { mutableStateOf(Offset.Zero) }
 
-    Column(
-        modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick),
-    ) {
-        WatchPosterBox(
-            posterUrl = posterUrl,
-            title = item.title,
-            mediaType = item.mediaType,
-            status = item.status,
-        )
+    Box(modifier = modifier) {
         Column(
-            modifier = Modifier.padding(top = 6.dp, start = 2.dp, end = 2.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .pcHoverHighlight()
+                .onSecondaryClick { offset ->
+                    menuAnchor = offset
+                    menuExpanded = true
+                }
+                .clickable(onClick = onClick),
         ) {
-            Text(
-                text = item.title,
-                color = colors.text,
-                style = type.caption.copy(fontWeight = FontWeight.Medium, lineHeight = 16.sp),
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
+            WatchPosterBox(
+                posterUrl = posterUrl,
+                title = item.title,
+                mediaType = item.mediaType,
+                status = item.status,
             )
-            if (subLine.isNotEmpty()) {
+            Column(
+                modifier = Modifier.padding(top = 6.dp, start = 2.dp, end = 2.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
                 Text(
-                    text = subLine,
-                    color = colors.textFaint,
-                    style = type.micro.tabular(),
-                    maxLines = 1,
+                    text = item.title,
+                    color = colors.text,
+                    style = type.caption.copy(fontWeight = FontWeight.Medium, lineHeight = 16.sp),
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
+                )
+                if (subLine.isNotEmpty()) {
+                    Text(
+                        text = subLine,
+                        color = colors.textFaint,
+                        style = type.micro.tabular(),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
+        PcContextDropdownMenu(
+            expanded = menuExpanded,
+            onDismissRequest = { menuExpanded = false },
+            anchorOffset = menuAnchor,
+            headerTitle = item.title,
+            headerSubtitle = subLine.takeIf { it.isNotBlank() },
+        ) {
+            PcContextMenuItem(
+                label = "Open details",
+                icon = Icons.Rounded.Info,
+                onClick = {
+                    menuExpanded = false
+                    onClick()
+                },
+            )
+            if (onPlay != null) {
+                PcContextMenuItem(
+                    label = "Play",
+                    icon = Icons.Rounded.PlayArrow,
+                    iconTint = colors.accent,
+                    onClick = {
+                        menuExpanded = false
+                        onPlay()
+                    },
+                )
+            }
+            if (onToggleWatchlist != null) {
+                PcContextMenuItem(
+                    label = if (inWatchlist) "Remove from My List" else "Add to My List",
+                    icon = if (inWatchlist) Icons.Rounded.Check else Icons.Rounded.Add,
+                    onClick = {
+                        menuExpanded = false
+                        onToggleWatchlist()
+                    },
                 )
             }
         }
@@ -2398,7 +2703,7 @@ private fun WatchRailSkeleton() {
 }
 
 @Composable
-private fun WatchGridRowSkeleton() {
+private fun WatchGridRowSkeleton(columns: Int = 3) {
     val colors = LocalPcColors.current
     Row(
         modifier = Modifier
@@ -2406,7 +2711,7 @@ private fun WatchGridRowSkeleton() {
             .padding(horizontal = PcDimens.ScreenPad),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        repeat(3) {
+        repeat(columns.coerceAtLeast(1)) {
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -2469,6 +2774,7 @@ private fun SeerrSearchBar(
                 keyboardActions = KeyboardActions(onSearch = { onSearchSubmit() }),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .pcTextCursor()
                     .focusRequester(focusRequester),
             )
         }
@@ -2483,7 +2789,9 @@ private fun SeerrSearchBar(
             query.isNotEmpty() -> {
                 IconButton(
                     onClick = onClear,
-                    modifier = Modifier.size(28.dp),
+                    modifier = Modifier
+                        .size(28.dp)
+                        .pcPointerHand(),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Cancel,
@@ -2519,6 +2827,7 @@ private fun SeerrPosterGridCard(
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))
+            .pcHoverHighlight()
             .clickable(onClick = onClick),
     ) {
         Box(

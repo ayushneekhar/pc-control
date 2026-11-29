@@ -68,6 +68,10 @@ import com.neekhar.pccontrol.core.ui.PcKeyValueRow
 import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcScaffold
 import com.neekhar.pccontrol.core.ui.PcTone
+import com.neekhar.pccontrol.core.ui.pcHorizontalWheelScroll
+import com.neekhar.pccontrol.core.ui.pcPointerHand
+import com.neekhar.pccontrol.core.ui.pcTextCursor
+import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 import com.neekhar.pccontrol.feature.home.PcFormatters
 
 @Composable
@@ -77,6 +81,7 @@ fun ServiceDetailScreen(
     cache: LocalCache,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    embeddedInPane: Boolean = false,
     viewModel: ServiceDetailViewModel = viewModel(
         key = "service_detail_$unit",
         factory = ServiceDetailViewModel.factory(unit, api, cache),
@@ -95,6 +100,7 @@ fun ServiceDetailScreen(
         onAction = viewModel::runAction,
         onRefreshLogs = viewModel::refreshLogs,
         onLogFilterChange = viewModel::setLogFilter,
+        embeddedInPane = embeddedInPane,
         modifier = modifier,
     )
 }
@@ -107,6 +113,7 @@ fun ServiceDetailScreenContent(
     onRefreshLogs: () -> Unit,
     onLogFilterChange: (String) -> Unit,
     modifier: Modifier = Modifier,
+    embeddedInPane: Boolean = false,
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
@@ -114,6 +121,7 @@ fun ServiceDetailScreenContent(
     val listState = rememberLazyListState()
     var pendingConfirmAction by remember { mutableStateOf<ServiceAction?>(null) }
     var copiedFeedback by remember { mutableStateOf(false) }
+    val sidePad = if (embeddedInPane) PcDimens.ScreenPad else rememberAdaptiveHorizontalPadding(maxWidth = 920.dp)
 
     val svc = state.service
     val statusTone = when {
@@ -141,7 +149,11 @@ fun ServiceDetailScreenContent(
         statusText = headerAlert,
         statusTone = statusTone,
         showStatusDot = headerAlert != null,
-        onBack = onBack,
+        onBack = if (embeddedInPane) null else onBack,
+        compactHeader = embeddedInPane,
+        applyStatusBarPadding = !embeddedInPane,
+        applyNavigationBarPadding = !embeddedInPane,
+        showStatusBarScrim = !embeddedInPane,
         listState = listState,
         modifier = modifier,
     ) { innerPadding ->
@@ -151,8 +163,8 @@ fun ServiceDetailScreenContent(
                 title = "No service selected",
                 tone = PcTone.Bad,
                 modifier = Modifier.padding(
-                    start = PcDimens.ScreenPad,
-                    end = PcDimens.ScreenPad,
+                    start = sidePad,
+                    end = sidePad,
                     top = topPad,
                     bottom = 4.dp,
                 ),
@@ -162,8 +174,8 @@ fun ServiceDetailScreenContent(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
-                    start = PcDimens.ScreenPad,
-                    end = PcDimens.ScreenPad,
+                    start = sidePad,
+                    end = sidePad,
                     top = topPad,
                     bottom = PcDimens.Space8,
                 ),
@@ -326,7 +338,9 @@ fun ServiceDetailScreenContent(
                                             copiedFeedback = true
                                         }
                                     },
-                                    modifier = Modifier.size(32.dp),
+                                    modifier = Modifier
+                                        .size(32.dp)
+                                        .pcPointerHand(),
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.ContentCopy,
@@ -378,13 +392,17 @@ fun ServiceDetailScreenContent(
                                         lineHeight = type.caption.lineHeight,
                                     ),
                                     cursorBrush = SolidColor(colors.accent),
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .pcTextCursor(),
                                 )
                             }
                             if (state.logFilter.isNotEmpty()) {
                                 IconButton(
                                     onClick = { onLogFilterChange("") },
-                                    modifier = Modifier.size(22.dp),
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .pcPointerHand(),
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Close,
@@ -399,14 +417,16 @@ fun ServiceDetailScreenContent(
                         Spacer(modifier = Modifier.height(10.dp))
 
                         // Scrollable monospace log console
+                        val hScroll = rememberScrollState()
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 120.dp, max = 380.dp)
+                                .heightIn(min = 120.dp, max = if (embeddedInPane) 520.dp else 380.dp)
                                 .clip(RoundedCornerShape(PcDimens.RadiusSm))
                                 .background(colors.surfaceRaised)
                                 .verticalScroll(rememberScrollState())
-                                .horizontalScroll(rememberScrollState())
+                                .pcHorizontalWheelScroll(hScroll)
+                                .horizontalScroll(hScroll)
                                 .padding(12.dp),
                         ) {
                             val consoleText = when {

@@ -6,6 +6,7 @@ import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
+import android.graphics.Rect as AndroidRect
 import android.media.AudioManager
 import android.net.Uri
 import android.util.Rational
@@ -59,6 +60,8 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.Forward10
+import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
@@ -86,7 +89,9 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -98,8 +103,15 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.isPrimaryPressed
+import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
@@ -150,9 +162,15 @@ import com.neekhar.pccontrol.core.theme.DarkPcColors
 import com.neekhar.pccontrol.core.theme.TabularNumStyle
 import com.neekhar.pccontrol.feature.tvremote.TvRemoteViewModel
 import com.neekhar.pccontrol.feature.tvremote.rememberSmartCastController
+import com.neekhar.pccontrol.core.ui.HiddenPointerIcon
+import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
+import com.neekhar.pccontrol.core.ui.pcHoverHighlight
+import com.neekhar.pccontrol.core.ui.pcPointerHand
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import kotlin.math.roundToInt
 
@@ -184,6 +202,8 @@ fun WatchPlayerScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val windowInfo = LocalPcWindowInfo.current
+    val scope = rememberCoroutineScope()
     val latestOnBack by rememberUpdatedState(onBack)
     val latestOnHandedOff by rememberUpdatedState(onHandedOffToTv)
     val latestInPip by rememberUpdatedState(isInPictureInPictureMode)
@@ -196,6 +216,12 @@ fun WatchPlayerScreen(
     var interactionTick by remember { mutableIntStateOf(0) }
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubPositionMs by remember { mutableLongStateOf(0L) }
+    var hoverScrubPositionMs by remember { mutableStateOf<Long?>(null) }
+    var isMouseActive by remember { mutableStateOf(false) }
+    var isImmersiveFullscreen by rememberSaveable {
+        mutableStateOf(windowInfo.isCompact && activityProvider()?.isInMultiWindowMode != true)
+    }
+    var videoSourceRect by remember { mutableStateOf<AndroidRect?>(null) }
     var gestureOverlay by remember { mutableStateOf<GestureOverlayState?>(null) }
     var gestureOverlayTick by remember { mutableIntStateOf(0) }
     var videoAspect by remember { mutableStateOf(16 to 9) }
@@ -332,21 +358,26 @@ fun WatchPlayerScreen(
         }
     }
 
-    // Immersive landscape mode + FLAG_KEEP_SCREEN_ON + clean restore on exit
+    // Keep-screen-on, phone landscape lock (skipped on DeX/multi-window), and clean restore on exit
     DisposableEffect(Unit) {
         val activity = activityProvider()
         val prevOrientation = activity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        val lockLandscape = activity != null && windowInfo.isCompact && !activity.isInMultiWindowMode
         if (activity != null) {
-            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            if (lockLandscape) {
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            }
             activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            val controller = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
-            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            controller.hide(WindowInsetsCompat.Type.systemBars())
         }
         onDispose {
             val act = activityProvider() ?: activity
             if (act != null) {
-                (act as? MainActivity)?.updateAutoPip(enabled = false)
+                (act as? MainActivity)?.updateAutoPip(
+                    enabled = false,
+                    isPlaying = null,
+                    sourceRectHint = null,
+                    onTogglePlayPause = null,
+                )
                 act.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 val lp = act.window.attributes
                 if (lp.screenBrightness >= 0f) {
@@ -355,18 +386,48 @@ fun WatchPlayerScreen(
                 }
                 val controller = WindowCompat.getInsetsController(act.window, act.window.decorView)
                 controller.show(WindowInsetsCompat.Type.systemBars())
-                act.requestedOrientation = prevOrientation
+                if (lockLandscape) {
+                    act.requestedOrientation = prevOrientation
+                }
             }
         }
     }
 
-    // Keep MainActivity auto-PiP synced with playback state & aspect ratio
-    LaunchedEffect(state.isPlaying, videoAspect) {
+    // Sync immersive system bars with fullscreen toggle state
+    LaunchedEffect(isImmersiveFullscreen, isInPictureInPictureMode) {
+        val activity = activityProvider() ?: return@LaunchedEffect
+        val controller = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
+        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (isImmersiveFullscreen && !isInPictureInPictureMode) {
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    val togglePlayPause: () -> Unit = {
+        if (latestState.isEnded) {
+            exoPlayer.seekTo(0L)
+            exoPlayer.play()
+        } else if (exoPlayer.isPlaying) {
+            exoPlayer.pause()
+        } else {
+            exoPlayer.play()
+        }
+        interactionTick++
+    }
+
+    // Keep MainActivity auto-PiP, remote Play/Pause actions, aspect ratio & source rect synced
+    LaunchedEffect(state.isPlaying, state.loading, state.error, videoAspect, videoSourceRect) {
         val mainAct = activityProvider() as? MainActivity ?: return@LaunchedEffect
+        val canPip = !state.loading && state.error == null
         mainAct.updateAutoPip(
-            enabled = state.isPlaying,
+            enabled = state.isPlaying && canPip,
             aspectWidth = videoAspect.first,
             aspectHeight = videoAspect.second,
+            isPlaying = if (canPip) state.isPlaying else null,
+            sourceRectHint = videoSourceRect,
+            onTogglePlayPause = togglePlayPause,
         )
     }
 
@@ -457,9 +518,21 @@ fun WatchPlayerScreen(
         }
     }
 
-    // Auto-hide HUD 3.5s after last interaction while playing
-    LaunchedEffect(state.controlsVisible, state.isPlaying, isScrubbing, state.activeSheet, interactionTick) {
-        if (state.controlsVisible && state.isPlaying && !isScrubbing && state.activeSheet == WatchPlayerSheet.NONE) {
+    // Auto-hide HUD 3.5s after last interaction while playing (paused while scrubbing or hovering seekbar)
+    LaunchedEffect(
+        state.controlsVisible,
+        state.isPlaying,
+        isScrubbing,
+        hoverScrubPositionMs != null,
+        state.activeSheet,
+        interactionTick,
+    ) {
+        if (state.controlsVisible &&
+            state.isPlaying &&
+            !isScrubbing &&
+            hoverScrubPositionMs == null &&
+            state.activeSheet == WatchPlayerSheet.NONE
+        ) {
             delay(3_500L)
             viewModel.setControlsVisible(false)
         }
@@ -507,7 +580,10 @@ fun WatchPlayerScreen(
 
     val enterPip: () -> Unit = {
         val act = activityProvider()
-        if (act != null && act.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+        val mainAct = act as? MainActivity
+        if (mainAct != null) {
+            mainAct.enterPipNow()
+        } else if (act != null && act.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
             val w = videoAspect.first.coerceAtLeast(1)
             val h = videoAspect.second.coerceAtLeast(1)
             val ratio = (w.toFloat() / h.toFloat()).coerceIn(0.42f, 2.35f)
@@ -522,16 +598,95 @@ fun WatchPlayerScreen(
         }
     }
 
+    val hideCursor = isMouseActive &&
+        !isInPictureInPictureMode &&
+        !state.controlsVisible &&
+        state.isPlaying &&
+        !isScrubbing &&
+        hoverScrubPositionMs == null &&
+        state.activeSheet == WatchPlayerSheet.NONE
+
+    var pendingMouseClickJob by remember { mutableStateOf<Job?>(null) }
+    var lastMouseClickMs by remember { mutableLongStateOf(0L) }
+
     // True black canvas (docs/DESIGN.md)
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(Color.Black)
-            .onSizeChanged { containerSize = it },
+            .onSizeChanged { containerSize = it }
+            .pointerHoverIcon(if (hideCursor) HiddenPointerIcon else PointerIcon.Default)
+            // Global mouse hover/scroll observer (Initial pass: shows HUD on hover, wheel adjusts volume,
+            // never interferes with touch events on phones)
+            .pointerInput(audioManager, isInPictureInPictureMode) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        val firstChange = event.changes.firstOrNull() ?: continue
+                        if (firstChange.type == PointerType.Touch) {
+                            if (isMouseActive) isMouseActive = false
+                            continue
+                        }
+                        if (firstChange.type != PointerType.Mouse || isInPictureInPictureMode) continue
+
+                        when (event.type) {
+                            PointerEventType.Enter,
+                            PointerEventType.Move,
+                            -> {
+                                if (!isMouseActive) isMouseActive = true
+                                if (!latestState.controlsVisible) {
+                                    viewModel.setControlsVisible(true)
+                                }
+                                bumpHud()
+                            }
+
+                            PointerEventType.Exit -> {
+                                hoverScrubPositionMs = null
+                            }
+
+                            PointerEventType.Scroll -> {
+                                if (!latestState.isLocked &&
+                                    latestState.activeSheet == WatchPlayerSheet.NONE &&
+                                    !latestState.loading &&
+                                    latestState.error == null
+                                ) {
+                                    val deltaY = firstChange.scrollDelta.y
+                                    if (deltaY != 0f) {
+                                        firstChange.consume()
+                                        val maxVol = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 15
+                                        val curVol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 7
+                                        val nextVol = WatchPlayerHelpers.computeWheelVolume(curVol, maxVol, deltaY)
+                                        audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, nextVol, 0)
+                                        val frac = if (maxVol > 0) nextVol.toFloat() / maxVol.toFloat() else 0f
+                                        gestureOverlay = GestureOverlayState(
+                                            kind = GestureOverlayKind.VOLUME,
+                                            label = "${(frac * 100f).roundToInt()}%",
+                                            fraction = frac,
+                                        )
+                                        gestureOverlayTick++
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
     ) {
         // 1. Native Media3 Video Surface + Native WebVTT/SRT Subtitle Renderer
         AndroidView(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .onGloballyPositioned { coords ->
+                    val b = coords.boundsInWindow()
+                    if (b.width > 0f && b.height > 0f) {
+                        videoSourceRect = AndroidRect(
+                            b.left.roundToInt(),
+                            b.top.roundToInt(),
+                            b.right.roundToInt(),
+                            b.bottom.roundToInt(),
+                        )
+                    }
+                },
             factory = { ctx ->
                 PlayerView(ctx).apply {
                     useController = false
@@ -565,11 +720,57 @@ fun WatchPlayerScreen(
             },
         )
 
-        // 2. Touch Gesture Surface (disabled in PiP)
+        // 2. Touch & Desktop Mouse Gesture Surface (disabled in PiP)
+        // Mouse: single primary click toggles play/pause, double-click toggles fullscreen.
+        // Touch: completely unchanged phone behaviour (tap HUD, double-tap ±10s/play, vertical drag brightness/volume).
         if (!isInPictureInPictureMode && state.error == null && !state.loading) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .pointerInput(state.isLocked) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                val first = event.changes.firstOrNull() ?: continue
+                                if (first.type != PointerType.Mouse) continue
+
+                                if (event.type == PointerEventType.Press && event.buttons.isPrimaryPressed) {
+                                    first.consume()
+                                    if (!isMouseActive) isMouseActive = true
+                                    if (latestState.activeSheet != WatchPlayerSheet.NONE) {
+                                        viewModel.closeSheet()
+                                        continue
+                                    }
+                                    if (latestState.isLocked) {
+                                        viewModel.toggleControlsVisible()
+                                        bumpHud()
+                                        continue
+                                    }
+                                    val now = android.os.SystemClock.uptimeMillis()
+                                    if (now - lastMouseClickMs <= 260L) {
+                                        pendingMouseClickJob?.cancel()
+                                        pendingMouseClickJob = null
+                                        lastMouseClickMs = 0L
+                                        isImmersiveFullscreen = !isImmersiveFullscreen
+                                        viewModel.setControlsVisible(true)
+                                        bumpHud()
+                                    } else {
+                                        lastMouseClickMs = now
+                                        pendingMouseClickJob?.cancel()
+                                        pendingMouseClickJob = scope.launch {
+                                            delay(260L)
+                                            togglePlayPause()
+                                            viewModel.setControlsVisible(true)
+                                            pendingMouseClickJob = null
+                                        }
+                                    }
+                                } else if (event.type == PointerEventType.Move && event.buttons.isPrimaryPressed) {
+                                    // Prevent mouse drags on the video backdrop from firing touch vertical gestures
+                                    first.consume()
+                                }
+                            }
+                        }
+                    }
                     .pointerInput(state.isLocked, containerSize) {
                         detectTapGestures(
                             onTap = {
@@ -871,6 +1072,15 @@ fun WatchPlayerScreen(
                             contentDescription = "Picture-in-Picture",
                             onClick = enterPip,
                         )
+
+                        PlayerIconCircle(
+                            icon = if (isImmersiveFullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
+                            contentDescription = if (isImmersiveFullscreen) "Exit fullscreen" else "Fullscreen",
+                            onClick = {
+                                isImmersiveFullscreen = !isImmersiveFullscreen
+                                bumpHud()
+                            },
+                        )
                     }
 
                     // Center transport controls: -10s · Play/Pause · +10s
@@ -892,16 +1102,9 @@ fun WatchPlayerScreen(
                                 .clip(CircleShape)
                                 .background(Color.Black.copy(alpha = 0.56f))
                                 .border(1.dp, Color.White.copy(alpha = 0.24f), CircleShape)
+                                .pcHoverHighlight()
                                 .clickable {
-                                    if (state.isEnded) {
-                                        exoPlayer.seekTo(0L)
-                                        exoPlayer.play()
-                                    } else if (exoPlayer.isPlaying) {
-                                        exoPlayer.pause()
-                                    } else {
-                                        exoPlayer.play()
-                                    }
-                                    bumpHud()
+                                    togglePlayPause()
                                 },
                             contentAlignment = Alignment.Center,
                         ) {
@@ -975,6 +1178,11 @@ fun WatchPlayerScreen(
                                     bufferedMs = state.bufferedPositionMs,
                                     durationMs = effectiveDuration,
                                     chapters = state.chapters,
+                                    hoverPositionMs = hoverScrubPositionMs,
+                                    onHoverPositionChange = { posMs ->
+                                        hoverScrubPositionMs = posMs
+                                        if (posMs != null) bumpHud()
+                                    },
                                     onScrubStart = { posMs ->
                                         isScrubbing = true
                                         scrubPositionMs = posMs
@@ -1061,9 +1269,14 @@ fun WatchPlayerScreen(
                             }
                         }
 
-                        if (isScrubbing && effectiveDuration > 0L) {
+                        val previewPosMs = when {
+                            isScrubbing -> scrubPositionMs
+                            hoverScrubPositionMs != null -> hoverScrubPositionMs
+                            else -> null
+                        }
+                        if (previewPosMs != null && effectiveDuration > 0L) {
                             WatchScrubPreviewPopup(
-                                positionMs = scrubPositionMs,
+                                positionMs = previewPosMs,
                                 durationMs = effectiveDuration,
                                 trickplay = state.trickplay,
                                 chapters = state.chapters,
@@ -1441,6 +1654,8 @@ private fun WatchScrubberBar(
     onScrubMove: (Long) -> Unit,
     onScrubEnd: (Long) -> Unit,
     modifier: Modifier = Modifier,
+    hoverPositionMs: Long? = null,
+    onHoverPositionChange: (Long?) -> Unit = {},
 ) {
     var barWidthPx by remember { mutableFloatStateOf(1f) }
     var dragging by remember { mutableStateOf(false) }
@@ -1448,11 +1663,43 @@ private fun WatchScrubberBar(
 
     val playedFrac = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
     val bufferedFrac = if (durationMs > 0L) (bufferedMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+    val hoverFrac = if (hoverPositionMs != null && durationMs > 0L) {
+        (hoverPositionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+    } else {
+        null
+    }
 
     Box(
         modifier = modifier
             .height(28.dp)
+            .pcPointerHand()
             .onSizeChanged { barWidthPx = it.width.toFloat().coerceAtLeast(1f) }
+            .pointerInput(durationMs) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Main)
+                        val first = event.changes.firstOrNull() ?: continue
+                        if (first.type != PointerType.Mouse) continue
+                        when (event.type) {
+                            PointerEventType.Enter,
+                            PointerEventType.Move,
+                            -> {
+                                if (durationMs > 0L) {
+                                    onHoverPositionChange(
+                                        WatchPlayerHelpers.computeHoverScrubPositionMs(
+                                            pointerX = first.position.x,
+                                            barWidthPx = barWidthPx,
+                                            durationMs = durationMs,
+                                        ),
+                                    )
+                                }
+                            }
+
+                            PointerEventType.Exit -> onHoverPositionChange(null)
+                        }
+                    }
+                }
+            }
             .pointerInput(durationMs) {
                 detectTapGestures { offset ->
                     if (durationMs <= 0L) return@detectTapGestures
@@ -1497,7 +1744,7 @@ private fun WatchScrubberBar(
                 .fillMaxWidth()
                 .height(20.dp),
         ) {
-            val trackH = if (dragging) 5.dp.toPx() else 3.5.dp.toPx()
+            val trackH = if (dragging || hoverFrac != null) 5.dp.toPx() else 3.5.dp.toPx()
             val cy = size.height / 2f
             val top = cy - trackH / 2f
             val radius = CornerRadius(trackH / 2f, trackH / 2f)
@@ -1515,6 +1762,15 @@ private fun WatchScrubberBar(
                     color = Color.White.copy(alpha = 0.45f),
                     topLeft = Offset(0f, top),
                     size = Size(size.width * bufferedFrac, trackH),
+                    cornerRadius = radius,
+                )
+            }
+            // Hover preview track highlight
+            if (hoverFrac != null && hoverFrac > playedFrac) {
+                drawRoundRect(
+                    color = Color.White.copy(alpha = 0.36f),
+                    topLeft = Offset(size.width * playedFrac, top),
+                    size = Size(size.width * (hoverFrac - playedFrac), trackH),
                     cornerRadius = radius,
                 )
             }
@@ -1546,8 +1802,19 @@ private fun WatchScrubberBar(
                     }
                 }
             }
+            // Subtle hover cursor tick
+            if (hoverFrac != null && !dragging) {
+                val hoverTickW = 2.dp.toPx()
+                val hoverTickH = trackH + 6.dp.toPx()
+                drawRoundRect(
+                    color = Color.White.copy(alpha = 0.9f),
+                    topLeft = Offset(size.width * hoverFrac - hoverTickW / 2f, cy - hoverTickH / 2f),
+                    size = Size(hoverTickW, hoverTickH),
+                    cornerRadius = CornerRadius(hoverTickW / 2f, hoverTickW / 2f),
+                )
+            }
             // Thumb
-            val thumbRadius = if (dragging) 8.dp.toPx() else 6.dp.toPx()
+            val thumbRadius = if (dragging || hoverFrac != null) 7.5.dp.toPx() else 6.dp.toPx()
             drawCircle(
                 color = DarkPcColors.accent,
                 radius = thumbRadius,
@@ -1573,6 +1840,7 @@ private fun SkipSegmentPill(
     ) {
         Row(
             modifier = Modifier
+                .pcHoverHighlight()
                 .clickable(onClick = onSkip)
                 .padding(start = 16.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -1600,6 +1868,7 @@ private fun SkipSegmentPill(
         )
         Box(
             modifier = Modifier
+                .pcHoverHighlight()
                 .clickable(onClick = onDismiss)
                 .padding(start = 9.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
             contentAlignment = Alignment.Center,
@@ -1766,6 +2035,7 @@ private fun PlayerIconCircle(
             .size(sizeDp.dp)
             .clip(CircleShape)
             .background(Color.Black.copy(alpha = 0.46f))
+            .pcHoverHighlight(enabled = !busy)
             .clickable(enabled = !busy, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
@@ -1798,6 +2068,7 @@ private fun PlayerTopPill(
             .clip(RoundedCornerShape(999.dp))
             .background(Color.Black.copy(alpha = 0.56f))
             .border(0.5.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(999.dp))
+            .pcHoverHighlight()
             .clickable(onClick = onClick)
             .padding(horizontal = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1827,6 +2098,7 @@ private fun PlayerBottomAction(
     Row(
         modifier = Modifier
             .clip(RoundedCornerShape(10.dp))
+            .pcHoverHighlight()
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,

@@ -668,4 +668,37 @@ class ChatLogicTest {
         assertTrue(st.running)
         assertEquals(emptyList<String>(), st.queuedIds)
     }
+
+    @Test
+    fun extractChatSessions_splitsBySystemBoundariesNewestFirstAndExcludesPending() {
+        assertEquals(emptyList<ChatSessionSummary>(), ChatLogic.extractChatSessions(emptyList()))
+
+        val timeline = listOf(
+            ChatMessage(id = "u1", role = ChatRoles.USER, engine = ChatEngines.CLAUDE, text = "Check disk space", createdAt = 100.0),
+            ChatMessage(id = "a1", role = ChatRoles.ASSISTANT, engine = ChatEngines.CLAUDE, text = "42 GB free", createdAt = 105.0),
+            ChatMessage(id = "sys1", role = ChatRoles.SYSTEM, engine = ChatEngines.GEMINI, text = "New conversation", createdAt = 200.0),
+            ChatMessage(id = "u2", role = ChatRoles.USER, engine = ChatEngines.GEMINI, text = "Restart jellyfin", createdAt = 210.0),
+            ChatMessage(id = "a2_pending", role = ChatRoles.ASSISTANT, engine = ChatEngines.GEMINI, text = "", createdAt = 211.0, status = ChatStatuses.PENDING),
+        )
+
+        val sessions = ChatLogic.extractChatSessions(timeline)
+        assertEquals(2, sessions.size)
+
+        // Newest session first
+        assertTrue(sessions[0].isCurrent)
+        assertEquals("Restart jellyfin", sessions[0].title)
+        assertEquals(1, sessions[0].messageCount)
+        assertEquals(2, sessions[0].firstListIndex)
+        assertEquals(4, sessions[0].lastListIndex)
+        assertEquals(ChatEngines.GEMINI, sessions[0].engine)
+
+        // Older session second
+        assertFalse(sessions[1].isCurrent)
+        assertEquals("Check disk space", sessions[1].title)
+        assertEquals("42 GB free", sessions[1].preview)
+        assertEquals(2, sessions[1].messageCount)
+        assertEquals(0, sessions[1].firstListIndex)
+        assertEquals(1, sessions[1].lastListIndex)
+        assertEquals(ChatEngines.CLAUDE, sessions[1].engine)
+    }
 }

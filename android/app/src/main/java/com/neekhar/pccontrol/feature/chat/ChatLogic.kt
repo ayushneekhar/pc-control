@@ -1844,4 +1844,95 @@ object ChatLogic {
         val cursor = prefix.length + inserted.length
         return ChatListAutoFormatResult(formatted, cursor, cursor, changed = true)
     }
+
+    /**
+     * Groups the flat chronological chat timeline into conversation sessions split by
+     * `system` boundary rows ("New conversation"), ordered newest-first for the two-pane
+     * DeX/desktop history sidebar.
+     */
+    fun extractChatSessions(messages: List<ChatMessage>): List<ChatSessionSummary> {
+        if (messages.isEmpty()) return emptyList()
+
+        data class Bucket(
+            val id: String,
+            val firstListIndex: Int,
+            var lastListIndex: Int,
+            val items: MutableList<ChatMessage>,
+            val boundaryTimestamp: Double,
+            val boundaryEngine: String,
+        )
+
+        val buckets = mutableListOf<Bucket>()
+        var current: Bucket? = null
+
+        messages.forEachIndexed { idx, msg ->
+            if (msg.isSystem) {
+                current = Bucket(
+                    id = "session_${msg.id}",
+                    firstListIndex = idx,
+                    lastListIndex = idx,
+                    items = mutableListOf(),
+                    boundaryTimestamp = msg.createdAt,
+                    boundaryEngine = msg.engine,
+                ).also { buckets.add(it) }
+            } else {
+                val target = current ?: Bucket(
+                    id = "session_initial_${msg.id}",
+                    firstListIndex = idx,
+                    lastListIndex = idx,
+                    items = mutableListOf(),
+                    boundaryTimestamp = msg.createdAt,
+                    boundaryEngine = msg.engine,
+                ).also {
+                    buckets.add(it)
+                    current = it
+                }
+                target.lastListIndex = idx
+                if (!msg.isPending) {
+                    target.items.add(msg)
+                }
+            }
+        }
+
+        if (buckets.isEmpty()) return emptyList()
+        val lastBucketIdx = buckets.lastIndex
+
+        return buckets.mapIndexed { bIdx, b ->
+            val isCurrent = bIdx == lastBucketIdx
+            val firstUser = b.items.firstOrNull { it.isUser }
+            val latest = b.items.lastOrNull()
+            val rawTitle = firstUser?.let { formatMessagePreview(it) }.orEmpty()
+                .ifBlank { latest?.let { formatMessagePreview(it) }.orEmpty() }
+                .ifBlank { if (isCurrent) "Current conversation" else "Conversation" }
+            val preview = latest
+                ?.takeIf { it.id != firstUser?.id }
+                ?.let { formatMessagePreview(it) }
+                .orEmpty()
+            val lastTs = latest?.createdAt?.takeIf { it > 0.0 } ?: b.boundaryTimestamp
+            val engine = latest?.engine?.takeIf { it.isNotBlank() } ?: b.boundaryEngine
+            ChatSessionSummary(
+                id = b.id,
+                firstListIndex = b.firstListIndex,
+                lastListIndex = b.lastListIndex,
+                title = rawTitle,
+                preview = preview,
+                messageCount = b.items.size,
+                lastTimestamp = lastTs,
+                engine = ChatEngines.normalize(engine),
+                isCurrent = isCurrent,
+            )
+        }.reversed()
+    }
 }
+
+data class ChatSessionSummary(
+    val id: String,
+    val firstListIndex: Int,
+    val lastListIndex: Int,
+    val title: String,
+    val preview: String,
+    val messageCount: Int,
+    val lastTimestamp: Double,
+    val engine: String,
+    val isCurrent: Boolean,
+)

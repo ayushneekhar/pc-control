@@ -104,6 +104,8 @@ import com.neekhar.pccontrol.core.ui.PcStatItem
 import com.neekhar.pccontrol.core.ui.PcStatStrip
 import com.neekhar.pccontrol.core.ui.PcStatusDot
 import com.neekhar.pccontrol.core.ui.PcTone
+import com.neekhar.pccontrol.core.ui.pcHoverHighlight
+import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 import com.neekhar.pccontrol.feature.cams.LinkKind
 import com.neekhar.pccontrol.feature.cams.WebRtcCamLink
 import com.neekhar.pccontrol.feature.cams.WebRtcLivePlayer
@@ -257,6 +259,7 @@ fun HomeScreenContent(
         modifier = modifier,
     ) { innerPadding ->
         val topPad = innerPadding.calculateTopPadding()
+        val extraSidePad = (rememberAdaptiveHorizontalPadding(maxWidth = 1040.dp, wideContent = true) - PcDimens.ScreenPad).coerceAtLeast(0.dp)
         PullToRefreshBox(
             isRefreshing = state.isRefreshing,
             onRefresh = onRefresh,
@@ -277,7 +280,12 @@ fun HomeScreenContent(
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(top = topPad, bottom = PcDimens.Space8),
+                contentPadding = PaddingValues(
+                    start = extraSidePad,
+                    end = extraSidePad,
+                    top = topPad,
+                    bottom = PcDimens.Space8,
+                ),
                 verticalArrangement = Arrangement.spacedBy(0.dp),
             ) {
                 // Offline banner
@@ -514,6 +522,7 @@ private fun HomeSectionActionButton(
             modifier = Modifier
                 .padding(bottom = 4.dp)
                 .clip(RoundedCornerShape(8.dp))
+                .pcHoverHighlight(interactionSource = interactionSource)
                 .indication(interactionSource = interactionSource, indication = ripple())
                 .padding(horizontal = 10.dp, vertical = 4.dp),
             contentAlignment = Alignment.Center,

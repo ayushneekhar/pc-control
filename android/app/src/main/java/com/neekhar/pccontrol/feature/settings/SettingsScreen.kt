@@ -80,6 +80,7 @@ import com.neekhar.pccontrol.core.ui.PcScaffold
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
 import com.neekhar.pccontrol.core.ui.PcStatusDot
 import com.neekhar.pccontrol.core.ui.PcSwitch
+import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -125,6 +126,7 @@ fun SettingsScreen(
         applyNavigationBarPadding = false,
     ) { innerPadding ->
         val topPad = innerPadding.calculateTopPadding()
+        val sidePad = rememberAdaptiveHorizontalPadding(maxWidth = 840.dp)
         val pullState = rememberPullToRefreshState()
         PullToRefreshBox(
             isRefreshing = state.isRefreshing,
@@ -146,7 +148,7 @@ fun SettingsScreen(
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = topPad, bottom = 28.dp),
+                contentPadding = PaddingValues(start = sidePad, end = sidePad, top = topPad, bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(24.dp),
             ) {
                 // ---- Agent ----

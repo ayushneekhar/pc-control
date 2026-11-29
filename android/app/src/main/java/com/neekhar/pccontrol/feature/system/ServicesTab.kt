@@ -1,5 +1,8 @@
 package com.neekhar.pccontrol.feature.system
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -24,7 +27,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -34,10 +42,15 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -49,7 +62,11 @@ import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.PcDimens
 import com.neekhar.pccontrol.core.theme.tabular
+import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcCard
+import com.neekhar.pccontrol.core.ui.PcConfirmDialog
+import com.neekhar.pccontrol.core.ui.PcContextDropdownMenu
+import com.neekhar.pccontrol.core.ui.PcContextMenuItem
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcListCard
 import com.neekhar.pccontrol.core.ui.PcListRow
@@ -57,6 +74,9 @@ import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
 import com.neekhar.pccontrol.core.ui.PcStatusDot
 import com.neekhar.pccontrol.core.ui.PcTone
+import com.neekhar.pccontrol.core.ui.pcHorizontalWheelScroll
+import com.neekhar.pccontrol.core.ui.pcHoverHighlight
+import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 import com.neekhar.pccontrol.feature.home.PcFormatters
 
 @Immutable
@@ -93,11 +113,20 @@ fun ServicesTab(
     modifier: Modifier = Modifier,
     listState: LazyListState = rememberLazyListState(),
     topPadding: Dp = 4.dp,
+    selectedUnit: String? = null,
+    horizontalPaddingOverride: Dp? = null,
+    onQuickServiceAction: ((unit: String, action: ServiceAction) -> Unit)? = null,
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val context = LocalContext.current
     val h = state.health
     val pullState = rememberPullToRefreshState()
+    val sidePad = horizontalPaddingOverride ?: rememberAdaptiveHorizontalPadding(maxWidth = 920.dp)
+
+    var contextMenuUnit by remember { mutableStateOf<String?>(null) }
+    var contextMenuAnchor by remember { mutableStateOf(Offset.Zero) }
+    var pendingConfirm by remember { mutableStateOf<Pair<ServiceUnit, ServiceAction>?>(null) }
 
     val effectiveFilter = if (!state.catCamEnabled && state.filter == ServiceGroup.CAMS) {
         ServiceGroup.ALL
@@ -144,8 +173,8 @@ fun ServicesTab(
             state = listState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
-                start = PcDimens.ScreenPad,
-                end = PcDimens.ScreenPad,
+                start = sidePad,
+                end = sidePad,
                 top = topPadding,
                 bottom = PcDimens.Space8,
             ),
@@ -252,7 +281,9 @@ fun ServicesTab(
                                         .let { m ->
                                             val targetUnit = prob.unit
                                             if (!targetUnit.isNullOrBlank()) {
-                                                m.clickable { onOpenServiceDetail(targetUnit) }
+                                                m
+                                                    .pcHoverHighlight()
+                                                    .clickable { onOpenServiceDetail(targetUnit) }
                                             } else {
                                                 m
                                             }
@@ -316,15 +347,87 @@ fun ServicesTab(
                                     } else {
                                         ServiceHelpers.statusLabel(svc)
                                     }
-                                    PcListRow(
-                                        title = ServiceHelpers.friendlyName(svc.unit),
-                                        subtitle = svc.description.takeIf { it.isNotBlank() },
-                                        leading = { PcStatusDot(tone = tone) },
-                                        trailing = trailing.takeIf { it.isNotBlank() },
-                                        showChevron = true,
-                                        showDivider = idx < shownUnits.lastIndex,
-                                        onClick = { onOpenServiceDetail(svc.unit) },
-                                    )
+                                    val isActive = svc.active == "active"
+                                    val isProtected = ServiceHelpers.isProtectedUnit(svc.unit)
+                                    Box(modifier = Modifier.fillMaxWidth()) {
+                                        PcListRow(
+                                            title = ServiceHelpers.friendlyName(svc.unit),
+                                            subtitle = svc.description.takeIf { it.isNotBlank() },
+                                            leading = { PcStatusDot(tone = tone) },
+                                            trailing = trailing.takeIf { it.isNotBlank() },
+                                            showChevron = selectedUnit == null,
+                                            selected = selectedUnit == svc.unit,
+                                            showDivider = idx < shownUnits.lastIndex,
+                                            onClick = { onOpenServiceDetail(svc.unit) },
+                                            onLongClick = {
+                                                contextMenuAnchor = Offset(32f, 24f)
+                                                contextMenuUnit = svc.unit
+                                            },
+                                            onSecondaryClick = { offset ->
+                                                contextMenuAnchor = offset
+                                                contextMenuUnit = svc.unit
+                                            },
+                                        )
+
+                                        if (contextMenuUnit == svc.unit) {
+                                            PcContextDropdownMenu(
+                                                expanded = true,
+                                                onDismissRequest = { contextMenuUnit = null },
+                                                anchorOffset = contextMenuAnchor,
+                                                headerTitle = ServiceHelpers.friendlyName(svc.unit),
+                                                headerSubtitle = svc.unit,
+                                            ) {
+                                                PcContextMenuItem(
+                                                    label = "Open details & logs",
+                                                    icon = Icons.Rounded.OpenInNew,
+                                                    onClick = {
+                                                        contextMenuUnit = null
+                                                        onOpenServiceDetail(svc.unit)
+                                                    },
+                                                )
+                                                if (onQuickServiceAction != null) {
+                                                    if (!isActive) {
+                                                        PcContextMenuItem(
+                                                            label = "Start service",
+                                                            icon = Icons.Rounded.PlayArrow,
+                                                            iconTint = colors.accent,
+                                                            onClick = {
+                                                                contextMenuUnit = null
+                                                                onQuickServiceAction(svc.unit, ServiceAction.START)
+                                                            },
+                                                        )
+                                                    } else if (!isProtected) {
+                                                        PcContextMenuItem(
+                                                            label = "Stop service",
+                                                            icon = Icons.Rounded.Stop,
+                                                            danger = true,
+                                                            onClick = {
+                                                                contextMenuUnit = null
+                                                                pendingConfirm = svc to ServiceAction.STOP
+                                                            },
+                                                        )
+                                                    }
+                                                    PcContextMenuItem(
+                                                        label = "Restart service",
+                                                        icon = Icons.Rounded.RestartAlt,
+                                                        onClick = {
+                                                            contextMenuUnit = null
+                                                            pendingConfirm = svc to ServiceAction.RESTART
+                                                        },
+                                                    )
+                                                }
+                                                PcContextMenuItem(
+                                                    label = "Copy unit name",
+                                                    icon = Icons.Rounded.ContentCopy,
+                                                    onClick = {
+                                                        contextMenuUnit = null
+                                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                        cm?.setPrimaryClip(ClipData.newPlainText("Unit", svc.unit))
+                                                    },
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -338,6 +441,22 @@ fun ServicesTab(
             }
         }
     }
+
+    pendingConfirm?.let { (svc, action) ->
+        val isStop = action == ServiceAction.STOP
+        PcConfirmDialog(
+            title = "${action.label} ${ServiceHelpers.friendlyName(svc.unit)}?",
+            message = svc.description.takeIf { it.isNotBlank() }
+                ?: if (isStop) "This will stop the systemd unit on the laptop." else "This will restart the systemd unit on the laptop.",
+            confirmLabel = action.label,
+            confirmVariant = if (isStop) PcButtonVariant.Danger else PcButtonVariant.Primary,
+            onConfirm = {
+                pendingConfirm = null
+                onQuickServiceAction?.invoke(svc.unit, action)
+            },
+            onDismiss = { pendingConfirm = null },
+        )
+    }
 }
 
 @Composable
@@ -348,10 +467,12 @@ private fun ServiceFilterChipRow(
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val scrollState = rememberScrollState()
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .horizontalScroll(rememberScrollState()),
+            .pcHorizontalWheelScroll(scrollState)
+            .horizontalScroll(scrollState),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -367,6 +488,7 @@ private fun ServiceFilterChipRow(
                         color = if (isSelected) colors.accent else colors.hairline,
                         shape = CircleShape,
                     )
+                    .pcHoverHighlight()
                     .semantics { this.selected = isSelected }
                     .clickable(role = Role.Tab) { onSelect(group) }
                     .padding(horizontal = 14.dp, vertical = 7.dp),

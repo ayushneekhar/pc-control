@@ -62,12 +62,18 @@ import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.MonoTextStyle
 import com.neekhar.pccontrol.core.theme.PcDimens
 import com.neekhar.pccontrol.core.theme.tabular
+import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcCard
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcListCard
 import com.neekhar.pccontrol.core.ui.PcListRow
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
 import com.neekhar.pccontrol.core.ui.PcTone
+import com.neekhar.pccontrol.core.ui.pcHorizontalWheelScroll
+import com.neekhar.pccontrol.core.ui.pcHoverHighlight
+import com.neekhar.pccontrol.core.ui.pcPointerHand
+import com.neekhar.pccontrol.core.ui.pcTextCursor
+import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 import com.neekhar.pccontrol.feature.home.PcFormatters
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -105,6 +111,8 @@ fun VitalsTab(
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val windowInfo = LocalPcWindowInfo.current
+    val sidePad = rememberAdaptiveHorizontalPadding(maxWidth = 1040.dp, wideContent = true)
     val v = state.vitals
 
     LazyColumn(
@@ -113,8 +121,8 @@ fun VitalsTab(
             .fillMaxSize()
             .background(colors.bg),
         contentPadding = PaddingValues(
-            start = PcDimens.ScreenPad,
-            end = PcDimens.ScreenPad,
+            start = sidePad,
+            end = sidePad,
             top = topPadding,
             bottom = PcDimens.Space8,
         ),
@@ -150,70 +158,128 @@ fun VitalsTab(
             CpuHeroCard(vitals = v, history = state.history)
         }
 
-        // 2. 2x2 Grid: Memory / Swap
-        item(key = "mem_swap_row") {
-            val gib = 1024.0 * 1024.0 * 1024.0
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(IntrinsicSize.Min),
-                horizontalArrangement = Arrangement.spacedBy(PcDimens.Space3),
-            ) {
-                MetricTile(
-                    label = "Memory",
-                    value = String.format(Locale.US, "%.1f", v.mem.used / gib),
-                    unit = String.format(Locale.US, " / %.0f GB", v.mem.total / gib),
-                    percent = v.mem.pct,
-                    sub = "${v.mem.pct.roundToInt()}% used",
+        // 2 & 3. Memory / Swap / GPU / VRAM — 4-column row on Expanded DeX, 2x2 on phones & medium
+        if (windowInfo.isExpanded) {
+            item(key = "metrics_4col_row") {
+                val gib = 1024.0 * 1024.0 * 1024.0
+                val gpu = v.gpu
+                val vramPct = if (gpu != null && gpu.memTotal > 0.0) (gpu.memUsed / gpu.memTotal) * 100.0 else null
+                Row(
                     modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight(),
-                )
-                MetricTile(
-                    label = "Swap",
-                    value = String.format(Locale.US, "%.1f", v.swap.used / gib),
-                    unit = String.format(Locale.US, " / %.0f GB", v.swap.total / gib),
-                    percent = v.swap.pct,
-                    sub = "${v.swap.pct.roundToInt()}% used",
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight(),
-                )
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Min),
+                    horizontalArrangement = Arrangement.spacedBy(PcDimens.Space3),
+                ) {
+                    MetricTile(
+                        label = "Memory",
+                        value = String.format(Locale.US, "%.1f", v.mem.used / gib),
+                        unit = String.format(Locale.US, " / %.0f GB", v.mem.total / gib),
+                        percent = v.mem.pct,
+                        sub = "${v.mem.pct.roundToInt()}% used",
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                    )
+                    MetricTile(
+                        label = "Swap",
+                        value = String.format(Locale.US, "%.1f", v.swap.used / gib),
+                        unit = String.format(Locale.US, " / %.0f GB", v.swap.total / gib),
+                        percent = v.swap.pct,
+                        sub = "${v.swap.pct.roundToInt()}% used",
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                    )
+                    MetricTile(
+                        label = "GPU",
+                        value = gpu?.let { "${it.util.roundToInt()}" } ?: "–",
+                        unit = if (gpu != null) "%" else null,
+                        percent = gpu?.util,
+                        sub = gpu?.let { "${it.temp.roundToInt()}°C · ${it.power.roundToInt()} W" } ?: "Not available",
+                        barColorOverride = colors.textDim,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                    )
+                    MetricTile(
+                        label = "VRAM",
+                        value = gpu?.let { String.format(Locale.US, "%.1f", it.memUsed / 1024.0) } ?: "–",
+                        unit = gpu?.let { String.format(Locale.US, " / %.0f GB", it.memTotal / 1024.0) },
+                        percent = vramPct,
+                        sub = vramPct?.let { "${it.roundToInt()}% used" } ?: "Not available",
+                        barColorOverride = colors.textDim,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                    )
+                }
             }
-        }
+        } else {
+            // 2. 2x2 Grid: Memory / Swap
+            item(key = "mem_swap_row") {
+                val gib = 1024.0 * 1024.0 * 1024.0
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Min),
+                    horizontalArrangement = Arrangement.spacedBy(PcDimens.Space3),
+                ) {
+                    MetricTile(
+                        label = "Memory",
+                        value = String.format(Locale.US, "%.1f", v.mem.used / gib),
+                        unit = String.format(Locale.US, " / %.0f GB", v.mem.total / gib),
+                        percent = v.mem.pct,
+                        sub = "${v.mem.pct.roundToInt()}% used",
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                    )
+                    MetricTile(
+                        label = "Swap",
+                        value = String.format(Locale.US, "%.1f", v.swap.used / gib),
+                        unit = String.format(Locale.US, " / %.0f GB", v.swap.total / gib),
+                        percent = v.swap.pct,
+                        sub = "${v.swap.pct.roundToInt()}% used",
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                    )
+                }
+            }
 
-        // 3. 2x2 Grid: GPU / VRAM
-        item(key = "gpu_vram_row") {
-            val gpu = v.gpu
-            val vramPct = if (gpu != null && gpu.memTotal > 0.0) (gpu.memUsed / gpu.memTotal) * 100.0 else null
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(IntrinsicSize.Min),
-                horizontalArrangement = Arrangement.spacedBy(PcDimens.Space3),
-            ) {
-                MetricTile(
-                    label = "GPU",
-                    value = gpu?.let { "${it.util.roundToInt()}" } ?: "–",
-                    unit = if (gpu != null) "%" else null,
-                    percent = gpu?.util,
-                    sub = gpu?.let { "${it.temp.roundToInt()}°C · ${it.power.roundToInt()} W" } ?: "Not available",
-                    barColorOverride = colors.textDim,
+            // 3. 2x2 Grid: GPU / VRAM
+            item(key = "gpu_vram_row") {
+                val gpu = v.gpu
+                val vramPct = if (gpu != null && gpu.memTotal > 0.0) (gpu.memUsed / gpu.memTotal) * 100.0 else null
+                Row(
                     modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight(),
-                )
-                MetricTile(
-                    label = "VRAM",
-                    value = gpu?.let { String.format(Locale.US, "%.1f", it.memUsed / 1024.0) } ?: "–",
-                    unit = gpu?.let { String.format(Locale.US, " / %.0f GB", it.memTotal / 1024.0) },
-                    percent = vramPct,
-                    sub = vramPct?.let { "${it.roundToInt()}% used" } ?: "Not available",
-                    barColorOverride = colors.textDim,
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight(),
-                )
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Min),
+                    horizontalArrangement = Arrangement.spacedBy(PcDimens.Space3),
+                ) {
+                    MetricTile(
+                        label = "GPU",
+                        value = gpu?.let { "${it.util.roundToInt()}" } ?: "–",
+                        unit = if (gpu != null) "%" else null,
+                        percent = gpu?.util,
+                        sub = gpu?.let { "${it.temp.roundToInt()}°C · ${it.power.roundToInt()} W" } ?: "Not available",
+                        barColorOverride = colors.textDim,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                    )
+                    MetricTile(
+                        label = "VRAM",
+                        value = gpu?.let { String.format(Locale.US, "%.1f", it.memUsed / 1024.0) } ?: "–",
+                        unit = gpu?.let { String.format(Locale.US, " / %.0f GB", it.memTotal / 1024.0) },
+                        percent = vramPct,
+                        sub = vramPct?.let { "${it.roundToInt()}% used" } ?: "Not available",
+                        barColorOverride = colors.textDim,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                    )
+                }
             }
         }
 
@@ -667,6 +733,7 @@ private fun ProcessesVitalsSection(
                 .fillMaxWidth()
                 .defaultMinSize(minHeight = 44.dp)
                 .clip(RoundedCornerShape(8.dp))
+                .pcHoverHighlight()
                 .clickable(role = Role.Button) { onToggleProcesses(!state.showProcesses) }
                 .padding(horizontal = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -755,13 +822,17 @@ private fun ProcessesVitalsSection(
                                     singleLine = true,
                                     textStyle = type.body.tabular().copy(color = colors.text),
                                     cursorBrush = SolidColor(colors.accent),
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .pcTextCursor(),
                                 )
                             }
                             if (state.processQuery.isNotEmpty()) {
                                 IconButton(
                                     onClick = { onProcessQueryChange("") },
-                                    modifier = Modifier.size(22.dp),
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .pcPointerHand(),
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Close,
@@ -782,10 +853,12 @@ private fun ProcessesVitalsSection(
                     Spacer(modifier = Modifier.height(10.dp))
 
                     // Sort chips
+                    val sortScroll = rememberScrollState()
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
+                            .pcHorizontalWheelScroll(sortScroll)
+                            .horizontalScroll(sortScroll),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         ProcessSortKey.entries.forEach { key ->
@@ -800,6 +873,7 @@ private fun ProcessesVitalsSection(
                                         color = if (selected) colors.accent else colors.hairline,
                                         shape = CircleShape,
                                     )
+                                    .pcHoverHighlight()
                                     .clickable { onSelectSort(key) }
                                     .padding(horizontal = 10.dp, vertical = 5.dp),
                             ) {

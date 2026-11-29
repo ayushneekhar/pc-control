@@ -62,6 +62,7 @@ import com.neekhar.pccontrol.core.ui.PcCard
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcTone
+import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import com.neekhar.pccontrol.feature.watch.player.WatchPlayerHelpers
 import com.neekhar.pccontrol.feature.watch.player.WatchRemoteSubtitle
 
@@ -465,6 +466,7 @@ fun SeerrFilterChip(
                 color = if (selected) Color.Transparent else colors.hairline,
                 shape = RoundedCornerShape(999.dp),
             )
+            .pcHoverHighlight()
             .clickable(onClick = onClick)
             .padding(horizontal = 13.dp),
         verticalAlignment = Alignment.CenterVertically,

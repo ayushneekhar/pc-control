@@ -479,4 +479,25 @@ class WatchPlayerHelpersTest {
         assertEquals(listOf("sub:2", "sub:3", "exo:1:0"), merged.map { it.id })
         assertEquals(listOf("English", "French", "English (Forced)"), merged.map { it.label })
     }
+
+    @Test
+    fun `computeWheelVolume adjusts media volume up on negative delta and down on positive delta`() {
+        assertEquals(8, WatchPlayerHelpers.computeWheelVolume(currentVolume = 7, maxVolume = 15, scrollDeltaY = -1f))
+        assertEquals(6, WatchPlayerHelpers.computeWheelVolume(currentVolume = 7, maxVolume = 15, scrollDeltaY = 1f))
+        assertEquals(15, WatchPlayerHelpers.computeWheelVolume(currentVolume = 15, maxVolume = 15, scrollDeltaY = -1f))
+        assertEquals(0, WatchPlayerHelpers.computeWheelVolume(currentVolume = 0, maxVolume = 15, scrollDeltaY = 1f))
+        assertEquals(7, WatchPlayerHelpers.computeWheelVolume(currentVolume = 7, maxVolume = 15, scrollDeltaY = 0f))
+        assertEquals(0, WatchPlayerHelpers.computeWheelVolume(currentVolume = 5, maxVolume = 0, scrollDeltaY = -1f))
+        // Samsung 150-step Sound Assistant scales step proportionally (~10)
+        assertEquals(80, WatchPlayerHelpers.computeWheelVolume(currentVolume = 70, maxVolume = 150, scrollDeltaY = -1f))
+    }
+
+    @Test
+    fun `computeHoverScrubPositionMs maps pointer x to clamped duration`() {
+        assertEquals(0L, WatchPlayerHelpers.computeHoverScrubPositionMs(-20f, 400f, 120_000L))
+        assertEquals(60_000L, WatchPlayerHelpers.computeHoverScrubPositionMs(200f, 400f, 120_000L))
+        assertEquals(120_000L, WatchPlayerHelpers.computeHoverScrubPositionMs(500f, 400f, 120_000L))
+        assertEquals(0L, WatchPlayerHelpers.computeHoverScrubPositionMs(100f, 0f, 120_000L))
+        assertEquals(0L, WatchPlayerHelpers.computeHoverScrubPositionMs(100f, 400f, 0L))
+    }
 }

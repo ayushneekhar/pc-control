@@ -71,6 +71,7 @@ import com.neekhar.pccontrol.core.ui.PcListCard
 import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcScaffold
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
+import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -117,6 +118,7 @@ fun RootScreen(
         applyNavigationBarPadding = false,
     ) { innerPadding ->
         val topPad = innerPadding.calculateTopPadding()
+        val extraSidePad = (rememberAdaptiveHorizontalPadding(maxWidth = 840.dp) - PcDimens.ScreenPad).coerceAtLeast(0.dp)
         PullToRefreshBox(
             isRefreshing = state.isRefreshing,
             onRefresh = viewModel::refresh,
@@ -137,7 +139,12 @@ fun RootScreen(
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(top = topPad, bottom = PcDimens.Space8),
+                contentPadding = PaddingValues(
+                    start = extraSidePad,
+                    end = extraSidePad,
+                    top = topPad,
+                    bottom = PcDimens.Space8,
+                ),
                 verticalArrangement = Arrangement.spacedBy(PcDimens.Space2),
             ) {
                 if (state.rootdState == RootdState.NOT_INSTALLED) {

@@ -625,4 +625,26 @@ object WatchPlayerHelpers {
         val nextFrac = (startFrac + verticalDeltaFraction).coerceIn(0f, 1f)
         return (nextFrac * maxVolume).toInt().coerceIn(0, maxVolume)
     }
+
+    /**
+     * Adjusts media stream volume from a mouse wheel or trackpad vertical scroll event.
+     * Negative `scrollDeltaY` (wheel up) increases volume; positive decreases volume.
+     */
+    fun computeWheelVolume(currentVolume: Int, maxVolume: Int, scrollDeltaY: Float): Int {
+        if (maxVolume <= 0) return 0
+        val clampedCurrent = currentVolume.coerceIn(0, maxVolume)
+        if (scrollDeltaY == 0f || !scrollDeltaY.isFinite()) return clampedCurrent
+        val step = kotlin.math.max(1, kotlin.math.round(maxVolume / 15f).toInt())
+        val direction = if (scrollDeltaY < 0f) 1 else -1
+        return (clampedCurrent + direction * step).coerceIn(0, maxVolume)
+    }
+
+    /**
+     * Maps a pointer X coordinate along the scrubber bar to a clamped media timestamp in ms.
+     */
+    fun computeHoverScrubPositionMs(pointerX: Float, barWidthPx: Float, durationMs: Long): Long {
+        if (barWidthPx <= 0f || durationMs <= 0L || !pointerX.isFinite()) return 0L
+        val frac = (pointerX / barWidthPx).coerceIn(0f, 1f)
+        return (frac * durationMs).toLong().coerceIn(0L, durationMs)
+    }
 }

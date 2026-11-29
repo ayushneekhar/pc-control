@@ -1,8 +1,10 @@
 package com.neekhar.pccontrol.feature.chat
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
@@ -10,17 +12,21 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.draganddrop.dragAndDropTarget
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -31,7 +37,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -45,13 +53,16 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Reply
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -61,12 +72,18 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draganddrop.DragAndDropEvent
+import androidx.compose.ui.draganddrop.DragAndDropTarget
+import androidx.compose.ui.draganddrop.mimeTypes
+import androidx.compose.ui.draganddrop.toAndroidDragEvent
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -86,13 +103,19 @@ import com.neekhar.pccontrol.core.platform.ChatForegroundState
 import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.tabular
+import com.neekhar.pccontrol.core.ui.AdaptiveLayoutMetrics
+import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcBottomSheet
 import com.neekhar.pccontrol.core.ui.PcConfirmDialog
+import com.neekhar.pccontrol.core.ui.PcContextDropdownMenu
+import com.neekhar.pccontrol.core.ui.PcContextMenuItem
 import com.neekhar.pccontrol.core.ui.PcStatusBarScrim
+import com.neekhar.pccontrol.core.ui.onSecondaryClick
+import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun ChatScreen(
     viewModel: ChatViewModel,
@@ -102,6 +125,7 @@ fun ChatScreen(
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val windowInfo = LocalPcWindowInfo.current
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -111,10 +135,15 @@ fun ChatScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val listItems = state.listItems
     val listState = rememberLazyListState()
+    val sessions = remember(listItems) { ChatLogic.extractChatSessions(listItems) }
+    var selectedSessionId by rememberSaveable { mutableStateOf<String?>(null) }
 
     var showModelPicker by remember { mutableStateOf(false) }
     var showNewChatDialog by remember { mutableStateOf(false) }
     var actionSheetMsg by remember { mutableStateOf<ChatMessage?>(null) }
+    var contextMenuMsgId by remember { mutableStateOf<String?>(null) }
+    var contextMenuAnchor by remember { mutableStateOf(Offset.Zero) }
+    var isDragTargetOver by remember { mutableStateOf(false) }
     var previewImage by remember { mutableStateOf<PreviewImageItem?>(null) }
     var toastText by remember { mutableStateOf<String?>(null) }
     var toastNonce by remember { mutableIntStateOf(0) }
@@ -291,47 +320,189 @@ fun ChatScreen(
     val density = LocalDensity.current
     var composerHeightDp by remember { mutableStateOf(76.dp) }
     val overlayClearance = (composerHeightDp - 4.dp).coerceAtLeast(0.dp)
+    val useTwoPane = windowInfo.useTwoPane
+    val sidebarWidthDp = remember(windowInfo.contentWidthDp) {
+        AdaptiveLayoutMetrics.listPaneWidthDp(
+            totalWidthDp = windowInfo.contentWidthDp,
+            minDp = 260,
+            maxDp = 320,
+            fraction = 0.28f,
+        ).dp
+    }
 
-    // Full-bleed chat container: messages extend visibly behind the translucent floating composer pill,
-    // and imePadding() lifts the floating composer cleanly flush above the soft keyboard.
-    Box(
+    // DeX / multi-window Drag-and-Drop target: drop files, images, or text straight into Chat
+    val dropTarget = remember(context, viewModel) {
+        object : DragAndDropTarget {
+            override fun onEntered(event: DragAndDropEvent) {
+                isDragTargetOver = true
+            }
+
+            override fun onExited(event: DragAndDropEvent) {
+                isDragTargetOver = false
+            }
+
+            override fun onEnded(event: DragAndDropEvent) {
+                isDragTargetOver = false
+            }
+
+            override fun onDrop(event: DragAndDropEvent): Boolean {
+                isDragTargetOver = false
+                val androidEvent = event.toAndroidDragEvent()
+                val clip = androidEvent.clipData ?: return false
+                if (clip.itemCount <= 0) return false
+
+                val uris = mutableListOf<Uri>()
+                val droppedTexts = mutableListOf<String>()
+                for (i in 0 until clip.itemCount) {
+                    val item = clip.getItemAt(i)
+                    val uri = item.uri
+                    if (uri != null) {
+                        uris.add(uri)
+                    } else {
+                        val txt = item.text?.toString()?.trim()
+                        if (!txt.isNullOrEmpty()) droppedTexts.add(txt)
+                    }
+                }
+
+                if (uris.isNotEmpty()) {
+                    val activity = context.findHostActivity()
+                    val permission = runCatching { activity?.requestDragAndDropPermissions(androidEvent) }.getOrNull()
+                    scope.launch {
+                        try {
+                            val loaded = mutableListOf<PickedLocalFile>()
+                            var firstError: String? = null
+                            for (uri in uris) {
+                                when (val read = readLocalFileFromUri(context, uri)) {
+                                    is LocalFileReadResult.Ok -> loaded.add(read.file)
+                                    is LocalFileReadResult.Error -> if (firstError == null) firstError = read.message
+                                }
+                            }
+                            if (loaded.isNotEmpty()) {
+                                viewModel.uploadFiles(loaded)
+                            } else if (firstError != null) {
+                                viewModel.notifyCopied(firstError)
+                            }
+                        } finally {
+                            runCatching { permission?.release() }
+                        }
+                    }
+                    return true
+                }
+
+                if (droppedTexts.isNotEmpty()) {
+                    val existing = viewModel.uiState.value.draft.trimEnd()
+                    val joined = droppedTexts.joinToString("\n")
+                    val merged = if (existing.isEmpty()) joined else "$existing\n$joined"
+                    viewModel.onDraftChanged(merged)
+                    return true
+                }
+
+                return false
+            }
+        }
+    }
+
+    // Single top-level Row keeps the conversation pane at a stable composition slot across
+    // resize/DeX transitions so LazyColumn scroll position and composer state always survive.
+    Row(
         modifier = modifier
             .fillMaxSize()
             .background(colors.bg)
             .imePadding(),
     ) {
-        when {
-            state.loadingInitial && listItems.isEmpty() -> {
-                ChatSkeletonPlaceholder(
-                    modifier = Modifier.padding(
-                        top = statusBarTop + topOverlayBarHeight,
-                        bottom = composerHeightDp,
-                    ),
-                )
-            }
+        if (useTwoPane) {
+            ChatHistorySidebar(
+                sessions = sessions,
+                selectedSessionId = selectedSessionId ?: sessions.firstOrNull { it.isCurrent }?.id,
+                engine = state.engine,
+                hasMore = state.hasMore,
+                loadingOlder = state.loadingOlder,
+                resetting = state.resetting,
+                onSelectSession = { session ->
+                    selectedSessionId = session.id
+                    scope.launch {
+                        if (session.isCurrent) {
+                            scrollToAbsoluteBottom(animated = true, manual = true)
+                        } else {
+                            val offset = if (state.hasMore) 1 else 0
+                            val target = (session.firstListIndex + offset).coerceAtLeast(0)
+                            listState.animateScrollToItem(target)
+                        }
+                    }
+                },
+                onNewChat = { showNewChatDialog = true },
+                onLoadOlder = viewModel::loadOlderMessages,
+                modifier = Modifier
+                    .width(sidebarWidthDp)
+                    .fillMaxHeight(),
+            )
+            VerticalDivider(
+                modifier = Modifier.fillMaxHeight(),
+                thickness = 0.5.dp,
+                color = colors.hairline,
+            )
+        }
 
-            listItems.isEmpty() -> {
-                ChatEmptyState(
-                    engine = state.engine,
-                    modifier = Modifier.padding(
-                        top = statusBarTop + topOverlayBarHeight,
-                        bottom = composerHeightDp,
-                    ),
-                )
+        // Full-bleed conversation pane with DeX drag-and-drop support and centered max reading width
+        BoxWithConstraints(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .background(colors.bg)
+                .dragAndDropTarget(
+                    shouldStartDragAndDrop = { event ->
+                        val mimes = event.mimeTypes()
+                        mimes.isNotEmpty() || event.toAndroidDragEvent().clipDescription != null
+                    },
+                    target = dropTarget,
+                ),
+        ) {
+            val paneWidthDp = maxWidth.value.toInt()
+            val chatSidePad = remember(paneWidthDp, windowInfo.widthClass) {
+                val cap = if (windowInfo.isCompact) null else 860
+                AdaptiveLayoutMetrics.centeredHorizontalPaddingDp(
+                    availableWidthDp = paneWidthDp,
+                    maxContentWidthDp = cap,
+                    minPaddingDp = 18,
+                ).dp
             }
+            val composerMaxWidth = if (windowInfo.isCompact) maxWidth else minOf(maxWidth, 860.dp)
 
-            else -> {
-                LazyColumn(
-                    state = listState,
-                    contentPadding = PaddingValues(
-                        start = 18.dp,
-                        end = 18.dp,
-                        top = statusBarTop + 56.dp,
-                        bottom = (composerHeightDp - 4.dp).coerceAtLeast(0.dp) + if (hasFloatingAttachments) 76.dp else 0.dp,
-                    ),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
-                    modifier = Modifier.fillMaxSize(),
-                ) {
+            when {
+                state.loadingInitial && listItems.isEmpty() -> {
+                    ChatSkeletonPlaceholder(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .widthIn(max = composerMaxWidth)
+                            .padding(
+                                top = statusBarTop + topOverlayBarHeight,
+                                bottom = composerHeightDp,
+                            ),
+                    )
+                }
+
+                listItems.isEmpty() -> {
+                    ChatEmptyState(
+                        engine = state.engine,
+                        modifier = Modifier.padding(
+                            top = statusBarTop + topOverlayBarHeight,
+                            bottom = composerHeightDp,
+                        ),
+                    )
+                }
+
+                else -> {
+                    LazyColumn(
+                        state = listState,
+                        contentPadding = PaddingValues(
+                            start = chatSidePad,
+                            end = chatSidePad,
+                            top = statusBarTop + 56.dp,
+                            bottom = (composerHeightDp - 4.dp).coerceAtLeast(0.dp) + if (hasFloatingAttachments) 76.dp else 0.dp,
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
                         if (state.hasMore) {
                             item(key = "__load_earlier__") {
                                 Box(
@@ -346,6 +517,7 @@ fun ChatScreen(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(999.dp))
                                             .background(colors.surfaceRaised)
+                                            .pcHoverHighlight(enabled = !state.loadingOlder)
                                             .clickable(enabled = !state.loadingOlder) {
                                                 viewModel.loadOlderMessages()
                                             }
@@ -380,44 +552,144 @@ fun ChatScreen(
                                 if (isQueued && !item.queued) item.copy(queued = true) else item,
                                 state.running,
                             )
+                            val canOpenActions = !item.isSystem && !item.isPending &&
+                                (item.isUser || item.isError || item.text.isNotBlank() || !item.attachments.isNullOrEmpty())
 
-                            ChatMessageItem(
-                                msg = item,
-                                canRetry = canRetry,
-                                isQueued = isQueued,
-                                canSteer = canSteer,
-                                linkPreviews = state.linkPreviews,
-                                resolveAttachmentSource = viewModel::resolveAttachmentSource,
-                                onRequestLinkPreview = viewModel::requestLinkPreview,
-                                onOpenUrl = openUrl,
-                                onLongPress = { pressed ->
-                                    keyboard?.hide()
-                                    actionSheetMsg = pressed
-                                },
-                                onReply = { target ->
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    viewModel.startReply(target)
-                                },
-                                onCopyCode = { code -> copyToClipboard(code, "Copied code") },
-                                onRetry = { errMsg -> viewModel.retryAssistantError(errMsg) },
-                                onSteer = { queuedMsg ->
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    viewModel.steerQueuedMessage(queuedMsg)
-                                },
-                                onPressReplyQuote = { replyId -> viewModel.jumpToQuotedMessage(replyId) },
-                                onPressImage = { img ->
-                                    keyboard?.hide()
-                                    previewImage = img
-                                },
-                                onToggleActivityExpand = { expanded ->
-                                    if (expanded) {
-                                        scope.launch {
-                                            delay(80L)
-                                            scrollToAbsoluteBottom(animated = true)
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .onSecondaryClick(enabled = canOpenActions) { offset ->
+                                        keyboard?.hide()
+                                        contextMenuAnchor = offset
+                                        contextMenuMsgId = item.id
+                                    },
+                            ) {
+                                ChatMessageItem(
+                                    msg = item,
+                                    canRetry = canRetry,
+                                    isQueued = isQueued,
+                                    canSteer = canSteer,
+                                    linkPreviews = state.linkPreviews,
+                                    resolveAttachmentSource = viewModel::resolveAttachmentSource,
+                                    onRequestLinkPreview = viewModel::requestLinkPreview,
+                                    onOpenUrl = openUrl,
+                                    onLongPress = { pressed ->
+                                        keyboard?.hide()
+                                        if (AdaptiveLayoutMetrics.useContextDropdownMenu(windowInfo.widthClass, triggeredByMouse = false)) {
+                                            contextMenuAnchor = Offset(24f, 16f)
+                                            contextMenuMsgId = pressed.id
+                                        } else {
+                                            actionSheetMsg = pressed
+                                        }
+                                    },
+                                    onReply = { target ->
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        viewModel.startReply(target)
+                                    },
+                                    onCopyCode = { code -> copyToClipboard(code, "Copied code") },
+                                    onRetry = { errMsg -> viewModel.retryAssistantError(errMsg) },
+                                    onSteer = { queuedMsg ->
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        viewModel.steerQueuedMessage(queuedMsg)
+                                    },
+                                    onPressReplyQuote = { replyId -> viewModel.jumpToQuotedMessage(replyId) },
+                                    onPressImage = { img ->
+                                        keyboard?.hide()
+                                        previewImage = img
+                                    },
+                                    onToggleActivityExpand = { expanded ->
+                                        if (expanded) {
+                                            scope.launch {
+                                                delay(80L)
+                                                scrollToAbsoluteBottom(animated = true)
+                                            }
+                                        }
+                                    },
+                                )
+
+                                if (contextMenuMsgId == item.id) {
+                                    val copyText = remember(item) { (item.text.ifBlank { item.error.orEmpty() }).trim() }
+                                    val isTargetQueued = !item.optimistic && (item.queued || item.id in state.queuedIds)
+                                    val metaLabel = remember(item) {
+                                        when {
+                                            item.isUser -> "You"
+                                            item.isError -> "${ChatLogic.formatEngineLabel(item.engine)} · Error"
+                                            else -> ChatLogic.formatEngineLabel(item.engine)
                                         }
                                     }
-                                },
-                            )
+                                    val timeStr = remember(item.createdAt) { ChatLogic.formatChatTime(item.createdAt) }
+                                    PcContextDropdownMenu(
+                                        expanded = true,
+                                        onDismissRequest = { contextMenuMsgId = null },
+                                        anchorOffset = contextMenuAnchor,
+                                        headerTitle = if (timeStr.isNotEmpty()) "$metaLabel · $timeStr" else metaLabel,
+                                        headerSubtitle = ChatLogic.formatMessagePreview(item).takeIf { it.isNotBlank() },
+                                    ) {
+                                        PcContextMenuItem(
+                                            label = "Reply",
+                                            icon = Icons.Rounded.Reply,
+                                            iconTint = colors.accent,
+                                            onClick = {
+                                                contextMenuMsgId = null
+                                                viewModel.startReply(item)
+                                            },
+                                        )
+                                        if (item.isUser) {
+                                            PcContextMenuItem(
+                                                label = "Edit & resend",
+                                                icon = Icons.Rounded.Edit,
+                                                iconTint = colors.accent,
+                                                onClick = {
+                                                    contextMenuMsgId = null
+                                                    viewModel.startEditMessage(item)
+                                                },
+                                            )
+                                            if (isTargetQueued) {
+                                                PcContextMenuItem(
+                                                    label = "Delete queued",
+                                                    icon = Icons.Rounded.DeleteOutline,
+                                                    danger = true,
+                                                    onClick = {
+                                                        contextMenuMsgId = null
+                                                        viewModel.deleteQueuedMessage(item)
+                                                    },
+                                                )
+                                            }
+                                            PcContextMenuItem(
+                                                label = "Resend",
+                                                icon = Icons.Rounded.Refresh,
+                                                enabled = !state.sending,
+                                                onClick = {
+                                                    contextMenuMsgId = null
+                                                    viewModel.resendMessage(item)
+                                                },
+                                            )
+                                        }
+                                        if (canRetry) {
+                                            PcContextMenuItem(
+                                                label = "Retry",
+                                                icon = Icons.Rounded.Refresh,
+                                                iconTint = colors.accent,
+                                                enabled = !state.sending,
+                                                onClick = {
+                                                    contextMenuMsgId = null
+                                                    viewModel.retryAssistantError(item)
+                                                },
+                                            )
+                                        }
+                                        if (copyText.isNotEmpty()) {
+                                            PcContextMenuItem(
+                                                label = "Copy",
+                                                icon = Icons.Rounded.ContentCopy,
+                                                onClick = {
+                                                    contextMenuMsgId = null
+                                                    copyToClipboard(copyText)
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         item(key = "bottom_anchor") {
@@ -483,6 +755,7 @@ fun ChatScreen(
                                 modifier = Modifier
                                     .size(22.dp)
                                     .clip(CircleShape)
+                                    .pcHoverHighlight()
                                     .clickable { viewModel.dismissError() },
                             ) {
                                 Icon(
@@ -526,6 +799,7 @@ fun ChatScreen(
                         .size(44.dp)
                         .alpha(if (state.resetting) 0.5f else 1f)
                         .clip(CircleShape)
+                        .pcHoverHighlight(enabled = !state.resetting)
                         .clickable(enabled = !state.resetting) { showNewChatDialog = true },
                 ) {
                     Box(
@@ -566,7 +840,8 @@ fun ChatScreen(
                     },
                     onRemoveAttachment = viewModel::removeAttachment,
                     modifier = Modifier
-                        .align(Alignment.BottomStart)
+                        .align(Alignment.BottomCenter)
+                        .widthIn(max = composerMaxWidth)
                         .fillMaxWidth()
                         .padding(start = 14.dp, end = 14.dp, bottom = overlayClearance),
                 )
@@ -581,7 +856,7 @@ fun ChatScreen(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(
-                        end = 16.dp,
+                        end = if (windowInfo.isCompact) 16.dp else chatSidePad,
                         bottom = overlayClearance + if (hasFloatingAttachments) 72.dp else 4.dp,
                     ),
             ) {
@@ -596,6 +871,7 @@ fun ChatScreen(
                             color = if (state.unreadCount > 0) colors.accent else colors.hairline,
                             shape = RoundedCornerShape(999.dp),
                         )
+                        .pcHoverHighlight()
                         .clickable {
                             if (!isManualJumpingToBottom) {
                                 viewModel.onNearBottomChanged(true)
@@ -688,10 +964,61 @@ fun ChatScreen(
                 onError = { msg -> viewModel.notifyCopied(msg) },
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
+                    .widthIn(max = composerMaxWidth)
                     .onSizeChanged { size ->
                         composerHeightDp = with(density) { size.height.toDp() }
                     },
             )
+
+            // Drag-and-drop overlay indicator (DeX / multi-window file & image drop)
+            androidx.compose.animation.AnimatedVisibility(
+                visible = isDragTargetOver,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(16.dp),
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(colors.surface.copy(alpha = 0.94f))
+                        .border(1.5.dp, colors.accent, RoundedCornerShape(20.dp)),
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(52.dp)
+                                .clip(CircleShape)
+                                .background(colors.accentSoft),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FileUpload,
+                                contentDescription = null,
+                                tint = colors.accent,
+                                modifier = Modifier.size(26.dp),
+                            )
+                        }
+                        Text(
+                            text = "Drop files or images to attach",
+                            color = colors.text,
+                            style = type.cardTitle.copy(fontWeight = FontWeight.SemiBold),
+                        )
+                        Text(
+                            text = "Up to $MAX_ATTACHMENTS attachments per message",
+                            color = colors.textDim,
+                            style = type.caption,
+                        )
+                    }
+                }
+            }
+        }
     }
 
     // Unified Model & Effort Picker Sheet
@@ -1035,4 +1362,205 @@ private fun MessageActionRow(
             )
         }
     }
+}
+
+@Composable
+private fun ChatHistorySidebar(
+    sessions: List<ChatSessionSummary>,
+    selectedSessionId: String?,
+    engine: String,
+    hasMore: Boolean,
+    loadingOlder: Boolean,
+    resetting: Boolean,
+    onSelectSession: (ChatSessionSummary) -> Unit,
+    onNewChat: () -> Unit,
+    onLoadOlder: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalPcColors.current
+    val type = LocalPcType.current
+
+    Column(
+        modifier = modifier
+            .background(colors.bg)
+            .statusBarsPadding()
+            .navigationBarsPadding(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Text(
+                    text = "History",
+                    color = colors.text,
+                    style = type.collapsedTitle,
+                )
+                Text(
+                    text = ChatLogic.formatEngineLabel(engine),
+                    color = colors.textFaint,
+                    style = type.micro,
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(colors.surfaceRaised)
+                    .border(0.5.dp, colors.hairline, RoundedCornerShape(999.dp))
+                    .pcHoverHighlight(enabled = !resetting)
+                    .clickable(enabled = !resetting, onClick = onNewChat)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.EditNote,
+                    contentDescription = "New conversation",
+                    tint = colors.accent,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = "New",
+                    color = colors.text,
+                    style = type.caption.copy(fontWeight = FontWeight.Medium),
+                )
+            }
+        }
+
+        HorizontalDivider(thickness = 0.5.dp, color = colors.hairline)
+
+        if (sessions.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(20.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "No conversations yet",
+                    color = colors.textFaint,
+                    style = type.caption,
+                )
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                items(
+                    items = sessions,
+                    key = { it.id },
+                ) { session ->
+                    val isSelected = session.id == selectedSessionId
+                    val timeStr = remember(session.lastTimestamp) {
+                        ChatLogic.formatChatTime(session.lastTimestamp)
+                    }
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (isSelected) colors.surface else Color.Transparent)
+                            .pcHoverHighlight()
+                            .clickable { onSelectSession(session) }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            if (session.isCurrent) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(colors.accent),
+                                )
+                            }
+                            Text(
+                                text = session.title,
+                                color = if (isSelected) colors.text else colors.textDim,
+                                style = type.body.copy(
+                                    fontWeight = if (isSelected || session.isCurrent) FontWeight.SemiBold else FontWeight.Medium,
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        if (session.preview.isNotBlank()) {
+                            Text(
+                                text = session.preview,
+                                color = colors.textFaint,
+                                style = type.caption,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            val countLabel = if (session.messageCount == 1) "1 msg" else "${session.messageCount} msgs"
+                            Text(
+                                text = if (timeStr.isNotEmpty()) "$countLabel · $timeStr" else countLabel,
+                                color = colors.textFaint,
+                                style = type.micro.tabular(),
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+
+                if (hasMore) {
+                    item(key = "sidebar_load_more") {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(colors.surfaceRaised)
+                                    .pcHoverHighlight(enabled = !loadingOlder)
+                                    .clickable(enabled = !loadingOlder, onClick = onLoadOlder)
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                if (loadingOlder) {
+                                    CircularProgressIndicator(
+                                        color = colors.accent,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(12.dp),
+                                    )
+                                }
+                                Text(
+                                    text = if (loadingOlder) "Loading…" else "Load earlier",
+                                    color = colors.textDim,
+                                    style = type.micro.copy(fontWeight = FontWeight.Medium),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private tailrec fun Context.findHostActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findHostActivity()
+    else -> null
 }

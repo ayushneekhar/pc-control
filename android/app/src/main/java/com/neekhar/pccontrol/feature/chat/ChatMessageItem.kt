@@ -110,6 +110,9 @@ import com.neekhar.pccontrol.core.theme.MonoTextStyle
 import com.neekhar.pccontrol.core.theme.PcMonoFontFamily
 import com.neekhar.pccontrol.core.theme.TabularNumStyle
 import com.neekhar.pccontrol.core.theme.tabular
+import com.neekhar.pccontrol.core.ui.pcHorizontalWheelScroll
+import com.neekhar.pccontrol.core.ui.pcHoverHighlight
+import com.neekhar.pccontrol.core.ui.pcPointerHand
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.ceil
@@ -321,6 +324,7 @@ fun ChatMessageItem(
                                 horizontalArrangement = Arrangement.spacedBy(3.dp),
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(999.dp))
+                                    .pcHoverHighlight()
                                     .clickable { onSteer(msg) }
                                     .padding(horizontal = 4.dp, vertical = 2.dp),
                             ) {
@@ -402,6 +406,7 @@ fun ChatMessageItem(
                                     .clip(RoundedCornerShape(999.dp))
                                     .background(colors.surface)
                                     .border(0.5.dp, colors.hairline, RoundedCornerShape(999.dp))
+                                    .pcHoverHighlight()
                                     .clickable { onRetry(msg) }
                                     .padding(horizontal = 10.dp, vertical = 5.dp),
                             ) {
@@ -642,11 +647,13 @@ fun LiveStreamingActivityCard(
                 .clip(RoundedCornerShape(8.dp))
                 .then(
                     if (steps.isNotEmpty()) {
-                        Modifier.clickable {
-                            val next = !expanded
-                            expanded = next
-                            onToggleExpand?.invoke(next)
-                        }
+                        Modifier
+                            .pcHoverHighlight()
+                            .clickable {
+                                val next = !expanded
+                                expanded = next
+                                onToggleExpand?.invoke(next)
+                            }
                     } else {
                         Modifier
                     },
@@ -710,8 +717,10 @@ private fun CompletedProgressBlock(progress: ChatProgress) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
             modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .pcHoverHighlight()
                 .clickable { expanded = !expanded }
-                .padding(vertical = 2.dp),
+                .padding(horizontal = 2.dp, vertical = 2.dp),
         ) {
             Text(
                 text = summary,
@@ -1414,10 +1423,13 @@ private fun CodeBlockCard(
             }
         }
         HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
+        val codeScrollState = rememberScrollState()
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
+                .pcHorizontalWheelScroll(codeScrollState)
+                .horizontalScroll(codeScrollState)
+                .pcPointerHand()
                 .combinedClickable(
                     onClick = {
                         onCopyCode(code)
@@ -1477,9 +1489,11 @@ private fun MarkdownTableCard(
             .background(surfaceBg)
             .border(0.5.dp, colors.hairline, RoundedCornerShape(12.dp)),
     ) {
+        val tableScrollState = rememberScrollState()
         Column(
             modifier = Modifier
-                .horizontalScroll(rememberScrollState())
+                .pcHorizontalWheelScroll(tableScrollState)
+                .horizontalScroll(tableScrollState)
                 .combinedClickable(onClick = {}, onLongClick = onLongPress),
         ) {
             // Header row
@@ -1628,6 +1642,7 @@ private fun MarkdownImageCard(
                 .clip(RoundedCornerShape(12.dp))
                 .background(surfaceBg)
                 .border(0.5.dp, colors.hairline, RoundedCornerShape(12.dp))
+                .pcPointerHand()
                 .combinedClickable(
                     onClick = {
                         if (isFailed) {
@@ -1759,6 +1774,7 @@ private fun MessageAttachmentGrid(
                                     .clip(thumbShape)
                                     .background(surfaceBg)
                                     .border(0.5.dp, colors.hairline, thumbShape)
+                                    .pcPointerHand()
                                     .combinedClickable(
                                         onClick = {
                                             onPressImage(

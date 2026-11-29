@@ -36,6 +36,7 @@ import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcKeyValueRow
 import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcScaffold
+import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
 import com.neekhar.pccontrol.core.ui.PcTone
 
@@ -77,13 +78,14 @@ fun ConnectionSettingsScreen(
         listState = listState,
         applyNavigationBarPadding = false,
     ) { innerPadding ->
+        val sidePad = rememberAdaptiveHorizontalPadding(maxWidth = 840.dp)
         Box(modifier = Modifier.fillMaxSize()) {
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
-                    start = 18.dp,
-                    end = 18.dp,
+                    start = sidePad,
+                    end = sidePad,
                     top = innerPadding.calculateTopPadding(),
                     bottom = 28.dp + navBottom,
                 ),

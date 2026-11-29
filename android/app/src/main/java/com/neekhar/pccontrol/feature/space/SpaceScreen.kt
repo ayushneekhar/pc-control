@@ -90,6 +90,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -112,6 +113,8 @@ import com.neekhar.pccontrol.core.ui.PcBottomSheet
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcCard
+import com.neekhar.pccontrol.core.ui.PcContextDropdownMenu
+import com.neekhar.pccontrol.core.ui.PcContextMenuItem
 import com.neekhar.pccontrol.core.ui.PcEmptyState
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcIconButton
@@ -122,6 +125,9 @@ import com.neekhar.pccontrol.core.ui.PcScaffold
 import com.neekhar.pccontrol.core.ui.PcSegmentOption
 import com.neekhar.pccontrol.core.ui.PcSegmentedControl
 import com.neekhar.pccontrol.core.ui.PcTone
+import com.neekhar.pccontrol.core.ui.onSecondaryClick
+import com.neekhar.pccontrol.core.ui.pcHoverHighlight
+import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 import kotlin.math.abs
 import kotlinx.coroutines.flow.first
 
@@ -183,7 +189,8 @@ fun SpaceScreen(
     val keyboard = LocalSoftwareKeyboardController.current
     val searchFocusRequester = remember { FocusRequester() }
     var wasSearchFieldShown by remember { mutableStateOf(showSearchField) }
-    val hPad = Modifier.padding(horizontal = 18.dp)
+    val sidePad = rememberAdaptiveHorizontalPadding(maxWidth = 960.dp)
+    val hPad = Modifier.padding(horizontal = sidePad)
 
     val searchBarIndex =
         (if (state.error != null) 1 else 0) +
@@ -1344,17 +1351,26 @@ private fun CandidateRow(
         }
     }
 
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(if (!locked && selected) colors.surfaceRaised else colors.surface)
-                .combinedClickable(
-                    enabled = !locked,
-                    onClick = onClick,
-                    onLongClick = onLongClick,
-                )
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+    var menuExpanded by remember { mutableStateOf(false) }
+    var menuAnchor by remember { mutableStateOf(Offset.Zero) }
+
+    Box(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(if (!locked && selected) colors.surfaceRaised else colors.surface)
+                    .pcHoverHighlight(enabled = !locked)
+                    .onSecondaryClick(enabled = !locked) { offset ->
+                        menuAnchor = offset
+                        menuExpanded = true
+                    }
+                    .combinedClickable(
+                        enabled = !locked,
+                        onClick = onClick,
+                        onLongClick = onLongClick,
+                    )
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -1421,11 +1437,37 @@ private fun CandidateRow(
             )
         }
 
-        if (showDivider) {
-            HorizontalDivider(
-                color = colors.hairline,
-                thickness = 0.5.dp,
-                modifier = Modifier.padding(start = 64.dp),
+            if (showDivider) {
+                HorizontalDivider(
+                    color = colors.hairline,
+                    thickness = 0.5.dp,
+                    modifier = Modifier.padding(start = 64.dp),
+                )
+            }
+        }
+
+        PcContextDropdownMenu(
+            expanded = menuExpanded,
+            onDismissRequest = { menuExpanded = false },
+            anchorOffset = menuAnchor,
+            headerTitle = item.title,
+            headerSubtitle = formatBytes(item.sizeBytes),
+        ) {
+            PcContextMenuItem(
+                label = "Inspect & actions",
+                onClick = {
+                    menuExpanded = false
+                    onClick()
+                },
+            )
+            PcContextMenuItem(
+                label = if (selected) "Deselect" else "Select for batch action",
+                icon = Icons.Rounded.Check,
+                iconTint = colors.accent,
+                onClick = {
+                    menuExpanded = false
+                    onLongClick()
+                },
             )
         }
     }
@@ -1454,17 +1496,26 @@ private fun DriveItemRow(
         }
     }
 
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(if (!locked && selected) colors.surfaceRaised else colors.surface)
-                .combinedClickable(
-                    enabled = !locked,
-                    onClick = onClick,
-                    onLongClick = onLongClick,
-                )
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+    var menuExpanded by remember { mutableStateOf(false) }
+    var menuAnchor by remember { mutableStateOf(Offset.Zero) }
+
+    Box(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(if (!locked && selected) colors.surfaceRaised else colors.surface)
+                    .pcHoverHighlight(enabled = !locked)
+                    .onSecondaryClick(enabled = !locked) { offset ->
+                        menuAnchor = offset
+                        menuExpanded = true
+                    }
+                    .combinedClickable(
+                        enabled = !locked,
+                        onClick = onClick,
+                        onLongClick = onLongClick,
+                    )
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -1517,11 +1568,37 @@ private fun DriveItemRow(
             )
         }
 
-        if (showDivider) {
-            HorizontalDivider(
-                color = colors.hairline,
-                thickness = 0.5.dp,
-                modifier = Modifier.padding(start = 64.dp),
+            if (showDivider) {
+                HorizontalDivider(
+                    color = colors.hairline,
+                    thickness = 0.5.dp,
+                    modifier = Modifier.padding(start = 64.dp),
+                )
+            }
+        }
+
+        PcContextDropdownMenu(
+            expanded = menuExpanded,
+            onDismissRequest = { menuExpanded = false },
+            anchorOffset = menuAnchor,
+            headerTitle = item.title,
+            headerSubtitle = formatBytes(item.sizeBytes),
+        ) {
+            PcContextMenuItem(
+                label = "Inspect & actions",
+                onClick = {
+                    menuExpanded = false
+                    onClick()
+                },
+            )
+            PcContextMenuItem(
+                label = if (selected) "Deselect" else "Select for batch action",
+                icon = Icons.Rounded.Check,
+                iconTint = colors.accent,
+                onClick = {
+                    menuExpanded = false
+                    onLongClick()
+                },
             )
         }
     }

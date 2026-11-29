@@ -50,6 +50,7 @@ import androidx.compose.material.icons.rounded.CheckBox
 import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.Movie
@@ -100,6 +101,7 @@ import com.neekhar.pccontrol.R
 import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.TabularNumStyle
+import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcBottomSheet
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
@@ -113,6 +115,9 @@ import com.neekhar.pccontrol.core.ui.PcProgressBar
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
 import com.neekhar.pccontrol.core.ui.PcStatusBarScrim
 import com.neekhar.pccontrol.core.ui.PcTone
+import com.neekhar.pccontrol.core.ui.onSecondaryClick
+import com.neekhar.pccontrol.core.ui.pcHoverHighlight
+import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 import com.neekhar.pccontrol.feature.tvremote.TvRemoteUiState
 import com.neekhar.pccontrol.feature.tvremote.TvRemoteViewModel
 import com.neekhar.pccontrol.feature.tvremote.rememberSmartCastController
@@ -131,6 +136,7 @@ fun SeerrDetailScreen(
     onPlayOnPhone: (jellyfinItemId: String?, tmdbId: Int?, mediaType: String?, season: Int?, episode: Int?, preferOffline: Boolean) -> Unit = { _, _, _, _, _, _ -> },
     tvRemoteViewModel: TvRemoteViewModel? = null,
     onOpenTvRemote: () -> Unit = {},
+    embeddedInPane: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -142,10 +148,18 @@ fun SeerrDetailScreen(
     }
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val windowInfo = LocalPcWindowInfo.current
     val context = LocalContext.current
     val item = state.item
     val hasBackdrop = !item?.backdrop.isNullOrBlank()
     var pendingDeleteOffline by remember { mutableStateOf<OfflineWatchItem?>(null) }
+    val navIcon = if (embeddedInPane) Icons.Rounded.Close else Icons.AutoMirrored.Rounded.ArrowBack
+    val navDesc = if (embeddedInPane) "Close detail" else "Back"
+    val adaptiveSideInset = if (embeddedInPane || windowInfo.isCompact) {
+        0.dp
+    } else {
+        (rememberAdaptiveHorizontalPadding(maxWidth = 960.dp, minPadding = 0.dp)).coerceAtLeast(0.dp)
+    }
 
     val offlineById = remember(offlineItems) {
         offlineItems.associateBy { it.jellyfinItemId }
@@ -253,7 +267,11 @@ fun SeerrDetailScreen(
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(bottom = 40.dp + navBottom),
+            contentPadding = PaddingValues(
+                start = adaptiveSideInset,
+                end = adaptiveSideInset,
+                bottom = 40.dp + navBottom,
+            ),
         ) {
             // Top backdrop or plain top bar
             item(key = "header") {
@@ -278,12 +296,13 @@ fun SeerrDetailScreen(
                                 .clip(CircleShape)
                                 .background(colors.mediaChip)
                                 .border(0.5.dp, colors.mediaChipBorder, CircleShape)
+                                .pcHoverHighlight()
                                 .clickable(onClick = onBack),
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                                contentDescription = "Back",
+                                imageVector = navIcon,
+                                contentDescription = navDesc,
                                 tint = colors.onMedia,
                                 modifier = Modifier.size(20.dp),
                             )
@@ -302,12 +321,13 @@ fun SeerrDetailScreen(
                             modifier = Modifier
                                 .size(48.dp)
                                 .clip(CircleShape)
+                                .pcHoverHighlight()
                                 .clickable(onClick = onBack),
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                                contentDescription = "Back",
+                                imageVector = navIcon,
+                                contentDescription = navDesc,
                                 tint = colors.text,
                                 modifier = Modifier.size(24.dp),
                             )
@@ -2286,13 +2306,15 @@ private fun WatchEpisodeRow(
                         }
                     }
 
-                    // Play on TV action button (tap = smart cast, long-press = pick TV)
+                    // Play on TV action button (tap = smart cast, long-press / right-click = pick TV)
                     if (episode.available && !episode.jellyfinItemId.isNullOrBlank()) {
                         Box(
                             modifier = Modifier
                                 .size(34.dp)
                                 .clip(CircleShape)
                                 .background(colors.surfaceRaised)
+                                .pcHoverHighlight(enabled = playEnabled)
+                                .onSecondaryClick(enabled = playEnabled) { onPlayOnTv(true) }
                                 .combinedClickable(
                                     enabled = playEnabled,
                                     onClick = { onPlayOnTv(false) },

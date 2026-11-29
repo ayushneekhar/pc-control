@@ -1,15 +1,22 @@
 package com.neekhar.pccontrol.feature.system
 
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
@@ -18,11 +25,17 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.neekhar.pccontrol.core.network.PcApiClient
 import com.neekhar.pccontrol.core.storage.LocalCache
 import com.neekhar.pccontrol.core.theme.PcDimens
+import com.neekhar.pccontrol.core.ui.AdaptiveLayoutMetrics
+import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
+import com.neekhar.pccontrol.core.ui.PcEmptyState
 import com.neekhar.pccontrol.core.ui.PcScaffold
 import com.neekhar.pccontrol.core.ui.PcSegmentOption
 import com.neekhar.pccontrol.core.ui.PcSegmentedControl
 import com.neekhar.pccontrol.core.ui.PcTone
+import com.neekhar.pccontrol.core.ui.PcTwoPaneLayout
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.net.URLEncoder
 
 fun resolveSystemTab(raw: String?): SystemTab = when (raw?.lowercase()) {
     "services", "health" -> SystemTab.SERVICES
@@ -42,7 +55,23 @@ fun SystemScreen(
 ) {
     val vitalsState by vitalsViewModel.uiState.collectAsStateWithLifecycle()
     val servicesState by servicesViewModel.uiState.collectAsStateWithLifecycle()
+    val windowInfo = LocalPcWindowInfo.current
     val scope = rememberCoroutineScope()
+    var selectedServiceUnit by rememberSaveable { mutableStateOf<String?>(null) }
+
+    val quickServiceAction: (String, ServiceAction) -> Unit = remember(api, servicesViewModel) {
+        { unit, action ->
+            scope.launch {
+                val encoded = URLEncoder.encode(unit, "UTF-8")
+                api.postJson<Unit>(
+                    pathOrUrl = "/pc/api/services/$encoded/${action.pathSegment}",
+                    bodyJson = "{}",
+                )
+                delay(1_200L)
+                servicesViewModel.refresh()
+            }
+        }
+    }
 
     val resolvedInitial = remember(initialTab) { resolveSystemTab(initialTab) }
     val pagerState = rememberPagerState(
@@ -136,15 +165,81 @@ fun SystemScreen(
                     listState = vitalsListState,
                     topPadding = topPad,
                 )
-                SystemTab.SERVICES -> ServicesTab(
-                    state = servicesState,
-                    onRefresh = servicesViewModel::refresh,
-                    onSelectFilter = servicesViewModel::selectFilter,
-                    onOpenServiceDetail = onOpenServiceDetail,
-                    onOpenDownloads = onOpenDownloads,
-                    listState = servicesListState,
-                    topPadding = topPad,
-                )
+                SystemTab.SERVICES -> {
+                    if (windowInfo.useTwoPane) {
+                        val availableUnits = servicesState.health?.services?.units.orEmpty()
+                        val defaultUnit = remember(availableUnits, servicesState.filter, servicesState.catCamEnabled) {
+                            ServiceHelpers.sortAndFilter(availableUnits, servicesState.filter, servicesState.catCamEnabled)
+                                .firstOrNull()?.unit
+                        }
+                        val effectiveSelected = selectedServiceUnit?.takeIf { u ->
+                            availableUnits.isEmpty() || availableUnits.any { it.unit == u }
+                        } ?: defaultUnit
+                        val listWidth = AdaptiveLayoutMetrics.listPaneWidthDp(
+                            totalWidthDp = windowInfo.contentWidthDp,
+                            minDp = 320,
+                            maxDp = 420,
+                            fraction = 0.38f,
+                        ).dp
+
+                        PcTwoPaneLayout(
+                            listPaneWidth = listWidth,
+                            listPane = {
+                                ServicesTab(
+                                    state = servicesState,
+                                    onRefresh = servicesViewModel::refresh,
+                                    onSelectFilter = servicesViewModel::selectFilter,
+                                    onOpenServiceDetail = { unit -> selectedServiceUnit = unit },
+                                    onOpenDownloads = onOpenDownloads,
+                                    listState = servicesListState,
+                                    topPadding = topPad,
+                                    selectedUnit = effectiveSelected,
+                                    horizontalPaddingOverride = PcDimens.ScreenPad,
+                                    onQuickServiceAction = quickServiceAction,
+                                )
+                            },
+                            detailPane = {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(top = topPad),
+                                ) {
+                                    if (!effectiveSelected.isNullOrBlank()) {
+                                        ServiceDetailScreen(
+                                            unit = effectiveSelected,
+                                            api = api,
+                                            cache = cache,
+                                            onBack = {},
+                                            embeddedInPane = true,
+                                        )
+                                    } else {
+                                        Box(
+                                            modifier = Modifier.fillMaxSize(),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            PcEmptyState(
+                                                icon = Icons.Rounded.Dns,
+                                                title = "Select a service",
+                                                body = "Choose a systemd unit on the left to inspect its status and logs.",
+                                            )
+                                        }
+                                    }
+                                }
+                            },
+                        )
+                    } else {
+                        ServicesTab(
+                            state = servicesState,
+                            onRefresh = servicesViewModel::refresh,
+                            onSelectFilter = servicesViewModel::selectFilter,
+                            onOpenServiceDetail = onOpenServiceDetail,
+                            onOpenDownloads = onOpenDownloads,
+                            listState = servicesListState,
+                            topPadding = topPad,
+                            onQuickServiceAction = quickServiceAction,
+                        )
+                    }
+                }
             }
         }
     }
@@ -208,7 +303,24 @@ fun ServicesScreen(
     viewModel: ServicesViewModel = viewModel(factory = ServicesViewModel.factory(api, cache)),
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val windowInfo = LocalPcWindowInfo.current
+    val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+    var selectedServiceUnit by rememberSaveable { mutableStateOf<String?>(null) }
+
+    val quickServiceAction: (String, ServiceAction) -> Unit = remember(api, viewModel) {
+        { unit, action ->
+            scope.launch {
+                val encoded = URLEncoder.encode(unit, "UTF-8")
+                api.postJson<Unit>(
+                    pathOrUrl = "/pc/api/services/$encoded/${action.pathSegment}",
+                    bodyJson = "{}",
+                )
+                delay(1_200L)
+                viewModel.refresh()
+            }
+        }
+    }
 
     LifecycleResumeEffect(viewModel) {
         viewModel.startPolling()
@@ -228,15 +340,80 @@ fun ServicesScreen(
         listState = listState,
         modifier = modifier,
     ) { innerPadding ->
-        ServicesTab(
-            state = state,
-            onRefresh = viewModel::refresh,
-            onSelectFilter = viewModel::selectFilter,
-            onOpenServiceDetail = onOpenServiceDetail,
-            onOpenDownloads = onOpenDownloads,
-            listState = listState,
-            topPadding = innerPadding.calculateTopPadding(),
-            modifier = Modifier.fillMaxSize(),
-        )
+        val topPad = innerPadding.calculateTopPadding()
+        if (windowInfo.useTwoPane) {
+            val availableUnits = state.health?.services?.units.orEmpty()
+            val defaultUnit = remember(availableUnits, state.filter, state.catCamEnabled) {
+                ServiceHelpers.sortAndFilter(availableUnits, state.filter, state.catCamEnabled)
+                    .firstOrNull()?.unit
+            }
+            val effectiveSelected = selectedServiceUnit?.takeIf { u ->
+                availableUnits.isEmpty() || availableUnits.any { it.unit == u }
+            } ?: defaultUnit
+            val listWidth = AdaptiveLayoutMetrics.listPaneWidthDp(
+                totalWidthDp = windowInfo.contentWidthDp,
+                minDp = 320,
+                maxDp = 420,
+                fraction = 0.38f,
+            ).dp
+
+            PcTwoPaneLayout(
+                listPaneWidth = listWidth,
+                listPane = {
+                    ServicesTab(
+                        state = state,
+                        onRefresh = viewModel::refresh,
+                        onSelectFilter = viewModel::selectFilter,
+                        onOpenServiceDetail = { unit -> selectedServiceUnit = unit },
+                        onOpenDownloads = onOpenDownloads,
+                        listState = listState,
+                        topPadding = topPad,
+                        selectedUnit = effectiveSelected,
+                        horizontalPaddingOverride = PcDimens.ScreenPad,
+                        onQuickServiceAction = quickServiceAction,
+                    )
+                },
+                detailPane = {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(top = topPad),
+                    ) {
+                        if (!effectiveSelected.isNullOrBlank()) {
+                            ServiceDetailScreen(
+                                unit = effectiveSelected,
+                                api = api,
+                                cache = cache,
+                                onBack = {},
+                                embeddedInPane = true,
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                PcEmptyState(
+                                    icon = Icons.Rounded.Dns,
+                                    title = "Select a service",
+                                    body = "Choose a systemd unit on the left to inspect its status and logs.",
+                                )
+                            }
+                        }
+                    }
+                },
+            )
+        } else {
+            ServicesTab(
+                state = state,
+                onRefresh = viewModel::refresh,
+                onSelectFilter = viewModel::selectFilter,
+                onOpenServiceDetail = onOpenServiceDetail,
+                onOpenDownloads = onOpenDownloads,
+                listState = listState,
+                topPadding = topPad,
+                onQuickServiceAction = quickServiceAction,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
     }
 }

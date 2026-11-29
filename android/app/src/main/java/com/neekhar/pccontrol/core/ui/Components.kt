@@ -10,8 +10,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -66,6 +68,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -134,23 +137,45 @@ fun PcCard(
     contentPadding: PaddingValues = PaddingValues(PcDimens.Space4),
     onClick: (() -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
+    onSecondaryClick: ((Offset) -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = PcTheme.colors
     val shape = RoundedCornerShape(PcDimens.RadiusLg)
+    val isInteractive = onClick != null || onLongClick != null
+    val interactionSource = remember { MutableInteractionSource() }
+    val hovered by interactionSource.collectIsHoveredAsState()
+    val bg = animatePcHoverColor(
+        base = colors.surface,
+        hovered = isInteractive && hovered,
+        isDark = colors.isDark,
+        label = "pcCardBg",
+    )
+
     val baseModifier = modifier
         .fillMaxWidth()
         .clip(shape)
-        .background(colors.surface)
+        .background(bg)
 
-    val interactiveModifier = if (onClick != null || onLongClick != null) {
-        val interactionSource = remember { MutableInteractionSource() }
-        baseModifier.combinedClickable(
-            interactionSource = interactionSource,
-            indication = ripple(),
-            onClick = { onClick?.invoke() },
-            onLongClick = onLongClick,
-        )
+    val interactiveModifier = if (isInteractive) {
+        baseModifier
+            .hoverable(interactionSource = interactionSource)
+            .pcPointerHand()
+            .then(
+                if (onSecondaryClick != null) {
+                    Modifier.onSecondaryClick(onSecondaryClick = onSecondaryClick)
+                } else {
+                    Modifier
+                },
+            )
+            .combinedClickable(
+                interactionSource = interactionSource,
+                indication = ripple(),
+                onClick = { onClick?.invoke() },
+                onLongClick = onLongClick,
+            )
+    } else if (onSecondaryClick != null) {
+        baseModifier.onSecondaryClick(onSecondaryClick = onSecondaryClick)
     } else {
         baseModifier
     }
@@ -197,23 +222,46 @@ fun PcListRow(
     trailingContent: (@Composable () -> Unit)? = null,
     showChevron: Boolean? = null,
     danger: Boolean = false,
+    selected: Boolean = false,
     showDivider: Boolean = true,
     onClick: (() -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
+    onSecondaryClick: ((Offset) -> Unit)? = null,
     dividerStartIndent: Dp = if (icon != null || leading != null) 52.dp else PcDimens.Space4,
 ) {
     val colors = PcTheme.colors
     val type = PcTheme.type
     val chevronVisible = showChevron ?: (onClick != null && trailing == null && trailingContent == null)
+    val isInteractive = onClick != null || onLongClick != null
+    val interactionSource = remember { MutableInteractionSource() }
+    val hovered by interactionSource.collectIsHoveredAsState()
+    val baseRowBg = if (selected) colors.surfaceRaised else Color.Transparent
+    val rowBg = animatePcHoverColor(
+        base = baseRowBg,
+        hovered = isInteractive && hovered,
+        isDark = colors.isDark,
+        label = "pcListRowBg",
+    )
 
-    val clickableModifier = if (onClick != null || onLongClick != null) {
-        val interactionSource = remember { MutableInteractionSource() }
-        Modifier.combinedClickable(
-            interactionSource = interactionSource,
-            indication = ripple(),
-            onClick = { onClick?.invoke() },
-            onLongClick = onLongClick,
-        )
+    val clickableModifier = if (isInteractive) {
+        Modifier
+            .hoverable(interactionSource = interactionSource)
+            .pcPointerHand()
+            .then(
+                if (onSecondaryClick != null) {
+                    Modifier.onSecondaryClick(onSecondaryClick = onSecondaryClick)
+                } else {
+                    Modifier
+                },
+            )
+            .combinedClickable(
+                interactionSource = interactionSource,
+                indication = ripple(),
+                onClick = { onClick?.invoke() },
+                onLongClick = onLongClick,
+            )
+    } else if (onSecondaryClick != null) {
+        Modifier.onSecondaryClick(onSecondaryClick = onSecondaryClick)
     } else {
         Modifier
     }
@@ -222,6 +270,7 @@ fun PcListRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .background(rowBg)
                 .then(clickableModifier)
                 .defaultMinSize(minHeight = 56.dp)
                 .padding(horizontal = PcDimens.Space4, vertical = 10.dp),
@@ -315,18 +364,28 @@ fun PcStatStrip(
     val colors = PcTheme.colors
     val type = PcTheme.type
     val shape = RoundedCornerShape(PcDimens.RadiusLg)
+    val interactionSource = remember { MutableInteractionSource() }
+    val hovered by interactionSource.collectIsHoveredAsState()
+    val bg = animatePcHoverColor(
+        base = colors.surface,
+        hovered = onClick != null && hovered,
+        isDark = colors.isDark,
+        label = "pcStatStripBg",
+    )
     val baseModifier = modifier
         .fillMaxWidth()
         .clip(shape)
-        .background(colors.surface)
+        .background(bg)
         .let { m ->
             if (onClick != null) {
-                val interactionSource = remember { MutableInteractionSource() }
-                m.clickable(
-                    interactionSource = interactionSource,
-                    indication = ripple(),
-                    onClick = onClick,
-                )
+                m
+                    .hoverable(interactionSource = interactionSource)
+                    .pcPointerHand()
+                    .clickable(
+                        interactionSource = interactionSource,
+                        indication = ripple(),
+                        onClick = onClick,
+                    )
             } else {
                 m
             }
@@ -398,7 +457,15 @@ fun PcPill(
 ) {
     val colors = PcTheme.colors
     val fg = colors.toneForeground(tone)
-    val bg = colors.toneSoftBackground(tone)
+    val baseBg = colors.toneSoftBackground(tone)
+    val interactionSource = remember { MutableInteractionSource() }
+    val hovered by interactionSource.collectIsHoveredAsState()
+    val bg = animatePcHoverColor(
+        base = baseBg,
+        hovered = onClick != null && hovered,
+        isDark = colors.isDark,
+        label = "pcPillBg",
+    )
 
     Row(
         modifier = modifier
@@ -406,12 +473,14 @@ fun PcPill(
             .background(bg)
             .let { m ->
                 if (onClick != null) {
-                    val interactionSource = remember { MutableInteractionSource() }
-                    m.clickable(
-                        interactionSource = interactionSource,
-                        indication = ripple(),
-                        onClick = onClick,
-                    )
+                    m
+                        .hoverable(interactionSource = interactionSource)
+                        .pcPointerHand()
+                        .clickable(
+                            interactionSource = interactionSource,
+                            indication = ripple(),
+                            onClick = onClick,
+                        )
                 } else {
                     m
                 }
@@ -491,12 +560,14 @@ fun PcFilterChip(
     val colors = PcTheme.colors
     val type = PcTheme.type
     val interactionSource = remember { MutableInteractionSource() }
+    val hovered by interactionSource.collectIsHoveredAsState()
 
-    val targetBg = when {
+    val baseBg = when {
         !enabled -> colors.surfaceRaised.copy(alpha = 0.6f)
         selected -> colors.accentSoft
         else -> colors.surface
     }
+    val targetBg = pcHoverColor(base = baseBg, hovered = enabled && hovered, isDark = colors.isDark)
     val targetFg = when {
         !enabled -> colors.textFaint
         selected -> colors.accent
@@ -517,6 +588,8 @@ fun PcFilterChip(
         modifier = modifier
             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
             .semantics { this.selected = selected }
+            .hoverable(interactionSource = interactionSource, enabled = enabled)
+            .pcPointerHand(enabled = enabled)
             .clickable(
                 enabled = enabled,
                 role = Role.Tab,
@@ -613,9 +686,18 @@ fun PcButton(
     val radius = if (compact) PcDimens.RadiusSm else PcDimens.RadiusMd
     val shape = RoundedCornerShape(radius)
     val interactionSource = remember { MutableInteractionSource() }
+    val hovered by interactionSource.collectIsHoveredAsState()
+    val resolvedBg = animatePcHoverColor(
+        base = bg,
+        hovered = isClickable && hovered,
+        isDark = colors.isDark,
+        label = "pcButtonBg",
+    )
 
     Row(
         modifier = modifier
+            .hoverable(interactionSource = interactionSource, enabled = isClickable)
+            .pcPointerHand(enabled = isClickable)
             .clickable(
                 enabled = isClickable,
                 role = Role.Button,
@@ -626,7 +708,7 @@ fun PcButton(
             .minimumInteractiveComponentSize()
             .height(height)
             .clip(shape)
-            .background(bg)
+            .background(resolvedBg)
             .alpha(visualAlpha)
             .indication(
                 interactionSource = interactionSource,
@@ -679,7 +761,7 @@ fun PcSwitch(
     Switch(
         checked = checked,
         onCheckedChange = onCheckedChange,
-        modifier = modifier,
+        modifier = modifier.pcPointerHand(enabled = enabled && onCheckedChange != null),
         enabled = enabled,
         colors = SwitchDefaults.colors(
             checkedThumbColor = colors.accent,
@@ -715,11 +797,20 @@ fun PcIconButton(
 ) {
     val colors = PcTheme.colors
     val interactionSource = remember { MutableInteractionSource() }
+    val hovered by interactionSource.collectIsHoveredAsState()
     val resolvedTint = if (enabled) tint else colors.textFaint
+    val resolvedContainer = animatePcHoverColor(
+        base = containerColor,
+        hovered = enabled && hovered,
+        isDark = colors.isDark,
+        label = "pcIconButtonBg",
+    )
 
     Box(
         modifier = modifier
             .size(48.dp)
+            .hoverable(interactionSource = interactionSource, enabled = enabled)
+            .pcPointerHand(enabled = enabled)
             .clickable(
                 enabled = enabled,
                 role = Role.Button,
@@ -733,7 +824,7 @@ fun PcIconButton(
             modifier = Modifier
                 .size(visualSize)
                 .clip(CircleShape)
-                .background(containerColor)
+                .background(resolvedContainer)
                 .indication(
                     interactionSource = interactionSource,
                     indication = ripple(),
@@ -819,6 +910,13 @@ fun <T> PcSegmentedControl(
             options.forEach { option ->
                 val isSelected = option.id == selected
                 val interactionSource = remember { MutableInteractionSource() }
+                val hovered by interactionSource.collectIsHoveredAsState()
+                val segHoverBg = animatePcHoverColor(
+                    base = Color.Transparent,
+                    hovered = !isSelected && hovered,
+                    isDark = colors.isDark,
+                    label = "pcSegmentHoverBg",
+                )
                 val contentColor by animateColorAsState(
                     targetValue = if (isSelected) colors.text else colors.textDim,
                     animationSpec = tween(durationMillis = 160),
@@ -829,6 +927,9 @@ fun <T> PcSegmentedControl(
                         .weight(1f)
                         .height(segmentHeight)
                         .clip(RoundedCornerShape(PcDimens.RadiusSm))
+                        .background(segHoverBg)
+                        .hoverable(interactionSource = interactionSource)
+                        .pcPointerHand()
                         .clickable(
                             role = Role.Tab,
                             interactionSource = interactionSource,
@@ -1390,6 +1491,8 @@ fun PcCompactTextField(
 ) {
     val colors = PcTheme.colors
     var focused by remember { mutableStateOf(false) }
+    val hoverSource = remember { MutableInteractionSource() }
+    val hovered by hoverSource.collectIsHoveredAsState()
     val shape = RoundedCornerShape(PcDimens.RadiusMd)
 
     BasicTextField(
@@ -1408,6 +1511,8 @@ fun PcCompactTextField(
         keyboardActions = keyboardActions,
         modifier = modifier
             .fillMaxWidth()
+            .hoverable(interactionSource = hoverSource, enabled = enabled)
+            .pcTextCursor(enabled = enabled)
             .onFocusChanged { focused = it.isFocused },
         decorationBox = { innerTextField ->
             Box(
@@ -1419,7 +1524,11 @@ fun PcCompactTextField(
                     .background(colors.surfaceRaised)
                     .border(
                         width = if (focused) 1.dp else 0.5.dp,
-                        color = if (focused) colors.accent else colors.hairline,
+                        color = when {
+                            focused -> colors.accent
+                            hovered && enabled -> colors.textFaint
+                            else -> colors.hairline
+                        },
                         shape = shape,
                     )
                     .padding(horizontal = 12.dp, vertical = 10.dp),

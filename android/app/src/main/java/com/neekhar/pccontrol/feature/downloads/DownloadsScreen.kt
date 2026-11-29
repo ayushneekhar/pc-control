@@ -73,6 +73,7 @@ import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcProgressBar
 import com.neekhar.pccontrol.core.ui.PcScaffold
+import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
 import com.neekhar.pccontrol.core.ui.PcSwitch
 import com.neekhar.pccontrol.core.ui.PcTone
@@ -166,12 +167,13 @@ fun DownloadsScreenContent(
             },
             modifier = Modifier.fillMaxSize(),
         ) {
+            val sidePad = rememberAdaptiveHorizontalPadding(maxWidth = 920.dp)
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
-                    start = PcDimens.ScreenPad,
-                    end = PcDimens.ScreenPad,
+                    start = sidePad,
+                    end = sidePad,
                     top = topPad,
                     bottom = PcDimens.Space8,
                 ),

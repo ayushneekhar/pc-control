@@ -204,6 +204,20 @@ object WatchOfflineHelpers {
         "wel" to "cy",
     )
 
+    private val ISO_639_2_TO_1: Map<String, String> by lazy {
+        buildMap {
+            for (lang2 in Locale.getISOLanguages()) {
+                val iso3 = runCatching {
+                    Locale.forLanguageTag(lang2).isO3Language.lowercase(Locale.US)
+                }.getOrNull()
+                if (!iso3.isNullOrBlank()) {
+                    putIfAbsent(iso3, lang2.lowercase(Locale.US))
+                }
+            }
+            putAll(ISO_639_2B_TO_1)
+        }
+    }
+
     private val UNDETERMINED_LANGUAGES: Set<String> = setOf("und", "unknown", "zxx", "mul")
 
     fun canonicalLanguageTag(code: String?): String {
@@ -211,7 +225,7 @@ object WatchOfflineHelpers {
         if (norm.isEmpty()) return ""
         val primary = norm.substringBefore('-').substringBefore('_').trim()
         if (primary.isEmpty() || primary in UNDETERMINED_LANGUAGES) return ""
-        return ISO_639_2B_TO_1[primary] ?: primary
+        return ISO_639_2_TO_1[primary] ?: primary
     }
 
     fun languagesMatch(a: String?, b: String?): Boolean {

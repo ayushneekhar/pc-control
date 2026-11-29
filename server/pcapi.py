@@ -63,7 +63,7 @@ pc-api is NOT a security boundary for root: it runs as the agent's user, so it i
 by rootd. Only the phone's signature releases a command. The tailnet identity check below just keeps
 other tailnet nodes/users away from the service controls.
 """
-import base64, concurrent.futures, datetime, glob, hashlib, ipaddress, json, math, os, queue, secrets, re, socket, stat, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse
+import base64, concurrent.futures, datetime, glob, hashlib, ipaddress, json, math, os, queue, secrets, re, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -5325,6 +5325,7 @@ class _JellyfinWebSocketClient:
         self.connect_timeout = connect_timeout
         self._sock = None
         self._buf = bytearray()
+        self._close_sent = False
 
     def connect(self):
         parsed = urllib.parse.urlsplit(self.base_url)
@@ -5386,6 +5387,7 @@ class _JellyfinWebSocketClient:
 
             self._sock = sock
             self._buf = bytearray(leftover)
+            self._close_sent = False
         except Exception:
             try:
                 raw_sock.close()
@@ -5393,10 +5395,48 @@ class _JellyfinWebSocketClient:
                 pass
             raise
 
-    def close(self):
+    def _send_close_frame(self, sock, code=1000, reason=""):
+        if self._close_sent or sock is None:
+            return
+        self._close_sent = True
+        payload = b""
+        if code is not None:
+            reason_bytes = (reason or "").encode("utf-8")[:123]
+            payload = struct.pack("!H", int(code)) + reason_bytes
+        mask = os.urandom(4)
+        n = len(payload)
+        header = bytearray([0x88, 0x80 | n])
+        header.extend(mask)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        sock.sendall(bytes(header) + masked)
+
+    def close(self, code=1000, reason="", wait_handshake=0.5):
         sock = self._sock
         self._sock = None
         if sock is not None:
+            try:
+                if not self._close_sent:
+                    sock.settimeout(min(1.0, max(0.2, float(wait_handshake or 0.2))))
+                    self._send_close_frame(sock, code=code, reason=reason)
+                    if wait_handshake and wait_handshake > 0:
+                        deadline = time.monotonic() + float(wait_handshake)
+                        while time.monotonic() < deadline:
+                            rem = deadline - time.monotonic()
+                            if rem <= 0:
+                                break
+                            sock.settimeout(rem)
+                            chunk = sock.recv(1024)
+                            if not chunk:
+                                break
+                            # Server's Close frame reply (opcode 0x8) or EOF completes the handshake
+                            if (chunk[0] & 0x0F) == 0x8:
+                                break
+            except OSError:
+                pass
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             try:
                 sock.close()
             except OSError:
@@ -5442,12 +5482,15 @@ class _JellyfinWebSocketClient:
         fragments = []
         msg_opcode = None
         while True:
+            self._sock.settimeout(timeout)
             try:
                 b1, b2 = self._read_exact(2)
             except socket.timeout:
                 if not fragments:
                     return None
                 continue
+            # Once a frame header has been received, allow sufficient time to read its full body.
+            self._sock.settimeout(max(float(timeout), 5.0))
             fin = (b1 & 0x80) != 0
             opcode = b1 & 0x0F
             masked = (b2 & 0x80) != 0
@@ -5464,6 +5507,10 @@ class _JellyfinWebSocketClient:
                 payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
 
             if opcode == 0x8:  # Close
+                try:
+                    self._send_close_frame(self._sock, code=1000)
+                except OSError:
+                    pass
                 raise EOFError("WebSocket closed by server")
             if opcode == 0x9:  # Ping
                 try:
@@ -5491,15 +5538,25 @@ class _JellyfinWebSocketClient:
 class TvSessionHub:
     """Event-driven TV session broadcaster backed by Jellyfin's native WebSocket /socket stream."""
 
-    def __init__(self, ws_factory=None, idle_disconnect_sec=15.0, auto_start=True):
+    def __init__(
+        self,
+        ws_factory=None,
+        idle_disconnect_sec=60.0,
+        auto_start=True,
+        initial_backoff_sec=1.5,
+        max_backoff_sec=30.0,
+    ):
         self._lock = threading.Lock()
         self._subscribers = {}  # queue -> {"session_id": str|None, "device_name": str|None, "last_sig": str|None, "last_pos": float, "last_ts": float}
         self._wake = threading.Event()
         self._activity = threading.Event()
+        self._stop = threading.Event()
         self._worker = None
         self._ws_factory = ws_factory
-        self._idle_disconnect_sec = idle_disconnect_sec
+        self._idle_disconnect_sec = float(idle_disconnect_sec)
         self._auto_start = auto_start
+        self._initial_backoff_sec = float(initial_backoff_sec)
+        self._max_backoff_sec = float(max_backoff_sec)
 
     def subscribe(self, session_id=None, device_name=None):
         q = queue.Queue(maxsize=64)
@@ -5512,7 +5569,7 @@ class TvSessionHub:
         }
         with self._lock:
             self._subscribers[q] = sub_info
-            if self._auto_start and (self._worker is None or not self._worker.is_alive()):
+            if self._auto_start and not self._stop.is_set() and (self._worker is None or not self._worker.is_alive()):
                 self._worker = threading.Thread(target=self._run_loop, name="tv-session-hub", daemon=True)
                 self._worker.start()
         self._wake.set()
@@ -5523,6 +5580,14 @@ class TvSessionHub:
             self._subscribers.pop(q, None)
         self._wake.set()
 
+    def stop(self, timeout=2.0):
+        self._stop.set()
+        self._wake.set()
+        with self._lock:
+            worker = self._worker
+        if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+            worker.join(timeout=timeout)
+
     def notify_activity(self):
         self._activity.set()
         self._wake.set()
@@ -5530,6 +5595,13 @@ class TvSessionHub:
     def subscriber_count(self):
         with self._lock:
             return len(self._subscribers)
+
+    def _try_exit_worker(self):
+        with self._lock:
+            if self._stop.is_set() or not self._subscribers:
+                self._worker = None
+                return True
+            return False
 
     def _signature(self, payload, devices):
         # Compare all semantic fields except fine-grained positionTicks/positionSeconds
@@ -5580,38 +5652,69 @@ class TvSessionHub:
             pass
 
     def _run_loop(self):
-        backoff = 1.5
-        empty_since = None
-        while True:
+        backoff = self._initial_backoff_sec
+        while not self._stop.is_set():
             if self.subscriber_count() == 0:
-                if empty_since is None:
-                    empty_since = time.monotonic()
-                if time.monotonic() - empty_since >= self._idle_disconnect_sec:
+                if self._try_exit_worker():
                     return
-                self._wake.wait(timeout=1.0)
-                self._wake.clear()
                 continue
-            empty_since = None
 
             ws = None
+            sessions_active = False
+            clean_exit = False
             try:
                 key = _jellyfin_api_key()
                 ws = self._ws_factory(JELLYFIN_URL, key) if self._ws_factory else _JellyfinWebSocketClient(JELLYFIN_URL, key)
                 ws.connect()
                 ws.send_json({"MessageType": "SessionsStart", "Data": "0,1500"})
-                backoff = 1.5
+                sessions_active = True
+                backoff = self._initial_backoff_sec
                 keepalive_interval = 25.0
                 last_keepalive = time.monotonic()
+                empty_since = None
 
-                while self.subscriber_count() > 0:
+                while not self._stop.is_set():
+                    subs = self.subscriber_count()
+                    if subs == 0:
+                        if sessions_active:
+                            ws.send_json({"MessageType": "SessionsStop"})
+                            sessions_active = False
+                        if empty_since is None:
+                            empty_since = time.monotonic()
+                        if time.monotonic() - empty_since >= self._idle_disconnect_sec:
+                            if self._try_exit_worker():
+                                clean_exit = True
+                                break
+                            empty_since = None
+                            continue
+                    else:
+                        empty_since = None
+                        if not sessions_active:
+                            ws.send_json({"MessageType": "SessionsStart", "Data": "0,1500"})
+                            sessions_active = True
+
                     if self._activity.is_set():
                         self._activity.clear()
-                        self._refresh_via_http(force=True)
+                        if self.subscriber_count() > 0:
+                            self._refresh_via_http(force=True)
+
                     now = time.monotonic()
                     if now - last_keepalive >= keepalive_interval:
                         ws.send_json({"MessageType": "KeepAlive"})
                         last_keepalive = now
-                    raw = ws.recv_text(timeout=1.0)
+
+                    poll_timeout = min(1.0, max(0.05, keepalive_interval - (time.monotonic() - last_keepalive)))
+                    if empty_since is not None:
+                        rem_idle = self._idle_disconnect_sec - (time.monotonic() - empty_since)
+                        if rem_idle <= 0:
+                            if self._try_exit_worker():
+                                clean_exit = True
+                                break
+                            empty_since = None
+                            continue
+                        poll_timeout = min(poll_timeout, max(0.05, rem_idle))
+
+                    raw = ws.recv_text(timeout=poll_timeout)
                     if raw is None:
                         continue
                     try:
@@ -5638,40 +5741,61 @@ class TvSessionHub:
                         self._refresh_via_http(force=True)
                     elif mtype == "ForceKeepAlive":
                         sec = _jellyfin_safe_int(frame.get("Data"))
-                        if sec and sec > 2:
-                            keepalive_interval = max(5.0, min(60.0, sec / 2.0))
+                        if sec and sec >= 2:
+                            keepalive_interval = max(1.0, min(30.0, sec / 2.0))
                         ws.send_json({"MessageType": "KeepAlive"})
                         last_keepalive = time.monotonic()
                     elif mtype == "KeepAlive":
                         ws.send_json({"MessageType": "KeepAlive"})
                         last_keepalive = time.monotonic()
 
-                try:
-                    ws.send_json({"MessageType": "SessionsStop"})
-                except OSError:
-                    pass
+                if sessions_active:
+                    try:
+                        ws.send_json({"MessageType": "SessionsStop"})
+                    except OSError:
+                        pass
+                if clean_exit or self._stop.is_set():
+                    return
             except Exception:
-                # Back off cleanly before reconnecting Jellyfin WebSocket
-                if self._wake.wait(timeout=backoff):
-                    self._wake.clear()
-                    if self._activity.is_set():
-                        self._activity.clear()
-                        if self.subscriber_count() > 0:
-                            self._refresh_via_http(force=True)
-                backoff = min(15.0, backoff * 2.0)
+                if ws is not None:
+                    ws.close()
+                    ws = None
+                if self._stop.is_set():
+                    self._try_exit_worker()
+                    return
+                if self.subscriber_count() == 0:
+                    if self._try_exit_worker():
+                        return
+                    continue
+                # Back off exponentially on real failures without letting _wake bypass backoff
+                deadline = time.monotonic() + backoff
+                while not self._stop.is_set() and self.subscriber_count() > 0:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    if self._wake.wait(timeout=min(rem, 1.0)):
+                        self._wake.clear()
+                        if self._activity.is_set():
+                            self._activity.clear()
+                            if self.subscriber_count() > 0:
+                                self._refresh_via_http(force=True)
+                backoff = min(self._max_backoff_sec, backoff * 2.0)
             finally:
                 if ws is not None:
                     ws.close()
+        self._try_exit_worker()
 
 
 _TV_SESSION_HUB = None
+_TV_SESSION_HUB_LOCK = threading.Lock()
 
 
 def _tv_session_hub():
     global _TV_SESSION_HUB
-    if _TV_SESSION_HUB is None:
-        _TV_SESSION_HUB = TvSessionHub()
-    return _TV_SESSION_HUB
+    with _TV_SESSION_HUB_LOCK:
+        if _TV_SESSION_HUB is None:
+            _TV_SESSION_HUB = TvSessionHub()
+        return _TV_SESSION_HUB
 
 
 def jellyfin_proxy_image(item_id, image_type_name="Primary", series_id=None, max_width=None, quality=None, include_etag=False, image_index=None):
@@ -7989,9 +8113,25 @@ def main():
     WATCHER = ServiceWatcher(NOTIFY).start()
     KEYRING.notify_if_locked_on_startup()
     srv = Server(("127.0.0.1", PORT), H)
+
+    def _on_shutdown_signal(_signum, _frame):
+        threading.Thread(target=srv.shutdown, name="pcapi-shutdown", daemon=True).start()
+
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(_sig, _on_shutdown_signal)
+        except (ValueError, OSError):
+            pass
+
     print(f"pc-api on 127.0.0.1:{PORT}, allowed tailnet logins: {sorted(ALLOWED_LOGINS) or 'NONE'}, "
           f"FCM {'configured' if PUSH.configured() else 'NOT configured'}, {len(PUSH.tokens)} push token(s)", flush=True)
-    srv.serve_forever()
+    try:
+        srv.serve_forever()
+    finally:
+        hub = _TV_SESSION_HUB
+        if hub is not None:
+            hub.stop(timeout=2.0)
+        srv.server_close()
 
 
 if __name__ == "__main__":

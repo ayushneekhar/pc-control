@@ -1,8 +1,10 @@
 import json
 import os
+import queue
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -787,6 +789,238 @@ class JellyfinTvRemoteTests(unittest.TestCase):
             self.assertTrue(data2["session"]["isPaused"])
         finally:
             hub.unsubscribe(q)
+
+    def test_tv_session_hub_force_keepalive_and_periodic_keepalive(self):
+        sent = []
+        closed = threading.Event()
+        incoming = queue.Queue()
+        incoming.put(json.dumps({"MessageType": "ForceKeepAlive", "Data": 2}))
+
+        class FakeWs:
+            def __init__(self, base_url, api_key):
+                self.base_url = base_url
+                self.api_key = api_key
+
+            def connect(self):
+                pass
+
+            def send_json(self, obj):
+                sent.append((time.monotonic(), obj))
+
+            def recv_text(self, timeout=1.0):
+                try:
+                    return incoming.get(timeout=timeout)
+                except queue.Empty:
+                    return None
+
+            def close(self):
+                closed.set()
+
+        hub = pcapi.TvSessionHub(ws_factory=FakeWs, idle_disconnect_sec=0.5, auto_start=True)
+        q = hub.subscribe(device_name="Lumio Arc 7")
+        try:
+            # Wait for initial ForceKeepAlive reply + at least one periodic KeepAlive (~1.0s interval)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                ka = [t for t, m in sent if m.get("MessageType") == "KeepAlive"]
+                if len(ka) >= 2:
+                    break
+                time.sleep(0.05)
+
+            ka_times = [t for t, m in sent if m.get("MessageType") == "KeepAlive"]
+            self.assertGreaterEqual(len(ka_times), 2, f"expected >=2 KeepAlive messages, got {sent}")
+            # Interval between ForceKeepAlive reply and periodic KeepAlive should be ~1.0s (Data=2 -> 2/2=1.0)
+            self.assertGreaterEqual(ka_times[1] - ka_times[0], 0.8)
+
+            # Server-initiated KeepAlive should also receive a reply
+            before = len([m for _, m in sent if m.get("MessageType") == "KeepAlive"])
+            incoming.put(json.dumps({"MessageType": "KeepAlive"}))
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                if len([m for _, m in sent if m.get("MessageType") == "KeepAlive"]) > before:
+                    break
+                time.sleep(0.02)
+            after = len([m for _, m in sent if m.get("MessageType") == "KeepAlive"])
+            self.assertGreater(after, before)
+        finally:
+            hub.unsubscribe(q)
+            hub.stop(timeout=2.0)
+        self.assertTrue(closed.is_set())
+
+    def test_tv_session_hub_reuses_ws_across_idle_grace_then_cleanly_disconnects(self):
+        connects = []
+        sent = []
+        closes = []
+
+        class FakeWs:
+            def __init__(self, base_url, api_key):
+                self.connected = False
+
+            def connect(self):
+                self.connected = True
+                connects.append(time.monotonic())
+
+            def send_json(self, obj):
+                sent.append(obj)
+
+            def recv_text(self, timeout=1.0):
+                time.sleep(min(timeout, 0.05))
+                return None
+
+            def close(self):
+                closes.append(time.monotonic())
+
+        hub = pcapi.TvSessionHub(ws_factory=FakeWs, idle_disconnect_sec=0.4, auto_start=True)
+        q1 = hub.subscribe(device_name="Lumio Arc 7")
+        try:
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not connects:
+                time.sleep(0.02)
+            self.assertEqual(len(connects), 1)
+            self.assertEqual(len(closes), 0)
+
+            # Subscriber disconnects briefly -> SessionsStop sent, WS stays open during grace period
+            hub.unsubscribe(q1)
+            time.sleep(0.15)
+            self.assertEqual(len(closes), 0)
+            self.assertIn({"MessageType": "SessionsStop"}, sent)
+
+            # New subscriber arrives before idle_disconnect_sec -> reuses the same WS!
+            q2 = hub.subscribe(device_name="Lumio Arc 7")
+            try:
+                time.sleep(0.15)
+                self.assertEqual(len(connects), 1)
+                self.assertEqual(len(closes), 0)
+                starts = [m for m in sent if m.get("MessageType") == "SessionsStart"]
+                self.assertGreaterEqual(len(starts), 2)
+            finally:
+                hub.unsubscribe(q2)
+
+            # After grace period expires with 0 subscribers -> WS closes cleanly and worker exits
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not closes:
+                time.sleep(0.02)
+            self.assertEqual(len(closes), 1)
+            self.assertEqual(len(connects), 1)
+        finally:
+            hub.stop(timeout=2.0)
+
+    def test_tv_session_hub_reconnect_exponential_backoff(self):
+        attempts = []
+        connected_event = threading.Event()
+
+        class FlakyWs:
+            def __init__(self, base_url, api_key):
+                pass
+
+            def connect(self):
+                attempts.append(time.monotonic())
+                if len(attempts) <= 2:
+                    raise OSError("connection refused")
+                connected_event.set()
+
+            def send_json(self, obj):
+                pass
+
+            def recv_text(self, timeout=1.0):
+                time.sleep(min(timeout, 0.05))
+                return None
+
+            def close(self):
+                pass
+
+        hub = pcapi.TvSessionHub(
+            ws_factory=FlakyWs,
+            idle_disconnect_sec=0.5,
+            auto_start=True,
+            initial_backoff_sec=0.12,
+            max_backoff_sec=0.6,
+        )
+        q = hub.subscribe(device_name="Lumio Arc 7")
+        try:
+            # Poke notify_activity during backoff; should NOT bypass exponential backoff
+            time.sleep(0.03)
+            hub.notify_activity()
+            self.assertTrue(connected_event.wait(timeout=3.0), f"expected reconnect, attempts={attempts}")
+            self.assertEqual(len(attempts), 3)
+            gap1 = attempts[1] - attempts[0]
+            gap2 = attempts[2] - attempts[1]
+            self.assertGreaterEqual(gap1, 0.09)
+            self.assertGreaterEqual(gap2, 0.20)
+            self.assertGreater(gap2, gap1 * 1.4)
+        finally:
+            hub.unsubscribe(q)
+            hub.stop(timeout=2.0)
+
+    def test_ws_client_clean_close_handshake(self):
+        import socket as _socket
+        import struct as _struct
+
+        s_client, s_server = _socket.socketpair()
+        try:
+            ws = pcapi._JellyfinWebSocketClient("http://127.0.0.1:8096", "secret-key")
+            ws._sock = s_client
+
+            received = {}
+
+            def _peer():
+                s_server.settimeout(2.0)
+                hdr = s_server.recv(2)
+                b1, b2 = hdr[0], hdr[1]
+                length = b2 & 0x7F
+                masked = (b2 & 0x80) != 0
+                mask = s_server.recv(4) if masked else None
+                payload = s_server.recv(length) if length else b""
+                if mask:
+                    payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+                received["opcode"] = b1 & 0x0F
+                received["masked"] = masked
+                received["code"] = _struct.unpack("!H", payload[:2])[0] if len(payload) >= 2 else None
+                # Reply with unmasked server Close frame (opcode 0x8, status 1000)
+                s_server.sendall(bytes([0x88, 2]) + _struct.pack("!H", 1000))
+
+            t = threading.Thread(target=_peer, daemon=True)
+            t.start()
+            ws.close(wait_handshake=1.0)
+            t.join(timeout=2.0)
+
+            self.assertEqual(received.get("opcode"), 0x8)
+            self.assertTrue(received.get("masked"))
+            self.assertEqual(received.get("code"), 1000)
+        finally:
+            try:
+                s_server.close()
+            except OSError:
+                pass
+            try:
+                s_client.close()
+            except OSError:
+                pass
+
+    def test_ws_client_echoes_close_on_server_close_frame(self):
+        import socket as _socket
+        import struct as _struct
+
+        s_client, s_server = _socket.socketpair()
+        try:
+            ws = pcapi._JellyfinWebSocketClient("http://127.0.0.1:8096", "secret-key")
+            ws._sock = s_client
+            # Server sends unmasked Close frame (opcode 0x8, status 1000)
+            s_server.sendall(bytes([0x88, 2]) + _struct.pack("!H", 1000))
+            with self.assertRaises(EOFError):
+                ws.recv_text(timeout=1.0)
+            # Client should have echoed a masked Close frame back
+            s_server.settimeout(1.0)
+            reply = s_server.recv(64)
+            self.assertGreaterEqual(len(reply), 6)
+            self.assertEqual(reply[0] & 0x0F, 0x8)
+            self.assertTrue((reply[1] & 0x80) != 0)
+        finally:
+            ws.close(wait_handshake=0.0)
+            try:
+                s_server.close()
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

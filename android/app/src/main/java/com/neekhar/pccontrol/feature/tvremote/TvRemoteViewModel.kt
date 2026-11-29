@@ -47,7 +47,12 @@ data class TvRemoteUiState(
     val subtitleSearchLoading: Boolean = false,
     val subtitleSearchError: String? = null,
     val subtitleSearchResults: List<WatchRemoteSubtitle> = emptyList(),
+    val subtitleSearchMediaFileName: String? = null,
     val downloadingSubtitleId: String? = null,
+    val newlyDownloadedSubtitleIndex: Int? = null,
+    val subtitleOffsetSeconds: Double = 0.0,
+    val subtitleOffsetApplying: Boolean = false,
+    val subtitleOffsetError: String? = null,
 ) {
     val connected: Boolean
         get() = session?.connected == true
@@ -129,7 +134,11 @@ class TvRemoteViewModel(
     private var resyncJob: Job? = null
     private var clearCommandErrorJob: Job? = null
     private var subtitleSearchJob: Job? = null
+    private var subtitleOffsetDebounceJob: Job? = null
     private var seekPositionLockUntilMs: Long = 0L
+
+    // Preserves newly downloaded subtitle tracks against any transient stale /Sessions snapshot
+    private var pinnedDownloadedTracks: Pair<String, List<TvSubtitleTrack>>? = null
 
     fun resolveImageUrl(pathOrUrl: String?): String? = repository.resolveImageUrl(pathOrUrl)
 
@@ -367,16 +376,22 @@ class TvRemoteViewModel(
         )
     }
 
-    fun setSubtitleStream(index: Int) {
+    fun setSubtitleStream(index: Int, reload: Boolean = false) {
         val cur = _uiState.value.session ?: return
-        _uiState.update { it.copy(session = cur.copy(subtitleStreamIndex = index)) }
+        _uiState.update {
+            it.copy(
+                session = cur.copy(subtitleStreamIndex = index),
+                subtitleOffsetError = null,
+            )
+        }
         sendCommand(
             request = TvCommandRequest(
                 sessionId = cur.sessionId,
                 command = "SetSubtitleStreamIndex",
                 index = index,
+                reload = if (reload) true else null,
             ),
-            resyncDelayMs = 550L,
+            resyncDelayMs = if (reload) 900L else 550L,
         )
     }
 
@@ -421,9 +436,94 @@ class TvRemoteViewModel(
         )
     }
 
+    fun adjustSubtitleOffset(deltaSeconds: Double) {
+        val st = _uiState.value
+        val curSession = st.session ?: return
+        val itemId = curSession.nowPlaying?.itemId?.trim().orEmpty()
+        if (itemId.isEmpty()) return
+        val nextOffset = TvRemoteFormatters.stepSubtitleOffset(st.subtitleOffsetSeconds, deltaSeconds)
+        scheduleSubtitleOffsetApply(itemId = itemId, targetOffsetSeconds = nextOffset, debounceMs = SUBTITLE_OFFSET_DEBOUNCE_MS)
+    }
+
+    fun resetSubtitleOffset() {
+        val st = _uiState.value
+        val curSession = st.session ?: return
+        val itemId = curSession.nowPlaying?.itemId?.trim().orEmpty()
+        if (itemId.isEmpty()) return
+        scheduleSubtitleOffsetApply(itemId = itemId, targetOffsetSeconds = 0.0, debounceMs = 150L)
+    }
+
+    private fun scheduleSubtitleOffsetApply(
+        itemId: String,
+        targetOffsetSeconds: Double,
+        debounceMs: Long,
+    ) {
+        subtitleOffsetDebounceJob?.cancel()
+        _uiState.update {
+            it.copy(
+                subtitleOffsetSeconds = targetOffsetSeconds,
+                subtitleOffsetError = null,
+            )
+        }
+        subtitleOffsetDebounceJob = viewModelScope.launch {
+            delay(debounceMs)
+            val latestState = _uiState.value
+            val latestSession = latestState.session ?: return@launch
+            if (latestSession.nowPlaying?.itemId?.trim() != itemId) return@launch
+
+            _uiState.update { it.copy(subtitleOffsetApplying = true, subtitleOffsetError = null) }
+            val req = TvSubtitleOffsetRequest(
+                itemId = itemId,
+                sessionId = latestSession.sessionId ?: latestState.selectedSessionId,
+                deviceName = latestState.selectedDeviceName,
+                subtitleStreamIndex = latestSession.subtitleStreamIndex,
+                offsetSeconds = targetOffsetSeconds,
+            )
+            when (val res = repository.setSubtitleOffset(req)) {
+                is ApiResult.Success -> {
+                    val data = res.data
+                    // Server returned authoritative tracks (with `.offset.srt` added or removed on reset)
+                    if (data.subtitleTracks.isNotEmpty()) {
+                        pinnedDownloadedTracks = null
+                    }
+                    _uiState.update { cur ->
+                        val updatedSession = cur.session?.let { s ->
+                            s.copy(
+                                subtitleOffsetSeconds = data.offsetSeconds,
+                                subtitleStreamIndex = data.subtitleStreamIndex ?: s.subtitleStreamIndex,
+                                subtitleTracks = if (data.subtitleTracks.isNotEmpty()) {
+                                    data.subtitleTracks
+                                } else {
+                                    s.subtitleTracks
+                                },
+                            )
+                        }
+                        cur.copy(
+                            session = updatedSession,
+                            subtitleOffsetSeconds = data.offsetSeconds,
+                            subtitleOffsetApplying = false,
+                            subtitleOffsetError = null,
+                        )
+                    }
+                    scheduleResync(delayMs = 900L)
+                }
+                is ApiResult.Error -> {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            subtitleOffsetApplying = false,
+                            subtitleOffsetError = res.message,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     fun openSubtitleSearch(language: String = _uiState.value.subtitleSearchLanguage) {
         val repo = watchPlayerRepository ?: return
-        val itemId = _uiState.value.session?.nowPlaying?.itemId?.trim().orEmpty()
+        val st = _uiState.value
+        val curSession = st.session ?: return
+        val itemId = curSession.nowPlaying?.itemId?.trim().orEmpty()
         if (itemId.isEmpty()) return
         val lang = language.trim().lowercase().ifBlank { "eng" }
         subtitleSearchJob?.cancel()
@@ -438,11 +538,29 @@ class TvRemoteViewModel(
         subtitleSearchJob = viewModelScope.launch {
             when (val res = repo.searchRemoteSubtitles(itemId, lang)) {
                 is ApiResult.Success -> {
+                    val latestSession = _uiState.value.session
+                    val playingFileName = res.data.mediaFileName?.takeIf { it.isNotBlank() }
+                        ?: latestSession?.nowPlaying?.fileName?.takeIf { it.isNotBlank() }
+                        ?: latestSession?.nowPlaying?.name
+                    val activeSubTrack = latestSession?.subtitleStreamIndex?.takeIf { it >= 0 }?.let { idx ->
+                        latestSession.subtitleTracks.firstOrNull { it.index == idx }
+                    }
+                    val preferHi = if (activeSubTrack != null) {
+                        TvRemoteFormatters.isTrackHearingImpaired(activeSubTrack)
+                    } else {
+                        false
+                    }
+                    val ranked = TvRemoteFormatters.rankRemoteSubtitles(
+                        results = res.data.results,
+                        playingFileName = playingFileName,
+                        preferHearingImpaired = preferHi,
+                    )
                     _uiState.update {
                         it.copy(
                             subtitleSearchLoading = false,
                             subtitleSearchError = null,
-                            subtitleSearchResults = res.data.results,
+                            subtitleSearchResults = ranked,
+                            subtitleSearchMediaFileName = playingFileName,
                         )
                     }
                 }
@@ -485,7 +603,7 @@ class TvRemoteViewModel(
             when (val res = repo.downloadRemoteSubtitle(itemId, sub.id)) {
                 is ApiResult.Success -> {
                     repo.clearPlaybackCache()
-                    val updatedTracks = res.data.subtitleTracks.map { tr ->
+                    val refreshedTracks = res.data.subtitleTracks.map { tr ->
                         TvSubtitleTrack(
                             index = tr.index,
                             displayTitle = tr.displayTitle.ifBlank {
@@ -497,13 +615,20 @@ class TvRemoteViewModel(
                             isDefault = tr.isDefault,
                         )
                     }
-                    val pickedIdx = TvRemoteFormatters.pickDownloadedSubtitleIndex(
-                        previousTracks = previousTracks,
-                        updatedTracks = updatedTracks,
+                    val mergedTracks = TvRemoteFormatters.mergeSubtitleTracks(
+                        existingTracks = previousTracks,
+                        refreshedTracks = refreshedTracks,
                     )
+                    val pickedIdx = res.data.addedTrackIndex
+                        ?: TvRemoteFormatters.pickDownloadedSubtitleIndex(
+                            previousTracks = previousTracks,
+                            updatedTracks = mergedTracks,
+                        )
+                    if (mergedTracks.isNotEmpty()) {
+                        pinnedDownloadedTracks = itemId to mergedTracks
+                    }
                     _uiState.update { cur ->
                         val nextSession = cur.session?.let { s ->
-                            val mergedTracks = if (updatedTracks.isNotEmpty()) updatedTracks else s.subtitleTracks
                             s.copy(
                                 subtitleTracks = mergedTracks,
                                 subtitleStreamIndex = pickedIdx ?: s.subtitleStreamIndex,
@@ -514,17 +639,14 @@ class TvRemoteViewModel(
                             downloadingSubtitleId = null,
                             subtitleSearchOpen = false,
                             subtitleSearchError = null,
+                            newlyDownloadedSubtitleIndex = pickedIdx,
                         )
                     }
-                    // Refresh session so Jellyfin exposes the newly downloaded stream, then select it on TV
-                    fetchSessionInternal()
-                    val refreshedTracks = _uiState.value.session?.subtitleTracks.orEmpty()
-                    val finalIdx = pickedIdx ?: TvRemoteFormatters.pickDownloadedSubtitleIndex(
-                        previousTracks = previousTracks,
-                        updatedTracks = refreshedTracks,
-                    )
-                    if (finalIdx != null && finalIdx >= 0) {
-                        setSubtitleStream(finalIdx)
+                    if (pickedIdx != null && pickedIdx >= 0) {
+                        // Reload stream at current position on TV so the newly registered external subtitle is loaded
+                        setSubtitleStream(pickedIdx, reload = true)
+                    } else {
+                        fetchSessionInternal()
                     }
                     onCompleted()
                 }
@@ -639,7 +761,6 @@ class TvRemoteViewModel(
                         is TvStreamMessage.Reconnecting -> {
                             _uiState.update { it.copy(liveConnected = false) }
                             if (msg.attempt == 1 && msg.error?.contains("404") == true) {
-                                // Graceful fallback if connected to an older server without /tv/stream
                                 fetchSessionInternal()
                             }
                         }
@@ -689,17 +810,41 @@ class TvRemoteViewModel(
             val prevItemId = cur.session?.nowPlaying?.itemId
             val nextItemId = data.nowPlaying?.itemId
             val itemChanged = prevItemId != nextItemId
+            if (itemChanged) {
+                pinnedDownloadedTracks = null
+                subtitleOffsetDebounceJob?.cancel()
+            }
+
+            val pinned = pinnedDownloadedTracks
+            val effectiveSession = if (!itemChanged && pinned != null && pinned.first == nextItemId) {
+                val merged = TvRemoteFormatters.mergeSubtitleTracks(
+                    existingTracks = pinned.second,
+                    refreshedTracks = data.subtitleTracks,
+                )
+                // Once server session already contains every pinned track, drop local pin
+                val serverIds = data.subtitleTracks.map { it.index }.toSet()
+                if (pinned.second.all { it.index in serverIds }) {
+                    pinnedDownloadedTracks = null
+                }
+                data.copy(subtitleTracks = merged)
+            } else {
+                data
+            }
+
             val keepLocalPos = !itemChanged && (cur.isScrubbing || nowMs < seekPositionLockUntilMs)
             val nextPos = when {
-                !data.connected || !data.isPlaying -> 0.0
+                !effectiveSession.connected || !effectiveSession.isPlaying -> 0.0
                 keepLocalPos -> cur.interpolatedPositionSeconds
-                else -> data.positionSeconds.coerceAtLeast(0.0)
+                else -> effectiveSession.positionSeconds.coerceAtLeast(0.0)
             }
+            val keepLocalOffset = !itemChanged && (cur.subtitleOffsetApplying || subtitleOffsetDebounceJob?.isActive == true)
+            val nextOffset = if (keepLocalOffset) cur.subtitleOffsetSeconds else effectiveSession.subtitleOffsetSeconds
+
             cur.copy(
-                session = data,
+                session = effectiveSession,
                 availableDevices = devices ?: cur.availableDevices,
-                selectedSessionId = if (data.connected && !data.sessionId.isNullOrBlank()) {
-                    data.sessionId
+                selectedSessionId = if (effectiveSession.connected && !effectiveSession.sessionId.isNullOrBlank()) {
+                    effectiveSession.sessionId
                 } else {
                     cur.selectedSessionId
                 },
@@ -711,7 +856,12 @@ class TvRemoteViewModel(
                 subtitleSearchOpen = if (itemChanged) false else cur.subtitleSearchOpen,
                 subtitleSearchResults = if (itemChanged) emptyList() else cur.subtitleSearchResults,
                 subtitleSearchError = if (itemChanged) null else cur.subtitleSearchError,
+                subtitleSearchMediaFileName = if (itemChanged) null else cur.subtitleSearchMediaFileName,
                 downloadingSubtitleId = if (itemChanged) null else cur.downloadingSubtitleId,
+                newlyDownloadedSubtitleIndex = if (itemChanged) null else cur.newlyDownloadedSubtitleIndex,
+                subtitleOffsetSeconds = nextOffset,
+                subtitleOffsetApplying = if (itemChanged) false else cur.subtitleOffsetApplying,
+                subtitleOffsetError = if (itemChanged) null else cur.subtitleOffsetError,
             )
         }
     }
@@ -741,11 +891,13 @@ class TvRemoteViewModel(
         resyncJob?.cancel()
         clearCommandErrorJob?.cancel()
         subtitleSearchJob?.cancel()
+        subtitleOffsetDebounceJob?.cancel()
         super.onCleared()
     }
 
     companion object {
         private const val LOCAL_TICK_MS = 1_000L
         private const val SEEK_LOCK_MS = 1_500L
+        private const val SUBTITLE_OFFSET_DEBOUNCE_MS = 650L
     }
 }

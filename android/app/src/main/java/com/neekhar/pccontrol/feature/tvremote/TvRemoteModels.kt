@@ -3,12 +3,15 @@ package com.neekhar.pccontrol.feature.tvremote
 import com.neekhar.pccontrol.feature.watch.player.WatchChapter
 import com.neekhar.pccontrol.feature.watch.player.WatchMediaSegment
 import com.neekhar.pccontrol.feature.watch.player.WatchPlayerHelpers
+import com.neekhar.pccontrol.feature.watch.player.WatchRemoteSubtitle
 import com.neekhar.pccontrol.feature.watch.player.WatchTrickplayInfo
 import kotlinx.serialization.Serializable
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 @Serializable
@@ -23,6 +26,7 @@ data class TvNowPlaying(
     val episodeNumber: Int? = null,
     val year: Int? = null,
     val tmdbId: Int? = null,
+    val fileName: String? = null,
     val posterUrl: String? = null,
     val backdropUrl: String? = null,
 ) {
@@ -86,6 +90,7 @@ data class TvSessionResponse(
     val canSeek: Boolean = false,
     val audioStreamIndex: Int? = null,
     val subtitleStreamIndex: Int? = null,
+    val subtitleOffsetSeconds: Double = 0.0,
     val nowPlaying: TvNowPlaying? = null,
     val audioTracks: List<TvAudioTrack> = emptyList(),
     val subtitleTracks: List<TvSubtitleTrack> = emptyList(),
@@ -112,6 +117,7 @@ data class TvCommandRequest(
     val index: Int? = null,
     val volume: Int? = null,
     val playbackRate: Float? = null,
+    val reload: Boolean? = null,
 )
 
 @Serializable
@@ -121,8 +127,34 @@ data class TvCommandResponse(
     val sessionId: String? = null,
     val positionTicks: Long? = null,
     val positionSeconds: Double? = null,
+    val reloaded: Boolean? = null,
     val code: String? = null,
     val error: String? = null,
+)
+
+@Serializable
+data class TvSubtitleOffsetRequest(
+    val itemId: String,
+    val sessionId: String? = null,
+    val deviceName: String? = null,
+    val subtitleStreamIndex: Int? = null,
+    val offsetSeconds: Double,
+)
+
+@Serializable
+data class TvSubtitleOffsetResponse(
+    val ok: Boolean = false,
+    val offsetSeconds: Double = 0.0,
+    val subtitleStreamIndex: Int? = null,
+    val shiftedPath: String? = null,
+    val subtitleTracks: List<TvSubtitleTrack> = emptyList(),
+    val error: String? = null,
+)
+
+data class TvReleaseTokens(
+    val resolution: String? = null,
+    val source: String? = null,
+    val releaseGroup: String? = null,
 )
 
 enum class TvSkipNavMode {
@@ -134,7 +166,36 @@ enum class TvSkipNavMode {
 object TvRemoteFormatters {
     const val TICKS_PER_SECOND: Long = 10_000_000L
     const val CHAPTER_RESTART_THRESHOLD_MS: Long = 3_000L
+    const val SUBTITLE_OFFSET_MIN_SEC: Double = -60.0
+    const val SUBTITLE_OFFSET_MAX_SEC: Double = 60.0
     val SPEED_OPTIONS: List<Float> = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
+
+    private val MEDIA_EXT_REGEX = Regex("""\.(mkv|mp4|m4v|avi|mov|ts|m2ts|webm|srt|ass|ssa|vtt|sub|idx)$""", RegexOption.IGNORE_CASE)
+    private val TRAILING_SUB_TAG_REGEX = Regex(
+        """(?:[.\s_-]+(?:en|eng|english|hi|sdh|cc|forced|default|offset|srt|vtt|ass)|\s*[\[(](?:en|eng|hi|sdh|cc|forced)[\])])+$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val RES_2160_REGEX = Regex("""\b(2160p|4k|uhd)\b""", RegexOption.IGNORE_CASE)
+    private val RES_1080_REGEX = Regex("""\b(1080p|1080i)\b""", RegexOption.IGNORE_CASE)
+    private val RES_720_REGEX = Regex("""\b720p\b""", RegexOption.IGNORE_CASE)
+    private val RES_480_REGEX = Regex("""\b(480p|576p)\b""", RegexOption.IGNORE_CASE)
+    private val SRC_REMUX_REGEX = Regex("""\bremux\b""", RegexOption.IGNORE_CASE)
+    private val SRC_BLURAY_REGEX = Regex("""\b(blu[\s.-]?ray|bdrip|brrip)\b""", RegexOption.IGNORE_CASE)
+    private val SRC_WEBDL_REGEX = Regex("""\bweb[\s.-]?dl\b""", RegexOption.IGNORE_CASE)
+    private val SRC_WEBRIP_REGEX = Regex("""\bweb[\s.-]?rip\b""", RegexOption.IGNORE_CASE)
+    private val SRC_WEB_REGEX = Regex("""\bweb\b""", RegexOption.IGNORE_CASE)
+    private val SRC_HDTV_REGEX = Regex("""\bhdtv\b""", RegexOption.IGNORE_CASE)
+    private val SRC_DVD_REGEX = Regex("""\b(dvdrip|dvd)\b""", RegexOption.IGNORE_CASE)
+    private val RELEASE_GROUP_REGEX = Regex("""-([A-Za-z0-9]{2,20})(?:\[[^\]]*\])?$""")
+    private val BRACKET_GROUP_REGEX = Regex("""\[([A-Za-z0-9._-]{2,20})\]$""")
+    private val HI_TAG_REGEX = Regex("""\b(sdh|hi|cc|hearing[\s._-]*impaired|closed[\s._-]*captions?)\b""", RegexOption.IGNORE_CASE)
+    private val NON_GROUP_TOKENS: Set<String> = setOf(
+        "dl", "rip", "ray", "hd", "ma", "hra", "264", "265", "x264", "x265", "h264", "h265",
+        "hevc", "avc", "av1", "10bit", "8bit", "hdr", "hdr10", "dv", "atmos", "ddp", "ddp5",
+        "aac", "ac3", "eac3", "dts", "truehd", "flac", "opus", "web", "remux", "bluray",
+        "1080p", "2160p", "720p", "480p", "proper", "repack", "extended", "unrated",
+        "directors", "cut", "sdh", "forced", "eng", "en", "hi", "cc",
+    )
 
     private val AUDIO_NOISE_REGEX = Regex(
         """\b(?:dolby\s+digital|dolby\s+truehd|dolby\s+atmos|truehd|atmos|dts-hd\s*(?:ma|hra)?|dts:x|dts|eac3|e-ac-3|ac3|ac-3|aac|flac|opus|vorbis|mp3|pcm|lpcm|alac|surround|default|stereo|mono|7\.1|5\.1|2\.0|2ch|6ch|8ch)\b""",
@@ -402,6 +463,184 @@ object TvRemoteFormatters {
             ?: updatedTracks.firstOrNull { it.index !in prevIndices }?.index
             ?: updatedTracks.lastOrNull { it.isExternal }?.index
             ?: updatedTracks.lastOrNull()?.index
+    }
+
+    /**
+     * Merges freshly fetched subtitle tracks (from `/Items` or download response) into the
+     * current list immediately, updating existing indices and appending newly added tracks
+     * in index order so newly downloaded subtitles appear right away even while Jellyfin's
+     * `/Sessions` snapshot remains stale.
+     */
+    fun mergeSubtitleTracks(
+        existingTracks: List<TvSubtitleTrack>,
+        refreshedTracks: List<TvSubtitleTrack>,
+    ): List<TvSubtitleTrack> {
+        if (refreshedTracks.isEmpty()) return existingTracks
+        val byIndex = LinkedHashMap<Int, TvSubtitleTrack>()
+        existingTracks.forEach { byIndex[it.index] = it }
+        refreshedTracks.forEach { byIndex[it.index] = it }
+        return byIndex.values.sortedBy { it.index }
+    }
+
+    fun formatSubtitleOffset(offsetSeconds: Double): String {
+        val safe = if (offsetSeconds.isFinite()) offsetSeconds else 0.0
+        val roundedTenths = (safe * 10.0).roundToInt()
+        if (roundedTenths == 0) return "0.0 s"
+        val normalized = roundedTenths / 10.0
+        val sign = if (normalized > 0.0) "+" else "-"
+        return String.format(Locale.US, "%s%.1f s", sign, abs(normalized))
+    }
+
+    fun stepSubtitleOffset(currentSeconds: Double, deltaSeconds: Double): Double {
+        val safeCur = if (currentSeconds.isFinite()) currentSeconds else 0.0
+        val safeDelta = if (deltaSeconds.isFinite()) deltaSeconds else 0.0
+        val raw = (safeCur + safeDelta).coerceIn(SUBTITLE_OFFSET_MIN_SEC, SUBTITLE_OFFSET_MAX_SEC)
+        val tenths = (raw * 10.0).roundToInt()
+        return if (tenths == 0) 0.0 else tenths / 10.0
+    }
+
+    private fun stripReleaseStem(rawName: String?): String {
+        val trimmed = rawName?.trim()?.substringAfterLast('/')?.substringAfterLast('\\').orEmpty()
+        if (trimmed.isEmpty()) return ""
+        val noExt = MEDIA_EXT_REGEX.replace(trimmed, "")
+        return TRAILING_SUB_TAG_REGEX.replace(noExt, "").trim()
+    }
+
+    fun parseReleaseTokens(rawName: String?): TvReleaseTokens {
+        val stem = stripReleaseStem(rawName)
+        if (stem.isEmpty()) return TvReleaseTokens()
+
+        val resolution = when {
+            RES_2160_REGEX.containsMatchIn(stem) -> "2160p"
+            RES_1080_REGEX.containsMatchIn(stem) -> "1080p"
+            RES_720_REGEX.containsMatchIn(stem) -> "720p"
+            RES_480_REGEX.containsMatchIn(stem) -> "480p"
+            else -> null
+        }
+
+        val source = when {
+            SRC_REMUX_REGEX.containsMatchIn(stem) -> "remux"
+            SRC_BLURAY_REGEX.containsMatchIn(stem) -> "bluray"
+            SRC_WEBDL_REGEX.containsMatchIn(stem) -> "web-dl"
+            SRC_WEBRIP_REGEX.containsMatchIn(stem) -> "webrip"
+            SRC_WEB_REGEX.containsMatchIn(stem) -> "web"
+            SRC_HDTV_REGEX.containsMatchIn(stem) -> "hdtv"
+            SRC_DVD_REGEX.containsMatchIn(stem) -> "dvd"
+            else -> null
+        }
+
+        val groupCandidate = RELEASE_GROUP_REGEX.find(stem)?.groupValues?.getOrNull(1)
+            ?: BRACKET_GROUP_REGEX.find(stem)?.groupValues?.getOrNull(1)?.substringBefore('.')
+        val normalizedGroup = groupCandidate
+            ?.trim()
+            ?.lowercase(Locale.US)
+            ?.takeIf { it.length >= 2 && it !in NON_GROUP_TOKENS && !it.all(Char::isDigit) }
+
+        return TvReleaseTokens(
+            resolution = resolution,
+            source = source,
+            releaseGroup = normalizedGroup,
+        )
+    }
+
+    fun isSubtitleHearingImpaired(sub: WatchRemoteSubtitle): Boolean {
+        sub.isHearingImpaired?.let { return it }
+        return HI_TAG_REGEX.containsMatchIn(sub.name)
+    }
+
+    fun isTrackHearingImpaired(track: TvSubtitleTrack?): Boolean {
+        if (track == null) return false
+        return HI_TAG_REGEX.containsMatchIn(track.displayTitle)
+    }
+
+    private fun computeReleaseMatchScore(
+        sub: WatchRemoteSubtitle,
+        playingStem: String,
+        playingTokens: TvReleaseTokens,
+    ): Int {
+        var score = 0
+        if (sub.isHashMatch) score += 6
+
+        val subStem = stripReleaseStem(sub.name)
+        if (playingStem.isNotEmpty() && subStem.isNotEmpty() && playingStem.equals(subStem, ignoreCase = true)) {
+            score += 8
+        }
+
+        val subTokens = parseReleaseTokens(sub.name)
+        val targetGroup = playingTokens.releaseGroup
+        if (targetGroup != null) {
+            val exactGroupMatch = subTokens.releaseGroup == targetGroup
+            val tokenGroupMatch = !exactGroupMatch && Regex(
+                """(?<![A-Za-z0-9])${Regex.escape(targetGroup)}(?![A-Za-z0-9])""",
+                RegexOption.IGNORE_CASE,
+            ).containsMatchIn(subStem)
+            if (exactGroupMatch || tokenGroupMatch) {
+                score += 4
+            }
+        }
+
+        val targetSource = playingTokens.source
+        val subSource = subTokens.source
+        if (targetSource != null && subSource != null) {
+            if (targetSource == subSource) {
+                score += 2
+            } else {
+                val webSources = setOf("web-dl", "webrip", "web")
+                val discSources = setOf("remux", "bluray")
+                if ((targetSource in webSources && subSource in webSources) ||
+                    (targetSource in discSources && subSource in discSources)
+                ) {
+                    score += 1
+                }
+            }
+        }
+
+        if (playingTokens.resolution != null && subTokens.resolution == playingTokens.resolution) {
+            score += 1
+        }
+
+        return score
+    }
+
+    /**
+     * Ranks online subtitle search results so index 0 is the best recommended match.
+     *
+     * Priority:
+     * 1. Release / file name match with the playing file (hash, exact stem, release group, source, resolution)
+     * 2. Hearing-impaired preference matching the currently active subtitle track
+     * 3. Community rating (descending)
+     * 4. Download count (descending)
+     */
+    fun rankRemoteSubtitles(
+        results: List<WatchRemoteSubtitle>,
+        playingFileName: String?,
+        preferHearingImpaired: Boolean? = null,
+    ): List<WatchRemoteSubtitle> {
+        if (results.size <= 1) return results
+        val playingStem = stripReleaseStem(playingFileName)
+        val playingTokens = parseReleaseTokens(playingFileName)
+
+        return results.sortedWith(
+            compareByDescending<WatchRemoteSubtitle> { sub ->
+                computeReleaseMatchScore(sub, playingStem, playingTokens)
+            }.thenByDescending { sub ->
+                if (preferHearingImpaired == null) {
+                    0
+                } else if (isSubtitleHearingImpaired(sub) == preferHearingImpaired) {
+                    1
+                } else {
+                    0
+                }
+            }.thenByDescending { sub ->
+                sub.communityRating ?: 0.0
+            }.thenByDescending { sub ->
+                sub.downloadCount ?: 0
+            }.thenBy { sub ->
+                sub.name.lowercase(Locale.US)
+            }.thenBy { sub ->
+                sub.id
+            },
+        )
     }
 
     fun detailRouteTarget(nowPlaying: TvNowPlaying?): Pair<String, Int>? {

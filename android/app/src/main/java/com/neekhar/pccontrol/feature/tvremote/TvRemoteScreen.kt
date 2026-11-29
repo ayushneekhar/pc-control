@@ -11,8 +11,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -34,6 +32,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -68,6 +67,8 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -80,7 +81,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -94,10 +94,6 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.PointerEventType
-import androidx.compose.ui.input.pointer.PointerType
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -456,6 +452,8 @@ fun TvRemoteScreen(
                                     TvScrubberSection(
                                         displayedPositionSeconds = state.displayedPositionSeconds,
                                         durationSeconds = state.durationSeconds,
+                                        isScrubbing = state.isScrubbing,
+                                        scrubPositionSeconds = state.scrubPositionSeconds,
                                         canSeek = session.canSeek,
                                         showRemainingTime = state.showRemainingTime,
                                         endsAtText = endsAtText,
@@ -464,9 +462,6 @@ fun TvRemoteScreen(
                                         tileCache = trickplayCache,
                                         onScrubChange = viewModel::onScrubChange,
                                         onScrubCommit = viewModel::onScrubCommit,
-                                        onSeekToSeconds = { sec ->
-                                            viewModel.seekToPositionMs((sec * 1_000.0).roundToLong())
-                                        },
                                         onToggleTimeMode = viewModel::toggleTimeDisplayMode,
                                     )
                                     TvTransportSection(
@@ -518,6 +513,8 @@ fun TvRemoteScreen(
                             TvScrubberSection(
                                 displayedPositionSeconds = state.displayedPositionSeconds,
                                 durationSeconds = state.durationSeconds,
+                                isScrubbing = state.isScrubbing,
+                                scrubPositionSeconds = state.scrubPositionSeconds,
                                 canSeek = session.canSeek,
                                 showRemainingTime = state.showRemainingTime,
                                 endsAtText = endsAtText,
@@ -526,9 +523,6 @@ fun TvRemoteScreen(
                                 tileCache = trickplayCache,
                                 onScrubChange = viewModel::onScrubChange,
                                 onScrubCommit = viewModel::onScrubCommit,
-                                onSeekToSeconds = { sec ->
-                                    viewModel.seekToPositionMs((sec * 1_000.0).roundToLong())
-                                },
                                 onToggleTimeMode = viewModel::toggleTimeDisplayMode,
                             )
 
@@ -620,6 +614,10 @@ fun TvRemoteScreen(
                 TvSubtitlePickerDialog(
                     options = options,
                     selectedIndex = selectedSub,
+                    newlyDownloadedIndex = state.newlyDownloadedSubtitleIndex,
+                    subtitleOffsetSeconds = state.subtitleOffsetSeconds,
+                    subtitleOffsetApplying = state.subtitleOffsetApplying,
+                    subtitleOffsetError = state.subtitleOffsetError,
                     canSearchOnline = state.subtitleSearchAvailable &&
                         !currentSession.nowPlaying?.itemId.isNullOrBlank(),
                     searchOpen = state.subtitleSearchOpen,
@@ -633,12 +631,14 @@ fun TvRemoteScreen(
                         activePicker = null
                         viewModel.setSubtitleStream(idx)
                     },
+                    onAdjustSubtitleOffset = viewModel::adjustSubtitleOffset,
+                    onResetSubtitleOffset = viewModel::resetSubtitleOffset,
                     onOpenSearch = { lang -> viewModel.openSubtitleSearch(lang) },
                     onCloseSearch = { viewModel.closeSubtitleSearch() },
                     onDownloadSubtitle = { sub ->
-                        viewModel.downloadRemoteSubtitle(sub) {
-                            activePicker = null
-                        }
+                        // Keep the subtitle picker open on the refreshed track list so the newly
+                        // downloaded track is immediately visible, marked "New", and active on TV.
+                        viewModel.downloadRemoteSubtitle(sub)
                     },
                     onDismiss = {
                         viewModel.closeSubtitleSearch()
@@ -821,6 +821,8 @@ private fun TvMediaHeroSection(
 private fun TvScrubberSection(
     displayedPositionSeconds: Double,
     durationSeconds: Double,
+    isScrubbing: Boolean,
+    scrubPositionSeconds: Float,
     canSeek: Boolean,
     showRemainingTime: Boolean,
     endsAtText: String?,
@@ -829,31 +831,23 @@ private fun TvScrubberSection(
     tileCache: TrickplayTileCache,
     onScrubChange: (Float) -> Unit,
     onScrubCommit: () -> Unit,
-    onSeekToSeconds: (Double) -> Unit,
     onToggleTimeMode: () -> Unit,
 ) {
     val colors = LocalPcColors.current
     val durationSec = durationSeconds.roundToLong().coerceAtLeast(0L)
     val durationMs = (durationSeconds * 1_000.0).roundToLong().coerceAtLeast(0L)
     val displayedSec = displayedPositionSeconds.roundToLong().coerceIn(0L, durationSec)
-    val displayedMs = (displayedPositionSeconds * 1_000.0).roundToLong().coerceIn(0L, durationMs)
+    val sliderMax = durationSeconds.toFloat().coerceAtLeast(1f)
+    val sliderVal = displayedPositionSeconds.toFloat().coerceIn(0f, sliderMax)
 
-    var dragging by remember { mutableStateOf(false) }
-    var dragPositionMs by remember { mutableLongStateOf(displayedMs) }
-    var hoverPositionMs by remember { mutableStateOf<Long?>(null) }
     var barWidthPx by remember { mutableFloatStateOf(1f) }
-
-    val previewPositionMs: Long? = when {
-        dragging -> dragPositionMs
-        hoverPositionMs != null -> hoverPositionMs
-        else -> null
-    }
+    val previewPositionMs = (scrubPositionSeconds.toDouble() * 1_000.0).roundToLong().coerceIn(0L, durationMs)
 
     Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        if (previewPositionMs != null && durationMs > 0L) {
+        if (isScrubbing && durationMs > 0L) {
             TvScrubPreviewPopup(
                 positionMs = previewPositionMs,
                 durationMs = durationMs,
@@ -864,40 +858,30 @@ private fun TvScrubberSection(
             )
         }
 
-        TvScrubberBar(
-            positionMs = if (dragging) dragPositionMs else displayedMs,
-            durationMs = durationMs,
-            enabled = canSeek && durationMs > 0L,
-            chapters = chapters,
-            dragging = dragging,
-            hoverPositionMs = hoverPositionMs,
-            onBarWidthChanged = { barWidthPx = it },
-            onHoverPositionChange = { hoverPositionMs = it },
-            onScrubStart = { posMs ->
-                dragging = true
-                dragPositionMs = posMs
-                onScrubChange(posMs / 1_000f)
-            },
-            onScrubMove = { posMs ->
-                dragPositionMs = posMs
-                onScrubChange(posMs / 1_000f)
-            },
-            onScrubEnd = { posMs ->
-                dragging = false
-                dragPositionMs = posMs
-                onScrubChange(posMs / 1_000f)
-                onScrubCommit()
-            },
-            onTapSeek = { posMs ->
-                onSeekToSeconds(posMs / 1_000.0)
-            },
-            modifier = Modifier.fillMaxWidth(),
+        // Classic Material 3 thick split seek bar with playhead gap (pre-v2.7.0 look)
+        Slider(
+            value = sliderVal,
+            onValueChange = onScrubChange,
+            onValueChangeFinished = onScrubCommit,
+            valueRange = 0f..sliderMax,
+            enabled = canSeek && durationSec > 0L,
+            colors = SliderDefaults.colors(
+                thumbColor = colors.accent,
+                activeTrackColor = colors.accent,
+                inactiveTrackColor = colors.meterTrack,
+                disabledThumbColor = colors.textFaint,
+                disabledActiveTrackColor = colors.textFaint,
+                disabledInactiveTrackColor = colors.meterTrack,
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .onSizeChanged { barWidthPx = it.width.toFloat().coerceAtLeast(1f) },
         )
 
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 2.dp),
+                .padding(horizontal = 4.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -937,178 +921,6 @@ private fun TvScrubberSection(
                     .pcPointerHand()
                     .clickable(onClick = onToggleTimeMode)
                     .padding(horizontal = 4.dp, vertical = 2.dp),
-            )
-        }
-    }
-}
-
-@Composable
-private fun TvScrubberBar(
-    positionMs: Long,
-    durationMs: Long,
-    enabled: Boolean,
-    chapters: List<WatchChapter>,
-    dragging: Boolean,
-    hoverPositionMs: Long?,
-    onBarWidthChanged: (Float) -> Unit,
-    onHoverPositionChange: (Long?) -> Unit,
-    onScrubStart: (Long) -> Unit,
-    onScrubMove: (Long) -> Unit,
-    onScrubEnd: (Long) -> Unit,
-    onTapSeek: (Long) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = LocalPcColors.current
-    var barWidthPx by remember { mutableFloatStateOf(1f) }
-    var activeDragPosMs by remember { mutableLongStateOf(positionMs) }
-
-    val playedFrac = if (durationMs > 0L) {
-        (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-    } else {
-        0f
-    }
-    val hoverFrac = if (hoverPositionMs != null && durationMs > 0L) {
-        (hoverPositionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-    } else {
-        null
-    }
-
-    Box(
-        modifier = modifier
-            .height(36.dp)
-            .pcPointerHand(enabled = enabled)
-            .onSizeChanged { size ->
-                val w = size.width.toFloat().coerceAtLeast(1f)
-                barWidthPx = w
-                onBarWidthChanged(w)
-            }
-            .pointerInput(durationMs, enabled) {
-                if (!enabled || durationMs <= 0L) return@pointerInput
-                awaitPointerEventScope {
-                    while (true) {
-                        val event = awaitPointerEvent(PointerEventPass.Main)
-                        val first = event.changes.firstOrNull() ?: continue
-                        if (first.type != PointerType.Mouse) continue
-                        when (event.type) {
-                            PointerEventType.Enter,
-                            PointerEventType.Move,
-                            -> {
-                                onHoverPositionChange(
-                                    WatchPlayerHelpers.computeHoverScrubPositionMs(
-                                        pointerX = first.position.x,
-                                        barWidthPx = barWidthPx,
-                                        durationMs = durationMs,
-                                    ),
-                                )
-                            }
-                            PointerEventType.Exit -> onHoverPositionChange(null)
-                        }
-                    }
-                }
-            }
-            .pointerInput(durationMs, enabled) {
-                if (!enabled || durationMs <= 0L) return@pointerInput
-                detectTapGestures { offset ->
-                    val frac = (offset.x / barWidthPx).coerceIn(0f, 1f)
-                    onTapSeek((frac * durationMs).toLong())
-                }
-            }
-            .pointerInput(durationMs, enabled) {
-                if (!enabled || durationMs <= 0L) return@pointerInput
-                detectHorizontalDragGestures(
-                    onDragStart = { offset ->
-                        val frac = (offset.x / barWidthPx).coerceIn(0f, 1f)
-                        activeDragPosMs = (frac * durationMs).toLong()
-                        onScrubStart(activeDragPosMs)
-                    },
-                    onHorizontalDrag = { change, _ ->
-                        change.consume()
-                        val frac = (change.position.x / barWidthPx).coerceIn(0f, 1f)
-                        activeDragPosMs = (frac * durationMs).toLong()
-                        onScrubMove(activeDragPosMs)
-                    },
-                    onDragEnd = {
-                        onScrubEnd(activeDragPosMs)
-                    },
-                    onDragCancel = {
-                        onScrubEnd(activeDragPosMs)
-                    },
-                )
-            },
-        contentAlignment = Alignment.Center,
-    ) {
-        Canvas(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(24.dp),
-        ) {
-            val activeAccent = if (enabled) colors.accent else colors.textFaint
-            val trackH = if (dragging || hoverFrac != null) 5.5.dp.toPx() else 4.dp.toPx()
-            val cy = size.height / 2f
-            val top = cy - trackH / 2f
-            val corner = CornerRadius(trackH / 2f, trackH / 2f)
-            val thumbRadius = if (dragging || hoverFrac != null) 8.dp.toPx() else 6.5.dp.toPx()
-            val trackStartX = thumbRadius
-            val trackEndX = (size.width - thumbRadius).coerceAtLeast(trackStartX)
-            val usableW = (trackEndX - trackStartX).coerceAtLeast(1f)
-
-            // Continuous inactive track (no gaps or split segments)
-            drawRoundRect(
-                color = colors.meterTrack,
-                topLeft = Offset(trackStartX, top),
-                size = Size(usableW, trackH),
-                cornerRadius = corner,
-            )
-
-            // Hover highlight on desktop/DeX
-            if (hoverFrac != null && hoverFrac > playedFrac) {
-                drawRoundRect(
-                    color = colors.text.copy(alpha = 0.22f),
-                    topLeft = Offset(trackStartX + usableW * playedFrac, top),
-                    size = Size(usableW * (hoverFrac - playedFrac), trackH),
-                    cornerRadius = corner,
-                )
-            }
-
-            // Continuous active played track
-            if (playedFrac > 0f) {
-                drawRoundRect(
-                    color = activeAccent,
-                    topLeft = Offset(trackStartX, top),
-                    size = Size(usableW * playedFrac, trackH),
-                    cornerRadius = corner,
-                )
-            }
-
-            // Subtle chapter tick markers when 2+ chapters exist
-            if (durationMs > 0L && chapters.size >= 2) {
-                val tickW = 1.5.dp.toPx()
-                val tickH = trackH + 3.dp.toPx()
-                val tickTop = cy - tickH / 2f
-                chapters.forEach { ch ->
-                    val chMs = WatchPlayerHelpers.ticksToMs(ch.startPositionTicks)
-                    val cf = (chMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-                    if (cf > 0.01f && cf < 0.99f) {
-                        val x = trackStartX + usableW * cf
-                        drawRoundRect(
-                            color = if (cf <= playedFrac) {
-                                colors.onAccent.copy(alpha = 0.65f)
-                            } else {
-                                colors.textDim.copy(alpha = 0.65f)
-                            },
-                            topLeft = Offset(x - tickW / 2f, tickTop),
-                            size = Size(tickW, tickH),
-                            cornerRadius = CornerRadius(tickW / 2f, tickW / 2f),
-                        )
-                    }
-                }
-            }
-
-            // Round thumb seamlessly centered on the track
-            drawCircle(
-                color = activeAccent,
-                radius = thumbRadius,
-                center = Offset(trackStartX + usableW * playedFrac, cy),
             )
         }
     }
@@ -1927,6 +1739,10 @@ private fun TvTrackPickerDialog(
 private fun TvSubtitlePickerDialog(
     options: List<TrackPickerOption>,
     selectedIndex: Int,
+    newlyDownloadedIndex: Int?,
+    subtitleOffsetSeconds: Double,
+    subtitleOffsetApplying: Boolean,
+    subtitleOffsetError: String?,
     canSearchOnline: Boolean,
     searchOpen: Boolean,
     searchLanguage: String,
@@ -1935,6 +1751,8 @@ private fun TvSubtitlePickerDialog(
     searchResults: List<WatchRemoteSubtitle>,
     downloadingSubtitleId: String?,
     onSelectTrack: (Int) -> Unit,
+    onAdjustSubtitleOffset: (Double) -> Unit,
+    onResetSubtitleOffset: () -> Unit,
     onOpenSearch: (String) -> Unit,
     onCloseSearch: () -> Unit,
     onDownloadSubtitle: (WatchRemoteSubtitle) -> Unit,
@@ -2089,14 +1907,24 @@ private fun TvSubtitlePickerDialog(
                                     .heightIn(max = 320.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                items(searchResults, key = { it.id }) { sub ->
+                                itemsIndexed(searchResults, key = { _, it -> it.id }) { index, sub ->
+                                    val isRecommended = index == 0
+                                    val isHi = TvRemoteFormatters.isSubtitleHearingImpaired(sub)
                                     val downloading = downloadingSubtitleId == sub.id
                                     val meta = WatchPlayerHelpers.formatSubtitleMeta(sub)
+                                    val itemShape = RoundedCornerShape(10.dp)
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clip(RoundedCornerShape(10.dp))
+                                            .clip(itemShape)
                                             .background(colors.surfaceRaised)
+                                            .then(
+                                                if (isRecommended) {
+                                                    Modifier.border(0.75.dp, colors.accent.copy(alpha = 0.55f), itemShape)
+                                                } else {
+                                                    Modifier
+                                                },
+                                            )
                                             .pcPointerHand(enabled = downloadingSubtitleId == null)
                                             .clickable(enabled = downloadingSubtitleId == null) {
                                                 onDownloadSubtitle(sub)
@@ -2107,36 +1935,70 @@ private fun TvSubtitlePickerDialog(
                                     ) {
                                         Column(
                                             modifier = Modifier.weight(1f),
-                                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
                                         ) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            ) {
-                                                if (sub.isHashMatch) {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .clip(RoundedCornerShape(PcDimens.RadiusPill))
-                                                            .background(colors.accentSoft)
-                                                            .padding(horizontal = 7.dp, vertical = 2.dp),
-                                                    ) {
-                                                        Text(
-                                                            text = "Exact match",
-                                                            color = colors.accent,
-                                                            fontSize = 10.5.sp,
-                                                            fontWeight = FontWeight.Medium,
-                                                        )
+                                            if (isRecommended || sub.isHashMatch || isHi) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                                ) {
+                                                    if (isRecommended) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(PcDimens.RadiusPill))
+                                                                .background(colors.accentSoft)
+                                                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                                                        ) {
+                                                            Text(
+                                                                text = "Recommended",
+                                                                color = colors.accent,
+                                                                fontSize = 10.5.sp,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                            )
+                                                        }
+                                                    }
+                                                    if (sub.isHashMatch) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(PcDimens.RadiusPill))
+                                                                .background(colors.surface)
+                                                                .border(0.5.dp, colors.hairline, RoundedCornerShape(PcDimens.RadiusPill))
+                                                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                                                        ) {
+                                                            Text(
+                                                                text = "Exact match",
+                                                                color = colors.textDim,
+                                                                fontSize = 10.5.sp,
+                                                                fontWeight = FontWeight.Medium,
+                                                            )
+                                                        }
+                                                    }
+                                                    if (isHi) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(PcDimens.RadiusPill))
+                                                                .background(colors.surface)
+                                                                .border(0.5.dp, colors.hairline, RoundedCornerShape(PcDimens.RadiusPill))
+                                                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                                                        ) {
+                                                            Text(
+                                                                text = "SDH",
+                                                                color = colors.textDim,
+                                                                fontSize = 10.sp,
+                                                                fontWeight = FontWeight.Medium,
+                                                            )
+                                                        }
                                                     }
                                                 }
-                                                Text(
-                                                    text = sub.name.ifBlank { "Subtitle" },
-                                                    color = colors.text,
-                                                    fontSize = 13.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                    maxLines = 2,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
                                             }
+                                            Text(
+                                                text = sub.name.ifBlank { "Subtitle" },
+                                                color = colors.text,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
                                             if (meta.isNotEmpty()) {
                                                 Text(
                                                     text = meta,
@@ -2157,7 +2019,7 @@ private fun TvSubtitlePickerDialog(
                                             Icon(
                                                 imageVector = Icons.Rounded.Download,
                                                 contentDescription = "Download subtitle",
-                                                tint = if (sub.isHashMatch) colors.accent else colors.textDim,
+                                                tint = if (isRecommended || sub.isHashMatch) colors.accent else colors.textDim,
                                                 modifier = Modifier.size(18.dp),
                                             )
                                         }
@@ -2171,11 +2033,12 @@ private fun TvSubtitlePickerDialog(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 320.dp)
+                        .heightIn(max = 260.dp)
                         .verticalScroll(rememberScrollState()),
                 ) {
                     options.forEachIndexed { idx, option ->
                         val selected = option.index == selectedIndex
+                        val isNewTrack = newlyDownloadedIndex != null && option.index == newlyDownloadedIndex && option.index >= 0
                         val interactionSource = remember { MutableInteractionSource() }
                         Row(
                             modifier = Modifier
@@ -2206,15 +2069,36 @@ private fun TvSubtitlePickerDialog(
                                 modifier = Modifier.weight(1f),
                                 verticalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
-                                Text(
-                                    text = option.title,
-                                    color = if (selected) colors.text else colors.textDim,
-                                    style = type.cardTitle.copy(
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                    ),
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = option.title,
+                                        color = if (selected) colors.text else colors.textDim,
+                                        style = type.cardTitle.copy(
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                        ),
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    if (isNewTrack) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(PcDimens.RadiusPill))
+                                                .background(colors.accentSoft)
+                                                .padding(horizontal = 6.dp, vertical = 1.dp),
+                                        ) {
+                                            Text(
+                                                text = "New",
+                                                color = colors.accent,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                        }
+                                    }
+                                }
                                 if (!option.subtitle.isNullOrBlank()) {
                                     Text(
                                         text = option.subtitle,
@@ -2235,6 +2119,18 @@ private fun TvSubtitlePickerDialog(
                         }
                     }
                 }
+
+                // Subtitle delay control
+                Spacer(modifier = Modifier.height(10.dp))
+                TvSubtitleDelayPanel(
+                    offsetSeconds = subtitleOffsetSeconds,
+                    applying = subtitleOffsetApplying,
+                    error = subtitleOffsetError,
+                    enabled = selectedIndex >= 0,
+                    onAdjust = onAdjustSubtitleOffset,
+                    onReset = onResetSubtitleOffset,
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                )
 
                 if (canSearchOnline) {
                     Spacer(modifier = Modifier.height(10.dp))
@@ -2270,6 +2166,167 @@ private fun TvSubtitlePickerDialog(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun TvSubtitleDelayPanel(
+    offsetSeconds: Double,
+    applying: Boolean,
+    error: String?,
+    enabled: Boolean,
+    onAdjust: (Double) -> Unit,
+    onReset: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalPcColors.current
+    val hasOffset = kotlin.math.abs(offsetSeconds) >= 0.05
+    val panelShape = RoundedCornerShape(PcDimens.RadiusMd)
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(panelShape)
+            .background(colors.bg)
+            .border(0.5.dp, colors.hairline, panelShape)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "Subtitle delay",
+                color = colors.textDim,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (applying) {
+                    CircularProgressIndicator(
+                        color = colors.accent,
+                        strokeWidth = 1.8.dp,
+                        modifier = Modifier.size(13.dp),
+                    )
+                }
+                Text(
+                    text = TvRemoteFormatters.formatSubtitleOffset(offsetSeconds),
+                    color = if (hasOffset) colors.accent else colors.textDim,
+                    style = TabularNumStyle.copy(
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TvDelayStepChip(
+                label = "−0.5",
+                enabled = enabled,
+                onClick = { onAdjust(-0.5) },
+                modifier = Modifier.weight(1f),
+            )
+            TvDelayStepChip(
+                label = "−0.1",
+                enabled = enabled,
+                onClick = { onAdjust(-0.1) },
+                modifier = Modifier.weight(1f),
+            )
+            TvDelayStepChip(
+                label = "Reset",
+                enabled = enabled && hasOffset,
+                accent = hasOffset,
+                onClick = onReset,
+                modifier = Modifier.weight(1.05f),
+            )
+            TvDelayStepChip(
+                label = "+0.1",
+                enabled = enabled,
+                onClick = { onAdjust(0.1) },
+                modifier = Modifier.weight(1f),
+            )
+            TvDelayStepChip(
+                label = "+0.5",
+                enabled = enabled,
+                onClick = { onAdjust(0.5) },
+                modifier = Modifier.weight(1f),
+            )
+        }
+
+        if (!enabled) {
+            Text(
+                text = "Select a subtitle track to adjust delay",
+                color = colors.textFaint,
+                fontSize = 11.5.sp,
+            )
+        } else if (!error.isNullOrBlank()) {
+            Text(
+                text = error,
+                color = colors.bad,
+                fontSize = 11.5.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun TvDelayStepChip(
+    label: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    accent: Boolean = false,
+) {
+    val colors = LocalPcColors.current
+    val shape = RoundedCornerShape(8.dp)
+    val bg = when {
+        !enabled -> colors.surfaceRaised.copy(alpha = 0.45f)
+        accent -> colors.accentSoft
+        else -> colors.surfaceRaised
+    }
+    val fg = when {
+        !enabled -> colors.textFaint
+        accent -> colors.accent
+        else -> colors.text
+    }
+    val interactionSource = remember { MutableInteractionSource() }
+
+    Box(
+        modifier = modifier
+            .height(36.dp)
+            .clip(shape)
+            .background(bg)
+            .pcPointerHand(enabled = enabled)
+            .clickable(
+                enabled = enabled,
+                role = Role.Button,
+                interactionSource = interactionSource,
+                indication = ripple(),
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = fg,
+            style = TabularNumStyle.copy(
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+            ),
+            maxLines = 1,
+        )
     }
 }
 

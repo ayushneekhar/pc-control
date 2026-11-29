@@ -72,10 +72,19 @@ if _SERVER_DIR not in sys.path:
     sys.path.insert(0, _SERVER_DIR)
 import chat as chat_mod  # noqa: E402
 import link_preview as link_preview_mod  # noqa: E402
+import subtitle_offset as subtitle_offset_mod  # noqa: E402
 import watch as watch_mod  # noqa: E402
 
 CHAT = None
 WATCH = None
+SUBTITLE_OFFSETS = None
+
+
+def _subtitle_offset_store():
+    global SUBTITLE_OFFSETS
+    if SUBTITLE_OFFSETS is None or SUBTITLE_OFFSETS.data_dir != DATA_DIR:
+        SUBTITLE_OFFSETS = subtitle_offset_mod.SubtitleOffsetStore(DATA_DIR)
+    return SUBTITLE_OFFSETS
 
 
 def _chat_manager():
@@ -974,11 +983,18 @@ def _handle_jellyfin_hook(p):
         if _TV_SESSION_HUB is not None:
             _TV_SESSION_HUB.notify_activity()
         return 200, {"ok": True, "action": "cache_invalidated"}
+    if nt in ("itemupdated", "subtitledownload", "librarychanged"):
+        _watch_service().notify_item_updated(p.get("ItemId"))
+        if _TV_SESSION_HUB is not None:
+            _TV_SESSION_HUB.notify_activity()
+        return 200, {"ok": True, "action": "item_updated"}
     if nt == "itemdeleted":
         _watch_service().invalidate_caches(clear_library=True, clear_segments=True)
+        _watch_service().notify_item_updated(p.get("ItemId"))
         return 200, {"ok": True, "action": "cache_invalidated"}
     if nt == "itemadded":
         _watch_service().invalidate_caches(clear_library=True)
+        _watch_service().notify_item_updated(p.get("ItemId"))
         item_type = str(p.get("ItemType") or "").strip().lower()
         if item_type not in ("movie", "episode"):
             return 200, {"ok": True, "action": "cache_invalidated"}
@@ -4604,6 +4620,7 @@ def _jellyfin_build_tv_session_payload(sessions, device_name=None, session_id=No
             "canSeek": False,
             "audioStreamIndex": None,
             "subtitleStreamIndex": None,
+            "subtitleOffsetSeconds": 0.0,
             "nowPlaying": None,
             "audioTracks": [],
             "subtitleTracks": [],
@@ -4632,9 +4649,11 @@ def _jellyfin_build_tv_session_payload(sessions, device_name=None, session_id=No
     now_playing = None
     audio_tracks = []
     subtitle_tracks = []
+    item_subtitle_tracks = []
     segments = []
     chapters = []
     trickplay = None
+    subtitle_offset_sec = 0.0
     if is_playing:
         item_id = str(now_item.get("Id") or "").strip()
         item_type = str(now_item.get("Type") or "").strip()
@@ -4642,6 +4661,8 @@ def _jellyfin_build_tv_session_payload(sessions, device_name=None, session_id=No
         series_id = series_id_raw if JELLYFIN_ITEM_ID_RE.match(series_id_raw) else None
         parent_backdrop_raw = str(now_item.get("ParentBackdropItemId") or "").strip()
         parent_backdrop_id = parent_backdrop_raw if JELLYFIN_ITEM_ID_RE.match(parent_backdrop_raw) else None
+        raw_now_path = str(now_item.get("Path") or "").strip()
+        file_name = os.path.basename(raw_now_path) if raw_now_path else None
 
         chapters = watch_mod.parse_chapters(now_item, item_id) if item_id else []
         tmdb_id = (
@@ -4650,6 +4671,7 @@ def _jellyfin_build_tv_session_payload(sessions, device_name=None, session_id=No
             else None
         )
         if item_id and JELLYFIN_ITEM_ID_RE.match(item_id):
+            subtitle_offset_sec = _subtitle_offset_store().get_offset(item_id)
             sess_uid = str(session.get("UserId") or "").strip() or None
             try:
                 segments = _watch_service().get_media_segments(item_id, uid=sess_uid, use_cache=True)
@@ -4668,6 +4690,10 @@ def _jellyfin_build_tv_session_payload(sessions, device_name=None, session_id=No
                     trickplay = meta["trickplay"]
                 if not tmdb_id and meta.get("tmdbId"):
                     tmdb_id = meta["tmdbId"]
+                if not file_name and meta.get("fileName"):
+                    file_name = meta["fileName"]
+                if meta.get("subtitleTracks"):
+                    item_subtitle_tracks = meta["subtitleTracks"]
             except Exception:
                 pass
 
@@ -4690,6 +4716,7 @@ def _jellyfin_build_tv_session_payload(sessions, device_name=None, session_id=No
             "episodeNumber": _jellyfin_safe_int(now_item.get("IndexNumber")),
             "year": _jellyfin_safe_int(now_item.get("ProductionYear")),
             "tmdbId": tmdb_id,
+            "fileName": file_name,
             "posterUrl": poster_url,
             "backdropUrl": backdrop_url,
         }
@@ -4726,6 +4753,8 @@ def _jellyfin_build_tv_session_payload(sessions, device_name=None, session_id=No
                     "isDefault": bool(stream.get("IsDefault")),
                 })
 
+        subtitle_tracks = subtitle_offset_mod.merge_subtitle_tracks(subtitle_tracks, item_subtitle_tracks)
+
     supported = [
         str(c) for c in (session.get("SupportedCommands") or [])
         if isinstance(c, str) and c.strip()
@@ -4749,6 +4778,7 @@ def _jellyfin_build_tv_session_payload(sessions, device_name=None, session_id=No
         "canSeek": can_seek,
         "audioStreamIndex": _jellyfin_safe_int(play_state.get("AudioStreamIndex")) if is_playing else None,
         "subtitleStreamIndex": _jellyfin_safe_int(play_state.get("SubtitleStreamIndex")) if is_playing else None,
+        "subtitleOffsetSeconds": subtitle_offset_sec,
         "nowPlaying": now_playing,
         "audioTracks": audio_tracks,
         "subtitleTracks": subtitle_tracks,
@@ -4804,11 +4834,13 @@ def jellyfin_tv_command(body):
         if idx is None or idx < 0:
             return 400, {"ok": False, "error": "SetAudioStreamIndex requires non-negative integer index"}
         cmd_args = {"Index": str(idx)}
-    elif general_cmd == "SetSubtitleStreamIndex":
-        idx = _jellyfin_safe_int(body.get("index"))
-        if idx is None or idx < -1:
+    sub_idx_target = None
+    sub_reload_requested = bool(body.get("reload"))
+    if general_cmd == "SetSubtitleStreamIndex":
+        sub_idx_target = _jellyfin_safe_int(body.get("index"))
+        if sub_idx_target is None or sub_idx_target < -1:
             return 400, {"ok": False, "error": "SetSubtitleStreamIndex requires integer index >= -1"}
-        cmd_args = {"Index": str(idx)}
+        cmd_args = {"Index": str(sub_idx_target)}
     elif general_cmd == "SetVolume":
         vol = _jellyfin_safe_float(body.get("volume"))
         if vol is None:
@@ -4822,11 +4854,14 @@ def jellyfin_tv_command(body):
 
     explicit_sid = str(body.get("sessionId") or "").strip() or None
     target_device, explicit_device = _jellyfin_resolve_target_device(body.get("deviceName"))
+    need_session_lookup = is_seek_relative or (
+        general_cmd == "SetSubtitleStreamIndex" and (sub_reload_requested or (sub_idx_target is not None and sub_idx_target >= 0))
+    )
 
     try:
         key = _jellyfin_api_key()
         session = None
-        if explicit_sid and not is_seek_relative:
+        if explicit_sid and not need_session_lookup:
             session_id = explicit_sid
         else:
             sessions = _jellyfin_get_sessions(key, timeout=10)
@@ -4887,6 +4922,25 @@ def jellyfin_tv_command(body):
                 res["positionSeconds"] = round(seek_ticks / JELLYFIN_TICKS_PER_SEC, 3)
             return 200, res
 
+        if general_cmd == "SetSubtitleStreamIndex" and session is not None:
+            now_item = session.get("NowPlayingItem") if isinstance(session.get("NowPlayingItem"), dict) else {}
+            playing_item_id = str(now_item.get("Id") or "").strip() or None
+            action = _jellyfin_select_or_reload_tv_subtitle(
+                key,
+                session,
+                playing_item_id,
+                sub_idx_target,
+                force_reload=sub_reload_requested,
+            )
+            if _TV_SESSION_HUB is not None:
+                _TV_SESSION_HUB.notify_activity()
+            return 200, {
+                "ok": True,
+                "command": general_cmd,
+                "sessionId": session_id,
+                "reloaded": action == "reloaded",
+            }
+
         payload = json.dumps({"Name": general_cmd, "Arguments": cmd_args}).encode("utf-8")
         headers["Content-Type"] = "application/json"
         req = urllib.request.Request(
@@ -4906,6 +4960,356 @@ def jellyfin_tv_command(body):
         return 502, {"ok": False, "error": clip(f"Jellyfin TV command failed: HTTP {e.code}", 240)}
     except (OSError, ValueError) as e:
         return 502, {"ok": False, "error": clip(f"Jellyfin TV command failed: {e}", 240)}
+
+
+def _jellyfin_select_or_reload_tv_subtitle(key, session, item_id, target_sub_index, force_reload=False):
+    """Switch TV subtitle stream, reloading playback at current position when the track is newly added/modified."""
+    sid = str(session["Id"])
+    sid_quoted = urllib.parse.quote(sid, safe="")
+    headers = {"Authorization": f'MediaBrowser Token="{key}"'}
+    play_state = session.get("PlayState") if isinstance(session.get("PlayState"), dict) else {}
+    now_item = session.get("NowPlayingItem") if isinstance(session.get("NowPlayingItem"), dict) else {}
+
+    raw_streams = now_item.get("MediaStreams") if isinstance(now_item.get("MediaStreams"), list) else []
+    known_sub_indices = set()
+    for st in raw_streams:
+        if isinstance(st, dict) and str(st.get("Type") or "") == "Subtitle":
+            s_idx = _jellyfin_safe_int(st.get("Index"))
+            if s_idx is not None:
+                known_sub_indices.add(s_idx)
+
+    needs_reload = bool(force_reload) or (
+        target_sub_index is not None
+        and target_sub_index >= 0
+        and bool(item_id)
+        and bool(raw_streams)
+        and target_sub_index not in known_sub_indices
+    )
+    if needs_reload and item_id:
+        pos_ticks = max(0, _jellyfin_safe_int(play_state.get("PositionTicks")) or 0)
+        audio_idx = _jellyfin_safe_int(play_state.get("AudioStreamIndex"))
+        params = {
+            "itemIds": item_id,
+            "playCommand": "PlayNow",
+            "startPositionTicks": str(pos_ticks),
+            "subtitleStreamIndex": str(target_sub_index),
+        }
+        if audio_idx is not None and audio_idx >= 0:
+            params["audioStreamIndex"] = str(audio_idx)
+        url = f"{JELLYFIN_URL}/Sessions/{sid_quoted}/Playing?{urllib.parse.urlencode(params)}"
+        req = urllib.request.Request(url, data=b"", method="POST", headers=headers)
+        with urllib.request.urlopen(req, timeout=10) as r:
+            r.read()
+        return "reloaded"
+
+    payload = json.dumps({
+        "Name": "SetSubtitleStreamIndex",
+        "Arguments": {"Index": str(target_sub_index)},
+    }).encode("utf-8")
+    headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(
+        f"{JELLYFIN_URL}/Sessions/{sid_quoted}/Command",
+        data=payload,
+        method="POST",
+        headers=headers,
+    )
+    with urllib.request.urlopen(req, timeout=10) as r:
+        r.read()
+    return "switched"
+
+
+_IMAGE_SUBTITLE_CODECS = {"pgssub", "hdmv_pgs_subtitle", "dvdsub", "dvd_subtitle", "vobsub", "dvbsub", "dvb_subtitle"}
+
+
+def _extract_subtitle_srt_text(key, item_id, media_source_id, media_path, source_stream):
+    """Read or extract the original SRT subtitle content without ever modifying the source file."""
+    src_path = str(source_stream.get("Path") or "").strip()
+    is_external = bool(source_stream.get("IsExternal"))
+    codec = str(source_stream.get("Codec") or "").strip().lower()
+    src_index = _jellyfin_safe_int(source_stream.get("Index"))
+
+    if is_external and src_path and src_path.lower().endswith(".srt") and os.path.isfile(src_path):
+        with open(src_path, "rb") as f:
+            return subtitle_offset_mod.decode_subtitle_bytes(f.read())
+
+    if codec in _IMAGE_SUBTITLE_CODECS:
+        raise ValueError("Image-based subtitles (PGS/VobSub) cannot be time-shifted. Download an online SRT subtitle instead.")
+
+    # Try Jellyfin's native subtitle-to-SRT extraction endpoint first (handles embedded & ASS/VTT external)
+    if media_source_id and src_index is not None:
+        url = f"{JELLYFIN_URL}/Videos/{item_id}/{media_source_id}/Subtitles/{src_index}/0/Stream.srt"
+        req = urllib.request.Request(url, headers={"Authorization": f'MediaBrowser Token="{key}"'})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                raw = r.read(16 * 1024 * 1024)
+            text = subtitle_offset_mod.decode_subtitle_bytes(raw)
+            if text.strip():
+                return text
+        except Exception:
+            pass
+
+    # Fallback: extract locally via jellyfin-ffmpeg / ffmpeg if the media file is accessible on disk
+    ffmpeg_bin = "/usr/lib/jellyfin-ffmpeg/ffmpeg" if os.path.isfile("/usr/lib/jellyfin-ffmpeg/ffmpeg") else "ffmpeg"
+    if media_path and os.path.isfile(media_path) and src_index is not None:
+        try:
+            proc = subprocess.run(
+                [ffmpeg_bin, "-nostdin", "-v", "error", "-i", media_path, "-map", f"0:{src_index}", "-f", "srt", "pipe:1"],
+                capture_output=True,
+                timeout=25,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                text = subtitle_offset_mod.decode_subtitle_bytes(proc.stdout)
+                if text.strip():
+                    return text
+        except Exception:
+            pass
+
+    raise RuntimeError("Could not extract subtitle text for time-shifting.")
+
+
+def _parse_tv_subtitle_tracks_from_item(item):
+    if not isinstance(item, dict):
+        return []
+    ms_list = item.get("MediaSources") if isinstance(item.get("MediaSources"), list) else []
+    ms0 = ms_list[0] if (ms_list and isinstance(ms_list[0], dict)) else {}
+    streams = ms0.get("MediaStreams") if isinstance(ms0.get("MediaStreams"), list) else item.get("MediaStreams")
+    out = []
+    for st in (streams or []):
+        if not isinstance(st, dict) or str(st.get("Type") or "") != "Subtitle":
+            continue
+        s_idx = _jellyfin_safe_int(st.get("Index"))
+        if s_idx is None:
+            continue
+        title = str(
+            st.get("DisplayTitle") or st.get("Title") or st.get("Language") or f"Subtitle {s_idx}"
+        ).strip()
+        out.append({
+            "index": s_idx,
+            "displayTitle": title,
+            "language": (str(st["Language"]) if st.get("Language") else None),
+            "codec": (str(st["Codec"]) if st.get("Codec") else None),
+            "isExternal": bool(st.get("IsExternal")),
+            "isDefault": bool(st.get("IsDefault")),
+        })
+    return out
+
+
+def _find_stream_by_path_or_suffix(item, target_path):
+    if not isinstance(item, dict):
+        return None
+    ms_list = item.get("MediaSources") if isinstance(item.get("MediaSources"), list) else []
+    ms0 = ms_list[0] if (ms_list and isinstance(ms_list[0], dict)) else {}
+    streams = ms0.get("MediaStreams") if isinstance(ms0.get("MediaStreams"), list) else item.get("MediaStreams")
+    target_norm = os.path.normpath(target_path) if target_path else ""
+    fallback = None
+    for st in (streams or []):
+        if not isinstance(st, dict) or str(st.get("Type") or "") != "Subtitle":
+            continue
+        p = str(st.get("Path") or "").strip()
+        if p and target_norm and os.path.normpath(p) == target_norm:
+            return st
+        if subtitle_offset_mod.is_offset_subtitle_path(p):
+            fallback = st
+    return fallback
+
+
+def jellyfin_tv_subtitle_offset(body):
+    """Apply or reset a server-side time-shifted `.offset.srt` subtitle copy for the playing TV item."""
+    if not isinstance(body, dict):
+        return 400, {"ok": False, "error": "JSON object required"}
+
+    item_id = watch_mod.normalize_jf_id(body.get("itemId"))
+    if not item_id:
+        return 400, {"ok": False, "error": "Valid itemId is required"}
+    offset_sec = subtitle_offset_mod.clamp_offset_seconds(body.get("offsetSeconds"))
+    if offset_sec is None:
+        return 400, {"ok": False, "error": "offsetSeconds must be a finite number (-60..60)"}
+
+    req_sub_idx = _jellyfin_safe_int(body.get("subtitleStreamIndex"))
+    explicit_sid = str(body.get("sessionId") or "").strip() or None
+    target_device, explicit_device = _jellyfin_resolve_target_device(body.get("deviceName"))
+
+    try:
+        key = _jellyfin_api_key()
+        sessions = _jellyfin_get_sessions(key, timeout=10)
+    except (OSError, ValueError) as e:
+        return 502, {"ok": False, "error": clip(f"Jellyfin session lookup failed: {e}", 240)}
+
+    session = _jellyfin_find_tv_session(
+        sessions,
+        target_device,
+        explicit_device=explicit_device,
+        session_id=explicit_sid,
+    )
+    sess_uid = str(session.get("UserId") or "").strip() if isinstance(session, dict) else None
+    watch_svc = _watch_service()
+    if not sess_uid:
+        try:
+            sess_uid = watch_svc._jf_user_id(timeout=5)
+        except Exception as e:
+            return 502, {"ok": False, "error": clip(f"Jellyfin user lookup failed: {e}", 240)}
+
+    store = _subtitle_offset_store()
+    existing_entry = store.get(item_id)
+
+    # --- Reset (offset == 0.0): remove generated `.offset.srt`, refresh item, restore original track ---
+    if abs(offset_sec) < 0.05:
+        shifted_path = existing_entry.get("shiftedPath") if existing_entry else None
+        source_index = _jellyfin_safe_int(existing_entry.get("sourceIndex")) if existing_entry else None
+        if shifted_path:
+            subtitle_offset_mod.remove_offset_subtitle_file(shifted_path)
+        store.delete(item_id)
+
+        refreshed = watch_svc.refresh_item_and_wait(
+            item_id,
+            uid=sess_uid,
+            predicate=(lambda it: _find_stream_by_path_or_suffix(it, shifted_path) is None) if shifted_path else None,
+            timeout=5.0,
+            fields="MediaSources,MediaStreams,Path",
+        )
+        updated_tracks = _parse_tv_subtitle_tracks_from_item(refreshed)
+        valid_indices = {t["index"] for t in updated_tracks}
+        restored_idx = source_index if (source_index is not None and source_index in valid_indices) else None
+
+        if session is not None and restored_idx is not None:
+            try:
+                _jellyfin_select_or_reload_tv_subtitle(key, session, item_id, restored_idx, force_reload=True)
+            except Exception:
+                pass
+        if _TV_SESSION_HUB is not None:
+            _TV_SESSION_HUB.notify_activity()
+        return 200, {
+            "ok": True,
+            "offsetSeconds": 0.0,
+            "subtitleStreamIndex": restored_idx,
+            "subtitleTracks": updated_tracks,
+        }
+
+    # --- Non-zero offset: read pristine source subtitle, shift timestamps, write `.offset.srt`, refresh & switch TV ---
+    try:
+        item = watch_svc._jf_get(
+            f"/Users/{sess_uid}/Items/{item_id}?{urllib.parse.urlencode({'Fields': 'MediaSources,MediaStreams,Path'})}",
+            timeout=8,
+        )
+    except Exception as e:
+        return 502, {"ok": False, "error": clip(f"Jellyfin item lookup failed: {e}", 240)}
+
+    if not isinstance(item, dict) or not item.get("Id"):
+        return 404, {"ok": False, "error": "Jellyfin item not found"}
+
+    ms_list = item.get("MediaSources") if isinstance(item.get("MediaSources"), list) else []
+    ms0 = ms_list[0] if (ms_list and isinstance(ms_list[0], dict)) else {}
+    media_source_id = str(ms0.get("Id") or item_id).strip()
+    media_path = str(item.get("Path") or ms0.get("Path") or "").strip()
+    if not media_path:
+        return 422, {"ok": False, "error": "Media file path unavailable for subtitle offset"}
+
+    raw_streams = ms0.get("MediaStreams") if isinstance(ms0.get("MediaStreams"), list) else (item.get("MediaStreams") or [])
+    sub_streams = {
+        _jellyfin_safe_int(st.get("Index")): st
+        for st in raw_streams
+        if isinstance(st, dict) and str(st.get("Type") or "") == "Subtitle" and _jellyfin_safe_int(st.get("Index")) is not None
+    }
+
+    play_state = session.get("PlayState") if isinstance(session, dict) and isinstance(session.get("PlayState"), dict) else {}
+    active_idx = req_sub_idx if req_sub_idx is not None else _jellyfin_safe_int(play_state.get("SubtitleStreamIndex"))
+
+    # Resolve original source stream (never re-shift an already-shifted `.offset.srt` file)
+    source_stream = None
+    active_stream = sub_streams.get(active_idx) if (active_idx is not None and active_idx >= 0) else None
+    is_on_shifted = (
+        active_stream is not None and subtitle_offset_mod.is_offset_subtitle_path(active_stream.get("Path"))
+    ) or (
+        existing_entry is not None and active_idx is not None and active_idx == _jellyfin_safe_int(existing_entry.get("shiftedIndex"))
+    )
+
+    if is_on_shifted and existing_entry is not None:
+        orig_idx = _jellyfin_safe_int(existing_entry.get("sourceIndex"))
+        if orig_idx is not None and orig_idx in sub_streams:
+            source_stream = sub_streams[orig_idx]
+        else:
+            orig_path = existing_entry.get("sourcePath")
+            if orig_path:
+                for st in sub_streams.values():
+                    if str(st.get("Path") or "").strip() == orig_path:
+                        source_stream = st
+                        break
+    elif active_stream is not None:
+        source_stream = active_stream
+    elif existing_entry is not None:
+        orig_idx = _jellyfin_safe_int(existing_entry.get("sourceIndex"))
+        if orig_idx is not None and orig_idx in sub_streams:
+            source_stream = sub_streams[orig_idx]
+
+    if source_stream is None:
+        return 400, {"ok": False, "error": "Select a subtitle track before adjusting subtitle delay."}
+
+    try:
+        raw_srt = _extract_subtitle_srt_text(key, item_id, media_source_id, media_path, source_stream)
+    except ValueError as e:
+        return 422, {"ok": False, "error": str(e)}
+    except Exception as e:
+        return 502, {"ok": False, "error": clip(str(e), 240)}
+
+    shifted_srt = subtitle_offset_mod.shift_srt_content(raw_srt, offset_sec)
+    if not shifted_srt.strip():
+        return 422, {"ok": False, "error": "Subtitle shift produced no valid cues."}
+
+    lang = subtitle_offset_mod.sanitize_language_code(source_stream.get("Language"))
+    target_path = subtitle_offset_mod.build_offset_subtitle_path(media_path, lang)
+    if not target_path:
+        return 422, {"ok": False, "error": "Could not determine target path for offset subtitle."}
+
+    # If the user switched to a different language track, clean up any old `.offset.srt`
+    prev_shifted_path = existing_entry.get("shiftedPath") if existing_entry else None
+    if prev_shifted_path and os.path.normpath(prev_shifted_path) != os.path.normpath(target_path):
+        subtitle_offset_mod.remove_offset_subtitle_file(prev_shifted_path)
+
+    try:
+        subtitle_offset_mod.write_offset_subtitle_file(target_path, shifted_srt)
+    except PermissionError:
+        return 500, {"ok": False, "error": "Permission denied writing offset subtitle next to media file."}
+    except OSError as e:
+        return 500, {"ok": False, "error": clip(f"Failed to write offset subtitle: {e}", 240)}
+
+    refreshed = watch_svc.refresh_item_and_wait(
+        item_id,
+        uid=sess_uid,
+        predicate=lambda it: _find_stream_by_path_or_suffix(it, target_path) is not None,
+        timeout=6.0,
+        fields="MediaSources,MediaStreams,Path",
+    )
+    shifted_stream = _find_stream_by_path_or_suffix(refreshed, target_path)
+    shifted_idx = _jellyfin_safe_int(shifted_stream.get("Index")) if isinstance(shifted_stream, dict) else None
+    updated_tracks = _parse_tv_subtitle_tracks_from_item(refreshed)
+
+    store.set(item_id, {
+        "offsetSeconds": offset_sec,
+        "language": lang,
+        "sourceIndex": _jellyfin_safe_int(source_stream.get("Index")),
+        "sourcePath": str(source_stream.get("Path") or "").strip() or None,
+        "sourceIsExternal": bool(source_stream.get("IsExternal")),
+        "shiftedPath": target_path,
+        "shiftedIndex": shifted_idx,
+    })
+
+    if session is not None and shifted_idx is not None:
+        try:
+            _jellyfin_select_or_reload_tv_subtitle(key, session, item_id, shifted_idx, force_reload=True)
+        except Exception as e:
+            return 502, {"ok": False, "error": clip(f"Wrote shifted subtitle but failed switching TV: {e}", 240)}
+
+    if _TV_SESSION_HUB is not None:
+        _TV_SESSION_HUB.notify_activity()
+
+    return 200, {
+        "ok": True,
+        "offsetSeconds": offset_sec,
+        "subtitleStreamIndex": shifted_idx,
+        "shiftedPath": target_path,
+        "subtitleTracks": updated_tracks,
+    }
 
 
 _WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -5219,6 +5623,19 @@ class TvSessionHub:
                     mtype = str(frame.get("MessageType") or "")
                     if mtype == "Sessions" and isinstance(frame.get("Data"), list):
                         self.broadcast_sessions(frame["Data"], force=False)
+                    elif mtype == "LibraryChanged":
+                        data_obj = frame.get("Data") if isinstance(frame.get("Data"), dict) else {}
+                        changed_ids = []
+                        for k in ("ItemsUpdated", "ItemsAdded", "ItemsRemoved"):
+                            vals = data_obj.get(k)
+                            if isinstance(vals, list):
+                                changed_ids.extend(v for v in vals if isinstance(v, str) and v.strip())
+                        if changed_ids:
+                            for cid in changed_ids:
+                                _watch_service().notify_item_updated(cid)
+                        else:
+                            _watch_service().notify_item_updated(None)
+                        self._refresh_via_http(force=True)
                     elif mtype == "ForceKeepAlive":
                         sec = _jellyfin_safe_int(frame.get("Data"))
                         if sec and sec > 2:
@@ -6636,6 +7053,8 @@ def route_round4_post(path, b):
         return jellyfin_play_on_tv(b)
     if path == "/api/jellyfin/tv/command":
         return jellyfin_tv_command(b)
+    if path == "/api/jellyfin/tv/subtitle-offset":
+        return jellyfin_tv_subtitle_offset(b)
     if path == "/api/kbd-lock":
         return kbd_lock_set(b)
     if path == "/api/seerr/request":
@@ -6651,7 +7070,10 @@ def route_round4_post(path, b):
     if path == "/api/watch/watched":
         return _watch_service().set_watched(b)
     if path == "/api/watch/subtitles/download":
-        return _watch_service().download_subtitle(b)
+        code, res = _watch_service().download_subtitle(b)
+        if code == 200 and _TV_SESSION_HUB is not None:
+            _TV_SESSION_HUB.notify_activity()
+        return code, res
     return None
 
 

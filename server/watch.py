@@ -649,6 +649,7 @@ class WatchService:
         self._genres_cache = {}  # "movie"|"tv" -> (ts, list)
         self._segments_cache = {}  # (jf_base_url, item_id) -> (ts, list)
         self._tv_meta_cache = {}  # (jf_base_url, item_id, series_id) -> (ts, dict)
+        self._item_update_waiters = {}  # norm_item_id | "*" -> set[threading.Event]
         self._userdata_last_write = {}  # item_id -> (ts, pos_ticks)
 
     def invalidate_caches(self, clear_library=False, clear_segments=False):
@@ -660,6 +661,112 @@ class WatchService:
             if clear_segments:
                 self._segments_cache.clear()
                 self._tv_meta_cache.clear()
+
+    def invalidate_tv_item_metadata(self, item_id=None):
+        norm_id = normalize_jf_id(item_id) if item_id else None
+        with self._lock:
+            if not norm_id:
+                self._tv_meta_cache.clear()
+            else:
+                to_drop = [k for k in self._tv_meta_cache if k[1] == norm_id]
+                for k in to_drop:
+                    self._tv_meta_cache.pop(k, None)
+
+    def notify_item_updated(self, item_id=None):
+        """Wake any callers waiting for Jellyfin to finish refreshing an item's streams."""
+        norm_id = normalize_jf_id(item_id) if item_id else None
+        self.invalidate_tv_item_metadata(norm_id)
+        with self._lock:
+            events = set()
+            if norm_id:
+                events.update(self._item_update_waiters.get(norm_id, ()))
+                events.update(self._item_update_waiters.get("*", ()))
+            else:
+                for ev_set in self._item_update_waiters.values():
+                    events.update(ev_set)
+        for ev in events:
+            ev.set()
+
+    def _register_item_update_waiter(self, item_id):
+        norm_id = normalize_jf_id(item_id) or "*"
+        ev = threading.Event()
+        with self._lock:
+            self._item_update_waiters.setdefault(norm_id, set()).add(ev)
+        return norm_id, ev
+
+    def _unregister_item_update_waiter(self, norm_id, ev):
+        with self._lock:
+            bucket = self._item_update_waiters.get(norm_id)
+            if bucket is not None:
+                bucket.discard(ev)
+                if not bucket:
+                    self._item_update_waiters.pop(norm_id, None)
+
+    def refresh_item_and_wait(self, item_id, uid=None, predicate=None, timeout=6.0, fields=None):
+        """Trigger a Jellyfin item refresh and wait on item-update/library-changed events until predicate passes."""
+        norm_id = normalize_jf_id(item_id)
+        if not norm_id:
+            return None
+        eff_uid = str(uid or "").strip() or None
+        if not eff_uid:
+            try:
+                eff_uid = self._jf_user_id(timeout=4)
+            except Exception:
+                eff_uid = None
+        if not eff_uid:
+            return None
+
+        eff_fields = fields or "MediaSources,MediaStreams,Path,Overview,ProviderIds,ImageTags,ParentBackdropItemId,SeriesId"
+        wait_key, waiter = self._register_item_update_waiter(norm_id)
+        try:
+            refresh_qs = urllib.parse.urlencode({
+                "MetadataRefreshMode": "Default",
+                "ImageRefreshMode": "Default",
+                "ReplaceAllMetadata": "false",
+                "ReplaceAllImages": "false",
+            })
+            refresh_ok = False
+            try:
+                self._jf_request(
+                    "POST",
+                    f"/Items/{norm_id}/Refresh?{refresh_qs}",
+                    body=None,
+                    timeout=8,
+                    include_client_meta=True,
+                )
+                refresh_ok = True
+            except Exception:
+                refresh_ok = False
+
+            deadline = time.monotonic() + max(0.2, float(timeout))
+            latest_item = None
+            while True:
+                try:
+                    fetched = self._jf_get(
+                        f"/Users/{eff_uid}/Items/{norm_id}?{urllib.parse.urlencode({'Fields': eff_fields})}",
+                        timeout=6,
+                    )
+                    if isinstance(fetched, dict) and fetched.get("Id"):
+                        latest_item = fetched
+                        if predicate is None or predicate(fetched):
+                            break
+                except Exception:
+                    pass
+
+                if not refresh_ok:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                # Wait for real Jellyfin webhook (ItemUpdated) or WebSocket (LibraryChanged) wakeups,
+                # capped per slice so environments without the webhook plugin still converge cleanly.
+                waiter.wait(timeout=min(1.25, remaining))
+                waiter.clear()
+
+            self.invalidate_tv_item_metadata(norm_id)
+            return latest_item
+        finally:
+            self._unregister_item_update_waiter(wait_key, waiter)
 
     def get_media_segments(self, item_id, uid=None, use_cache=True):
         """Fetch Jellyfin /MediaSegments/{itemId} with 5-minute in-memory TTL caching and graceful fallback."""
@@ -710,8 +817,14 @@ class WatchService:
         return list(segments)
 
     def get_tv_item_metadata(self, item_id, series_id=None, uid=None, use_cache=True):
-        """Fetch cached chapters, trickplay metadata, and TMDB ID for a playing TV item."""
-        empty = {"chapters": [], "trickplay": None, "tmdbId": None}
+        """Fetch cached chapters, trickplay metadata, file name, authoritative subtitle tracks, and TMDB ID."""
+        empty = {
+            "chapters": [],
+            "trickplay": None,
+            "tmdbId": None,
+            "fileName": None,
+            "subtitleTracks": [],
+        }
         norm_id = normalize_jf_id(item_id)
         if not norm_id:
             return empty
@@ -732,7 +845,7 @@ class WatchService:
             except Exception:
                 eff_uid = None
 
-        fields = "Chapters,Trickplay,ProviderIds,MediaSources,SeriesId"
+        fields = "Chapters,Trickplay,ProviderIds,MediaSources,MediaStreams,Path,SeriesId"
         item = None
         if eff_uid:
             try:
@@ -758,9 +871,33 @@ class WatchService:
             return empty
 
         media_sources = item.get("MediaSources") if isinstance(item.get("MediaSources"), list) else []
-        ms_id = None
-        if media_sources and isinstance(media_sources[0], dict):
-            ms_id = str(media_sources[0].get("Id") or "").strip() or None
+        ms0 = media_sources[0] if (media_sources and isinstance(media_sources[0], dict)) else {}
+        ms_id = str(ms0.get("Id") or "").strip() or None
+        raw_path = str(item.get("Path") or ms0.get("Path") or "").strip()
+        file_name = os.path.basename(raw_path) if raw_path else (str(ms0.get("Name") or "").strip() or None)
+
+        raw_streams = ms0.get("MediaStreams") if isinstance(ms0.get("MediaStreams"), list) else item.get("MediaStreams")
+        subtitle_tracks = []
+        for stream in (raw_streams or []):
+            if not isinstance(stream, dict) or str(stream.get("Type") or "") != "Subtitle":
+                continue
+            s_idx = _safe_int(stream.get("Index"))
+            if s_idx is None:
+                continue
+            title = str(
+                stream.get("DisplayTitle")
+                or stream.get("Title")
+                or stream.get("Language")
+                or f"Subtitle {s_idx}"
+            ).strip()
+            subtitle_tracks.append({
+                "index": s_idx,
+                "displayTitle": title,
+                "language": (str(stream["Language"]) if stream.get("Language") else None),
+                "codec": (str(stream["Codec"]) if stream.get("Codec") else None),
+                "isExternal": bool(stream.get("IsExternal")),
+                "isDefault": bool(stream.get("IsDefault")),
+            })
 
         chapters = parse_chapters(item, norm_id)
         trickplay = parse_trickplay_info(item, norm_id, media_source_id=ms_id)
@@ -790,6 +927,8 @@ class WatchService:
             "chapters": chapters,
             "trickplay": trickplay,
             "tmdbId": tmdb_id,
+            "fileName": file_name,
+            "subtitleTracks": subtitle_tracks,
         }
         with self._lock:
             if len(self._tv_meta_cache) >= SEGMENTS_CACHE_MAX_ITEMS:
@@ -2349,6 +2488,8 @@ class WatchService:
             sid = str(entry.get("Id") or "").strip()
             if not sid:
                 continue
+            raw_hi = entry.get("IsHearingImpaired")
+            is_hi = bool(raw_hi) if isinstance(raw_hi, bool) else None
             results.append({
                 "id": sid,
                 "name": _clip(entry.get("Name") or "Subtitle", 180),
@@ -2357,6 +2498,7 @@ class WatchService:
                 "downloadCount": _safe_int(entry.get("DownloadCount")),
                 "communityRating": _vote_avg(entry.get("CommunityRating")),
                 "isHashMatch": bool(entry.get("IsHashMatch")),
+                "isHearingImpaired": is_hi,
                 "providerName": _clip(entry.get("ProviderName") or "", 60),
             })
 
@@ -2368,9 +2510,17 @@ class WatchService:
                 s["name"].lower(),
             )
         )
+        media_file_name = None
+        try:
+            meta = self.get_tv_item_metadata(item_id, use_cache=True)
+            media_file_name = meta.get("fileName")
+        except Exception:
+            media_file_name = None
+
         return 200, {
             "jellyfinItemId": item_id,
             "language": lang,
+            "mediaFileName": media_file_name,
             "results": results[:25],
         }
 
@@ -2390,6 +2540,30 @@ class WatchService:
         except (OSError, ValueError) as e:
             return 502, {"error": _clip(f"Jellyfin user lookup failed: {e}", 240)}
 
+        def _subtitle_indices(it):
+            if not isinstance(it, dict):
+                return set()
+            ms_list = it.get("MediaSources") if isinstance(it.get("MediaSources"), list) else []
+            ms0 = ms_list[0] if (ms_list and isinstance(ms_list[0], dict)) else {}
+            streams = ms0.get("MediaStreams") if isinstance(ms0.get("MediaStreams"), list) else it.get("MediaStreams")
+            out = set()
+            for st in (streams or []):
+                if isinstance(st, dict) and str(st.get("Type") or "") == "Subtitle":
+                    idx = _safe_int(st.get("Index"))
+                    if idx is not None:
+                        out.add(idx)
+            return out
+
+        prev_indices = set()
+        try:
+            before_item = self._jf_get(
+                f"/Users/{uid}/Items/{item_id}?{urllib.parse.urlencode({'Fields': 'MediaSources,MediaStreams'})}",
+                timeout=5,
+            )
+            prev_indices = _subtitle_indices(before_item)
+        except Exception:
+            prev_indices = set()
+
         quoted_sub = urllib.parse.quote(sub_id, safe="")
         try:
             self._jf_request(
@@ -2406,23 +2580,37 @@ class WatchService:
         except (OSError, ValueError) as e:
             return 502, {"error": _clip(f"Jellyfin subtitle download failed: {e}", 240)}
 
-        # Re-read updated subtitleTracks so the player can immediately attach the newly downloaded subtitle
+        # Refresh item metadata on Jellyfin and wait for the new external subtitle stream to register
+        # (wakes immediately on ItemUpdated webhook / LibraryChanged WebSocket event).
+        fields = "MediaSources,MediaStreams,Path,Overview,ProviderIds,ImageTags,ParentBackdropItemId,SeriesId"
+        item = self.refresh_item_and_wait(
+            item_id,
+            uid=uid,
+            predicate=(lambda it: bool(_subtitle_indices(it) - prev_indices)) if prev_indices else (lambda it: bool(_subtitle_indices(it))),
+            timeout=6.0,
+            fields=fields,
+        )
+
         subtitle_tracks = []
-        try:
-            fields = "MediaSources,MediaStreams,Overview,ProviderIds,ImageTags,ParentBackdropItemId,SeriesId"
-            item = self._jf_get(f"/Users/{uid}/Items/{item_id}?Fields={fields}", timeout=8)
-            if isinstance(item, dict) and item.get("Id"):
-                media_sources = item.get("MediaSources") if isinstance(item.get("MediaSources"), list) else []
-                ms = media_sources[0] if media_sources and isinstance(media_sources[0], dict) else {}
-                ctx = self._extract_item_media_context(uid, item, ms)
-                subtitle_tracks = ctx["subtitleTracks"]
-        except Exception:
-            subtitle_tracks = []
+        added_track_index = None
+        if isinstance(item, dict) and item.get("Id"):
+            media_sources = item.get("MediaSources") if isinstance(item.get("MediaSources"), list) else []
+            ms = media_sources[0] if media_sources and isinstance(media_sources[0], dict) else {}
+            ctx = self._extract_item_media_context(uid, item, ms)
+            subtitle_tracks = ctx["subtitleTracks"]
+            new_tracks = [t for t in subtitle_tracks if t.get("index") not in prev_indices]
+            ext_new = [t for t in new_tracks if t.get("isExternal")]
+            chosen = (ext_new[0] if ext_new else (new_tracks[0] if new_tracks else None))
+            if chosen is not None:
+                added_track_index = chosen.get("index")
+
+        self.invalidate_tv_item_metadata(item_id)
 
         return 200, {
             "ok": True,
             "jellyfinItemId": item_id,
             "subtitleId": sub_id,
+            "addedTrackIndex": added_track_index,
             "subtitleTracks": subtitle_tracks,
         }
 

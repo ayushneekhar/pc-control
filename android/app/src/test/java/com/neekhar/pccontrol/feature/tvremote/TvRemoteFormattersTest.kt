@@ -1,6 +1,7 @@
 package com.neekhar.pccontrol.feature.tvremote
 
 import com.neekhar.pccontrol.feature.watch.player.WatchChapter
+import com.neekhar.pccontrol.feature.watch.player.WatchRemoteSubtitle
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -298,15 +299,138 @@ class TvRemoteFormattersTest {
     }
 
     @Test
-    fun picksNewlyDownloadedSubtitleTrackIndex() {
+    fun picksNewlyDownloadedSubtitleTrackIndexAndMergesImmediately() {
         val before = listOf(
             TvSubtitleTrack(index = 3, displayTitle = "English SRT", isExternal = false),
         )
         val after = listOf(
-            TvSubtitleTrack(index = 3, displayTitle = "English SRT", isExternal = false),
+            TvSubtitleTrack(index = 3, displayTitle = "English SRT (Refreshed)", isExternal = false),
             TvSubtitleTrack(index = 4, displayTitle = "English External", isExternal = true),
         )
         assertEquals(4, TvRemoteFormatters.pickDownloadedSubtitleIndex(before, after))
         assertNull(TvRemoteFormatters.pickDownloadedSubtitleIndex(before, emptyList()))
+
+        // Merge immediately preserves existing tracks, updates metadata, and inserts new track in index order
+        val merged = TvRemoteFormatters.mergeSubtitleTracks(
+            existingTracks = listOf(
+                TvSubtitleTrack(index = 2, displayTitle = "Hindi Embedded", isExternal = false),
+                TvSubtitleTrack(index = 5, displayTitle = "French Embedded", isExternal = false),
+            ),
+            refreshedTracks = listOf(
+                TvSubtitleTrack(index = 4, displayTitle = "English Downloaded", isExternal = true),
+                TvSubtitleTrack(index = 2, displayTitle = "Hindi Updated", isExternal = false),
+            ),
+        )
+        assertEquals(listOf(2, 4, 5), merged.map { it.index })
+        assertEquals("Hindi Updated", merged[0].displayTitle)
+        assertEquals("English Downloaded", merged[1].displayTitle)
+        assertEquals(before, TvRemoteFormatters.mergeSubtitleTracks(before, emptyList()))
+    }
+
+    @Test
+    fun parsesReleaseTokensAndRanksRecommendedSubtitles() {
+        val tokens1 = TvRemoteFormatters.parseReleaseTokens(
+            "Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-FLUX.mkv",
+        )
+        assertEquals("2160p", tokens1.resolution)
+        assertEquals("web-dl", tokens1.source)
+        assertEquals("flux", tokens1.releaseGroup)
+
+        val tokens2 = TvRemoteFormatters.parseReleaseTokens(
+            "Arrival.2016.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1-EPSiLON.en.sdh.srt",
+        )
+        assertEquals("1080p", tokens2.resolution)
+        assertEquals("remux", tokens2.source)
+        assertEquals("epsilon", tokens2.releaseGroup)
+
+        val playing = "Dune.Part.Two.2024.1080p.WEB-DL.DDP5.1.H.264-FLUX.mkv"
+        val subPopularWrongRelease = WatchRemoteSubtitle(
+            id = "wrong-popular",
+            name = "Dune.Part.Two.2024.720p.BluRay.x264-SPARKS.srt",
+            communityRating = 9.8,
+            downloadCount = 50_000,
+        )
+        val subSourceResOnly = WatchRemoteSubtitle(
+            id = "source-res",
+            name = "Dune.Part.Two.2024.1080p.WEB-DL-NTb.srt",
+            communityRating = 9.0,
+            downloadCount = 8_000,
+        )
+        val subMatchHi = WatchRemoteSubtitle(
+            id = "match-hi",
+            name = "Dune.Part.Two.2024.1080p.WEB-DL.DDP5.1.H.264-FLUX.SDH.srt",
+            isHearingImpaired = true,
+            communityRating = 8.5,
+            downloadCount = 1_500,
+        )
+        val subMatchStandardLowRating = WatchRemoteSubtitle(
+            id = "match-std-low",
+            name = "Dune.Part.Two.2024.1080p.WEB-DL.DDP5.1.H.264-FLUX.srt",
+            isHearingImpaired = false,
+            communityRating = 7.0,
+            downloadCount = 9_000,
+        )
+        val subMatchStandardHighRating = WatchRemoteSubtitle(
+            id = "match-std-high",
+            name = "Dune.Part.Two.2024.1080p.WEB-DL.DDP5.1.H.264-FLUX.eng.srt",
+            isHearingImpaired = false,
+            communityRating = 9.2,
+            downloadCount = 400,
+        )
+
+        val candidates = listOf(
+            subPopularWrongRelease,
+            subMatchHi,
+            subSourceResOnly,
+            subMatchStandardLowRating,
+            subMatchStandardHighRating,
+        )
+
+        // When current track is NOT hearing-impaired: exact release match + non-HI + highest rating wins
+        val rankedNonHi = TvRemoteFormatters.rankRemoteSubtitles(
+            results = candidates,
+            playingFileName = playing,
+            preferHearingImpaired = false,
+        )
+        assertEquals(
+            listOf("match-std-high", "match-std-low", "match-hi", "source-res", "wrong-popular"),
+            rankedNonHi.map { it.id },
+        )
+
+        // When current track IS hearing-impaired: exact release match + HI wins at index 0
+        val rankedHi = TvRemoteFormatters.rankRemoteSubtitles(
+            results = candidates,
+            playingFileName = playing,
+            preferHearingImpaired = true,
+        )
+        assertEquals("match-hi", rankedHi.first().id)
+
+        // Equal release match + equal HI + equal rating -> download count breaks the tie
+        val tieA = WatchRemoteSubtitle(id = "a", name = "Movie.1080p.WEB-DL-FLUX.srt", communityRating = 8.0, downloadCount = 100)
+        val tieB = WatchRemoteSubtitle(id = "b", name = "Movie.1080p.WEB-DL-FLUX.srt", communityRating = 8.0, downloadCount = 500)
+        assertEquals(
+            listOf("b", "a"),
+            TvRemoteFormatters.rankRemoteSubtitles(listOf(tieA, tieB), "Movie.1080p.WEB-DL-FLUX.mkv", false).map { it.id },
+        )
+    }
+
+    @Test
+    fun formatsAndStepsSubtitleOffsetCleanly() {
+        assertEquals("0.0 s", TvRemoteFormatters.formatSubtitleOffset(0.0))
+        assertEquals("0.0 s", TvRemoteFormatters.formatSubtitleOffset(-0.0))
+        assertEquals("+1.2 s", TvRemoteFormatters.formatSubtitleOffset(1.2))
+        assertEquals("-0.5 s", TvRemoteFormatters.formatSubtitleOffset(-0.5))
+
+        // Avoid IEEE-754 0.1 + 0.2 = 0.30000000000000004 drift
+        val stepped = TvRemoteFormatters.stepSubtitleOffset(0.1, 0.2)
+        assertEquals(0.3, stepped, 0.0001)
+        assertEquals("+0.3 s", TvRemoteFormatters.formatSubtitleOffset(stepped))
+
+        // Stepping back to zero normalizes cleanly
+        assertEquals(0.0, TvRemoteFormatters.stepSubtitleOffset(0.1, -0.1), 0.0001)
+
+        // Clamping to [-60.0, 60.0]
+        assertEquals(60.0, TvRemoteFormatters.stepSubtitleOffset(59.8, 0.5), 0.0001)
+        assertEquals(-60.0, TvRemoteFormatters.stepSubtitleOffset(-59.8, -0.5), 0.0001)
     }
 }

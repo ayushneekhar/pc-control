@@ -88,6 +88,14 @@ class TvRemoteRepository(
         )
     }
 
+    suspend fun setSubtitleOffset(request: TvSubtitleOffsetRequest): ApiResult<TvSubtitleOffsetResponse> {
+        return api.postJson<TvSubtitleOffsetRequest, TvSubtitleOffsetResponse>(
+            pathOrUrl = "/pc/api/jellyfin/tv/subtitle-offset",
+            body = request,
+            timeoutMs = 20_000L,
+        )
+    }
+
     suspend fun playOnTv(
         mediaUrl: String? = null,
         tmdbId: Int? = null,

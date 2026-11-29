@@ -74,6 +74,7 @@ data class WatchRemoteSubtitle(
     val downloadCount: Int? = null,
     val communityRating: Double? = null,
     val isHashMatch: Boolean = false,
+    val isHearingImpaired: Boolean? = null,
     val providerName: String = "",
 )
 
@@ -81,6 +82,7 @@ data class WatchRemoteSubtitle(
 data class WatchSubtitleSearchResponse(
     val jellyfinItemId: String = "",
     val language: String = "eng",
+    val mediaFileName: String? = null,
     val results: List<WatchRemoteSubtitle> = emptyList(),
 )
 
@@ -95,6 +97,7 @@ data class WatchSubtitleDownloadResponse(
     val ok: Boolean = false,
     val jellyfinItemId: String = "",
     val subtitleId: String = "",
+    val addedTrackIndex: Int? = null,
     val subtitleTracks: List<WatchSubtitleTrack> = emptyList(),
 )
 

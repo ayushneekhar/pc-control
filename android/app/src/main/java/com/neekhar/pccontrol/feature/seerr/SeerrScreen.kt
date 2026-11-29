@@ -71,16 +71,21 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -118,6 +123,7 @@ import com.neekhar.pccontrol.feature.watch.downloads.WatchOfflineHelpers
 import java.io.File
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlinx.coroutines.flow.first
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -140,8 +146,11 @@ fun SeerrScreen(
     val tvConnected = tvState?.connected == true
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val listState = rememberLazyListState()
+    val searchFocusRequester = remember { FocusRequester() }
+    var wasSearchMode by remember { mutableStateOf(state.isSearchMode) }
     var pendingDeleteItem by remember { mutableStateOf<OfflineWatchItem?>(null) }
     var confirmDeleteAll by remember { mutableStateOf(false) }
 
@@ -196,6 +205,29 @@ fun SeerrScreen(
         }
     }
 
+    val searchBarIndex =
+        (if (!state.tailscaleNotice.isNullOrBlank()) 1 else 0) +
+            (if (!state.error.isNullOrBlank()) 1 else 0) +
+            (if (tvRemoteViewModel != null && tvState != null && tvState.isPlaying) 1 else 0)
+
+    LaunchedEffect(state.isSearchMode) {
+        if (state.isSearchMode && !wasSearchMode) {
+            wasSearchMode = true
+            withFrameNanos { }
+            listState.animateScrollToItem(searchBarIndex)
+            snapshotFlow {
+                listState.layoutInfo.visibleItemsInfo.any { it.key == "search_bar" }
+            }.first { it }
+            withFrameNanos { }
+            runCatching { searchFocusRequester.requestFocus() }
+            keyboard?.show()
+        } else if (!state.isSearchMode && wasSearchMode) {
+            wasSearchMode = false
+            focusManager.clearFocus()
+            keyboard?.hide()
+        }
+    }
+
     val statusText = when {
         !state.playOnTvNotice.isNullOrBlank() -> state.playOnTvNotice
         !state.error.isNullOrBlank() -> "Offline"
@@ -215,7 +247,10 @@ fun SeerrScreen(
                 icon = if (state.isSearchMode) Icons.Rounded.Close else Icons.Rounded.Search,
                 contentDescription = if (state.isSearchMode) "Close search" else "Search",
                 onClick = {
-                    if (state.isSearchMode) keyboard?.hide()
+                    if (state.isSearchMode) {
+                        focusManager.clearFocus()
+                        keyboard?.hide()
+                    }
                     viewModel.toggleSearchExpanded()
                 },
                 tint = if (state.isSearchMode) colors.accent else colors.text,
@@ -307,12 +342,15 @@ fun SeerrScreen(
                             SeerrSearchBar(
                                 query = state.query,
                                 searching = state.searching,
+                                focusRequester = searchFocusRequester,
                                 onQueryChange = viewModel::onQueryChange,
                                 onSearchSubmit = {
+                                    focusManager.clearFocus()
                                     keyboard?.hide()
                                     viewModel.submitSearch()
                                 },
                                 onClear = {
+                                    focusManager.clearFocus()
                                     keyboard?.hide()
                                     viewModel.clearSearch()
                                 },
@@ -2384,6 +2422,7 @@ private fun WatchGridRowSkeleton() {
 private fun SeerrSearchBar(
     query: String,
     searching: Boolean,
+    focusRequester: FocusRequester,
     onQueryChange: (String) -> Unit,
     onSearchSubmit: () -> Unit,
     onClear: () -> Unit,
@@ -2428,7 +2467,9 @@ private fun SeerrSearchBar(
                 textStyle = type.body.copy(color = colors.text),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { onSearchSubmit() }),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(focusRequester),
             )
         }
         when {

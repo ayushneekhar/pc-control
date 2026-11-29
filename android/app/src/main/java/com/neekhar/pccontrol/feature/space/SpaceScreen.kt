@@ -43,6 +43,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Sort
@@ -74,22 +76,30 @@ import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -113,6 +123,7 @@ import com.neekhar.pccontrol.core.ui.PcSegmentOption
 import com.neekhar.pccontrol.core.ui.PcSegmentedControl
 import com.neekhar.pccontrol.core.ui.PcTone
 import kotlin.math.abs
+import kotlinx.coroutines.flow.first
 
 private sealed interface FocusedSpaceItem {
     data class Local(val item: SpaceCandidate) : FocusedSpaceItem
@@ -168,7 +179,39 @@ fun SpaceScreen(
     val showSearchField = searchOpen || state.query.isNotEmpty()
     val selectionMode = state.hasSelection
     val listState = rememberLazyListState()
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val searchFocusRequester = remember { FocusRequester() }
+    var wasSearchFieldShown by remember { mutableStateOf(showSearchField) }
     val hPad = Modifier.padding(horizontal = 18.dp)
+
+    val searchBarIndex =
+        (if (state.error != null) 1 else 0) +
+            (if (state.driveError != null) 1 else 0) +
+            (if (state.notice != null) 1 else 0) +
+            (if (state.freeFeedback != null) 1 else 0) +
+            (if (state.driveDeleteFeedback != null) 1 else 0) +
+            1 + // storage_summary
+            (if (state.activeJobs.isNotEmpty()) 1 else 0) +
+            (if (state.upstreamErrorBanner != null) 1 else 0)
+
+    LaunchedEffect(showSearchField) {
+        if (showSearchField && !wasSearchFieldShown) {
+            wasSearchFieldShown = true
+            withFrameNanos { }
+            listState.animateScrollToItem(searchBarIndex)
+            snapshotFlow {
+                listState.layoutInfo.visibleItemsInfo.any { it.key == "search_bar" }
+            }.first { it }
+            withFrameNanos { }
+            runCatching { searchFocusRequester.requestFocus() }
+            keyboard?.show()
+        } else if (!showSearchField && wasSearchFieldShown) {
+            wasSearchFieldShown = false
+            focusManager.clearFocus()
+            keyboard?.hide()
+        }
+    }
 
     PcScaffold(
         title = "Space",
@@ -185,6 +228,8 @@ fun SpaceScreen(
                 tint = if (showSearchField) colors.text else colors.textDim,
                 onClick = {
                     if (showSearchField) {
+                        focusManager.clearFocus()
+                        keyboard?.hide()
                         viewModel.updateQuery("")
                         searchOpen = false
                     } else {
@@ -334,7 +379,12 @@ fun SpaceScreen(
                                         SpaceTab.TV_SHOWS -> "Search TV seasons"
                                         SpaceTab.OFFLOADED -> "Search offloaded media"
                                     },
+                                    focusRequester = searchFocusRequester,
                                     onQueryChange = viewModel::updateQuery,
+                                    onSearchSubmit = {
+                                        focusManager.clearFocus()
+                                        keyboard?.hide()
+                                    },
                                 )
                             }
                         }
@@ -948,7 +998,9 @@ private fun ActiveTransfersCard(
 private fun SpaceSearchField(
     query: String,
     placeholder: String,
+    focusRequester: FocusRequester,
     onQueryChange: (String) -> Unit,
+    onSearchSubmit: () -> Unit,
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
@@ -984,7 +1036,11 @@ private fun SpaceSearchField(
                 singleLine = true,
                 textStyle = type.body.tabular().copy(color = colors.text),
                 cursorBrush = SolidColor(colors.accent),
-                modifier = Modifier.fillMaxWidth(),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { onSearchSubmit() }),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(focusRequester),
             )
         }
         if (query.isNotEmpty()) {

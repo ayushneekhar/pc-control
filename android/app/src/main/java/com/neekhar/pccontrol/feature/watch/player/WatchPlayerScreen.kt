@@ -201,6 +201,7 @@ fun WatchPlayerScreen(
     var videoAspect by remember { mutableStateOf(16 to 9) }
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
     var exoTracksVersion by remember { mutableIntStateOf(0) }
+    val attachedSidecarIdsState = remember { mutableStateOf<Set<String>>(emptySet()) }
 
     val audioManager = remember(context) {
         context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -265,7 +266,10 @@ fun WatchPlayerScreen(
             override fun onTracksChanged(tracks: Tracks) {
                 exoTracksVersion++
                 val currentState = latestState
-                if (!currentState.isOffline && !currentState.isHls) {
+                if (currentState.isOffline) {
+                    val embeddedTracks = extractEmbeddedTextTracks(tracks, attachedSidecarIdsState.value)
+                    viewModel.onOfflineEmbeddedTextTracks(embeddedTracks)
+                } else if (!currentState.isHls) {
                     val audioGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
                     if (audioGroups.isNotEmpty()) {
                         val hasSupportedAudio = audioGroups.any { group ->
@@ -384,11 +388,12 @@ fun WatchPlayerScreen(
             isHls = state.isHls,
             hlsAttachedSubtitleId = state.hlsAttachedSubtitleId,
         )
+        attachedSidecarIdsState.value = attachedSubs.map { it.id }.toSet()
         val subConfigs = attachedSubs.map { sub ->
-            val mime = if (sub.format.equals("srt", ignoreCase = true)) {
-                MimeTypes.APPLICATION_SUBRIP
-            } else {
-                MimeTypes.TEXT_VTT
+            val mime = when (sub.format.trim().lowercase(java.util.Locale.US)) {
+                "srt", "subrip" -> MimeTypes.APPLICATION_SUBRIP
+                "ass", "ssa" -> MimeTypes.TEXT_SSA
+                else -> MimeTypes.TEXT_VTT
             }
             var flags = 0
             if (sub.isDefault) flags = flags or C.SELECTION_FLAG_DEFAULT
@@ -419,8 +424,13 @@ fun WatchPlayerScreen(
     }
 
     // Apply subtitle track selection to ExoPlayer
-    LaunchedEffect(state.selectedSubtitleId, exoTracksVersion) {
-        applySubtitleSelection(exoPlayer, state.selectedSubtitleId, state.subtitleTracks)
+    LaunchedEffect(state.selectedSubtitleId, state.subtitleTracks, exoTracksVersion) {
+        applySubtitleSelection(
+            player = exoPlayer,
+            selectedSubtitleId = state.selectedSubtitleId,
+            subtitleTracks = state.subtitleTracks,
+            attachedSidecarIds = attachedSidecarIdsState.value,
+        )
     }
 
     // Apply in-place audio track selection for Direct/Offline streams
@@ -1191,16 +1201,55 @@ fun WatchPlayerScreen(
 }
 
 @OptIn(UnstableApi::class)
+private fun extractEmbeddedTextTracks(
+    tracks: Tracks,
+    attachedSidecarIds: Set<String>,
+): List<ExoEmbeddedTextTrack> {
+    val textGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
+    val embeddedGroups = textGroups.filter { group ->
+        (0 until group.length).none { idx ->
+            val fid = group.getTrackFormat(idx).id
+            attachedSidecarIds.any { extId -> WatchPlayerHelpers.matchesAttachedSubtitleId(fid, extId) }
+        }
+    }
+    val result = mutableListOf<ExoEmbeddedTextTrack>()
+    embeddedGroups.forEachIndexed { embeddedGroupIdx, group ->
+        for (trackIdx in 0 until group.length) {
+            if (!group.isTrackSupported(trackIdx)) continue
+            val fmt = group.getTrackFormat(trackIdx)
+            result.add(
+                ExoEmbeddedTextTrack(
+                    groupIndex = embeddedGroupIdx,
+                    trackIndex = trackIdx,
+                    formatId = fmt.id,
+                    label = fmt.label,
+                    language = fmt.language,
+                    mimeType = fmt.sampleMimeType,
+                    isDefault = (fmt.selectionFlags and C.SELECTION_FLAG_DEFAULT) != 0,
+                    isForced = (fmt.selectionFlags and C.SELECTION_FLAG_FORCED) != 0,
+                ),
+            )
+        }
+    }
+    return result
+}
+
+@OptIn(UnstableApi::class)
 private fun applySubtitleSelection(
     player: ExoPlayer,
     selectedSubtitleId: String?,
     subtitleTracks: List<PlayerSubtitleEntry>,
+    attachedSidecarIds: Set<String>,
 ) {
-    val builder = player.trackSelectionParameters.buildUpon()
+    val currentParams = player.trackSelectionParameters
+    val builder = currentParams.buildUpon()
     if (selectedSubtitleId == null) {
         builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
         builder.clearOverridesOfType(C.TRACK_TYPE_TEXT)
-        player.trackSelectionParameters = builder.build()
+        val nextParams = builder.build()
+        if (nextParams != currentParams) {
+            player.trackSelectionParameters = nextParams
+        }
         return
     }
     builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
@@ -1208,48 +1257,86 @@ private fun applySubtitleSelection(
 
     val selectedEntry = subtitleTracks.firstOrNull { it.id == selectedSubtitleId }
     val textGroups = player.currentTracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
-    var matched = false
-
-    fun matchesAttachedId(fmtId: String?, targetId: String): Boolean {
-        if (fmtId.isNullOrBlank()) return false
-        return fmtId == targetId || fmtId.endsWith(":$targetId") || fmtId.endsWith(targetId)
-    }
-
-    // 1. Direct match against attached external / on-demand HTTP sidecar tracks (by id or exact label)
-    for (group in textGroups) {
-        for (i in 0 until group.length) {
-            val fmt = group.getTrackFormat(i)
-            val idMatch = matchesAttachedId(fmt.id, selectedSubtitleId)
-            val labelMatch = selectedEntry != null &&
-                !fmt.label.isNullOrBlank() &&
-                fmt.label.equals(selectedEntry.label, ignoreCase = true)
-            if (idMatch || labelMatch) {
-                builder.setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, i))
-                matched = true
-                break
-            }
-        }
-        if (matched) break
-    }
-
-    // 2. Native embedded MKV/MP4 text tracks demuxed by ExoPlayer (Direct Play)
-    if (!matched && selectedEntry != null && !selectedEntry.isExternal) {
-        val externalIds = subtitleTracks
+    val effectiveSidecarIds = attachedSidecarIds.ifEmpty {
+        subtitleTracks
             .filter { it.isExternal || it.uri.startsWith("file://", ignoreCase = true) }
             .map { it.id }
             .toSet()
-        val embeddedGroups = textGroups.filter { group ->
-            (0 until group.length).none { idx ->
-                val fid = group.getTrackFormat(idx).id
-                externalIds.any { extId -> matchesAttachedId(fid, extId) }
+    }
+    val (sidecarGroups, embeddedGroups) = textGroups.partition { group ->
+        (0 until group.length).any { idx ->
+            val fid = group.getTrackFormat(idx).id
+            effectiveSidecarIds.any { extId -> WatchPlayerHelpers.matchesAttachedSubtitleId(fid, extId) }
+        }
+    }
+    var matched = false
+
+    // 1. Direct match for ExoPlayer-discovered embedded text tracks (offline playback)
+    val targetEmbeddedGroupIdx = selectedEntry?.exoEmbeddedGroupIndex
+    if (targetEmbeddedGroupIdx != null) {
+        val tIdx = selectedEntry.exoTrackIndex
+        if (targetEmbeddedGroupIdx in embeddedGroups.indices) {
+            val grp = embeddedGroups[targetEmbeddedGroupIdx]
+            if (tIdx in 0 until grp.length && grp.isTrackSupported(tIdx)) {
+                builder.setOverrideForType(TrackSelectionOverride(grp.mediaTrackGroup, tIdx))
+                matched = true
             }
         }
+        val targetFmtId = selectedEntry.exoFormatId
+        if (!matched && !targetFmtId.isNullOrBlank()) {
+            for (group in embeddedGroups) {
+                for (i in 0 until group.length) {
+                    if (!group.isTrackSupported(i)) continue
+                    if (group.getTrackFormat(i).id == targetFmtId) {
+                        builder.setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, i))
+                        matched = true
+                        break
+                    }
+                }
+                if (matched) break
+            }
+        }
+    }
+
+    // 2. Direct ID match against attached external / sidecar / on-demand HTTP subtitle tracks
+    if (!matched) {
+        for (group in textGroups) {
+            for (i in 0 until group.length) {
+                val fmt = group.getTrackFormat(i)
+                if (WatchPlayerHelpers.matchesAttachedSubtitleId(fmt.id, selectedSubtitleId)) {
+                    builder.setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, i))
+                    matched = true
+                    break
+                }
+            }
+            if (matched) break
+        }
+    }
+
+    // 3. Exact label match (scoped to sidecar groups for external entries, embedded groups otherwise)
+    if (!matched && selectedEntry != null) {
+        val candidateGroups = if (selectedEntry.isExternal) sidecarGroups.ifEmpty { textGroups } else embeddedGroups
+        for (group in candidateGroups) {
+            for (i in 0 until group.length) {
+                val fmt = group.getTrackFormat(i)
+                if (!fmt.label.isNullOrBlank() && fmt.label.equals(selectedEntry.label, ignoreCase = true)) {
+                    builder.setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, i))
+                    matched = true
+                    break
+                }
+            }
+            if (matched) break
+        }
+    }
+
+    // 4. Native embedded MKV/MP4 text tracks demuxed by ExoPlayer (Direct Play / fallback)
+    if (!matched && selectedEntry != null && !selectedEntry.isExternal) {
         val embeddedEntries = subtitleTracks.filter {
             !it.isExternal && !it.uri.startsWith("file://", ignoreCase = true)
         }
         val embeddedPos = embeddedEntries.indexOfFirst { it.id == selectedSubtitleId }
 
-        // 2a. Container index match when track count aligns or language is compatible
+        // 4a. Container index match when track count aligns or language is compatible
         if (embeddedPos in embeddedGroups.indices) {
             val grp = embeddedGroups[embeddedPos]
             val fmt = if (grp.length > 0) grp.getTrackFormat(0) else null
@@ -1264,7 +1351,7 @@ private fun applySubtitleSelection(
             }
         }
 
-        // 2b. Language + forced flag match across native embedded groups
+        // 4b. Language + forced flag match across native embedded groups
         if (!matched && selectedEntry.language.isNotBlank()) {
             var fallbackLangCandidate: Pair<Tracks.Group, Int>? = null
             for (group in embeddedGroups) {
@@ -1291,7 +1378,7 @@ private fun applySubtitleSelection(
             }
         }
 
-        // 2c. Final fallback to container order if available
+        // 4c. Final fallback to container order if available
         if (!matched && embeddedPos in embeddedGroups.indices) {
             builder.setOverrideForType(TrackSelectionOverride(embeddedGroups[embeddedPos].mediaTrackGroup, 0))
             matched = true
@@ -1301,7 +1388,10 @@ private fun applySubtitleSelection(
     if (!matched && selectedEntry != null && selectedEntry.language.isNotBlank()) {
         builder.setPreferredTextLanguage(selectedEntry.language)
     }
-    player.trackSelectionParameters = builder.build()
+    val nextParams = builder.build()
+    if (nextParams != currentParams) {
+        player.trackSelectionParameters = nextParams
+    }
 }
 
 @OptIn(UnstableApi::class)

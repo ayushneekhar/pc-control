@@ -445,6 +445,12 @@ class SeerrDetailViewModel(
             when (val res = repository.downloadRemoteSubtitle(sheet.jellyfinItemId, sub.id)) {
                 is ApiResult.Success -> {
                     watchPlayerRepository?.clearPlaybackCache()
+                    val dlMgr = downloadManager
+                    if (dlMgr != null && dlMgr.getItem(sheet.jellyfinItemId)?.isCompleted == true) {
+                        viewModelScope.launch {
+                            dlMgr.syncSubtitlesBestEffort(sheet.jellyfinItemId)
+                        }
+                    }
                     _uiState.update {
                         it.copy(
                             subtitleSheet = it.subtitleSheet.copy(
@@ -938,14 +944,23 @@ class SeerrDetailViewModel(
             targetJfId != null
         if (!isAvailable) return
 
-        // Skip prefetch when an offline completed file will be played locally
-        val hasCompletedOffline = when {
-            targetJfId != null && downloadManager?.getItem(targetJfId)?.isCompleted == true -> true
-            !detail.isTv && downloadManager?.findByTmdb(detail.id, "movie")?.isCompleted == true -> true
-            detail.isTv && targetJfId == null && offlineDownloads.value.any { it.tmdbId == detail.id && it.isCompleted } -> true
-            else -> false
+        // Skip playback prefetch when an offline completed file will be played locally,
+        // and silently sync any newly added external sidecar subtitles from the server.
+        val completedOffline = when {
+            targetJfId != null -> downloadManager?.getItem(targetJfId)?.takeIf { it.isCompleted }
+            !detail.isTv -> downloadManager?.findByTmdb(detail.id, "movie")?.takeIf { it.isCompleted }
+            else -> offlineDownloads.value.firstOrNull { it.tmdbId == detail.id && it.isCompleted }
         }
-        if (hasCompletedOffline) return
+        if (completedOffline != null) {
+            val dlMgr = downloadManager
+            if (dlMgr != null) {
+                prefetchJob?.cancel()
+                prefetchJob = viewModelScope.launch {
+                    dlMgr.syncSubtitlesBestEffort(completedOffline.jellyfinItemId)
+                }
+            }
+            return
+        }
 
         val targetMediaType = if (detail.isTv && targetJfId != null) "episode" else normalizedType
         prefetchJob?.cancel()

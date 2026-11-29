@@ -3,6 +3,7 @@ package com.neekhar.pccontrol.feature.watch
 import com.neekhar.pccontrol.feature.watch.downloads.OfflineDownloadStatus
 import com.neekhar.pccontrol.feature.watch.downloads.OfflineSubtitleTrack
 import com.neekhar.pccontrol.feature.watch.downloads.OfflineWatchItem
+import com.neekhar.pccontrol.feature.watch.downloads.RemoteSubtitleStreamInfo
 import com.neekhar.pccontrol.feature.watch.downloads.WatchOfflineHelpers
 import com.neekhar.pccontrol.feature.watch.downloads.WatchOfflineStore
 import org.junit.Assert.assertEquals
@@ -142,5 +143,138 @@ class WatchOfflineStoreTest {
             WatchOfflineHelpers.formatStorageSummary(500L * 1024L * 1024L, 1),
         )
         assertEquals("Slow Horses S01E01.mkv", WatchOfflineHelpers.sanitizeFileName("Slow:Horses/S01E01?.mkv"))
+    }
+
+    @Test
+    fun `planSubtitleSync selects only missing external subtitles and handles re-indexing`() {
+        val serverTracks = listOf(
+            RemoteSubtitleStreamInfo(
+                index = 2,
+                language = "eng",
+                displayTitle = "English",
+                codec = "subrip",
+                isExternal = false,
+                deliveryUrl = "/pc/api/watch/subtitles/id/ms/2.vtt",
+            ),
+            RemoteSubtitleStreamInfo(
+                index = 3,
+                language = "fra",
+                displayTitle = "French",
+                codec = "subrip",
+                isExternal = false,
+                deliveryUrl = "/pc/api/watch/subtitles/id/ms/3.vtt",
+            ),
+            RemoteSubtitleStreamInfo(
+                index = 4,
+                language = "eng",
+                displayTitle = "English - SUBRIP - External",
+                codec = "srt",
+                isExternal = true,
+                deliveryUrl = "/pc/api/watch/subtitles/id/ms/4.vtt",
+            ),
+        )
+
+        // Concrete case: downloaded before Bazarr added external eng .srt (0 saved sidecars)
+        val initialPlan = WatchOfflineHelpers.planSubtitleSync(
+            saved = emptyList(),
+            serverTracks = serverTracks,
+            existingFileNames = emptySet(),
+        )
+        assertTrue(initialPlan.retained.isEmpty())
+        assertEquals(listOf(4), initialPlan.missingExternal.map { it.index })
+        assertFalse(initialPlan.metadataChanged)
+
+        // Once saved and present on disk, nothing is missing
+        val savedExternal = OfflineSubtitleTrack(
+            index = 4,
+            language = "eng",
+            displayTitle = "English - SUBRIP - External",
+            format = "vtt",
+            localFileName = "sub_4_eng.vtt",
+            isExternal = true,
+        )
+        val syncedPlan = WatchOfflineHelpers.planSubtitleSync(
+            saved = listOf(savedExternal),
+            serverTracks = serverTracks,
+            existingFileNames = setOf("sub_4_eng.vtt"),
+        )
+        assertEquals(1, syncedPlan.retained.size)
+        assertTrue(syncedPlan.missingExternal.isEmpty())
+        assertFalse(syncedPlan.metadataChanged)
+
+        // If a new external Arabic subtitle shifts English from index 4 to index 5,
+        // only Arabic is missing and existing English sidecar is preserved without re-downloading
+        val shiftedServer = listOf(
+            serverTracks[0],
+            serverTracks[1],
+            RemoteSubtitleStreamInfo(
+                index = 4,
+                language = "ara",
+                displayTitle = "Arabic - SUBRIP - External",
+                codec = "srt",
+                isExternal = true,
+                deliveryUrl = "/pc/api/watch/subtitles/id/ms/4.vtt",
+            ),
+            serverTracks[2].copy(index = 5, deliveryUrl = "/pc/api/watch/subtitles/id/ms/5.vtt"),
+        )
+        val shiftedPlan = WatchOfflineHelpers.planSubtitleSync(
+            saved = listOf(savedExternal),
+            serverTracks = shiftedServer,
+            existingFileNames = setOf("sub_4_eng.vtt"),
+        )
+        assertEquals(1, shiftedPlan.retained.size)
+        assertEquals(listOf("ara"), shiftedPlan.missingExternal.map { it.language })
+    }
+
+    @Test
+    fun `planSubtitleSync backfills legacy isExternal metadata and prunes missing files`() {
+        val legacySaved = listOf(
+            OfflineSubtitleTrack(
+                index = 2,
+                language = "eng",
+                displayTitle = "English",
+                localFileName = "sub_2_eng.vtt",
+                isExternal = null,
+            ),
+            OfflineSubtitleTrack(
+                index = 4,
+                language = "eng",
+                displayTitle = "English - External",
+                localFileName = "sub_4_deleted.vtt",
+                isExternal = true,
+            ),
+        )
+        val serverTracks = listOf(
+            RemoteSubtitleStreamInfo(
+                index = 2,
+                language = "eng",
+                displayTitle = "English",
+                isExternal = false,
+                deliveryUrl = "/pc/api/watch/subtitles/id/ms/2.vtt",
+            ),
+            RemoteSubtitleStreamInfo(
+                index = 4,
+                language = "eng",
+                displayTitle = "English - External",
+                isExternal = true,
+                deliveryUrl = "/pc/api/watch/subtitles/id/ms/4.vtt",
+            ),
+        )
+        val plan = WatchOfflineHelpers.planSubtitleSync(
+            saved = legacySaved,
+            serverTracks = serverTracks,
+            existingFileNames = setOf("sub_2_eng.vtt"),
+        )
+        assertTrue(plan.metadataChanged)
+        assertEquals(1, plan.retained.size)
+        assertEquals(false, plan.retained[0].isExternal)
+        assertEquals(listOf(4), plan.missingExternal.map { it.index })
+    }
+
+    @Test
+    fun `uniqueSubtitleFileName avoids colliding filenames`() {
+        val used = setOf("sub_4_eng.vtt", "sub_4_eng_2.vtt")
+        assertEquals("sub_4_eng_3.vtt", WatchOfflineHelpers.uniqueSubtitleFileName(4, "eng", "vtt", used))
+        assertEquals("sub_5_und.srt", WatchOfflineHelpers.uniqueSubtitleFileName(5, "", "srt", used))
     }
 }

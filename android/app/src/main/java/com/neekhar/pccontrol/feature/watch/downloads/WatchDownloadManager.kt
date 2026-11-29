@@ -10,6 +10,13 @@ import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.network.ApiTransport
 import com.neekhar.pccontrol.core.network.ApiTransportManager
 import com.neekhar.pccontrol.core.network.PcApiClient
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.Serializable
 import okhttp3.Call
@@ -31,6 +38,17 @@ private data class SyncProgressBody(
     val runtimeTicks: Long,
     val event: String = "stop",
     val isPaused: Boolean = false,
+)
+
+@Serializable
+private data class SyncSubtitlesPlaybackRequest(
+    val jellyfinItemId: String,
+)
+
+@Serializable
+private data class SyncSubtitlesPlaybackResponse(
+    val jellyfinItemId: String = "",
+    val subtitleTracks: List<RemoteSubtitleStreamInfo> = emptyList(),
 )
 
 /**
@@ -68,6 +86,15 @@ class WatchDownloadManager(
         .callTimeout(0, TimeUnit.MILLISECONDS)
         .retryOnConnectionFailure(true)
         .build()
+
+    private val subtitleSyncClient: OkHttpClient = downloadClient.newBuilder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(20, TimeUnit.SECONDS)
+        .build()
+
+    private val syncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val inFlightSubtitleSyncs = ConcurrentHashMap<String, Deferred<OfflineSubtitleSyncResult?>>()
 
     private val activeCalls = ConcurrentHashMap<String, Call>()
     private val pausedFlags = ConcurrentHashMap<String, AtomicBoolean>()
@@ -270,6 +297,130 @@ class WatchDownloadManager(
         }
     }
 
+    /**
+     * Checks the server's current subtitle streams for a completed offline download, downloads any
+     * missing external sidecar subtitles (e.g. added by Bazarr after the video was downloaded),
+     * and updates [WatchOfflineStore]. Fails silently when offline or when the server is unreachable.
+     */
+    suspend fun syncSubtitlesBestEffort(jellyfinItemId: String): OfflineSubtitleSyncResult? {
+        val id = jellyfinItemId.trim()
+        if (id.isEmpty()) return null
+        val existing = store.get(id)
+        if (existing == null || !existing.isCompleted) return null
+
+        var created: Deferred<OfflineSubtitleSyncResult?>? = null
+        val deferred = inFlightSubtitleSyncs.computeIfAbsent(id) {
+            val d = syncScope.async(start = CoroutineStart.LAZY) {
+                try {
+                    performSubtitleSync(id)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+            created = d
+            d
+        }
+        created?.invokeOnCompletion {
+            inFlightSubtitleSyncs.remove(id, deferred)
+        }
+        return try {
+            deferred.await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private suspend fun performSubtitleSync(id: String): OfflineSubtitleSyncResult? {
+        val current = store.get(id) ?: return null
+        if (!current.isCompleted) return null
+
+        val res = api.postJson<SyncSubtitlesPlaybackRequest, SyncSubtitlesPlaybackResponse>(
+            pathOrUrl = "/pc/api/watch/playback-info",
+            body = SyncSubtitlesPlaybackRequest(jellyfinItemId = id),
+            timeoutMs = 10_000L,
+            forceTailscale = true,
+        )
+        val serverTracks = when (res) {
+            is ApiResult.Success -> res.data.subtitleTracks
+            is ApiResult.Error -> return null
+        }
+
+        val itemDir = store.itemDir(id).apply { mkdirs() }
+        val existingFileNames = itemDir.listFiles()
+            ?.filter { it.isFile && it.length() > 0L }
+            ?.map { it.name }
+            ?.toSet()
+            .orEmpty()
+
+        val plan = WatchOfflineHelpers.planSubtitleSync(
+            saved = current.subtitles,
+            serverTracks = serverTracks,
+            existingFileNames = existingFileNames,
+        )
+
+        val base = api.tailscaleBaseUrl.trimEnd('/')
+        val usedNames = (plan.retained.map { it.localFileName } + existingFileNames).toMutableSet()
+        val added = mutableListOf<OfflineSubtitleTrack>()
+
+        for (srv in plan.missingExternal) {
+            val format = if (srv.deliveryUrl.substringBefore('?').endsWith(".srt", ignoreCase = true)) {
+                "srt"
+            } else {
+                "vtt"
+            }
+            val fileName = WatchOfflineHelpers.uniqueSubtitleFileName(
+                index = srv.index,
+                language = srv.language,
+                format = format,
+                usedNames = usedNames,
+            )
+            val subUrl = resolveTailscaleUrl(base, srv.deliveryUrl)
+            val savedPath = downloadSidecarBestEffort(
+                url = subUrl,
+                target = File(itemDir, fileName),
+                client = subtitleSyncClient,
+            )
+            if (savedPath != null) {
+                usedNames.add(fileName)
+                added.add(
+                    OfflineSubtitleTrack(
+                        index = srv.index,
+                        language = srv.language,
+                        displayTitle = srv.displayTitle,
+                        format = format,
+                        localFileName = fileName,
+                        isDefault = srv.isDefault,
+                        isForced = srv.isForced,
+                        isExternal = true,
+                    ),
+                )
+            }
+        }
+
+        if (added.isEmpty() && !plan.metadataChanged) {
+            return OfflineSubtitleSyncResult(
+                item = current,
+                addedTracks = emptyList(),
+                metadataChanged = false,
+            )
+        }
+
+        val merged = plan.retained + added
+        val updated = store.update(id, persist = true) { cur ->
+            if (!cur.isCompleted) cur else cur.copy(subtitles = merged)
+        } ?: return null
+
+        return OfflineSubtitleSyncResult(
+            item = updated,
+            addedTracks = added,
+            metadataChanged = plan.metadataChanged,
+        )
+    }
+
     fun pauseAllActive() {
         store.items.value
             .filter { it.isActive }
@@ -449,6 +600,7 @@ class WatchDownloadManager(
                         localFileName = safeSubName,
                         isDefault = sub.isDefault,
                         isForced = sub.isForced,
+                        isExternal = sub.isExternal,
                     ),
                 )
             }
@@ -474,23 +626,37 @@ class WatchDownloadManager(
         }
     }
 
-    private fun downloadSidecarBestEffort(url: String, target: File): String? {
+    private fun downloadSidecarBestEffort(
+        url: String,
+        target: File,
+        client: OkHttpClient = downloadClient,
+    ): String? {
         if (url.isBlank()) return null
+        val tmp = File(target.parentFile, "${target.name}.tmp")
         return try {
             val req = Request.Builder()
                 .url(url)
                 .get()
                 .header("User-Agent", PcApiClient.USER_AGENT)
                 .build()
-            downloadClient.newCall(req).execute().use { resp ->
+            client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 val body = resp.body ?: return null
-                FileOutputStream(target).use { out ->
+                FileOutputStream(tmp).use { out ->
                     body.byteStream().copyTo(out)
+                }
+                if (!tmp.isFile || tmp.length() <= 0L) {
+                    tmp.delete()
+                    return null
+                }
+                if (!tmp.renameTo(target)) {
+                    tmp.copyTo(target, overwrite = true)
+                    tmp.delete()
                 }
                 if (target.isFile && target.length() > 0L) target.absolutePath else null
             }
         } catch (_: Exception) {
+            runCatching { tmp.delete() }
             null
         }
     }

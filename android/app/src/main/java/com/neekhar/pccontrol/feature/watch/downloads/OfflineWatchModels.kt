@@ -22,6 +22,7 @@ data class OfflineSubtitleTrack(
     val localFileName: String = "",
     val isDefault: Boolean = false,
     val isForced: Boolean = false,
+    val isExternal: Boolean? = null,
 )
 
 @Serializable
@@ -93,9 +94,34 @@ data class WatchDownloadSubtitleInfo(
     val codec: String = "",
     val isDefault: Boolean = false,
     val isForced: Boolean = false,
+    val isExternal: Boolean? = null,
     val format: String = "vtt",
     val fileName: String = "",
     val downloadUrl: String = "",
+)
+
+@Serializable
+data class RemoteSubtitleStreamInfo(
+    val index: Int = 0,
+    val language: String = "",
+    val displayTitle: String = "",
+    val codec: String = "",
+    val isExternal: Boolean = false,
+    val isDefault: Boolean = false,
+    val isForced: Boolean = false,
+    val deliveryUrl: String = "",
+)
+
+data class OfflineSubtitleSyncPlan(
+    val retained: List<OfflineSubtitleTrack>,
+    val missingExternal: List<RemoteSubtitleStreamInfo>,
+    val metadataChanged: Boolean,
+)
+
+data class OfflineSubtitleSyncResult(
+    val item: OfflineWatchItem,
+    val addedTracks: List<OfflineSubtitleTrack>,
+    val metadataChanged: Boolean,
 )
 
 @Serializable
@@ -153,6 +179,173 @@ object WatchOfflineHelpers {
     fun formatStorageSummary(totalBytes: Long, completedCount: Int): String {
         val noun = if (completedCount == 1) "title" else "titles"
         return "${formatBytes(totalBytes)} downloaded · $completedCount $noun"
+    }
+
+    private val ISO_639_2B_TO_1: Map<String, String> = mapOf(
+        "alb" to "sq",
+        "arm" to "hy",
+        "baq" to "eu",
+        "bur" to "my",
+        "chi" to "zh",
+        "cze" to "cs",
+        "dut" to "nl",
+        "fre" to "fr",
+        "geo" to "ka",
+        "ger" to "de",
+        "gre" to "el",
+        "ice" to "is",
+        "mac" to "mk",
+        "mao" to "mi",
+        "may" to "ms",
+        "per" to "fa",
+        "rum" to "ro",
+        "slo" to "sk",
+        "tib" to "bo",
+        "wel" to "cy",
+    )
+
+    private val UNDETERMINED_LANGUAGES: Set<String> = setOf("und", "unknown", "zxx", "mul")
+
+    fun canonicalLanguageTag(code: String?): String {
+        val norm = code?.trim()?.lowercase(Locale.US).orEmpty()
+        if (norm.isEmpty()) return ""
+        val primary = norm.substringBefore('-').substringBefore('_').trim()
+        if (primary.isEmpty() || primary in UNDETERMINED_LANGUAGES) return ""
+        return ISO_639_2B_TO_1[primary] ?: primary
+    }
+
+    fun languagesMatch(a: String?, b: String?): Boolean {
+        val ca = canonicalLanguageTag(a)
+        val cb = canonicalLanguageTag(b)
+        if (ca.isEmpty() || cb.isEmpty()) return false
+        if (ca == cb) return true
+        val isoA = runCatching { Locale.forLanguageTag(ca).isO3Language.lowercase(Locale.US) }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
+        val isoB = runCatching { Locale.forLanguageTag(cb).isO3Language.lowercase(Locale.US) }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
+        if (isoA != null && isoB != null) {
+            return isoA == isoB
+        }
+        return ca.take(2) == cb.take(2) && ca.length >= 2 && cb.length >= 2
+    }
+
+    private fun languagesCompatible(a: String?, b: String?): Boolean {
+        val ca = canonicalLanguageTag(a)
+        val cb = canonicalLanguageTag(b)
+        if (ca.isEmpty() && cb.isEmpty()) return true
+        if (ca.isEmpty() || cb.isEmpty()) return false
+        return languagesMatch(ca, cb)
+    }
+
+    fun uniqueSubtitleFileName(
+        index: Int,
+        language: String,
+        format: String,
+        usedNames: Set<String>,
+    ): String {
+        val langSlug = language.replace(Regex("""[^a-zA-Z0-9_-]+"""), "").ifBlank { "und" }
+        val ext = format.trim().lowercase(Locale.US).ifBlank { "vtt" }
+        val base = sanitizeFileName("sub_${index}_${langSlug}", fallback = "sub_$index")
+        var candidate = "$base.$ext"
+        var suffix = 2
+        while (candidate in usedNames) {
+            candidate = "${base}_$suffix.$ext"
+            suffix++
+        }
+        return candidate
+    }
+
+    /**
+     * Compares saved offline subtitle sidecars against the server's current subtitle streams.
+     * - Drops saved entries whose local files no longer exist on disk.
+     * - Backfills `isExternal` metadata on legacy saved entries where possible.
+     * - Identifies external server subtitles (`isExternal == true`) that are missing locally
+     *   using 1-to-1 matching so newly added or re-indexed external tracks are always fetched.
+     */
+    fun planSubtitleSync(
+        saved: List<OfflineSubtitleTrack>,
+        serverTracks: List<RemoteSubtitleStreamInfo>,
+        existingFileNames: Set<String>,
+    ): OfflineSubtitleSyncPlan {
+        val retained = saved
+            .filter { it.localFileName.isNotBlank() && it.localFileName in existingFileNames }
+            .toMutableList()
+        var metadataChanged = retained.size != saved.size
+
+        // Backfill isExternal on legacy entries that still match a server stream at the same index
+        for (i in retained.indices) {
+            val cur = retained[i]
+            if (cur.isExternal == null) {
+                val match = serverTracks.firstOrNull { srv ->
+                    srv.index == cur.index &&
+                        srv.isForced == cur.isForced &&
+                        languagesCompatible(cur.language, srv.language)
+                }
+                if (match != null) {
+                    retained[i] = cur.copy(isExternal = match.isExternal)
+                    metadataChanged = true
+                }
+            }
+        }
+
+        val serverExternal = serverTracks.filter { it.isExternal && it.deliveryUrl.isNotBlank() }
+        val consumedRetained = mutableSetOf<Int>()
+        val unmatchedServer = mutableListOf<RemoteSubtitleStreamInfo>()
+
+        // Pass 1: exact index + language + forced match
+        for (srv in serverExternal) {
+            val matchIdx = retained.indices.firstOrNull { idx ->
+                if (idx in consumedRetained) return@firstOrNull false
+                val cur = retained[idx]
+                cur.index == srv.index &&
+                    cur.isForced == srv.isForced &&
+                    languagesCompatible(cur.language, srv.language)
+            }
+            if (matchIdx != null) {
+                consumedRetained.add(matchIdx)
+                val cur = retained[matchIdx]
+                if (cur.isExternal != true) {
+                    retained[matchIdx] = cur.copy(isExternal = true)
+                    metadataChanged = true
+                }
+            } else {
+                unmatchedServer.add(srv)
+            }
+        }
+
+        // Pass 2: match shifted-index external tracks by (language, displayTitle, isForced)
+        val missingExternal = mutableListOf<RemoteSubtitleStreamInfo>()
+        for (srv in unmatchedServer) {
+            val matchIdx = retained.indices.firstOrNull { idx ->
+                if (idx in consumedRetained) return@firstOrNull false
+                val cur = retained[idx]
+                val curIsExt = cur.isExternal == true ||
+                    (cur.isExternal == null && cur.displayTitle.contains("external", ignoreCase = true))
+                curIsExt &&
+                    cur.isForced == srv.isForced &&
+                    languagesCompatible(cur.language, srv.language) &&
+                    cur.displayTitle.isNotBlank() &&
+                    cur.displayTitle.equals(srv.displayTitle, ignoreCase = true)
+            }
+            if (matchIdx != null) {
+                consumedRetained.add(matchIdx)
+                val cur = retained[matchIdx]
+                if (cur.isExternal != true) {
+                    retained[matchIdx] = cur.copy(isExternal = true)
+                    metadataChanged = true
+                }
+            } else {
+                missingExternal.add(srv)
+            }
+        }
+
+        return OfflineSubtitleSyncPlan(
+            retained = retained,
+            missingExternal = missingExternal,
+            metadataChanged = metadataChanged,
+        )
     }
 
     fun sanitizeFileName(raw: String, fallback: String = "video.mp4"): String {

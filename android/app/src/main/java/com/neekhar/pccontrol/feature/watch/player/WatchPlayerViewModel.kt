@@ -33,6 +33,10 @@ data class PlayerSubtitleEntry(
     val isExternal: Boolean = false,
     val isDefault: Boolean = false,
     val isForced: Boolean = false,
+    val isServerExternal: Boolean? = null,
+    val exoEmbeddedGroupIndex: Int? = null,
+    val exoTrackIndex: Int = 0,
+    val exoFormatId: String? = null,
 )
 
 data class PlayerAudioEntry(
@@ -143,6 +147,11 @@ class WatchPlayerViewModel(
     private var nextEpCountdownJob: Job? = null
     private var toastClearJob: Job? = null
     private var subtitleSearchJob: Job? = null
+    private var offlineSubtitleSyncJob: Job? = null
+    private var offlineSidecarTracks: List<PlayerSubtitleEntry> = emptyList()
+    private var offlineEmbeddedTracks: List<ExoEmbeddedTextTrack> = emptyList()
+    private var attachedOfflineSidecarIds: Set<String> = emptySet()
+    private var userChangedSubtitle = false
     private var startedReported = false
     private var fallbackAttempted = false
     private var lastLocalSaveMs = 0L
@@ -196,6 +205,11 @@ class WatchPlayerViewModel(
         progressSyncJob?.cancel()
         seekDebounceJob?.cancel()
         nextEpCountdownJob?.cancel()
+        offlineSubtitleSyncJob?.cancel()
+        offlineSidecarTracks = emptyList()
+        offlineEmbeddedTracks = emptyList()
+        attachedOfflineSidecarIds = emptySet()
+        userChangedSubtitle = false
         startedReported = false
         fallbackAttempted = false
         pendingInitialSeekMs = 0L
@@ -281,22 +295,44 @@ class WatchPlayerViewModel(
         return null
     }
 
-    private fun activateOfflineItem(item: OfflineWatchItem) {
+    private fun buildOfflineSidecarEntries(item: OfflineWatchItem): List<PlayerSubtitleEntry> {
         val itemDir = downloadManager.store.itemDir(item.jellyfinItemId)
-        val subs = item.subtitles.mapNotNull { sub ->
+        val usedIds = mutableSetOf<String>()
+        return item.subtitles.mapNotNull { sub ->
             val f = File(itemDir, sub.localFileName)
             if (!f.isFile || f.length() <= 0L) return@mapNotNull null
+            val baseId = "sub:${sub.index}"
+            val id = if (usedIds.add(baseId)) {
+                baseId
+            } else {
+                val alt = "sub:${sub.index}:${sub.localFileName}"
+                usedIds.add(alt)
+                alt
+            }
             PlayerSubtitleEntry(
-                id = "sub:${sub.index}",
-                label = sub.displayTitle.ifBlank { sub.language.uppercase().ifBlank { "Subtitle ${sub.index}" } },
+                id = id,
+                label = sub.displayTitle.ifBlank {
+                    WatchPlayerHelpers.displayLanguageName(sub.language)
+                        .ifBlank { sub.language.uppercase().ifBlank { "Subtitle ${sub.index}" } }
+                },
                 language = sub.language,
                 uri = f.toURI().toString(),
                 format = sub.format,
                 isExternal = true,
                 isDefault = sub.isDefault,
                 isForced = sub.isForced,
+                isServerExternal = sub.isExternal,
             )
         }
+    }
+
+    private fun activateOfflineItem(item: OfflineWatchItem) {
+        val sidecars = buildOfflineSidecarEntries(item)
+        offlineSidecarTracks = sidecars
+        offlineEmbeddedTracks = emptyList()
+        attachedOfflineSidecarIds = sidecars.map { it.id }.toSet()
+        userChangedSubtitle = false
+        val subs = WatchPlayerHelpers.mergeOfflineSubtitles(sidecars, emptyList())
         val defaultSub = subs.firstOrNull { it.isDefault }?.id
         val startMs = WatchPlayerHelpers.ticksToMs(item.resumePositionTicks)
         val runtimeMs = WatchPlayerHelpers.ticksToMs(item.runtimeTicks)
@@ -336,6 +372,80 @@ class WatchPlayerViewModel(
                 nextEpisode = null,
                 isBuffering = true,
             )
+        }
+        syncOfflineSubtitles(item.jellyfinItemId)
+    }
+
+    fun onOfflineEmbeddedTextTracks(tracks: List<ExoEmbeddedTextTrack>) {
+        val cur = _uiState.value
+        if (!cur.isOffline) return
+        if (tracks == offlineEmbeddedTracks) return
+        offlineEmbeddedTracks = tracks
+        val merged = WatchPlayerHelpers.mergeOfflineSubtitles(offlineSidecarTracks, offlineEmbeddedTracks)
+        _uiState.update { st ->
+            if (!st.isOffline) return@update st
+            val stillValidSelected = st.selectedSubtitleId?.takeIf { selId ->
+                merged.any { it.id == selId }
+            }
+            val nextSelected = stillValidSelected ?: if (!userChangedSubtitle) {
+                merged.firstOrNull { it.isDefault }?.id
+            } else {
+                null
+            }
+            if (merged == st.subtitleTracks && nextSelected == st.selectedSubtitleId) {
+                st
+            } else {
+                st.copy(
+                    subtitleTracks = merged,
+                    selectedSubtitleId = nextSelected,
+                )
+            }
+        }
+    }
+
+    private fun syncOfflineSubtitles(jellyfinItemId: String) {
+        offlineSubtitleSyncJob?.cancel()
+        offlineSubtitleSyncJob = viewModelScope.launch {
+            val result = downloadManager.syncSubtitlesBestEffort(jellyfinItemId) ?: return@launch
+            if (result.addedTracks.isEmpty() && !result.metadataChanged) return@launch
+            val latest = _uiState.value
+            if (!latest.isOffline || latest.jellyfinItemId != jellyfinItemId) return@launch
+
+            val updatedSidecars = buildOfflineSidecarEntries(result.item)
+            val prevSidecarIds = offlineSidecarTracks.map { it.id }.toSet()
+            offlineSidecarTracks = updatedSidecars
+            val merged = WatchPlayerHelpers.mergeOfflineSubtitles(offlineSidecarTracks, offlineEmbeddedTracks)
+
+            val newlyAddedDefault = if (!userChangedSubtitle && latest.selectedSubtitleId == null) {
+                updatedSidecars.firstOrNull { it.id !in prevSidecarIds && it.isDefault }
+            } else {
+                null
+            }
+
+            if (newlyAddedDefault != null && newlyAddedDefault.id !in attachedOfflineSidecarIds) {
+                attachedOfflineSidecarIds = updatedSidecars.map { it.id }.toSet()
+                _uiState.update { cur ->
+                    if (!cur.isOffline || cur.jellyfinItemId != jellyfinItemId) return@update cur
+                    cur.copy(
+                        subtitleTracks = merged,
+                        selectedSubtitleId = newlyAddedDefault.id,
+                        startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
+                        streamVersion = cur.streamVersion + 1,
+                        isBuffering = true,
+                    )
+                }
+            } else {
+                _uiState.update { cur ->
+                    if (!cur.isOffline || cur.jellyfinItemId != jellyfinItemId) return@update cur
+                    val stillValidSelected = cur.selectedSubtitleId?.takeIf { selId ->
+                        merged.any { it.id == selId }
+                    }
+                    cur.copy(
+                        subtitleTracks = merged,
+                        selectedSubtitleId = stillValidSelected,
+                    )
+                }
+            }
         }
     }
 
@@ -658,7 +768,30 @@ class WatchPlayerViewModel(
     }
 
     fun selectSubtitleTrack(subtitleId: String?) {
+        userChangedSubtitle = true
         val st = _uiState.value
+        if (st.isOffline && subtitleId != null) {
+            val entry = st.subtitleTracks.firstOrNull { it.id == subtitleId }
+            val needsOfflineAttach = entry != null &&
+                entry.uri.startsWith("file://", ignoreCase = true) &&
+                entry.id !in attachedOfflineSidecarIds
+            if (needsOfflineAttach) {
+                attachedOfflineSidecarIds = st.subtitleTracks
+                    .filter { it.uri.startsWith("file://", ignoreCase = true) }
+                    .map { it.id }
+                    .toSet()
+                _uiState.update { cur ->
+                    cur.copy(
+                        selectedSubtitleId = subtitleId,
+                        startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
+                        streamVersion = cur.streamVersion + 1,
+                        activeSheet = WatchPlayerSheet.NONE,
+                        isBuffering = true,
+                    )
+                }
+                return
+            }
+        }
         if (st.isHls && subtitleId != null) {
             val entry = st.subtitleTracks.firstOrNull { it.id == subtitleId }
             val needsOnDemandAttach = entry != null &&
@@ -994,6 +1127,7 @@ class WatchPlayerViewModel(
         progressSyncJob?.cancel()
         seekDebounceJob?.cancel()
         nextEpCountdownJob?.cancel()
+        offlineSubtitleSyncJob?.cancel()
         super.onCleared()
     }
 }

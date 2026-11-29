@@ -1,5 +1,6 @@
 package com.neekhar.pccontrol.feature.watch
 
+import com.neekhar.pccontrol.feature.watch.player.ExoEmbeddedTextTrack
 import com.neekhar.pccontrol.feature.watch.player.PlayerSubtitleEntry
 import com.neekhar.pccontrol.feature.watch.player.WatchChapter
 import com.neekhar.pccontrol.feature.watch.player.WatchMediaSegment
@@ -372,5 +373,110 @@ class WatchPlayerHelpersTest {
         )
         val minimal = WatchRemoteSubtitle(id = "sub2", format = "ass", downloadCount = 42)
         assertEquals("ASS · 42 dl", WatchPlayerHelpers.formatSubtitleMeta(minimal))
+    }
+
+    @Test
+    fun `languagesMatch handles ISO-639-2B bibliographic codes and region tags`() {
+        assertTrue(WatchPlayerHelpers.languagesMatch("fre", "fra"))
+        assertTrue(WatchPlayerHelpers.languagesMatch("fre", "fr"))
+        assertTrue(WatchPlayerHelpers.languagesMatch("ger", "de"))
+        assertTrue(WatchPlayerHelpers.languagesMatch("en-US", "eng"))
+        assertFalse(WatchPlayerHelpers.languagesMatch("und", "und"))
+        assertFalse(WatchPlayerHelpers.languagesMatch("und", "eng"))
+    }
+
+    @Test
+    fun `formatEmbeddedSubtitleLabel builds clean human readable labels`() {
+        assertEquals("English", WatchPlayerHelpers.formatEmbeddedSubtitleLabel("eng", null, false, 1))
+        assertEquals("French", WatchPlayerHelpers.formatEmbeddedSubtitleLabel("fra", null, false, 2))
+        assertEquals("French", WatchPlayerHelpers.formatEmbeddedSubtitleLabel("fre", null, false, 2))
+        assertEquals("English · SDH", WatchPlayerHelpers.formatEmbeddedSubtitleLabel("eng", "SDH", false, 1))
+        assertEquals("English (SDH)", WatchPlayerHelpers.formatEmbeddedSubtitleLabel("eng", "English (SDH)", false, 1))
+        assertEquals("English (Forced)", WatchPlayerHelpers.formatEmbeddedSubtitleLabel("eng", null, true, 1))
+        assertEquals("English · Forced", WatchPlayerHelpers.formatEmbeddedSubtitleLabel("eng", "Forced", true, 1))
+        assertEquals("Subtitle 3", WatchPlayerHelpers.formatEmbeddedSubtitleLabel("und", null, false, 3))
+    }
+
+    @Test
+    fun `matchesAttachedSubtitleId matches exact and prefixed Media3 ids without collisions`() {
+        assertTrue(WatchPlayerHelpers.matchesAttachedSubtitleId("sub:4", "sub:4"))
+        assertTrue(WatchPlayerHelpers.matchesAttachedSubtitleId("1:sub:4", "sub:4"))
+        assertTrue(WatchPlayerHelpers.matchesAttachedSubtitleId("0/sub:4", "sub:4"))
+        assertFalse(WatchPlayerHelpers.matchesAttachedSubtitleId("sub:14", "sub:4"))
+        assertFalse(WatchPlayerHelpers.matchesAttachedSubtitleId("4", "sub:4"))
+        assertFalse(WatchPlayerHelpers.matchesAttachedSubtitleId(null, "sub:4"))
+    }
+
+    @Test
+    fun `mergeOfflineSubtitles exposes embedded tracks when no sidecars exist`() {
+        val embedded = listOf(
+            ExoEmbeddedTextTrack(groupIndex = 0, trackIndex = 0, formatId = "3", language = "eng", isDefault = true),
+            ExoEmbeddedTextTrack(groupIndex = 1, trackIndex = 0, formatId = "4", language = "fra"),
+        )
+        val merged = WatchPlayerHelpers.mergeOfflineSubtitles(emptyList(), embedded)
+        assertEquals(2, merged.size)
+        assertEquals("exo:0:0", merged[0].id)
+        assertEquals("English", merged[0].label)
+        assertEquals(0, merged[0].exoEmbeddedGroupIndex)
+        assertTrue(merged[0].isDefault)
+        assertFalse(merged[0].isExternal)
+        assertEquals("", merged[0].uri)
+
+        assertEquals("exo:1:0", merged[1].id)
+        assertEquals("French", merged[1].label)
+        assertEquals(1, merged[1].exoEmbeddedGroupIndex)
+
+        // Embedded ExoPlayer tracks must never be attached as SubtitleConfiguration sidecars
+        assertTrue(WatchPlayerHelpers.subtitlesToAttach(merged, isHls = false, hlsAttachedSubtitleId = null).isEmpty())
+    }
+
+    @Test
+    fun `mergeOfflineSubtitles keeps external sidecars alongside embedded tracks and disambiguates labels`() {
+        val externalSidecar = PlayerSubtitleEntry(
+            id = "sub:4",
+            label = "English",
+            language = "eng",
+            uri = "file:///offline/sub_4_eng.vtt",
+            isExternal = true,
+            isServerExternal = true,
+        )
+        val embedded = listOf(
+            ExoEmbeddedTextTrack(groupIndex = 0, trackIndex = 0, formatId = "2", language = "eng"),
+            ExoEmbeddedTextTrack(groupIndex = 1, trackIndex = 0, formatId = "3", language = "fra"),
+        )
+        val merged = WatchPlayerHelpers.mergeOfflineSubtitles(listOf(externalSidecar), embedded)
+        assertEquals(3, merged.size)
+        assertEquals(listOf("sub:4", "exo:0:0", "exo:1:0"), merged.map { it.id })
+        assertEquals(listOf("English", "English (Embedded)", "French"), merged.map { it.label })
+    }
+
+    @Test
+    fun `mergeOfflineSubtitles deduplicates legacy non-external sidecars against embedded tracks`() {
+        val legacySidecars = listOf(
+            PlayerSubtitleEntry(
+                id = "sub:2",
+                label = "English",
+                language = "eng",
+                uri = "file:///offline/sub_2_eng.vtt",
+                isExternal = true,
+                isServerExternal = null,
+            ),
+            PlayerSubtitleEntry(
+                id = "sub:3",
+                label = "French",
+                language = "fra",
+                uri = "file:///offline/sub_3_fra.vtt",
+                isExternal = true,
+                isServerExternal = false,
+            ),
+        )
+        val embedded = listOf(
+            ExoEmbeddedTextTrack(groupIndex = 0, trackIndex = 0, language = "en"),
+            ExoEmbeddedTextTrack(groupIndex = 1, trackIndex = 0, language = "en", isForced = true),
+            ExoEmbeddedTextTrack(groupIndex = 2, trackIndex = 0, language = "fre"),
+        )
+        val merged = WatchPlayerHelpers.mergeOfflineSubtitles(legacySidecars, embedded)
+        assertEquals(listOf("sub:2", "sub:3", "exo:1:0"), merged.map { it.id })
+        assertEquals(listOf("English", "French", "English (Forced)"), merged.map { it.label })
     }
 }

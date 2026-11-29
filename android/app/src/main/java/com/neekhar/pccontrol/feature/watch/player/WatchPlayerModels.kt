@@ -1,7 +1,19 @@
 package com.neekhar.pccontrol.feature.watch.player
 
+import com.neekhar.pccontrol.feature.watch.downloads.WatchOfflineHelpers
 import kotlinx.serialization.Serializable
 import java.util.Locale
+
+data class ExoEmbeddedTextTrack(
+    val groupIndex: Int,
+    val trackIndex: Int,
+    val formatId: String? = null,
+    val label: String? = null,
+    val language: String? = null,
+    val mimeType: String? = null,
+    val isDefault: Boolean = false,
+    val isForced: Boolean = false,
+)
 
 @Serializable
 data class WatchPlaybackInfoRequest(
@@ -249,15 +261,172 @@ object WatchPlayerHelpers {
         }
     }
 
-    fun languagesMatch(a: String?, b: String?): Boolean {
-        val na = a?.trim()?.lowercase(Locale.US).orEmpty()
-        val nb = b?.trim()?.lowercase(Locale.US).orEmpty()
-        if (na.isEmpty() || nb.isEmpty()) return false
-        if (na == nb) return true
-        val isoA = runCatching { Locale.forLanguageTag(na).isO3Language.lowercase(Locale.US) }.getOrNull()
-        val isoB = runCatching { Locale.forLanguageTag(nb).isO3Language.lowercase(Locale.US) }.getOrNull()
-        if (!isoA.isNullOrBlank() && !isoB.isNullOrBlank() && isoA == isoB) return true
-        return na.take(2) == nb.take(2) && na.length >= 2 && nb.length >= 2
+    fun languagesMatch(a: String?, b: String?): Boolean = WatchOfflineHelpers.languagesMatch(a, b)
+
+    fun matchesAttachedSubtitleId(fmtId: String?, targetId: String): Boolean {
+        if (fmtId.isNullOrBlank() || targetId.isBlank()) return false
+        return fmtId == targetId || fmtId.endsWith(":$targetId") || fmtId.endsWith("/$targetId")
+    }
+
+    fun displayLanguageName(code: String?): String {
+        val canonical = WatchOfflineHelpers.canonicalLanguageTag(code)
+        if (canonical.isEmpty()) return ""
+        val display = runCatching {
+            Locale.forLanguageTag(canonical).getDisplayLanguage(Locale.ENGLISH)
+        }.getOrNull()?.trim().orEmpty()
+        if (display.isEmpty()) return canonical.uppercase(Locale.US)
+        if (display.equals(canonical, ignoreCase = true) && canonical.length <= 3) {
+            return canonical.uppercase(Locale.US)
+        }
+        return display.replaceFirstChar { ch ->
+            if (ch.isLowerCase()) ch.titlecase(Locale.ENGLISH) else ch.toString()
+        }
+    }
+
+    fun formatEmbeddedSubtitleLabel(
+        language: String?,
+        rawLabel: String?,
+        isForced: Boolean = false,
+        fallbackNumber: Int = 1,
+    ): String {
+        val cleanRaw = rawLabel?.trim().orEmpty()
+        val langName = displayLanguageName(language)
+        val base = when {
+            cleanRaw.isNotEmpty() && langName.isNotEmpty() -> {
+                if (cleanRaw.contains(langName, ignoreCase = true)) {
+                    cleanRaw
+                } else {
+                    "$langName · $cleanRaw"
+                }
+            }
+            cleanRaw.isNotEmpty() -> cleanRaw
+            langName.isNotEmpty() -> langName
+            else -> "Subtitle $fallbackNumber"
+        }
+        return if (isForced && !base.contains("forced", ignoreCase = true)) {
+            "$base (Forced)"
+        } else {
+            base
+        }
+    }
+
+    private val SUBTITLE_VARIANT_TAGS: List<Regex> = listOf(
+        Regex("""\bsdh\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bcommentary\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bsigns\b""", RegexOption.IGNORE_CASE),
+    )
+
+    private fun hasConflictingVariantTag(a: String, b: String): Boolean {
+        return SUBTITLE_VARIANT_TAGS.any { rx ->
+            rx.containsMatchIn(a) != rx.containsMatchIn(b)
+        }
+    }
+
+    private fun isLikelyServerExternal(entry: PlayerSubtitleEntry): Boolean {
+        entry.isServerExternal?.let { return it }
+        return entry.label.contains("external", ignoreCase = true)
+    }
+
+    /**
+     * Merges offline sidecar subtitle files with embedded container text tracks reported by
+     * ExoPlayer's `onTracksChanged`.
+     * - Deduplicates non-external sidecars (previously extracted from embedded streams) 1-to-1
+     *   against matching embedded tracks so the selector never shows duplicate rows.
+     * - Preserves true external sidecars alongside embedded tracks (disambiguating colliding labels).
+     * - Guarantees unique track IDs for Compose list keys.
+     */
+    fun mergeOfflineSubtitles(
+        sidecars: List<PlayerSubtitleEntry>,
+        embedded: List<ExoEmbeddedTextTrack>,
+    ): List<PlayerSubtitleEntry> {
+        val dedupableSidecarIndices = sidecars.indices
+            .filter { !isLikelyServerExternal(sidecars[it]) }
+            .toMutableList()
+        val consumedSidecarIndices = mutableSetOf<Int>()
+
+        val survivingEmbedded = mutableListOf<PlayerSubtitleEntry>()
+        val seenEmbeddedKeys = mutableSetOf<String>()
+
+        for (track in embedded) {
+            val dedupeKey = "${track.groupIndex}:${track.trackIndex}"
+            if (!seenEmbeddedKeys.add(dedupeKey)) continue
+
+            val rawLabel = formatEmbeddedSubtitleLabel(
+                language = track.language,
+                rawLabel = track.label,
+                isForced = track.isForced,
+                fallbackNumber = track.groupIndex + 1,
+            )
+            val embLang = WatchOfflineHelpers.canonicalLanguageTag(track.language)
+
+            val matchingSidecarIdx = dedupableSidecarIndices.firstOrNull { sIdx ->
+                if (sIdx in consumedSidecarIndices) return@firstOrNull false
+                val s = sidecars[sIdx]
+                if (s.isForced != track.isForced) return@firstOrNull false
+                if (hasConflictingVariantTag(s.label, rawLabel)) return@firstOrNull false
+                val sLang = WatchOfflineHelpers.canonicalLanguageTag(s.language)
+                when {
+                    sLang.isNotEmpty() && embLang.isNotEmpty() -> WatchOfflineHelpers.languagesMatch(sLang, embLang)
+                    sLang.isEmpty() && embLang.isEmpty() -> s.label.equals(rawLabel, ignoreCase = true)
+                    else -> false
+                }
+            }
+            if (matchingSidecarIdx != null) {
+                consumedSidecarIndices.add(matchingSidecarIdx)
+                continue
+            }
+
+            survivingEmbedded.add(
+                PlayerSubtitleEntry(
+                    id = "exo:${track.groupIndex}:${track.trackIndex}",
+                    label = rawLabel,
+                    language = embLang.ifEmpty { track.language.orEmpty().trim() },
+                    uri = "",
+                    format = "",
+                    isExternal = false,
+                    isDefault = track.isDefault,
+                    isForced = track.isForced,
+                    isServerExternal = false,
+                    exoEmbeddedGroupIndex = track.groupIndex,
+                    exoTrackIndex = track.trackIndex,
+                    exoFormatId = track.formatId,
+                ),
+            )
+        }
+
+        val sidecarLabelsLower = sidecars.map { it.label.trim().lowercase(Locale.US) }.toSet()
+        val disambiguatedEmbedded = survivingEmbedded.map { entry ->
+            val norm = entry.label.trim().lowercase(Locale.US)
+            if (norm in sidecarLabelsLower && !entry.label.contains("embedded", ignoreCase = true)) {
+                entry.copy(label = "${entry.label} (Embedded)")
+            } else {
+                entry
+            }
+        }
+
+        val combined = sidecars + disambiguatedEmbedded
+        val labelCounts = mutableMapOf<String, Int>()
+        val usedIds = mutableSetOf<String>()
+        return combined.mapIndexed { idx, entry ->
+            val normLabel = entry.label.trim().lowercase(Locale.US)
+            val count = (labelCounts[normLabel] ?: 0) + 1
+            labelCounts[normLabel] = count
+            val finalLabel = if (count > 1) "${entry.label} ($count)" else entry.label
+            val finalId = if (usedIds.add(entry.id)) {
+                entry.id
+            } else {
+                var candidate = "${entry.id}_$idx"
+                while (!usedIds.add(candidate)) {
+                    candidate = "${candidate}_x"
+                }
+                candidate
+            }
+            if (finalLabel != entry.label || finalId != entry.id) {
+                entry.copy(id = finalId, label = finalLabel)
+            } else {
+                entry
+            }
+        }
     }
 
     fun ticksToMs(ticks: Long): Long = if (ticks <= 0L) 0L else ticks / TICKS_PER_MS

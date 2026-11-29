@@ -5746,8 +5746,9 @@ class TvSessionHub:
                         ws.send_json({"MessageType": "KeepAlive"})
                         last_keepalive = time.monotonic()
                     elif mtype == "KeepAlive":
-                        ws.send_json({"MessageType": "KeepAlive"})
-                        last_keepalive = time.monotonic()
+                        # Server-sent KeepAlive is only an acknowledgement; never echo it back
+                        # or we enter an infinite ping-pong loop with Jellyfin.
+                        pass
 
                 if sessions_active:
                     try:

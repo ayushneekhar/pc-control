@@ -832,20 +832,69 @@ class JellyfinTvRemoteTests(unittest.TestCase):
             # Interval between ForceKeepAlive reply and periodic KeepAlive should be ~1.0s (Data=2 -> 2/2=1.0)
             self.assertGreaterEqual(ka_times[1] - ka_times[0], 0.8)
 
-            # Server-initiated KeepAlive should also receive a reply
+            # Server-sent KeepAlive is only an acknowledgement and must NOT trigger an immediate reply
             before = len([m for _, m in sent if m.get("MessageType") == "KeepAlive"])
-            incoming.put(json.dumps({"MessageType": "KeepAlive"}))
-            deadline = time.monotonic() + 1.5
-            while time.monotonic() < deadline:
-                if len([m for _, m in sent if m.get("MessageType") == "KeepAlive"]) > before:
-                    break
-                time.sleep(0.02)
+            for _ in range(5):
+                incoming.put(json.dumps({"MessageType": "KeepAlive"}))
+            time.sleep(0.3)
             after = len([m for _, m in sent if m.get("MessageType") == "KeepAlive"])
-            self.assertGreater(after, before)
+            self.assertEqual(after, before)
         finally:
             hub.unsubscribe(q)
             hub.stop(timeout=2.0)
         self.assertTrue(closed.is_set())
+
+    def test_tv_session_hub_no_keepalive_pingpong(self):
+        """A server that echoes every client KeepAlive with KeepAlive must not cause a ping-pong loop."""
+        sent = []
+        echoed = []
+        incoming = queue.Queue()
+        incoming.put(json.dumps({"MessageType": "ForceKeepAlive", "Data": 2}))
+
+        class EchoKeepAliveWs:
+            def __init__(self, base_url, api_key):
+                pass
+
+            def connect(self):
+                pass
+
+            def send_json(self, obj):
+                sent.append((time.monotonic(), obj))
+                if obj.get("MessageType") == "KeepAlive":
+                    echoed.append(time.monotonic())
+                    incoming.put(json.dumps({"MessageType": "KeepAlive"}))
+
+            def recv_text(self, timeout=1.0):
+                try:
+                    return incoming.get(timeout=timeout)
+                except queue.Empty:
+                    return None
+
+            def close(self):
+                pass
+
+        hub = pcapi.TvSessionHub(ws_factory=EchoKeepAliveWs, idle_disconnect_sec=0.5, auto_start=True)
+        q = hub.subscribe(device_name="Lumio Arc 7")
+        try:
+            # Wait for ForceKeepAlive reply + 1 timer-driven KeepAlive (~1.0s interval), then a bit more
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                ka = [t for t, m in sent if m.get("MessageType") == "KeepAlive"]
+                if len(ka) >= 2:
+                    break
+                time.sleep(0.05)
+            time.sleep(0.35)
+
+            ka_times = [t for t, m in sent if m.get("MessageType") == "KeepAlive"]
+            self.assertGreaterEqual(len(ka_times), 2, f"expected >=2 KeepAlive messages, got {sent}")
+            self.assertLessEqual(len(ka_times), 3, f"KeepAlive ping-pong detected: sent {len(ka_times)} in ~1.4s")
+            self.assertEqual(len(echoed), len(ka_times))
+            # At most one client KeepAlive per ForceKeepAlive-derived interval (~1.0s)
+            for t1, t2 in zip(ka_times, ka_times[1:]):
+                self.assertGreaterEqual(t2 - t1, 0.8, f"KeepAlive sent too fast: {t2 - t1:.3f}s")
+        finally:
+            hub.unsubscribe(q)
+            hub.stop(timeout=2.0)
 
     def test_tv_session_hub_reuses_ws_across_idle_grace_then_cleanly_disconnects(self):
         connects = []

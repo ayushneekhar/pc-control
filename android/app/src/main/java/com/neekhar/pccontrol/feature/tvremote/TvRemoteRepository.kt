@@ -2,9 +2,25 @@ package com.neekhar.pccontrol.feature.tvremote
 
 import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.network.PcApiClient
+import com.neekhar.pccontrol.core.network.SseMessage
 import com.neekhar.pccontrol.feature.seerr.PlayOnTvRequestBody
 import com.neekhar.pccontrol.feature.seerr.PlayOnTvResponse
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.serialization.Serializable
 import java.net.URLEncoder
+
+sealed interface TvStreamMessage {
+    data object Connected : TvStreamMessage
+    data class SessionUpdate(val event: TvStreamEvent) : TvStreamMessage
+    data class ServerError(val message: String) : TvStreamMessage
+    data class Reconnecting(val attempt: Int, val error: String?) : TvStreamMessage
+}
+
+@Serializable
+private data class TvStreamErrorPayload(
+    val error: String = "",
+)
 
 class TvRemoteRepository(
     private val api: PcApiClient,
@@ -20,19 +36,48 @@ class TvRemoteRepository(
         sessionId: String? = null,
         deviceName: String? = null,
     ): ApiResult<TvSessionResponse> {
-        val params = buildList {
-            sessionId?.trim()?.takeIf { it.isNotEmpty() }?.let {
-                add("sessionId=${URLEncoder.encode(it, "UTF-8")}")
-            }
-            deviceName?.trim()?.takeIf { it.isNotEmpty() }?.let {
-                add("deviceName=${URLEncoder.encode(it, "UTF-8")}")
-            }
-        }
-        val suffix = if (params.isNotEmpty()) "?${params.joinToString("&")}" else ""
+        val suffix = buildSessionQuerySuffix(sessionId, deviceName)
         return api.getJson<TvSessionResponse>(
             pathOrUrl = "/pc/api/jellyfin/tv/session$suffix",
             timeoutMs = 8_000L,
         )
+    }
+
+    fun streamSession(
+        sessionId: String? = null,
+        deviceName: String? = null,
+    ): Flow<TvStreamMessage> {
+        val suffix = buildSessionQuerySuffix(sessionId, deviceName)
+        return api.sseStatusFlow(
+            url = "/pc/api/jellyfin/tv/stream$suffix",
+            initialRetryMs = 1_500L,
+            maxRetryMs = 20_000L,
+        ).mapNotNull { msg ->
+            when (msg) {
+                is SseMessage.Connected -> TvStreamMessage.Connected
+                is SseMessage.Reconnecting -> TvStreamMessage.Reconnecting(
+                    attempt = msg.attempt,
+                    error = msg.error,
+                )
+                is SseMessage.Event -> {
+                    when (msg.event.event) {
+                        "session" -> runCatching {
+                            api.json.decodeFromString<TvStreamEvent>(msg.event.data)
+                        }.getOrNull()?.let { TvStreamMessage.SessionUpdate(it) }
+
+                        "error" -> {
+                            val err = runCatching {
+                                api.json.decodeFromString<TvStreamErrorPayload>(msg.event.data).error
+                            }.getOrNull()?.takeIf { it.isNotBlank() }
+                                ?: "TV session stream error"
+                            TvStreamMessage.ServerError(err)
+                        }
+
+                        else -> null
+                    }
+                }
+            }
+        }
     }
 
     suspend fun sendCommand(request: TvCommandRequest): ApiResult<TvCommandResponse> {
@@ -77,5 +122,31 @@ class TvRemoteRepository(
     fun resolveImageUrl(pathOrUrl: String?): String? {
         val trimmed = pathOrUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         return api.resolveUrl(trimmed)
+    }
+
+    fun resolveTailscaleUrl(pathOrUrl: String?): String {
+        val raw = pathOrUrl?.trim().orEmpty()
+        if (raw.isEmpty()) return ""
+        if (raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)) {
+            return raw
+        }
+        val base = api.tailscaleBaseUrl.trimEnd('/')
+        val norm = if (raw.startsWith("/")) raw else "/$raw"
+        return "$base$norm"
+    }
+
+    private fun buildSessionQuerySuffix(
+        sessionId: String?,
+        deviceName: String?,
+    ): String {
+        val params = buildList {
+            sessionId?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                add("sessionId=${URLEncoder.encode(it, "UTF-8")}")
+            }
+            deviceName?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                add("deviceName=${URLEncoder.encode(it, "UTF-8")}")
+            }
+        }
+        return if (params.isNotEmpty()) "?${params.joinToString("&")}" else ""
     }
 }

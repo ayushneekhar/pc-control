@@ -26,6 +26,7 @@ class FakeJellyfinTvServer:
         self.sessions = []
         self.images = {}  # (item_id, image_type) -> (bytes, content_type)
         self.segments = {}  # item_id -> list of segment dicts
+        self.items = {}  # item_id -> item metadata dict
         self.requests = []
         self.missing_sessions = set()
         outer = self
@@ -71,6 +72,15 @@ class FakeJellyfinTvServer:
                     if segs is None:
                         return self._send_json(404, {"error": "not found"})
                     return self._send_json(200, {"Items": segs})
+                if len(parts) == 4 and parts[0] == "Users" and parts[2] == "Items":
+                    it = outer.items.get(parts[3])
+                    if it is None:
+                        return self._send_json(404, {"error": "not found"})
+                    return self._send_json(200, it)
+                if len(parts) == 1 and parts[0] == "Items":
+                    ids = (urllib.parse.parse_qs(parsed.query).get("Ids") or [""])[0].split(",")
+                    found = [outer.items[i] for i in ids if i in outer.items]
+                    return self._send_json(200, {"Items": found})
                 if len(parts) == 4 and parts[0] == "Items" and parts[2] == "Images":
                     item_id, img_type = parts[1], parts[3]
                     img = outer.images.get((item_id, img_type))
@@ -672,6 +682,111 @@ class JellyfinTvRemoteTests(unittest.TestCase):
         self.assertEqual(len(body2["segments"]), 2)
         seg_reqs = [r for r in self.jf.requests if r["path"] == f"/MediaSegments/{EPISODE_ID}"]
         self.assertEqual(len(seg_reqs), 1)
+
+    def test_tv_session_includes_chapters_trickplay_tmdb_and_playback_rate(self):
+        self.jf.items[MOVIE_ID] = {
+            "Id": MOVIE_ID,
+            "Type": "Movie",
+            "ProviderIds": {"Tmdb": "693134"},
+            "MediaSources": [{"Id": MOVIE_ID}],
+            "Chapters": [
+                {"Name": "Prologue", "StartPositionTicks": 0},
+                {"Name": "Arrakis", "StartPositionTicks": 6_000_000_000},
+            ],
+            "Trickplay": {
+                MOVIE_ID: {
+                    "320": {
+                        "Width": 320,
+                        "Height": 180,
+                        "TileWidth": 10,
+                        "TileHeight": 10,
+                        "ThumbnailCount": 240,
+                        "Interval": 10000,
+                    }
+                }
+            },
+        }
+        self.jf.sessions = [
+            {
+                "Id": "sess-tv-rich",
+                "DeviceName": "Lumio Arc 7",
+                "Client": "Android TV",
+                "UserId": "9ea4a2cdbf034020a25e837e94e5cfd9",
+                "SupportsRemoteControl": True,
+                "PlayState": {
+                    "IsPaused": False,
+                    "CanSeek": True,
+                    "PositionTicks": 1_000_000_000,
+                    "PlaybackRate": 1.25,
+                },
+                "NowPlayingItem": {
+                    "Id": MOVIE_ID,
+                    "Name": "Dune: Part Two",
+                    "Type": "Movie",
+                    "ProductionYear": 2024,
+                    "RunTimeTicks": 99_600_000_000,
+                },
+                "SupportedCommands": ["SetPlaybackRate", "VolumeUp"],
+            }
+        ]
+
+        code, body = pcapi.jellyfin_tv_session()
+        self.assertEqual(code, 200)
+        self.assertEqual(body["playbackRate"], 1.25)
+        self.assertEqual(body["nowPlaying"]["tmdbId"], 693134)
+        self.assertEqual(len(body["chapters"]), 2)
+        self.assertEqual(body["chapters"][0]["name"], "Prologue")
+        self.assertEqual(body["chapters"][1]["startPositionTicks"], 6_000_000_000)
+        self.assertIsNotNone(body["trickplay"])
+        self.assertEqual(body["trickplay"]["width"], 320)
+        self.assertEqual(body["trickplay"]["thumbnailCount"], 240)
+
+    def test_set_playback_rate_command_validation_and_dispatch(self):
+        self._seed_active_session()
+        code, body = pcapi.jellyfin_tv_command({"command": "SetPlaybackRate", "playbackRate": 1.5})
+        self.assertEqual(code, 200)
+        self.assertEqual(body["command"], "SetPlaybackRate")
+        self.assertEqual(self.jf.requests[-1]["path"], "/Sessions/sess-tv-1/Command")
+        self.assertEqual(
+            self.jf.requests[-1]["body"],
+            {"Name": "SetPlaybackRate", "Arguments": {"PlaybackRate": "1.5"}},
+        )
+        self.assertEqual(pcapi.jellyfin_tv_command({"command": "SetPlaybackRate"})[0], 400)
+        self.assertEqual(pcapi.jellyfin_tv_command({"command": "SetPlaybackRate", "playbackRate": 5.0})[0], 400)
+        self.assertEqual(pcapi.jellyfin_tv_command({"command": "SetPlaybackRate", "playbackRate": 0.1})[0], 400)
+
+    def test_tv_session_hub_broadcasts_and_deduplicates(self):
+        hub = pcapi.TvSessionHub(ws_factory=lambda *_: None, idle_disconnect_sec=0.1, auto_start=False)
+        q = hub.subscribe(device_name="Lumio Arc 7")
+        try:
+            sessions = [
+                {
+                    "Id": "sess-hub-1",
+                    "DeviceName": "Lumio Arc 7",
+                    "Client": "Android TV",
+                    "SupportsRemoteControl": True,
+                    "PlayState": {"IsPaused": False, "PositionTicks": 100_000_000},
+                    "NowPlayingItem": {"Id": MOVIE_ID, "Name": "Arrival", "Type": "Movie", "RunTimeTicks": 3_000_000_000},
+                }
+            ]
+            hub.broadcast_sessions(sessions, force=False)
+            ev, data = q.get(timeout=2)
+            self.assertEqual(ev, "session")
+            self.assertEqual(data["session"]["sessionId"], "sess-hub-1")
+            self.assertEqual(len(data["devices"]), 1)
+
+            # Identical state immediately after -> deduplicated
+            hub.broadcast_sessions(sessions, force=False)
+            self.assertTrue(q.empty())
+
+            # Pause state change -> published immediately
+            sessions[0]["PlayState"]["IsPaused"] = True
+            hub.broadcast_sessions(sessions, force=False)
+            ev2, data2 = q.get(timeout=2)
+            self.assertEqual(ev2, "session")
+            self.assertTrue(data2["session"]["isPaused"])
+        finally:
+            hub.unsubscribe(q)
 
 
 if __name__ == "__main__":

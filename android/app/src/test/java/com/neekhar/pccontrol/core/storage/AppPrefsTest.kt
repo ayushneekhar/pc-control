@@ -7,21 +7,21 @@ import androidx.datastore.preferences.core.preferencesOf
 import androidx.datastore.preferences.core.stringPreferencesKey
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class AppPrefsTest {
 
     private class FakePreferencesDataStore(
@@ -45,17 +45,16 @@ class AppPrefsTest {
     }
 
     @Test
-    fun awaitLoaded_suspendsUntilFirstEmissionAndReturnsPersistedSnapshot() = runBlocking {
+    fun awaitLoaded_suspendsUntilFirstEmissionAndReturnsPersistedSnapshot() = runTest {
         val gate = CompletableDeferred<Preferences>()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val scope = CoroutineScope(SupervisorJob() + UnconfinedTestDispatcher(testScheduler))
         try {
             val prefs = AppPrefs(
                 dataStore = FakePreferencesDataStore(initialGate = gate),
                 scope = scope,
             )
 
-            val pending = async { prefs.awaitLoaded() }
-            delay(50L)
+            val pending = async(UnconfinedTestDispatcher(testScheduler)) { prefs.awaitLoaded() }
             assertFalse("awaitLoaded must wait for initial DataStore emission", pending.isCompleted)
 
             gate.complete(
@@ -66,7 +65,7 @@ class AppPrefsTest {
                 ),
             )
 
-            val snap = withTimeout(5_000L) { pending.await() }
+            val snap = pending.await()
             assertEquals("https://custom-host.ts.net", snap.serverUrl)
             assertEquals("secret-token", snap.chatToken)
             assertEquals("fcm-persisted", snap.pushToken)
@@ -77,8 +76,8 @@ class AppPrefsTest {
     }
 
     @Test
-    fun awaitLoaded_returnsUpdatedSnapshotAfterMutations() = runBlocking {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    fun awaitLoaded_returnsUpdatedSnapshotAfterMutations() = runTest {
+        val scope = CoroutineScope(SupervisorJob() + UnconfinedTestDispatcher(testScheduler))
         try {
             val prefs = AppPrefs(
                 dataStore = FakePreferencesDataStore(
@@ -89,7 +88,7 @@ class AppPrefsTest {
                 scope = scope,
             )
 
-            val initial = withTimeout(5_000L) { prefs.awaitLoaded() }
+            val initial = prefs.awaitLoaded()
             assertEquals("https://initial.ts.net", initial.serverUrl)
 
             prefs.setServerUrl("https://updated.ts.net///")
@@ -101,7 +100,7 @@ class AppPrefsTest {
             )
             prefs.setPushStatus(token = "fcm-updated", error = null)
 
-            val afterUpdate = withTimeout(5_000L) { prefs.awaitLoaded() }
+            val afterUpdate = prefs.awaitLoaded()
             assertEquals("https://updated.ts.net", afterUpdate.serverUrl)
             assertEquals("https://api.neekhar.dev", afterUpdate.apiUrl)
             assertEquals("tok-1", afterUpdate.apiToken)

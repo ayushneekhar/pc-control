@@ -648,6 +648,7 @@ class WatchService:
         self._library_index_cache = (0.0, None)
         self._genres_cache = {}  # "movie"|"tv" -> (ts, list)
         self._segments_cache = {}  # (jf_base_url, item_id) -> (ts, list)
+        self._tv_meta_cache = {}  # (jf_base_url, item_id, series_id) -> (ts, dict)
         self._userdata_last_write = {}  # item_id -> (ts, pos_ticks)
 
     def invalidate_caches(self, clear_library=False, clear_segments=False):
@@ -655,8 +656,10 @@ class WatchService:
             self._home_cache = (0.0, None)
             if clear_library:
                 self._library_index_cache = (0.0, None)
+                self._tv_meta_cache.clear()
             if clear_segments:
                 self._segments_cache.clear()
+                self._tv_meta_cache.clear()
 
     def get_media_segments(self, item_id, uid=None, use_cache=True):
         """Fetch Jellyfin /MediaSegments/{itemId} with 5-minute in-memory TTL caching and graceful fallback."""
@@ -705,6 +708,100 @@ class WatchService:
                     self._segments_cache.pop(oldest, None)
             self._segments_cache[cache_key] = (time.time(), segments)
         return list(segments)
+
+    def get_tv_item_metadata(self, item_id, series_id=None, uid=None, use_cache=True):
+        """Fetch cached chapters, trickplay metadata, and TMDB ID for a playing TV item."""
+        empty = {"chapters": [], "trickplay": None, "tmdbId": None}
+        norm_id = normalize_jf_id(item_id)
+        if not norm_id:
+            return empty
+        norm_series = normalize_jf_id(series_id) if series_id else None
+        base_key = self._jellyfin_url_fn().rstrip("/")
+        cache_key = (base_key, norm_id, norm_series or "")
+        now = time.time()
+        if use_cache:
+            with self._lock:
+                cached = self._tv_meta_cache.get(cache_key)
+                if cached is not None and (now - cached[0]) < SEGMENTS_CACHE_TTL_SEC:
+                    return dict(cached[1])
+
+        eff_uid = str(uid or "").strip() or None
+        if not eff_uid:
+            try:
+                eff_uid = self._jf_user_id(timeout=4)
+            except Exception:
+                eff_uid = None
+
+        fields = "Chapters,Trickplay,ProviderIds,MediaSources,SeriesId"
+        item = None
+        if eff_uid:
+            try:
+                item = self._jf_get(
+                    f"/Users/{eff_uid}/Items/{norm_id}?{urllib.parse.urlencode({'Fields': fields})}",
+                    timeout=5,
+                )
+            except Exception:
+                item = None
+        if not isinstance(item, dict):
+            try:
+                res = self._jf_get(
+                    f"/Items?{urllib.parse.urlencode({'Ids': norm_id, 'Fields': fields})}",
+                    timeout=5,
+                )
+                items = res.get("Items") if isinstance(res, dict) else None
+                if isinstance(items, list) and items and isinstance(items[0], dict):
+                    item = items[0]
+            except Exception:
+                item = None
+
+        if not isinstance(item, dict):
+            return empty
+
+        media_sources = item.get("MediaSources") if isinstance(item.get("MediaSources"), list) else []
+        ms_id = None
+        if media_sources and isinstance(media_sources[0], dict):
+            ms_id = str(media_sources[0].get("Id") or "").strip() or None
+
+        chapters = parse_chapters(item, norm_id)
+        trickplay = parse_trickplay_info(item, norm_id, media_source_id=ms_id)
+
+        item_type = str(item.get("Type") or "").strip().lower()
+        eff_series_id = norm_series or normalize_jf_id(item.get("SeriesId"))
+        tmdb_id = None
+        if item_type == "episode" and eff_series_id:
+            with self._lock:
+                lib_ts, lib_idx = self._library_index_cache
+                if lib_idx and isinstance(lib_idx.get("series_tmdb"), dict):
+                    tmdb_id = lib_idx["series_tmdb"].get(eff_series_id)
+            if not tmdb_id and eff_uid:
+                try:
+                    series_item = self._jf_get(
+                        f"/Users/{eff_uid}/Items/{eff_series_id}?{urllib.parse.urlencode({'Fields': 'ProviderIds'})}",
+                        timeout=4,
+                    )
+                    if isinstance(series_item, dict):
+                        tmdb_id = _parse_provider_tmdb(series_item.get("ProviderIds"))
+                except Exception:
+                    tmdb_id = None
+        else:
+            tmdb_id = _parse_provider_tmdb(item.get("ProviderIds"))
+
+        meta = {
+            "chapters": chapters,
+            "trickplay": trickplay,
+            "tmdbId": tmdb_id,
+        }
+        with self._lock:
+            if len(self._tv_meta_cache) >= SEGMENTS_CACHE_MAX_ITEMS:
+                cutoff = time.time() - SEGMENTS_CACHE_TTL_SEC
+                expired = [k for k, (ts, _) in self._tv_meta_cache.items() if ts < cutoff]
+                for k in expired:
+                    self._tv_meta_cache.pop(k, None)
+                if len(self._tv_meta_cache) >= SEGMENTS_CACHE_MAX_ITEMS:
+                    oldest = min(self._tv_meta_cache.items(), key=lambda kv: kv[1][0])[0]
+                    self._tv_meta_cache.pop(oldest, None)
+            self._tv_meta_cache[cache_key] = (time.time(), meta)
+        return dict(meta)
 
     # ------------------------------------------------------------------ HTTP helpers
 
@@ -3158,6 +3255,34 @@ def parse_media_segments(raw):
         })
     out.sort(key=lambda s: (s["startTicks"], s["endTicks"]))
     return out
+
+
+def parse_chapters(item, item_id):
+    """Normalize Jellyfin item Chapters into sorted chapter dicts matching WatchChapter."""
+    norm_id = normalize_jf_id(item_id)
+    if not isinstance(item, dict):
+        return []
+    raw_chapters = item.get("Chapters") if isinstance(item.get("Chapters"), list) else []
+    chapters = []
+    for raw_idx, ch in enumerate(raw_chapters):
+        if not isinstance(ch, dict):
+            continue
+        st_ticks = _safe_int(ch.get("StartPositionTicks"))
+        if st_ticks is None or st_ticks < 0:
+            continue
+        img_tag = ch.get("ImageTag")
+        ch_img = (
+            _jf_img_url(norm_id, "Chapter", max_width=320, image_index=raw_idx)
+            if (norm_id and isinstance(img_tag, str) and img_tag.strip())
+            else None
+        )
+        chapters.append({
+            "name": _clip(ch.get("Name") or f"Chapter {len(chapters) + 1}", 120),
+            "startPositionTicks": st_ticks,
+            "imageUrl": ch_img,
+        })
+    chapters.sort(key=lambda c: c["startPositionTicks"])
+    return chapters
 
 
 def parse_trickplay_info(item, item_id, media_source_id=None, preferred_width=320):

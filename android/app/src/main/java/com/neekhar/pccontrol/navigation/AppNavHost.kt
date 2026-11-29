@@ -313,7 +313,13 @@ fun PcAppShell(
     )
     val tvRemoteViewModel: TvRemoteViewModel = viewModel(
         key = "pc_tv_remote_vm",
-        factory = simpleViewModelFactory { TvRemoteViewModel(container.tvRemoteRepository, container.prefs) },
+        factory = simpleViewModelFactory {
+            TvRemoteViewModel(
+                repository = container.tvRemoteRepository,
+                prefs = container.prefs,
+                watchPlayerRepository = container.watchPlayerRepository,
+            )
+        },
     )
 
     val rootState by rootViewModel.uiState.collectAsStateWithLifecycle()
@@ -643,6 +649,11 @@ fun PcAppShell(
                     viewModel = tvRemoteViewModel,
                     onBack = { nav.popBackStack() },
                     onOpenSeerr = { nav.navigate(PcRoute.Seerr) { launchSingleTop = true } },
+                    httpClient = container.apiClient.mediaStreamingClient(),
+                    onOpenDetail = { mediaType, id, seed ->
+                        if (seed != null) seerrItemSeeds["$mediaType:$id"] = seed
+                        nav.navigate(PcRoute.SeerrDetail(mediaType = mediaType, id = id))
+                    },
                 )
             },
             watchPlayer = { nav, route ->

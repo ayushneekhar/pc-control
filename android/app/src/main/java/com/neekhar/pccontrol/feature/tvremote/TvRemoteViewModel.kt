@@ -6,13 +6,18 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.storage.AppPrefs
+import com.neekhar.pccontrol.feature.watch.player.WatchChapter
 import com.neekhar.pccontrol.feature.watch.player.WatchMediaSegment
 import com.neekhar.pccontrol.feature.watch.player.WatchPlayerHelpers
+import com.neekhar.pccontrol.feature.watch.player.WatchPlayerRepository
+import com.neekhar.pccontrol.feature.watch.player.WatchRemoteSubtitle
+import com.neekhar.pccontrol.feature.watch.player.WatchTrickplayInfo
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -26,6 +31,7 @@ data class TvRemoteUiState(
     val selectedDeviceName: String? = null,
     val loaded: Boolean = false,
     val refreshing: Boolean = false,
+    val liveConnected: Boolean = false,
     val error: String? = null,
     val commandError: String? = null,
     val commandBusy: Boolean = false,
@@ -33,6 +39,15 @@ data class TvRemoteUiState(
     val isScrubbing: Boolean = false,
     val scrubPositionSeconds: Float = 0f,
     val showRemainingTime: Boolean = true,
+    val clockEpochMs: Long = System.currentTimeMillis(),
+    val resolvedTrickplay: WatchTrickplayInfo? = null,
+    val subtitleSearchAvailable: Boolean = false,
+    val subtitleSearchOpen: Boolean = false,
+    val subtitleSearchLanguage: String = "eng",
+    val subtitleSearchLoading: Boolean = false,
+    val subtitleSearchError: String? = null,
+    val subtitleSearchResults: List<WatchRemoteSubtitle> = emptyList(),
+    val downloadingSubtitleId: String? = null,
 ) {
     val connected: Boolean
         get() = session?.connected == true
@@ -64,8 +79,24 @@ data class TvRemoteUiState(
     val segments: List<WatchMediaSegment>
         get() = session?.segments.orEmpty()
 
+    val chapters: List<WatchChapter>
+        get() = session?.chapters.orEmpty()
+
     val displayedPositionMs: Long
         get() = (displayedPositionSeconds * 1_000.0).toLong().coerceAtLeast(0L)
+
+    val effectivePlaybackRate: Float
+        get() = session?.playbackRate?.takeIf { it.isFinite() && it > 0f } ?: 1.0f
+
+    val skipNavMode: TvSkipNavMode
+        get() = TvRemoteFormatters.resolveSkipNavMode(session?.nowPlaying, chapters)
+
+    val activeChapterTitle: String?
+        get() = if (isPlaying && chapters.isNotEmpty()) {
+            WatchPlayerHelpers.activeChapterTitle(chapters, displayedPositionMs)
+        } else {
+            null
+        }
 
     val activeSegment: WatchMediaSegment?
         get() = if (isPlaying && session?.canSeek == true) {
@@ -78,11 +109,13 @@ data class TvRemoteUiState(
 class TvRemoteViewModel(
     private val repository: TvRemoteRepository,
     private val prefs: AppPrefs? = null,
+    private val watchPlayerRepository: WatchPlayerRepository? = null,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
         TvRemoteUiState(
             selectedDeviceName = prefs?.current?.value?.lastTvDeviceName,
+            subtitleSearchAvailable = watchPlayerRepository != null,
         ),
     )
     val uiState: StateFlow<TvRemoteUiState> = _uiState.asStateFlow()
@@ -90,11 +123,12 @@ class TvRemoteViewModel(
     private var fullScreenActive: Boolean = false
     private val miniBarOwners = mutableSetOf<String>()
 
-    private var pollJob: Job? = null
-    private var activePollIntervalMs: Long = 0L
+    private var streamJob: Job? = null
+    private var activeStreamTarget: Pair<String?, String?>? = null
     private var tickJob: Job? = null
     private var resyncJob: Job? = null
     private var clearCommandErrorJob: Job? = null
+    private var subtitleSearchJob: Job? = null
     private var seekPositionLockUntilMs: Long = 0L
 
     fun resolveImageUrl(pathOrUrl: String?): String? = repository.resolveImageUrl(pathOrUrl)
@@ -102,13 +136,13 @@ class TvRemoteViewModel(
     fun setFullScreenActive(active: Boolean) {
         if (fullScreenActive == active) return
         fullScreenActive = active
-        reconcileLoops(immediateFetch = active)
+        reconcileLiveConnection(forceRestart = false)
     }
 
     fun setMiniBarOwnerActive(owner: String, active: Boolean) {
         val changed = if (active) miniBarOwners.add(owner) else miniBarOwners.remove(owner)
         if (!changed) return
-        reconcileLoops(immediateFetch = active && !fullScreenActive)
+        reconcileLiveConnection(forceRestart = false)
     }
 
     fun refreshNow(userInitiated: Boolean = false) {
@@ -163,6 +197,7 @@ class TvRemoteViewModel(
                 commandError = null,
             )
         }
+        reconcileLiveConnection(forceRestart = true)
         viewModelScope.launch {
             if (cleanName != null) {
                 prefs?.setLastTvDeviceName(cleanName)
@@ -254,6 +289,24 @@ class TvRemoteViewModel(
         )
     }
 
+    fun previousChapter() {
+        val state = _uiState.value
+        val targetMs = TvRemoteFormatters.previousChapterTargetMs(
+            chapters = state.chapters,
+            positionMs = state.displayedPositionMs,
+        ) ?: return
+        seekToPositionMs(targetMs)
+    }
+
+    fun nextChapter() {
+        val state = _uiState.value
+        val targetMs = TvRemoteFormatters.nextChapterTargetMs(
+            chapters = state.chapters,
+            positionMs = state.displayedPositionMs,
+        ) ?: return
+        seekToPositionMs(targetMs)
+    }
+
     fun seekToPositionMs(positionMs: Long) {
         val state = _uiState.value
         val dur = state.durationSeconds
@@ -327,6 +380,20 @@ class TvRemoteViewModel(
         )
     }
 
+    fun setPlaybackRate(rate: Float) {
+        val cur = _uiState.value.session ?: return
+        val clamped = rate.coerceIn(0.25f, 4.0f)
+        _uiState.update { it.copy(session = cur.copy(playbackRate = clamped)) }
+        sendCommand(
+            request = TvCommandRequest(
+                sessionId = cur.sessionId,
+                command = "SetPlaybackRate",
+                playbackRate = clamped,
+            ),
+            resyncDelayMs = 500L,
+        )
+    }
+
     fun volumeUp() {
         val sid = _uiState.value.session?.sessionId
         sendCommand(
@@ -352,6 +419,125 @@ class TvRemoteViewModel(
             request = TvCommandRequest(sessionId = cur?.sessionId, command = "ToggleMute"),
             resyncDelayMs = 450L,
         )
+    }
+
+    fun openSubtitleSearch(language: String = _uiState.value.subtitleSearchLanguage) {
+        val repo = watchPlayerRepository ?: return
+        val itemId = _uiState.value.session?.nowPlaying?.itemId?.trim().orEmpty()
+        if (itemId.isEmpty()) return
+        val lang = language.trim().lowercase().ifBlank { "eng" }
+        subtitleSearchJob?.cancel()
+        _uiState.update {
+            it.copy(
+                subtitleSearchOpen = true,
+                subtitleSearchLanguage = lang,
+                subtitleSearchLoading = true,
+                subtitleSearchError = null,
+            )
+        }
+        subtitleSearchJob = viewModelScope.launch {
+            when (val res = repo.searchRemoteSubtitles(itemId, lang)) {
+                is ApiResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            subtitleSearchLoading = false,
+                            subtitleSearchError = null,
+                            subtitleSearchResults = res.data.results,
+                        )
+                    }
+                }
+                is ApiResult.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            subtitleSearchLoading = false,
+                            subtitleSearchError = res.message,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun closeSubtitleSearch() {
+        subtitleSearchJob?.cancel()
+        _uiState.update {
+            it.copy(
+                subtitleSearchOpen = false,
+                subtitleSearchLoading = false,
+                subtitleSearchError = null,
+            )
+        }
+    }
+
+    fun downloadRemoteSubtitle(
+        sub: WatchRemoteSubtitle,
+        onCompleted: () -> Unit = {},
+    ) {
+        val repo = watchPlayerRepository ?: return
+        val st = _uiState.value
+        val curSession = st.session ?: return
+        val itemId = curSession.nowPlaying?.itemId?.trim().orEmpty()
+        if (itemId.isEmpty() || sub.id.isBlank() || st.downloadingSubtitleId != null) return
+
+        val previousTracks = curSession.subtitleTracks
+        viewModelScope.launch {
+            _uiState.update { it.copy(downloadingSubtitleId = sub.id, subtitleSearchError = null) }
+            when (val res = repo.downloadRemoteSubtitle(itemId, sub.id)) {
+                is ApiResult.Success -> {
+                    repo.clearPlaybackCache()
+                    val updatedTracks = res.data.subtitleTracks.map { tr ->
+                        TvSubtitleTrack(
+                            index = tr.index,
+                            displayTitle = tr.displayTitle.ifBlank {
+                                tr.language.uppercase().ifBlank { "Subtitle ${tr.index}" }
+                            },
+                            language = tr.language.takeIf { it.isNotBlank() },
+                            codec = tr.codec.takeIf { it.isNotBlank() },
+                            isExternal = tr.isExternal,
+                            isDefault = tr.isDefault,
+                        )
+                    }
+                    val pickedIdx = TvRemoteFormatters.pickDownloadedSubtitleIndex(
+                        previousTracks = previousTracks,
+                        updatedTracks = updatedTracks,
+                    )
+                    _uiState.update { cur ->
+                        val nextSession = cur.session?.let { s ->
+                            val mergedTracks = if (updatedTracks.isNotEmpty()) updatedTracks else s.subtitleTracks
+                            s.copy(
+                                subtitleTracks = mergedTracks,
+                                subtitleStreamIndex = pickedIdx ?: s.subtitleStreamIndex,
+                            )
+                        }
+                        cur.copy(
+                            session = nextSession,
+                            downloadingSubtitleId = null,
+                            subtitleSearchOpen = false,
+                            subtitleSearchError = null,
+                        )
+                    }
+                    // Refresh session so Jellyfin exposes the newly downloaded stream, then select it on TV
+                    fetchSessionInternal()
+                    val refreshedTracks = _uiState.value.session?.subtitleTracks.orEmpty()
+                    val finalIdx = pickedIdx ?: TvRemoteFormatters.pickDownloadedSubtitleIndex(
+                        previousTracks = previousTracks,
+                        updatedTracks = refreshedTracks,
+                    )
+                    if (finalIdx != null && finalIdx >= 0) {
+                        setSubtitleStream(finalIdx)
+                    }
+                    onCompleted()
+                }
+                is ApiResult.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            downloadingSubtitleId = null,
+                            subtitleSearchError = res.message,
+                        )
+                    }
+                }
+            }
+        }
     }
 
     private fun sendCommand(
@@ -396,61 +582,137 @@ class TvRemoteViewModel(
         }
     }
 
-    private fun reconcileLoops(immediateFetch: Boolean) {
-        val desiredIntervalMs = when {
-            fullScreenActive -> FULL_SCREEN_POLL_MS
-            miniBarOwners.isNotEmpty() -> MINI_BAR_POLL_MS
-            else -> 0L
-        }
-
-        if (desiredIntervalMs == 0L) {
-            pollJob?.cancel()
-            pollJob = null
-            activePollIntervalMs = 0L
+    private fun reconcileLiveConnection(forceRestart: Boolean) {
+        val active = fullScreenActive || miniBarOwners.isNotEmpty()
+        if (!active) {
+            streamJob?.cancel()
+            streamJob = null
+            activeStreamTarget = null
             tickJob?.cancel()
             tickJob = null
             resyncJob?.cancel()
             resyncJob = null
+            subtitleSearchJob?.cancel()
+            subtitleSearchJob = null
+            _uiState.update { it.copy(liveConnected = false) }
             return
         }
 
-        if (pollJob?.isActive != true || activePollIntervalMs != desiredIntervalMs) {
-            pollJob?.cancel()
-            activePollIntervalMs = desiredIntervalMs
-            pollJob = viewModelScope.launch {
-                fetchSessionInternal()
-                while (isActive) {
-                    delay(desiredIntervalMs)
-                    fetchSessionInternal()
-                }
-            }
-        } else if (immediateFetch) {
-            viewModelScope.launch { fetchSessionInternal() }
-        }
+        val cur = _uiState.value
+        val desiredTarget = cur.selectedSessionId?.takeIf { it.isNotBlank() } to
+            cur.selectedDeviceName?.takeIf { it.isNotBlank() }
 
-        val shouldTick = fullScreenActive || miniBarOwners.isNotEmpty()
-        if (shouldTick) {
-            if (tickJob?.isActive != true) {
-                tickJob = viewModelScope.launch {
-                    while (isActive) {
-                        delay(LOCAL_TICK_MS)
-                        _uiState.update { cur ->
-                            if (!cur.isPlaying || cur.isPaused || cur.isScrubbing) {
-                                cur
-                            } else {
-                                val dur = cur.durationSeconds
-                                val next = (cur.interpolatedPositionSeconds + 1.0).let { v ->
-                                    if (dur > 0.0) v.coerceAtMost(dur) else v
-                                }
-                                cur.copy(interpolatedPositionSeconds = next)
+        if (forceRestart || streamJob?.isActive != true || activeStreamTarget != desiredTarget) {
+            streamJob?.cancel()
+            activeStreamTarget = desiredTarget
+            streamJob = viewModelScope.launch {
+                repository.streamSession(
+                    sessionId = desiredTarget.first,
+                    deviceName = desiredTarget.second,
+                ).catch { err ->
+                    _uiState.update { st ->
+                        st.copy(
+                            liveConnected = false,
+                            loaded = true,
+                            error = st.error ?: err.message,
+                        )
+                    }
+                }.collect { msg ->
+                    when (msg) {
+                        is TvStreamMessage.Connected -> {
+                            _uiState.update { it.copy(liveConnected = true) }
+                        }
+                        is TvStreamMessage.SessionUpdate -> {
+                            applySessionPayload(
+                                data = msg.event.session,
+                                devices = msg.event.devices,
+                            )
+                        }
+                        is TvStreamMessage.ServerError -> {
+                            _uiState.update { st ->
+                                st.copy(
+                                    loaded = true,
+                                    error = msg.message,
+                                )
+                            }
+                        }
+                        is TvStreamMessage.Reconnecting -> {
+                            _uiState.update { it.copy(liveConnected = false) }
+                            if (msg.attempt == 1 && msg.error?.contains("404") == true) {
+                                // Graceful fallback if connected to an older server without /tv/stream
+                                fetchSessionInternal()
                             }
                         }
                     }
                 }
             }
-        } else {
-            tickJob?.cancel()
-            tickJob = null
+        }
+
+        if (tickJob?.isActive != true) {
+            tickJob = viewModelScope.launch {
+                while (isActive) {
+                    delay(LOCAL_TICK_MS)
+                    val nowEpoch = System.currentTimeMillis()
+                    _uiState.update { st ->
+                        if (!st.isPlaying || st.isPaused || st.isScrubbing) {
+                            st.copy(clockEpochMs = nowEpoch)
+                        } else {
+                            val dur = st.durationSeconds
+                            val step = st.effectivePlaybackRate.toDouble()
+                            val next = (st.interpolatedPositionSeconds + step).let { v ->
+                                if (dur > 0.0) v.coerceAtMost(dur) else v
+                            }
+                            st.copy(
+                                interpolatedPositionSeconds = next,
+                                clockEpochMs = nowEpoch,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun applySessionPayload(
+        data: TvSessionResponse,
+        devices: List<TvDeviceInfo>? = null,
+    ) {
+        val nowMs = SystemClock.elapsedRealtime()
+        val nowEpoch = System.currentTimeMillis()
+        val resolvedTp = data.trickplay?.takeIf {
+            it.thumbnailCount > 0 && it.tileUrlTemplate.isNotBlank()
+        }?.let { tp ->
+            tp.copy(tileUrlTemplate = repository.resolveTailscaleUrl(tp.tileUrlTemplate))
+        }
+
+        _uiState.update { cur ->
+            val prevItemId = cur.session?.nowPlaying?.itemId
+            val nextItemId = data.nowPlaying?.itemId
+            val itemChanged = prevItemId != nextItemId
+            val keepLocalPos = !itemChanged && (cur.isScrubbing || nowMs < seekPositionLockUntilMs)
+            val nextPos = when {
+                !data.connected || !data.isPlaying -> 0.0
+                keepLocalPos -> cur.interpolatedPositionSeconds
+                else -> data.positionSeconds.coerceAtLeast(0.0)
+            }
+            cur.copy(
+                session = data,
+                availableDevices = devices ?: cur.availableDevices,
+                selectedSessionId = if (data.connected && !data.sessionId.isNullOrBlank()) {
+                    data.sessionId
+                } else {
+                    cur.selectedSessionId
+                },
+                loaded = true,
+                error = null,
+                interpolatedPositionSeconds = nextPos,
+                clockEpochMs = nowEpoch,
+                resolvedTrickplay = resolvedTp,
+                subtitleSearchOpen = if (itemChanged) false else cur.subtitleSearchOpen,
+                subtitleSearchResults = if (itemChanged) emptyList() else cur.subtitleSearchResults,
+                subtitleSearchError = if (itemChanged) null else cur.subtitleSearchError,
+                downloadingSubtitleId = if (itemChanged) null else cur.downloadingSubtitleId,
+            )
         }
     }
 
@@ -460,27 +722,7 @@ class TvRemoteViewModel(
         val reqName = targetState.selectedDeviceName?.takeIf { it.isNotBlank() }
         when (val res = repository.getSession(sessionId = reqSid, deviceName = reqName)) {
             is ApiResult.Success -> {
-                val data = res.data
-                val nowMs = SystemClock.elapsedRealtime()
-                _uiState.update { cur ->
-                    val keepLocalPos = cur.isScrubbing || nowMs < seekPositionLockUntilMs
-                    val nextPos = when {
-                        !data.connected || !data.isPlaying -> 0.0
-                        keepLocalPos -> cur.interpolatedPositionSeconds
-                        else -> data.positionSeconds.coerceAtLeast(0.0)
-                    }
-                    cur.copy(
-                        session = data,
-                        selectedSessionId = if (data.connected && !data.sessionId.isNullOrBlank()) {
-                            data.sessionId
-                        } else {
-                            cur.selectedSessionId
-                        },
-                        loaded = true,
-                        error = null,
-                        interpolatedPositionSeconds = nextPos,
-                    )
-                }
+                applySessionPayload(res.data)
             }
             is ApiResult.Error -> {
                 _uiState.update { cur ->
@@ -494,16 +736,15 @@ class TvRemoteViewModel(
     }
 
     override fun onCleared() {
-        pollJob?.cancel()
+        streamJob?.cancel()
         tickJob?.cancel()
         resyncJob?.cancel()
         clearCommandErrorJob?.cancel()
+        subtitleSearchJob?.cancel()
         super.onCleared()
     }
 
     companion object {
-        private const val FULL_SCREEN_POLL_MS = 3_000L
-        private const val MINI_BAR_POLL_MS = 10_000L
         private const val LOCAL_TICK_MS = 1_000L
         private const val SEEK_LOCK_MS = 1_500L
     }

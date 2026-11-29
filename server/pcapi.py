@@ -968,8 +968,11 @@ def _jellyfin_dedup_check(key, now=None):
 def _handle_jellyfin_hook(p):
     """Process a Jellyfin Webhook payload -> (http_code, response_dict)."""
     nt = str(p.get("NotificationType") or "").strip().lower()
-    if nt in ("playbackstart", "playbackstop", "userdatasaved"):
-        _watch_service().invalidate_caches(clear_library=False)
+    if nt in ("playbackstart", "playbackstop", "userdatasaved", "playbackprogress"):
+        if nt != "playbackprogress":
+            _watch_service().invalidate_caches(clear_library=False)
+        if _TV_SESSION_HUB is not None:
+            _TV_SESSION_HUB.notify_activity()
         return 200, {"ok": True, "action": "cache_invalidated"}
     if nt == "itemdeleted":
         _watch_service().invalidate_caches(clear_library=True, clear_segments=True)
@@ -4383,6 +4386,7 @@ JELLYFIN_GENERAL_COMMANDS = {
     c.lower(): c for c in (
         "SetAudioStreamIndex", "SetSubtitleStreamIndex",
         "VolumeUp", "VolumeDown", "ToggleMute", "SetVolume",
+        "SetPlaybackRate",
     )
 }
 
@@ -4483,16 +4487,10 @@ def _jellyfin_tv_offline_response(target_device=None, explicit_device=False):
     }
 
 
-def jellyfin_tv_devices():
-    """Return all active remote-controllable Jellyfin sessions, sorted TVs first."""
+def _jellyfin_build_devices_payload(sessions):
+    """Build sorted remote-controllable Jellyfin device payload from a /Sessions list."""
     default_device, _ = _jellyfin_resolve_target_device(None)
     default_low = default_device.lower()
-    try:
-        key = _jellyfin_api_key()
-        sessions = _jellyfin_get_sessions(key, timeout=10)
-    except (OSError, ValueError) as e:
-        return 502, {"ok": False, "error": clip(f"Jellyfin TV devices lookup failed: {e}", 240)}
-
     devices = []
     for s in sessions if isinstance(sessions, list) else []:
         if not isinstance(s, dict):
@@ -4531,11 +4529,21 @@ def jellyfin_tv_devices():
         )
 
     devices.sort(key=_sort_key)
-    return 200, {
+    return {
         "ok": True,
         "devices": devices,
         "defaultDevice": default_device,
     }
+
+
+def jellyfin_tv_devices():
+    """Return all active remote-controllable Jellyfin sessions, sorted TVs first."""
+    try:
+        key = _jellyfin_api_key()
+        sessions = _jellyfin_get_sessions(key, timeout=10)
+    except (OSError, ValueError) as e:
+        return 502, {"ok": False, "error": clip(f"Jellyfin TV devices lookup failed: {e}", 240)}
+    return 200, _jellyfin_build_devices_payload(sessions)
 
 
 def _jellyfin_safe_int(val):
@@ -4566,15 +4574,10 @@ def _jellyfin_image_proxy_url(item_id, image_type="Primary", series_id=None):
     return f"/pc/api/jellyfin/image/{item_id}?{urllib.parse.urlencode(params)}"
 
 
-def jellyfin_tv_session(device_name=None, session_id=None):
-    """Return structured playback state for the active controllable Jellyfin TV session."""
+def _jellyfin_build_tv_session_payload(sessions, device_name=None, session_id=None):
+    """Build structured playback state dict from a Jellyfin /Sessions list."""
     explicit_sid = str(session_id or "").strip() or None
     target_device, explicit_device = _jellyfin_resolve_target_device(device_name)
-    try:
-        key = _jellyfin_api_key()
-        sessions = _jellyfin_get_sessions(key, timeout=10)
-    except (OSError, ValueError) as e:
-        return 502, {"ok": False, "error": clip(f"Jellyfin TV session lookup failed: {e}", 240)}
 
     session = _jellyfin_find_tv_session(
         sessions,
@@ -4583,7 +4586,7 @@ def jellyfin_tv_session(device_name=None, session_id=None):
         session_id=explicit_sid,
     )
     if not session:
-        return 200, {
+        return {
             "connected": False,
             "sessionId": None,
             "deviceName": target_device,
@@ -4593,6 +4596,7 @@ def jellyfin_tv_session(device_name=None, session_id=None):
             "isPaused": False,
             "isMuted": False,
             "volumeLevel": None,
+            "playbackRate": None,
             "positionTicks": 0,
             "runTimeTicks": 0,
             "positionSeconds": 0.0,
@@ -4604,6 +4608,8 @@ def jellyfin_tv_session(device_name=None, session_id=None):
             "audioTracks": [],
             "subtitleTracks": [],
             "segments": [],
+            "chapters": [],
+            "trickplay": None,
             "supportedCommands": [],
         }
 
@@ -4615,6 +4621,8 @@ def jellyfin_tv_session(device_name=None, session_id=None):
     runtime_ticks = max(0, _jellyfin_safe_int(now_item.get("RunTimeTicks")) or 0) if is_playing else 0
     vol_raw = _jellyfin_safe_int(play_state.get("VolumeLevel"))
     volume_level = max(0, min(100, vol_raw)) if vol_raw is not None else None
+    rate_raw = _jellyfin_safe_float(play_state.get("PlaybackRate"))
+    playback_rate = round(rate_raw, 2) if (rate_raw is not None and 0.25 <= rate_raw <= 4.0) else None
 
     if "CanSeek" in play_state:
         can_seek = bool(play_state.get("CanSeek")) and is_playing
@@ -4625,19 +4633,43 @@ def jellyfin_tv_session(device_name=None, session_id=None):
     audio_tracks = []
     subtitle_tracks = []
     segments = []
+    chapters = []
+    trickplay = None
     if is_playing:
         item_id = str(now_item.get("Id") or "").strip()
-        if item_id and JELLYFIN_ITEM_ID_RE.match(item_id):
-            try:
-                sess_uid = str(session.get("UserId") or "").strip() or None
-                segments = _watch_service().get_media_segments(item_id, uid=sess_uid, use_cache=True)
-            except Exception:
-                segments = []
         item_type = str(now_item.get("Type") or "").strip()
         series_id_raw = str(now_item.get("SeriesId") or "").strip()
         series_id = series_id_raw if JELLYFIN_ITEM_ID_RE.match(series_id_raw) else None
         parent_backdrop_raw = str(now_item.get("ParentBackdropItemId") or "").strip()
         parent_backdrop_id = parent_backdrop_raw if JELLYFIN_ITEM_ID_RE.match(parent_backdrop_raw) else None
+
+        chapters = watch_mod.parse_chapters(now_item, item_id) if item_id else []
+        tmdb_id = (
+            watch_mod._parse_provider_tmdb(now_item.get("ProviderIds"))
+            if item_type.lower() != "episode"
+            else None
+        )
+        if item_id and JELLYFIN_ITEM_ID_RE.match(item_id):
+            sess_uid = str(session.get("UserId") or "").strip() or None
+            try:
+                segments = _watch_service().get_media_segments(item_id, uid=sess_uid, use_cache=True)
+            except Exception:
+                segments = []
+            try:
+                meta = _watch_service().get_tv_item_metadata(
+                    item_id,
+                    series_id=series_id,
+                    uid=sess_uid,
+                    use_cache=True,
+                )
+                if not chapters and meta.get("chapters"):
+                    chapters = meta["chapters"]
+                if meta.get("trickplay"):
+                    trickplay = meta["trickplay"]
+                if not tmdb_id and meta.get("tmdbId"):
+                    tmdb_id = meta["tmdbId"]
+            except Exception:
+                pass
 
         poster_url = _jellyfin_image_proxy_url(item_id, "Primary", series_id=series_id)
         if not poster_url and series_id:
@@ -4651,11 +4683,13 @@ def jellyfin_tv_session(device_name=None, session_id=None):
             "itemId": item_id,
             "name": str(now_item.get("Name") or ""),
             "type": item_type,
+            "seriesId": series_id,
             "seriesName": (str(now_item["SeriesName"]) if now_item.get("SeriesName") else None),
             "seasonName": (str(now_item["SeasonName"]) if now_item.get("SeasonName") else None),
             "seasonNumber": _jellyfin_safe_int(now_item.get("ParentIndexNumber")),
             "episodeNumber": _jellyfin_safe_int(now_item.get("IndexNumber")),
             "year": _jellyfin_safe_int(now_item.get("ProductionYear")),
+            "tmdbId": tmdb_id,
             "posterUrl": poster_url,
             "backdropUrl": backdrop_url,
         }
@@ -4697,7 +4731,7 @@ def jellyfin_tv_session(device_name=None, session_id=None):
         if isinstance(c, str) and c.strip()
     ]
 
-    return 200, {
+    return {
         "connected": True,
         "sessionId": str(session["Id"]),
         "deviceName": str(session.get("DeviceName") or session.get("Client") or target_device),
@@ -4707,6 +4741,7 @@ def jellyfin_tv_session(device_name=None, session_id=None):
         "isPaused": bool(play_state.get("IsPaused")) if is_playing else False,
         "isMuted": bool(play_state.get("IsMuted")),
         "volumeLevel": volume_level,
+        "playbackRate": playback_rate,
         "positionTicks": pos_ticks,
         "runTimeTicks": runtime_ticks,
         "positionSeconds": round(pos_ticks / JELLYFIN_TICKS_PER_SEC, 3),
@@ -4718,8 +4753,20 @@ def jellyfin_tv_session(device_name=None, session_id=None):
         "audioTracks": audio_tracks,
         "subtitleTracks": subtitle_tracks,
         "segments": segments,
+        "chapters": chapters,
+        "trickplay": trickplay,
         "supportedCommands": supported,
     }
+
+
+def jellyfin_tv_session(device_name=None, session_id=None):
+    """Return structured playback state for the active controllable Jellyfin TV session."""
+    try:
+        key = _jellyfin_api_key()
+        sessions = _jellyfin_get_sessions(key, timeout=10)
+    except (OSError, ValueError) as e:
+        return 502, {"ok": False, "error": clip(f"Jellyfin TV session lookup failed: {e}", 240)}
+    return 200, _jellyfin_build_tv_session_payload(sessions, device_name=device_name, session_id=session_id)
 
 
 def jellyfin_tv_command(body):
@@ -4767,6 +4814,11 @@ def jellyfin_tv_command(body):
         if vol is None:
             return 400, {"ok": False, "error": "SetVolume requires numeric volume (0..100)"}
         cmd_args = {"Volume": str(max(0, min(100, int(round(vol)))))}
+    elif general_cmd == "SetPlaybackRate":
+        rate = _jellyfin_safe_float(body.get("playbackRate"))
+        if rate is None or rate < 0.25 or rate > 4.0:
+            return 400, {"ok": False, "error": "SetPlaybackRate requires numeric playbackRate (0.25..4.0)"}
+        cmd_args = {"PlaybackRate": f"{rate:g}"}
 
     explicit_sid = str(body.get("sessionId") or "").strip() or None
     target_device, explicit_device = _jellyfin_resolve_target_device(body.get("deviceName"))
@@ -4810,6 +4862,8 @@ def jellyfin_tv_command(body):
             )
             with urllib.request.urlopen(req, timeout=10) as r:
                 r.read()
+            if _TV_SESSION_HUB is not None:
+                _TV_SESSION_HUB.notify_activity()
             return 200, {
                 "ok": True,
                 "command": "SeekRelative",
@@ -4825,6 +4879,8 @@ def jellyfin_tv_command(body):
             req = urllib.request.Request(url, data=b"", method="POST", headers=headers)
             with urllib.request.urlopen(req, timeout=10) as r:
                 r.read()
+            if _TV_SESSION_HUB is not None:
+                _TV_SESSION_HUB.notify_activity()
             res = {"ok": True, "command": playstate_cmd, "sessionId": session_id}
             if playstate_cmd == "Seek":
                 res["positionTicks"] = seek_ticks
@@ -4841,6 +4897,8 @@ def jellyfin_tv_command(body):
         )
         with urllib.request.urlopen(req, timeout=10) as r:
             r.read()
+        if _TV_SESSION_HUB is not None:
+            _TV_SESSION_HUB.notify_activity()
         return 200, {"ok": True, "command": general_cmd, "sessionId": session_id}
     except urllib.error.HTTPError as e:
         if e.code == 404 and explicit_sid:
@@ -4848,6 +4906,355 @@ def jellyfin_tv_command(body):
         return 502, {"ok": False, "error": clip(f"Jellyfin TV command failed: HTTP {e.code}", 240)}
     except (OSError, ValueError) as e:
         return 502, {"ok": False, "error": clip(f"Jellyfin TV command failed: {e}", 240)}
+
+
+_WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+class _JellyfinWebSocketClient:
+    """Minimal RFC 6455 WebSocket client (stdlib-only) for Jellyfin's /socket session push stream."""
+
+    def __init__(self, base_url, api_key, device_id="pc-control-tv-hub", connect_timeout=8.0):
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.device_id = device_id
+        self.connect_timeout = connect_timeout
+        self._sock = None
+        self._buf = bytearray()
+
+    def connect(self):
+        parsed = urllib.parse.urlsplit(self.base_url)
+        use_tls = parsed.scheme.lower() in ("https", "wss")
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if use_tls else 80)
+        base_path = parsed.path.rstrip("/")
+        qs = urllib.parse.urlencode({"api_key": self.api_key, "deviceId": self.device_id})
+        ws_path = f"{base_path}/socket?{qs}"
+
+        raw_sock = socket.create_connection((host, port), timeout=self.connect_timeout)
+        try:
+            if use_tls:
+                import ssl
+                ctx = ssl.create_default_context()
+                sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+            else:
+                sock = raw_sock
+            ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+            host_hdr = host if port in (80, 443) else f"{host}:{port}"
+            req = (
+                f"GET {ws_path} HTTP/1.1\r\n"
+                f"Host: {host_hdr}\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {ws_key}\r\n"
+                f"Sec-WebSocket-Version: 13\r\n"
+                f"Authorization: MediaBrowser Token=\"{self.api_key}\"\r\n"
+                f"\r\n"
+            ).encode("ascii")
+            sock.sendall(req)
+
+            hdr_buf = bytearray()
+            while b"\r\n\r\n" not in hdr_buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise OSError("Jellyfin WebSocket closed during handshake")
+                hdr_buf.extend(chunk)
+                if len(hdr_buf) > 32768:
+                    raise OSError("Jellyfin WebSocket handshake header too large")
+
+            sep_idx = hdr_buf.index(b"\r\n\r\n")
+            raw_hdr = bytes(hdr_buf[:sep_idx]).decode("latin-1", errors="replace")
+            leftover = bytes(hdr_buf[sep_idx + 4:])
+            lines = raw_hdr.split("\r\n")
+            if not lines or " 101 " not in lines[0]:
+                raise OSError(f"Jellyfin WebSocket handshake rejected: {lines[0] if lines else 'empty'}")
+
+            hdrs = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    hdrs[k.strip().lower()] = v.strip()
+            expected_accept = base64.b64encode(
+                hashlib.sha1((ws_key + _WS_MAGIC_GUID).encode("ascii")).digest()
+            ).decode("ascii")
+            if hdrs.get("sec-websocket-accept") != expected_accept:
+                raise OSError("Jellyfin WebSocket handshake accept mismatch")
+
+            self._sock = sock
+            self._buf = bytearray(leftover)
+        except Exception:
+            try:
+                raw_sock.close()
+            except OSError:
+                pass
+            raise
+
+    def close(self):
+        sock = self._sock
+        self._sock = None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def _read_exact(self, n):
+        while len(self._buf) < n:
+            chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            if not chunk:
+                raise EOFError("WebSocket EOF")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def send_frame(self, opcode, payload=b""):
+        if self._sock is None:
+            raise OSError("WebSocket not connected")
+        data = payload if isinstance(payload, (bytes, bytearray)) else payload.encode("utf-8")
+        mask = os.urandom(4)
+        n = len(data)
+        header = bytearray([0x80 | (opcode & 0x0F)])
+        if n < 126:
+            header.append(0x80 | n)
+        elif n < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", n))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", n))
+        header.extend(mask)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+        self._sock.sendall(bytes(header) + masked)
+
+    def send_json(self, obj):
+        self.send_frame(0x1, json.dumps(obj, separators=(",", ":")).encode("utf-8"))
+
+    def recv_text(self, timeout=1.0):
+        """Return next complete text message, None on timeout, or raise EOFError/OSError on close."""
+        if self._sock is None:
+            raise OSError("WebSocket not connected")
+        self._sock.settimeout(timeout)
+        fragments = []
+        msg_opcode = None
+        while True:
+            try:
+                b1, b2 = self._read_exact(2)
+            except socket.timeout:
+                if not fragments:
+                    return None
+                continue
+            fin = (b1 & 0x80) != 0
+            opcode = b1 & 0x0F
+            masked = (b2 & 0x80) != 0
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._read_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._read_exact(8))[0]
+            if length > 8 * 1024 * 1024:
+                raise OSError("WebSocket frame too large")
+            mask_key = self._read_exact(4) if masked else None
+            payload = self._read_exact(length) if length > 0 else b""
+            if mask_key is not None:
+                payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+
+            if opcode == 0x8:  # Close
+                raise EOFError("WebSocket closed by server")
+            if opcode == 0x9:  # Ping
+                try:
+                    self.send_frame(0xA, payload)
+                except OSError:
+                    pass
+                continue
+            if opcode == 0xA:  # Pong
+                continue
+            if opcode in (0x1, 0x2):
+                msg_opcode = opcode
+                fragments = [payload]
+            elif opcode == 0x0 and msg_opcode is not None:
+                fragments.append(payload)
+            else:
+                continue
+
+            if fin and msg_opcode == 0x1:
+                return b"".join(fragments).decode("utf-8", errors="replace")
+            if fin:
+                fragments = []
+                msg_opcode = None
+
+
+class TvSessionHub:
+    """Event-driven TV session broadcaster backed by Jellyfin's native WebSocket /socket stream."""
+
+    def __init__(self, ws_factory=None, idle_disconnect_sec=15.0, auto_start=True):
+        self._lock = threading.Lock()
+        self._subscribers = {}  # queue -> {"session_id": str|None, "device_name": str|None, "last_sig": str|None, "last_pos": float, "last_ts": float}
+        self._wake = threading.Event()
+        self._activity = threading.Event()
+        self._worker = None
+        self._ws_factory = ws_factory
+        self._idle_disconnect_sec = idle_disconnect_sec
+        self._auto_start = auto_start
+
+    def subscribe(self, session_id=None, device_name=None):
+        q = queue.Queue(maxsize=64)
+        sub_info = {
+            "session_id": str(session_id or "").strip() or None,
+            "device_name": str(device_name or "").strip() or None,
+            "last_sig": None,
+            "last_pos": -1.0,
+            "last_ts": 0.0,
+        }
+        with self._lock:
+            self._subscribers[q] = sub_info
+            if self._auto_start and (self._worker is None or not self._worker.is_alive()):
+                self._worker = threading.Thread(target=self._run_loop, name="tv-session-hub", daemon=True)
+                self._worker.start()
+        self._wake.set()
+        return q
+
+    def unsubscribe(self, q):
+        with self._lock:
+            self._subscribers.pop(q, None)
+        self._wake.set()
+
+    def notify_activity(self):
+        self._activity.set()
+        self._wake.set()
+
+    def subscriber_count(self):
+        with self._lock:
+            return len(self._subscribers)
+
+    def _signature(self, payload, devices):
+        # Compare all semantic fields except fine-grained positionTicks/positionSeconds
+        sess_copy = dict(payload)
+        sess_copy.pop("positionTicks", None)
+        sess_copy.pop("positionSeconds", None)
+        return json.dumps({"s": sess_copy, "d": devices}, sort_keys=True, separators=(",", ":"))
+
+    def broadcast_sessions(self, sessions, force=False):
+        with self._lock:
+            subs = list(self._subscribers.items())
+        if not subs:
+            return
+        devices = _jellyfin_build_devices_payload(sessions)["devices"]
+        now = time.monotonic()
+        for q, info in subs:
+            sess_payload = _jellyfin_build_tv_session_payload(
+                sessions,
+                device_name=info["device_name"],
+                session_id=info["session_id"],
+            )
+            sig = self._signature(sess_payload, devices)
+            pos = float(sess_payload.get("positionSeconds") or 0.0)
+            is_playing = bool(sess_payload.get("isPlaying"))
+            pos_changed = is_playing and abs(pos - info["last_pos"]) >= 0.75
+            periodic_sync = is_playing and (now - info["last_ts"]) >= 4.0
+            if not force and sig == info["last_sig"] and not pos_changed and not periodic_sync:
+                continue
+            info["last_sig"] = sig
+            info["last_pos"] = pos
+            info["last_ts"] = now
+            msg = ("session", {"session": sess_payload, "devices": devices})
+            try:
+                q.put_nowait(msg)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait(msg)
+                except (queue.Empty, queue.Full):
+                    pass
+
+    def _refresh_via_http(self, force=True):
+        try:
+            key = _jellyfin_api_key()
+            sessions = _jellyfin_get_sessions(key, timeout=8)
+            self.broadcast_sessions(sessions, force=force)
+        except Exception:
+            pass
+
+    def _run_loop(self):
+        backoff = 1.5
+        empty_since = None
+        while True:
+            if self.subscriber_count() == 0:
+                if empty_since is None:
+                    empty_since = time.monotonic()
+                if time.monotonic() - empty_since >= self._idle_disconnect_sec:
+                    return
+                self._wake.wait(timeout=1.0)
+                self._wake.clear()
+                continue
+            empty_since = None
+
+            ws = None
+            try:
+                key = _jellyfin_api_key()
+                ws = self._ws_factory(JELLYFIN_URL, key) if self._ws_factory else _JellyfinWebSocketClient(JELLYFIN_URL, key)
+                ws.connect()
+                ws.send_json({"MessageType": "SessionsStart", "Data": "0,1500"})
+                backoff = 1.5
+                keepalive_interval = 25.0
+                last_keepalive = time.monotonic()
+
+                while self.subscriber_count() > 0:
+                    if self._activity.is_set():
+                        self._activity.clear()
+                        self._refresh_via_http(force=True)
+                    now = time.monotonic()
+                    if now - last_keepalive >= keepalive_interval:
+                        ws.send_json({"MessageType": "KeepAlive"})
+                        last_keepalive = now
+                    raw = ws.recv_text(timeout=1.0)
+                    if raw is None:
+                        continue
+                    try:
+                        frame = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if not isinstance(frame, dict):
+                        continue
+                    mtype = str(frame.get("MessageType") or "")
+                    if mtype == "Sessions" and isinstance(frame.get("Data"), list):
+                        self.broadcast_sessions(frame["Data"], force=False)
+                    elif mtype == "ForceKeepAlive":
+                        sec = _jellyfin_safe_int(frame.get("Data"))
+                        if sec and sec > 2:
+                            keepalive_interval = max(5.0, min(60.0, sec / 2.0))
+                        ws.send_json({"MessageType": "KeepAlive"})
+                        last_keepalive = time.monotonic()
+                    elif mtype == "KeepAlive":
+                        ws.send_json({"MessageType": "KeepAlive"})
+                        last_keepalive = time.monotonic()
+
+                try:
+                    ws.send_json({"MessageType": "SessionsStop"})
+                except OSError:
+                    pass
+            except Exception:
+                # Back off cleanly before reconnecting Jellyfin WebSocket
+                if self._wake.wait(timeout=backoff):
+                    self._wake.clear()
+                    if self._activity.is_set():
+                        self._activity.clear()
+                        if self.subscriber_count() > 0:
+                            self._refresh_via_http(force=True)
+                backoff = min(15.0, backoff * 2.0)
+            finally:
+                if ws is not None:
+                    ws.close()
+
+
+_TV_SESSION_HUB = None
+
+
+def _tv_session_hub():
+    global _TV_SESSION_HUB
+    if _TV_SESSION_HUB is None:
+        _TV_SESSION_HUB = TvSessionHub()
+    return _TV_SESSION_HUB
 
 
 def jellyfin_proxy_image(item_id, image_type_name="Primary", series_id=None, max_width=None, quality=None, include_etag=False, image_index=None):
@@ -6717,6 +7124,7 @@ class H(BaseHTTPRequestHandler):
                                                      "fingerprint": qs.get("fingerprint", [""])[0]}))
             if path == "/api/events": return self.sse()
             if path == "/api/space/jobs/stream": return self.sse_space_jobs()
+            if path == "/api/jellyfin/tv/stream": return self.sse_tv_session(qs)
             if path == "/api/crash": return self.send_json(200, {"crashes": CRASHES.list()})
             if path == "/api/downloads":
                 return self.send_json(200, {**DOWNLOADS.active(), "enabled": NOTIFY.wants("live")["app"],
@@ -7069,6 +7477,48 @@ class H(BaseHTTPRequestHandler):
             pass
         finally:
             mgr.unsubscribe(q)
+
+    def sse_tv_session(self, qs):
+        session_id = (qs.get("sessionId") or [None])[0]
+        device_name = (qs.get("deviceName") or [None])[0]
+        hub = _tv_session_hub()
+        q = hub.subscribe(session_id=session_id, device_name=device_name)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.close_connection = True
+            try:
+                key = _jellyfin_api_key()
+                sessions = _jellyfin_get_sessions(key, timeout=8)
+                initial_session = _jellyfin_build_tv_session_payload(
+                    sessions,
+                    device_name=device_name,
+                    session_id=session_id,
+                )
+                initial_devices = _jellyfin_build_devices_payload(sessions)["devices"]
+                self.write_event("session", {"session": initial_session, "devices": initial_devices})
+            except Exception as e:
+                self.write_event("error", {"error": clip(f"Jellyfin TV session lookup failed: {e}", 240)})
+            self.wfile.write(b"retry: 3000\n\n")
+            self.wfile.flush()
+            while True:
+                try:
+                    msg = q.get(timeout=SSE_KEEPALIVE_SEC)
+                except queue.Empty:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    continue
+                if msg is None:
+                    break
+                self.write_event(*msg)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            hub.unsubscribe(q)
 
     def write_event(self, event, data):
         self.wfile.write(f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode())

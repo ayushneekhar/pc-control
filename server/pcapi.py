@@ -51,6 +51,8 @@ POST /pc/api/hook/radarr|sonarr|seerr|jellyfin webhook ingest, needs the shared 
 POST /pc/api/crash                   {kind, ts, reason, where, text, trace_b64?, app, device, android}: a crash report
                                       the app uploads on its next start (stored in DATA_DIR/crashes, newest 30)
 GET  /pc/api/crash                    stored crash reports (no traces)
+POST /pc/api/apex/sync                raw SQLite snapshot from Apex fitness app (dedicated apex-sync-token auth)
+GET  /pc/api/apex/status              Apex snapshot metadata (dedicated apex-sync-token auth)
 GET  /pc/app.apk                      LEGACY (pre-1.2 builds' updater): serves the last laptop-hosted APK. Releases now
                                       go to GitHub Releases (scripts/release-apk.sh); remove this with apk_info/send_apk.
 
@@ -63,7 +65,7 @@ pc-api is NOT a security boundary for root: it runs as the agent's user, so it i
 by rootd. Only the phone's signature releases a command. The tailnet identity check below just keeps
 other tailnet nodes/users away from the service controls.
 """
-import base64, concurrent.futures, datetime, glob, hashlib, ipaddress, json, math, os, queue, secrets, re, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse
+import base64, concurrent.futures, datetime, glob, hashlib, hmac, ipaddress, json, math, os, queue, secrets, re, signal, socket, sqlite3, stat, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -159,6 +161,11 @@ ALLOWED_LOGINS = set(CONFIG.get("allowed_logins") or filter(None, [tailnet_owner
 ALLOW_UNAUTH_LOCAL = os.environ.get("PCAPI_ALLOW_LOCAL", "1") == "1"
 LOCAL_TOKEN_FILE = os.environ.get("PCAPI_LOCAL_TOKEN", os.path.join(CONF_DIR, "local-token"))
 API_TOKEN_FILE = os.path.join(CONF_DIR, "api-token")
+APEX_SYNC_TOKEN_FILE = os.environ.get("PCAPI_APEX_SYNC_TOKEN", os.path.join(CONF_DIR, "apex-sync-token"))
+APEX_DATA_DIR = os.environ.get("PCAPI_APEX_DATA", os.path.join(HOME, ".local", "share", "apex"))
+APEX_MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+APEX_SQLITE_MAGIC = b"SQLite format 3\x00"
+APEX_REQUIRED_TABLES = frozenset({"workouts", "workout_sessions", "workout_session_sets"})
 CF_ACCESS_TOKEN_FILE = os.path.join(CONF_DIR, "cf-access-token.json")
 DEFAULT_PUBLIC_API_URL = "https://api.neekhar.dev"
 SSE_KEEPALIVE_SEC = 20
@@ -232,6 +239,39 @@ def api_token_authorized(headers):
         return False
     cand = auth[7:].strip()
     return bool(cand) and secrets.compare_digest(cand, tok)
+
+
+def apex_sync_token():
+    """Dedicated bearer token for /pc/api/apex/* only, auto-created (mode 600)."""
+    try:
+        with open(APEX_SYNC_TOKEN_FILE, encoding="utf-8") as f:
+            s = f.read().strip()
+            if s:
+                return s
+    except FileNotFoundError:
+        pass
+    os.makedirs(os.path.dirname(APEX_SYNC_TOKEN_FILE), mode=0o700, exist_ok=True)
+    s = secrets.token_urlsafe(32)
+    fd = os.open(APEX_SYNC_TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(s + "\n")
+    try:
+        os.chmod(APEX_SYNC_TOKEN_FILE, 0o600)
+    except OSError:
+        pass
+    return s
+
+
+def apex_sync_token_authorized(headers):
+    """Verify `Authorization: Bearer <token>` against the scoped Apex sync token."""
+    tok = apex_sync_token()
+    if not tok:
+        return False
+    auth = (headers.get("Authorization") or "").strip() if headers is not None else ""
+    if not auth.lower().startswith("bearer "):
+        return False
+    cand = auth[7:].strip()
+    return bool(cand) and hmac.compare_digest(cand, tok)
 
 
 def load_cf_access_token():
@@ -3895,6 +3935,224 @@ class Crashes:
 CRASHES = Crashes()
 
 
+# ---------------------------------------------------------------- Apex fitness SQLite snapshots (/pc/api/apex/*)
+
+class ApexSync:
+    """Stores validated SQLite snapshots uploaded by the Apex fitness app (POST /pc/api/apex/sync).
+
+    Snapshots live in APEX_DATA_DIR/snapshots/apex-<UTC timestamp>.db (newest KEEP retained),
+    APEX_DATA_DIR/apex.db is atomically updated to point at the latest snapshot, and
+    APEX_DATA_DIR/meta.json tracks receivedAt, sizeBytes, clientTime, appVersion, and sha256.
+    """
+
+    KEEP = 10
+
+    def __init__(self, data_dir=None):
+        self._data_dir = data_dir
+        self.lock = threading.Lock()
+
+    @property
+    def data_dir(self):
+        return self._data_dir if self._data_dir is not None else APEX_DATA_DIR
+
+    @property
+    def snapshots_dir(self):
+        return os.path.join(self.data_dir, "snapshots")
+
+    @property
+    def db_link_path(self):
+        return os.path.join(self.data_dir, "apex.db")
+
+    @property
+    def meta_path(self):
+        return os.path.join(self.data_dir, "meta.json")
+
+    def _validate_sqlite(self, tmp_path):
+        uri = f"file:{urllib.parse.quote(tmp_path)}?mode=ro&immutable=1"
+        conn = None
+        try:
+            conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+            conn.execute("PRAGMA query_only = ON")
+            rows = conn.execute("PRAGMA integrity_check").fetchall()
+            if rows != [("ok",)]:
+                return f"sqlite integrity_check failed: {rows[:3]}"
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            missing = sorted(APEX_REQUIRED_TABLES - tables)
+            if missing:
+                return f"missing required Apex tables: {', '.join(missing)}"
+            return None
+        except sqlite3.Error as e:
+            return f"invalid SQLite database: {e}"
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _write_meta(self, meta):
+        os.makedirs(self.data_dir, mode=0o700, exist_ok=True)
+        tmp_meta = os.path.join(self.data_dir, f".meta-{secrets.token_hex(6)}.json.tmp")
+        fd = os.open(tmp_meta, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(meta, f, indent=2)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_meta, self.meta_path)
+        except Exception:
+            try:
+                os.remove(tmp_meta)
+            except OSError:
+                pass
+            raise
+
+    def _update_latest_link(self, snap_name):
+        tmp_link = os.path.join(self.data_dir, f".apex.db.{secrets.token_hex(6)}.tmp")
+        target = os.path.join("snapshots", snap_name)
+        try:
+            os.symlink(target, tmp_link)
+            os.replace(tmp_link, self.db_link_path)
+        except Exception:
+            try:
+                os.remove(tmp_link)
+            except OSError:
+                pass
+            raise
+
+    def _prune(self, keep_name=None):
+        try:
+            names = sorted(
+                f for f in os.listdir(self.snapshots_dir)
+                if f.startswith("apex-") and f.endswith(".db")
+            )
+        except FileNotFoundError:
+            return
+        if len(names) <= self.KEEP:
+            return
+        for old in names[:-self.KEEP]:
+            if keep_name and old == keep_name:
+                continue
+            try:
+                os.remove(os.path.join(self.snapshots_dir, old))
+            except FileNotFoundError:
+                pass
+
+    def status(self):
+        meta = load_json(self.meta_path, None)
+        if not isinstance(meta, dict):
+            return 200, {
+                "receivedAt": None,
+                "sizeBytes": None,
+                "clientTime": None,
+                "appVersion": None,
+                "sha256": None,
+            }
+        return 200, meta
+
+    def ingest_stream(self, rfile, content_length, client_time=None, app_version=None):
+        """Read raw SQLite bytes from rfile, validate, dedupe, and store atomically."""
+        os.makedirs(self.snapshots_dir, mode=0o700, exist_ok=True)
+        tmp_path = None
+        hasher = hashlib.sha256()
+        total_read = 0
+        header = bytearray()
+        drained = True
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix=".tmp-apex-", suffix=".db", dir=self.snapshots_dir)
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "wb") as f:
+                remaining = content_length
+                while remaining > 0:
+                    chunk = rfile.read(min(remaining, 256 * 1024))
+                    if not chunk:
+                        break
+                    total_read += len(chunk)
+                    remaining -= len(chunk)
+                    if total_read > APEX_MAX_UPLOAD_BYTES:
+                        drained = False
+                        return 413, {"error": "payload too large"}, drained
+                    if len(header) < len(APEX_SQLITE_MAGIC):
+                        need = len(APEX_SQLITE_MAGIC) - len(header)
+                        header.extend(chunk[:need])
+                        if len(header) == len(APEX_SQLITE_MAGIC) and bytes(header) != APEX_SQLITE_MAGIC:
+                            if 0 < remaining <= 256 * 1024:
+                                rfile.read(remaining)
+                            elif remaining > 256 * 1024:
+                                drained = False
+                            return 400, {"error": "invalid SQLite header"}, drained
+                    hasher.update(chunk)
+                    f.write(chunk)
+                f.flush()
+                os.fsync(f.fileno())
+
+            if total_read != content_length:
+                return 400, {"error": "incomplete request body"}, False
+            if len(header) < len(APEX_SQLITE_MAGIC) or bytes(header) != APEX_SQLITE_MAGIC:
+                return 400, {"error": "invalid SQLite header"}, True
+
+            err = self._validate_sqlite(tmp_path)
+            if err:
+                return 400, {"error": err}, True
+
+            digest = hasher.hexdigest()
+            now = datetime.datetime.now(datetime.timezone.utc)
+            received_at = now.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            clean_client_time = clip(client_time, 128) if client_time else None
+            clean_app_version = clip(app_version, 64) if app_version else None
+
+            with self.lock:
+                existing = load_json(self.meta_path, None)
+                if (
+                    isinstance(existing, dict)
+                    and existing.get("sha256") == digest
+                    and os.path.exists(self.db_link_path)
+                ):
+                    meta = {
+                        "receivedAt": received_at,
+                        "sizeBytes": total_read,
+                        "clientTime": clean_client_time if clean_client_time is not None else existing.get("clientTime"),
+                        "appVersion": clean_app_version if clean_app_version is not None else existing.get("appVersion"),
+                        "sha256": digest,
+                    }
+                    self._write_meta(meta)
+                    return 200, {"ok": True, "receivedAt": received_at, "sizeBytes": total_read}, True
+
+                snap_name = f"apex-{now.strftime('%Y%m%dT%H%M%S_%fZ')}.db"
+                snap_path = os.path.join(self.snapshots_dir, snap_name)
+                os.replace(tmp_path, snap_path)
+                tmp_path = None
+                self._update_latest_link(snap_name)
+                self._prune(keep_name=snap_name)
+                meta = {
+                    "receivedAt": received_at,
+                    "sizeBytes": total_read,
+                    "clientTime": clean_client_time,
+                    "appVersion": clean_app_version,
+                    "sha256": digest,
+                }
+                self._write_meta(meta)
+                return 200, {"ok": True, "receivedAt": received_at, "sizeBytes": total_read}, True
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
+
+APEX_SYNC = ApexSync()
+
+
 # ---------------------------------------------------------------- routes
 
 # key -> (name, icon, subtitle, kind). Keys: ":<port>" for non-443 ports, the backend port for "/" on 443,
@@ -7498,10 +7756,24 @@ class H(BaseHTTPRequestHandler):
         is_chat_push = method == "POST" and path == "/pc/api/chat/push"
         is_ota_trigger = method == "POST" and path == "/pc/api/ota/trigger"
         is_public_config = method == "GET" and path == "/pc/api/public-config"
+        is_apex = path in ("/pc/api/apex/sync", "/pc/api/apex/status") and not has_traversal
         is_watch_tailscale_only = _is_watch_tailscale_only_path(path)
 
         auth_mode = None
-        if is_chat_push or is_ota_trigger:
+        if is_apex:
+            if not apex_sync_token_authorized(self.headers):
+                if method == "POST":
+                    try:
+                        n = int(self.headers.get("Content-Length") or 0)
+                    except ValueError:
+                        n = 0
+                    if 0 < n <= 256 * 1024:
+                        self.rfile.read(n)
+                    elif n > 256 * 1024:
+                        self.close_connection = True
+                return self.send_json(401, {"error": "bad or missing apex sync token"})
+            auth_mode = "apex_token"
+        elif is_chat_push or is_ota_trigger:
             if not (self._is_plain_local() and local_token_authorized(self.headers)):
                 return self.send_json(403, {"error": "local token required"})
             auth_mode = "local"
@@ -7673,6 +7945,7 @@ class H(BaseHTTPRequestHandler):
             if path == "/api/space/jobs/stream": return self.sse_space_jobs()
             if path == "/api/jellyfin/tv/stream": return self.sse_tv_session(qs)
             if path == "/api/crash": return self.send_json(200, {"crashes": CRASHES.list()})
+            if path == "/api/apex/status": return self.send_json(*APEX_SYNC.status())
             if path == "/api/downloads":
                 return self.send_json(200, {**DOWNLOADS.active(), "enabled": NOTIFY.wants("live")["app"],
                                             "ts": int(time.time())})
@@ -7766,6 +8039,8 @@ class H(BaseHTTPRequestHandler):
         elif method == "POST":
             m = re.fullmatch(r"/api/hook/(radarr|sonarr|seerr|jellyfin)", path)
             if m: return self.hook(m.group(1))
+            if path == "/api/apex/sync":
+                return self.apex_sync()
             limit = {
                 "/api/notify": 16 * 1024 * 1024,
                 "/api/crash": 2 * 1024 * 1024,
@@ -7866,6 +8141,32 @@ class H(BaseHTTPRequestHandler):
         for k, v in extra: self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
+
+    def apex_sync(self):
+        """Accept raw SQLite DB snapshot upload from the Apex fitness app."""
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is None:
+            return self.send_json(400, {"error": "missing Content-Length"})
+        try:
+            n = int(raw_cl)
+        except ValueError:
+            return self.send_json(400, {"error": "invalid Content-Length"})
+        if n < 0:
+            return self.send_json(400, {"error": "invalid Content-Length"})
+        if n > APEX_MAX_UPLOAD_BYTES:
+            if n <= 256 * 1024:
+                self.rfile.read(n)
+            else:
+                self.close_connection = True
+            return self.send_json(413, {"error": "payload too large"})
+        client_time = (self.headers.get("X-Apex-Client-Time") or "").strip() or None
+        app_version = (self.headers.get("X-Apex-App-Version") or "").strip() or None
+        code, payload, drained = APEX_SYNC.ingest_stream(
+            self.rfile, n, client_time=client_time, app_version=app_version
+        )
+        if not drained:
+            self.close_connection = True
+        return self.send_json(code, payload)
 
     def hook(self, source):
         """Webhook ingest for Radarr/Sonarr/Seerr/Jellyfin. Needs the shared secret on top of the usual local check."""
@@ -8110,6 +8411,7 @@ def main():
     KEYRING = KeyringManager(NOTIFY)
     hook_secret()
     local_token()
+    apex_sync_token()
     HUB = Hub()
     WATCHER = ServiceWatcher(NOTIFY).start()
     KEYRING.notify_if_locked_on_startup()

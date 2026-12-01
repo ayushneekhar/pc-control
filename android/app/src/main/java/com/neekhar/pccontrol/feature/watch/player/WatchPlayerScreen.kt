@@ -53,20 +53,24 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Audiotrack
 import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
+import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.OfflinePin
 import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -162,6 +166,12 @@ import com.neekhar.pccontrol.core.theme.DarkPcColors
 import com.neekhar.pccontrol.core.theme.TabularNumStyle
 import com.neekhar.pccontrol.feature.tvremote.TvRemoteViewModel
 import com.neekhar.pccontrol.feature.tvremote.rememberSmartCastController
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayChipTone
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayGroupState
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayHelpers
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayPlayerCommand
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayStatusChip
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayUiState
 import com.neekhar.pccontrol.core.ui.HiddenPointerIcon
 import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcButton
@@ -200,6 +210,7 @@ fun WatchPlayerScreen(
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val syncPlayState by viewModel.syncPlayState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val windowInfo = LocalPcWindowInfo.current
@@ -208,6 +219,8 @@ fun WatchPlayerScreen(
     val latestOnHandedOff by rememberUpdatedState(onHandedOffToTv)
     val latestInPip by rememberUpdatedState(isInPictureInPictureMode)
     val latestState by rememberUpdatedState(state)
+    val latestSyncPlayState by rememberUpdatedState(syncPlayState)
+    var scheduledUnpauseJob by remember { mutableStateOf<Job?>(null) }
     val smartCast = rememberSmartCastController(
         tvRemoteViewModel = tvRemoteViewModel,
         onNoDevices = { msg -> viewModel.showCastMessage(msg) },
@@ -317,6 +330,12 @@ fun WatchPlayerScreen(
                     isBuffering = playbackState == Player.STATE_BUFFERING,
                     isEnded = playbackState == Player.STATE_ENDED,
                 )
+                viewModel.onSyncPlayExoState(
+                    isReady = playbackState == Player.STATE_READY,
+                    isBuffering = playbackState == Player.STATE_BUFFERING,
+                    isPlaying = exoPlayer.isPlaying,
+                    positionMs = exoPlayer.currentPosition,
+                )
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -328,6 +347,12 @@ fun WatchPlayerScreen(
                     isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING,
                     isEnded = exoPlayer.playbackState == Player.STATE_ENDED,
                 )
+                viewModel.onSyncPlayExoState(
+                    isReady = exoPlayer.playbackState == Player.STATE_READY,
+                    isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING,
+                    isPlaying = isPlaying,
+                    positionMs = exoPlayer.currentPosition,
+                )
             }
 
             override fun onPlayerError(error: PlaybackException) {
@@ -336,6 +361,7 @@ fun WatchPlayerScreen(
         }
         exoPlayer.addListener(listener)
         onDispose {
+            scheduledUnpauseJob?.cancel()
             val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
             viewModel.reportStopSync(explicitPositionMs = pos.takeIf { it > 0L })
             exoPlayer.removeListener(listener)
@@ -406,7 +432,9 @@ fun WatchPlayerScreen(
     }
 
     val togglePlayPause: () -> Unit = {
-        if (latestState.isEnded) {
+        if (latestSyncPlayState.joined) {
+            viewModel.requestSyncPlayTogglePlayPause()
+        } else if (latestState.isEnded) {
             exoPlayer.seekTo(0L)
             exoPlayer.play()
         } else if (exoPlayer.isPlaying) {
@@ -415,6 +443,67 @@ fun WatchPlayerScreen(
             exoPlayer.play()
         }
         interactionTick++
+    }
+
+    // Apply incoming SyncPlay scheduled commands & drift nudges directly to ExoPlayer
+    LaunchedEffect(viewModel, exoPlayer) {
+        viewModel.syncPlayCommands.collect { cmd ->
+            when (cmd) {
+                is SyncPlayPlayerCommand.SwitchItem -> {
+                    scheduledUnpauseJob?.cancel()
+                    scheduledUnpauseJob = null
+                }
+                is SyncPlayPlayerCommand.ScheduleUnpause -> {
+                    scheduledUnpauseJob?.cancel()
+                    scheduledUnpauseJob = null
+                    val targetPos = cmd.positionMs.coerceAtLeast(0L)
+                    if (cmd.delayMs > 0L) {
+                        exoPlayer.pause()
+                        if (kotlin.math.abs(exoPlayer.currentPosition - targetPos) > 250L) {
+                            exoPlayer.seekTo(targetPos)
+                        }
+                        scheduledUnpauseJob = scope.launch {
+                            delay(cmd.delayMs)
+                            exoPlayer.play()
+                        }
+                    } else {
+                        if (kotlin.math.abs(exoPlayer.currentPosition - targetPos) > 250L) {
+                            exoPlayer.seekTo(targetPos)
+                        }
+                        exoPlayer.play()
+                    }
+                }
+                is SyncPlayPlayerCommand.PauseAt -> {
+                    scheduledUnpauseJob?.cancel()
+                    scheduledUnpauseJob = null
+                    exoPlayer.pause()
+                    cmd.positionMs?.let { targetPos ->
+                        val safe = targetPos.coerceAtLeast(0L)
+                        if (kotlin.math.abs(exoPlayer.currentPosition - safe) > 250L) {
+                            exoPlayer.seekTo(safe)
+                        }
+                    }
+                }
+                is SyncPlayPlayerCommand.SeekAndPause -> {
+                    scheduledUnpauseJob?.cancel()
+                    scheduledUnpauseJob = null
+                    val safe = cmd.positionMs.coerceAtLeast(0L)
+                    exoPlayer.pause()
+                    exoPlayer.seekTo(safe)
+                    viewModel.onSyncPlaySeekApplied(
+                        isReady = exoPlayer.playbackState == Player.STATE_READY,
+                        positionMs = safe,
+                    )
+                }
+                is SyncPlayPlayerCommand.LocalCatchUpSeek -> {
+                    val safe = cmd.positionMs.coerceAtLeast(0L)
+                    exoPlayer.seekTo(safe)
+                }
+                is SyncPlayPlayerCommand.SetDriftSpeed -> {
+                    exoPlayer.playbackParameters = PlaybackParameters(cmd.speed, 1.0f)
+                }
+            }
+        }
     }
 
     // Keep MainActivity auto-PiP, remote Play/Pause actions, aspect ratio & source rect synced
@@ -474,14 +563,16 @@ fun WatchPlayerScreen(
             mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
         }
         exoPlayer.setMediaItem(mediaItemBuilder.build(), state.startPositionMs.coerceAtLeast(0L))
-        exoPlayer.playbackParameters = PlaybackParameters(state.playbackSpeed)
-        exoPlayer.playWhenReady = true
+        val initSpeed = if (syncPlayState.joined) syncPlayState.driftSpeed else state.playbackSpeed
+        exoPlayer.playbackParameters = PlaybackParameters(initSpeed, 1.0f)
+        exoPlayer.playWhenReady = state.autoPlayOnLoad
         exoPlayer.prepare()
     }
 
-    // Sync playback speed
-    LaunchedEffect(state.playbackSpeed) {
-        exoPlayer.playbackParameters = PlaybackParameters(state.playbackSpeed)
+    // Sync playback speed (SyncPlay drift speed takes precedence while joined)
+    LaunchedEffect(state.playbackSpeed, syncPlayState.joined, syncPlayState.driftSpeed) {
+        val targetSpeed = if (syncPlayState.joined) syncPlayState.driftSpeed else state.playbackSpeed
+        exoPlayer.playbackParameters = PlaybackParameters(targetSpeed, 1.0f)
     }
 
     // Apply subtitle track selection to ExoPlayer
@@ -506,13 +597,23 @@ fun WatchPlayerScreen(
         if (state.streamUri == null) return@LaunchedEffect
         while (true) {
             val dur = if (exoPlayer.duration != C.TIME_UNSET) exoPlayer.duration else 0L
+            val curPos = exoPlayer.currentPosition
+            val isPlay = exoPlayer.isPlaying
+            val isBuf = exoPlayer.playbackState == Player.STATE_BUFFERING
             viewModel.onPlaybackProgress(
-                positionMs = exoPlayer.currentPosition,
+                positionMs = curPos,
                 bufferedMs = exoPlayer.bufferedPosition,
                 durationMs = dur,
-                isPlaying = exoPlayer.isPlaying,
-                isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING,
+                isPlaying = isPlay,
+                isBuffering = isBuf,
                 isEnded = exoPlayer.playbackState == Player.STATE_ENDED,
+            )
+            viewModel.onSyncPlayPositionTick(
+                positionMs = curPos,
+                durationMs = dur,
+                isPlaying = isPlay,
+                isBuffering = isBuf,
+                isScrubbing = isScrubbing,
             )
             delay(500L)
         }
@@ -551,7 +652,9 @@ fun WatchPlayerScreen(
             state.activeSheet != WatchPlayerSheet.NONE -> viewModel.closeSheet()
             state.isLocked -> viewModel.toggleLock()
             else -> {
+                scheduledUnpauseJob?.cancel()
                 exoPlayer.pause()
+                viewModel.leaveSyncPlayGroup(showToast = false)
                 viewModel.reportStopSync()
                 latestOnBack()
             }
@@ -568,8 +671,12 @@ fun WatchPlayerScreen(
             0L,
             if (dur > 0L) dur else Long.MAX_VALUE,
         )
-        exoPlayer.seekTo(target)
-        viewModel.onUserSeek(target)
+        if (latestSyncPlayState.joined) {
+            viewModel.requestSyncPlaySeek(target)
+        } else {
+            exoPlayer.seekTo(target)
+            viewModel.onUserSeek(target)
+        }
         gestureOverlay = GestureOverlayState(
             kind = if (deltaMs < 0) GestureOverlayKind.SEEK_BACK else GestureOverlayKind.SEEK_FORWARD,
             label = if (deltaMs < 0) "-10s" else "+10s",
@@ -788,8 +895,7 @@ fun WatchPlayerScreen(
                                     offset.x < w * 0.35f -> seekByMs(-10_000L)
                                     offset.x > w * 0.65f -> seekByMs(10_000L)
                                     else -> {
-                                        if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
-                                        bumpHud()
+                                        togglePlayPause()
                                     }
                                 }
                             },
@@ -982,7 +1088,9 @@ fun WatchPlayerScreen(
                             icon = Icons.AutoMirrored.Rounded.ArrowBack,
                             contentDescription = "Back",
                             onClick = {
+                                scheduledUnpauseJob?.cancel()
                                 exoPlayer.pause()
+                                viewModel.leaveSyncPlayGroup(showToast = false)
                                 viewModel.reportStopSync()
                                 onBack()
                             },
@@ -1035,6 +1143,29 @@ fun WatchPlayerScreen(
                                     style = TabularNumStyle.copy(fontSize = 12.5.sp),
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+
+                        if (state.jellyfinItemId.isNotBlank()) {
+                            val spChip = syncPlayState.statusChip
+                            if (spChip != null) {
+                                SyncPlayStatusPill(
+                                    chip = spChip,
+                                    onClick = {
+                                        viewModel.openSheet(WatchPlayerSheet.SYNCPLAY)
+                                        bumpHud()
+                                    },
+                                )
+                            } else {
+                                PlayerIconCircle(
+                                    icon = Icons.Rounded.Group,
+                                    contentDescription = "Watch together",
+                                    busy = syncPlayState.busy,
+                                    onClick = {
+                                        viewModel.openSheet(WatchPlayerSheet.SYNCPLAY)
+                                        bumpHud()
+                                    },
                                 )
                             }
                         }
@@ -1194,8 +1325,12 @@ fun WatchPlayerScreen(
                                     onScrubEnd = { posMs ->
                                         isScrubbing = false
                                         val safe = posMs.coerceAtLeast(0L)
-                                        exoPlayer.seekTo(safe)
-                                        viewModel.onUserSeek(safe)
+                                        if (latestSyncPlayState.joined) {
+                                            viewModel.requestSyncPlaySeek(safe)
+                                        } else {
+                                            exoPlayer.seekTo(safe)
+                                            viewModel.onUserSeek(safe)
+                                        }
                                         bumpHud()
                                     },
                                     modifier = Modifier
@@ -1304,6 +1439,28 @@ fun WatchPlayerScreen(
             )
         }
 
+        // 7a. Always-visible compact SyncPlay status chip when HUD is hidden
+        if (!isInPictureInPictureMode &&
+            !state.controlsVisible &&
+            !state.loading &&
+            state.error == null &&
+            state.activeSheet == WatchPlayerSheet.NONE
+        ) {
+            syncPlayState.statusChip?.let { chip ->
+                SyncPlayStatusPill(
+                    chip = chip,
+                    onClick = {
+                        viewModel.openSheet(WatchPlayerSheet.SYNCPLAY)
+                        bumpHud()
+                    },
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .safeDrawingPadding()
+                        .padding(top = 12.dp, end = 16.dp),
+                )
+            }
+        }
+
         // 7b. Netflix-style Skip Intro / Skip Credits / Skip Recap floating pill (visible even when HUD is hidden)
         val activeSeg = state.activeSegment
         var lastRenderedSegment by remember(state.jellyfinItemId) { mutableStateOf<WatchMediaSegment?>(null) }
@@ -1340,8 +1497,12 @@ fun WatchPlayerScreen(
                     onSkip = {
                         val dur = state.durationMs.takeIf { it > 0L } ?: state.runtimeMs
                         val target = if (dur > 0L) seg.endMs.coerceIn(0L, dur) else seg.endMs.coerceAtLeast(0L)
-                        exoPlayer.seekTo(target)
-                        viewModel.onUserSeek(target)
+                        if (latestSyncPlayState.joined) {
+                            viewModel.requestSyncPlaySeek(target)
+                        } else {
+                            exoPlayer.seekTo(target)
+                            viewModel.onUserSeek(target)
+                        }
                     },
                     onDismiss = {
                         viewModel.dismissSegment(seg.key)
@@ -1387,19 +1548,24 @@ fun WatchPlayerScreen(
             }
         }
 
-        // 10. Landscape-friendly Bottom/Overlay Sheets (Quality / Audio & Subtitles / Chapters / Speed)
+        // 10. Landscape-friendly Bottom/Overlay Sheets (Quality / Audio & Subtitles / Chapters / Speed / SyncPlay)
         if (!isInPictureInPictureMode && state.activeSheet != WatchPlayerSheet.NONE) {
             PlayerSelectionOverlay(
                 sheet = state.activeSheet,
                 state = state,
+                syncPlayState = syncPlayState,
                 onSelectQuality = viewModel::selectQuality,
                 onSelectAudio = viewModel::selectAudioTrack,
                 onSelectSubtitle = viewModel::selectSubtitleTrack,
                 onSelectChapter = { startMs ->
                     val dur = state.durationMs.takeIf { it > 0L } ?: state.runtimeMs
                     val target = if (dur > 0L) startMs.coerceIn(0L, dur) else startMs.coerceAtLeast(0L)
-                    exoPlayer.seekTo(target)
-                    viewModel.onUserSeek(target)
+                    if (latestSyncPlayState.joined) {
+                        viewModel.requestSyncPlaySeek(target)
+                    } else {
+                        exoPlayer.seekTo(target)
+                        viewModel.onUserSeek(target)
+                    }
                     viewModel.closeSheet()
                     bumpHud()
                 },
@@ -1407,6 +1573,11 @@ fun WatchPlayerScreen(
                 onCloseSubtitleSearch = viewModel::closeSubtitleSearch,
                 onDownloadRemoteSubtitle = viewModel::downloadRemoteSubtitle,
                 onSelectSpeed = viewModel::selectPlaybackSpeed,
+                onRefreshSyncPlayGroups = viewModel::refreshSyncPlayGroups,
+                onCreateSyncPlayGroup = viewModel::createSyncPlayGroup,
+                onJoinSyncPlayGroup = viewModel::joinSyncPlayGroup,
+                onQueueCurrentItemInSyncPlay = viewModel::queueCurrentItemInSyncPlay,
+                onLeaveSyncPlayGroup = { viewModel.leaveSyncPlayGroup(showToast = true) },
                 onDismiss = viewModel::closeSheet,
             )
         }
@@ -2296,9 +2467,50 @@ private fun PlayerErrorOverlay(
 }
 
 @Composable
+private fun SyncPlayStatusPill(
+    chip: SyncPlayStatusChip,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val dotColor = when (chip.tone) {
+        SyncPlayChipTone.OK -> DarkPcColors.accent
+        SyncPlayChipTone.WARN -> DarkPcColors.warn
+        SyncPlayChipTone.BAD -> DarkPcColors.bad
+        SyncPlayChipTone.NEUTRAL -> DarkPcColors.textDim
+    }
+    Row(
+        modifier = modifier
+            .height(34.dp)
+            .clip(RoundedCornerShape(999.dp))
+            .background(DarkPcColors.surface.copy(alpha = 0.88f))
+            .border(0.5.dp, DarkPcColors.hairline, RoundedCornerShape(999.dp))
+            .pcHoverHighlight()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(7.dp)
+                .clip(CircleShape)
+                .background(dotColor),
+        )
+        Text(
+            text = chip.label,
+            color = DarkPcColors.text,
+            style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
 private fun PlayerSelectionOverlay(
     sheet: WatchPlayerSheet,
     state: WatchPlayerUiState,
+    syncPlayState: SyncPlayUiState,
     onSelectQuality: (String) -> Unit,
     onSelectAudio: (Int) -> Unit,
     onSelectSubtitle: (String?) -> Unit,
@@ -2307,6 +2519,11 @@ private fun PlayerSelectionOverlay(
     onCloseSubtitleSearch: () -> Unit,
     onDownloadRemoteSubtitle: (WatchRemoteSubtitle) -> Unit,
     onSelectSpeed: (Float) -> Unit,
+    onRefreshSyncPlayGroups: () -> Unit,
+    onCreateSyncPlayGroup: () -> Unit,
+    onJoinSyncPlayGroup: (String) -> Unit,
+    onQueueCurrentItemInSyncPlay: () -> Unit,
+    onLeaveSyncPlayGroup: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     Box(
@@ -2357,6 +2574,7 @@ private fun PlayerSelectionOverlay(
                         WatchPlayerSheet.TRACKS -> if (state.subtitleSearchOpen) "Online subtitles" else "Audio & Subtitles"
                         WatchPlayerSheet.CHAPTERS -> "Chapters"
                         WatchPlayerSheet.SPEED -> "Playback speed"
+                        WatchPlayerSheet.SYNCPLAY -> "Watch together"
                         WatchPlayerSheet.NONE -> ""
                     }
                     Text(
@@ -2366,20 +2584,50 @@ private fun PlayerSelectionOverlay(
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
-                Box(
-                    modifier = Modifier
-                        .size(32.dp)
-                        .clip(CircleShape)
-                        .background(DarkPcColors.surfaceRaised)
-                        .clickable(onClick = onDismiss),
-                    contentAlignment = Alignment.Center,
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Close",
-                        tint = DarkPcColors.textDim,
-                        modifier = Modifier.size(18.dp),
-                    )
+                    if (sheet == WatchPlayerSheet.SYNCPLAY && !syncPlayState.joined) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(DarkPcColors.surfaceRaised)
+                                .clickable(enabled = !syncPlayState.loadingGroups, onClick = onRefreshSyncPlayGroups),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (syncPlayState.loadingGroups) {
+                                CircularProgressIndicator(
+                                    color = DarkPcColors.accent,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = "Refresh groups",
+                                    tint = DarkPcColors.textDim,
+                                    modifier = Modifier.size(17.dp),
+                                )
+                            }
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(DarkPcColors.surfaceRaised)
+                            .clickable(onClick = onDismiss),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Close",
+                            tint = DarkPcColors.textDim,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                 }
             }
 
@@ -2791,7 +3039,351 @@ private fun PlayerSelectionOverlay(
                     }
                 }
 
+                WatchPlayerSheet.SYNCPLAY -> {
+                    SyncPlaySheetContent(
+                        playerState = state,
+                        syncPlayState = syncPlayState,
+                        onCreateGroup = onCreateSyncPlayGroup,
+                        onJoinGroup = onJoinSyncPlayGroup,
+                        onQueueCurrentItem = onQueueCurrentItemInSyncPlay,
+                        onLeaveGroup = onLeaveSyncPlayGroup,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                    )
+                }
+
                 WatchPlayerSheet.NONE -> {}
+            }
+        }
+    }
+}
+
+@Composable
+private fun SyncPlaySheetContent(
+    playerState: WatchPlayerUiState,
+    syncPlayState: SyncPlayUiState,
+    onCreateGroup: () -> Unit,
+    onJoinGroup: (String) -> Unit,
+    onQueueCurrentItem: () -> Unit,
+    onLeaveGroup: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        if (!syncPlayState.error.isNullOrBlank()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(DarkPcColors.badSoft)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+            ) {
+                Text(
+                    text = syncPlayState.error,
+                    color = DarkPcColors.bad,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+        }
+
+        if (syncPlayState.joined) {
+            // Active group status card (#1F1F1F raised surface inside #141414 sheet)
+            val chip = syncPlayState.statusChip
+            val dotColor = when (chip?.tone) {
+                SyncPlayChipTone.OK -> DarkPcColors.accent
+                SyncPlayChipTone.WARN -> DarkPcColors.warn
+                SyncPlayChipTone.BAD -> DarkPcColors.bad
+                else -> DarkPcColors.textDim
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(DarkPcColors.surfaceRaised)
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = syncPlayState.groupName?.ifBlank { "SyncPlay group" } ?: "SyncPlay group",
+                        color = DarkPcColors.text,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (chip != null) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(dotColor),
+                            )
+                            Text(
+                                text = chip.label,
+                                color = dotColor,
+                                style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                            )
+                        }
+                    }
+                }
+
+                val telemetryParts = buildList {
+                    syncPlayState.pingMs?.let { add("Ping $it ms") }
+                    if (syncPlayState.groupState == SyncPlayGroupState.PLAYING) {
+                        val sign = if (syncPlayState.driftMs > 0) "+" else ""
+                        add("Drift $sign${syncPlayState.driftMs} ms")
+                    }
+                    if (playerState.isOffline) {
+                        add("Offline copy")
+                    }
+                }
+                if (telemetryParts.isNotEmpty()) {
+                    Text(
+                        text = telemetryParts.joinToString(" · "),
+                        color = DarkPcColors.textDim,
+                        style = TabularNumStyle.copy(fontSize = 12.sp),
+                        maxLines = 1,
+                    )
+                }
+            }
+
+            Text(
+                text = "In this group (${syncPlayState.participants.size})",
+                color = DarkPcColors.textDim,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium,
+            )
+
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(DarkPcColors.surfaceRaised),
+            ) {
+                itemsIndexed(
+                    items = syncPlayState.participants,
+                    key = { idx, name -> "${idx}_$name" },
+                ) { idx, member ->
+                    val isSelf = member.equals(syncPlayState.selfUserName, ignoreCase = true)
+                    val displayName = SyncPlayHelpers.formatDisplayName(member)
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Person,
+                                contentDescription = null,
+                                tint = if (isSelf) DarkPcColors.accent else DarkPcColors.textDim,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = if (isSelf) "$displayName (you)" else displayName,
+                                color = DarkPcColors.text,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.weight(1f),
+                            )
+                            val roleLabel = when {
+                                isSelf && syncPlayState.isLocalBuffering -> "Buffering"
+                                syncPlayState.groupState == SyncPlayGroupState.PLAYING -> "Synced"
+                                syncPlayState.groupState == SyncPlayGroupState.WAITING -> "Waiting"
+                                syncPlayState.groupState == SyncPlayGroupState.PAUSED -> "Paused"
+                                else -> "Ready"
+                            }
+                            Text(
+                                text = roleLabel,
+                                color = if (roleLabel == "Synced") DarkPcColors.accent else DarkPcColors.textFaint,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                        if (idx < syncPlayState.participants.lastIndex) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp)
+                                    .height(0.5.dp)
+                                    .background(DarkPcColors.hairline),
+                            )
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (syncPlayState.groupState == SyncPlayGroupState.IDLE && playerState.jellyfinItemId.isNotBlank()) {
+                    PcButton(
+                        label = "Load this video",
+                        onClick = onQueueCurrentItem,
+                        variant = PcButtonVariant.Primary,
+                        icon = Icons.Rounded.PlayArrow,
+                        compact = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                PcButton(
+                    label = "Leave group",
+                    onClick = onLeaveGroup,
+                    variant = PcButtonVariant.Danger,
+                    compact = true,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        } else {
+            // Not joined: Create a group or join an existing open group
+            PcButton(
+                label = "Start group for this video",
+                onClick = onCreateGroup,
+                variant = PcButtonVariant.Primary,
+                icon = Icons.Rounded.Add,
+                busy = syncPlayState.busy,
+                enabled = !syncPlayState.busy && playerState.jellyfinItemId.isNotBlank(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            Text(
+                text = "Open groups",
+                color = DarkPcColors.textDim,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium,
+            )
+
+            when {
+                syncPlayState.loadingGroups && syncPlayState.openGroups.isEmpty() -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator(
+                            color = DarkPcColors.accent,
+                            strokeWidth = 2.5.dp,
+                            modifier = Modifier.size(24.dp),
+                        )
+                    }
+                }
+                syncPlayState.openGroups.isEmpty() -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "No open groups right now",
+                            color = DarkPcColors.textFaint,
+                            fontSize = 13.sp,
+                        )
+                    }
+                }
+                else -> {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items(syncPlayState.openGroups, key = { it.groupId }) { grp ->
+                            val stateToneColor = when (grp.parsedState) {
+                                SyncPlayGroupState.PLAYING -> DarkPcColors.accent
+                                SyncPlayGroupState.WAITING -> DarkPcColors.warn
+                                else -> DarkPcColors.textDim
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(DarkPcColors.surfaceRaised)
+                                    .clickable(enabled = !syncPlayState.busy) {
+                                        onJoinGroup(grp.groupId)
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Group,
+                                    contentDescription = null,
+                                    tint = DarkPcColors.textDim,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            text = grp.groupName.ifBlank { "SyncPlay group" },
+                                            color = DarkPcColors.text,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false),
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .size(6.dp)
+                                                .clip(CircleShape)
+                                                .background(stateToneColor),
+                                        )
+                                        Text(
+                                            text = grp.state,
+                                            color = stateToneColor,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                    }
+                                    Text(
+                                        text = SyncPlayHelpers.formatGroupSubtitle(grp, syncPlayState.selfUserName),
+                                        color = DarkPcColors.textFaint,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Text(
+                                    text = "Join",
+                                    color = DarkPcColors.accent,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Icon(
+                                    imageVector = Icons.Rounded.ChevronRight,
+                                    contentDescription = "Join group",
+                                    tint = DarkPcColors.textFaint,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }

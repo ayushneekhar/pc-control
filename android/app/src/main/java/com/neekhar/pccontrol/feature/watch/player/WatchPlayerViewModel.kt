@@ -5,8 +5,13 @@ import androidx.lifecycle.viewModelScope
 import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.network.ApiTransport
 import com.neekhar.pccontrol.core.network.ApiTransportManager
+import com.neekhar.pccontrol.core.storage.AppPrefs
 import com.neekhar.pccontrol.feature.watch.downloads.OfflineWatchItem
 import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadManager
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayClient
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayManager
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayPlayerCommand
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayUiState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -62,6 +67,7 @@ data class WatchPlayerUiState(
     val streamUri: String? = null,
     val isHls: Boolean = false,
     val streamVersion: Int = 0,
+    val autoPlayOnLoad: Boolean = true,
     val startPositionMs: Long = 0L,
     val runtimeMs: Long = 0L,
     val qualityOptions: List<WatchQualityOption> = emptyList(),
@@ -133,6 +139,8 @@ class WatchPlayerViewModel(
     private val initialSeason: Int?,
     private val initialEpisode: Int?,
     private val preferOffline: Boolean = false,
+    private val prefs: AppPrefs? = null,
+    private val initialSyncPlayGroupId: String? = null,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(WatchPlayerUiState())
@@ -140,6 +148,27 @@ class WatchPlayerViewModel(
 
     private val _events = MutableSharedFlow<WatchPlayerEvent>(extraBufferCapacity = 2)
     val events: SharedFlow<WatchPlayerEvent> = _events.asSharedFlow()
+
+    private val syncPlayClient = SyncPlayClient(
+        baseOkHttpClient = playerRepo.okHttpClient(),
+        scope = viewModelScope,
+    )
+    private val syncPlayManager = SyncPlayManager(
+        scope = viewModelScope,
+        client = syncPlayClient,
+        bootstrapSession = { forceRefresh ->
+            val deviceId = prefs?.getOrCreateSyncPlayDeviceId() ?: "pc-control-android"
+            playerRepo.bootstrapSyncPlaySession(
+                deviceId = deviceId,
+                deviceName = SyncPlayClient.defaultDeviceName(),
+                forceRefresh = forceRefresh,
+            )
+        },
+        fetchEnrichedGroups = { playerRepo.getSyncPlayGroups() },
+        onToast = { msg -> showToast(msg) },
+    )
+    val syncPlayState: StateFlow<SyncPlayUiState> = syncPlayManager.state
+    val syncPlayCommands: SharedFlow<SyncPlayPlayerCommand> = syncPlayManager.commands
 
     private var loadJob: Job? = null
     private var progressSyncJob: Job? = null
@@ -168,6 +197,23 @@ class WatchPlayerViewModel(
     }
 
     init {
+        viewModelScope.launch {
+            syncPlayCommands.collect { cmd ->
+                if (cmd is SyncPlayPlayerCommand.SwitchItem) {
+                    loadItem(
+                        jellyfinItemId = cmd.jellyfinItemId,
+                        tmdbId = null,
+                        mediaType = null,
+                        season = null,
+                        episode = null,
+                        preferOffline = false,
+                        overrideStartPositionMs = cmd.startPositionMs,
+                        autoPlayOnLoad = cmd.autoPlay,
+                    )
+                }
+            }
+        }
+        val autoJoinGroup = initialSyncPlayGroupId?.trim()?.takeIf { it.isNotEmpty() }
         loadItem(
             jellyfinItemId = initialJellyfinItemId,
             tmdbId = initialTmdbId,
@@ -175,7 +221,11 @@ class WatchPlayerViewModel(
             season = initialSeason,
             episode = initialEpisode,
             preferOffline = preferOffline,
+            autoPlayOnLoad = autoJoinGroup == null,
         )
+        if (autoJoinGroup != null) {
+            syncPlayManager.joinGroup(autoJoinGroup)
+        }
     }
 
     fun retry() {
@@ -189,6 +239,7 @@ class WatchPlayerViewModel(
             episode = initialEpisode,
             preferOffline = preferOffline,
             forceRefresh = true,
+            autoPlayOnLoad = !syncPlayState.value.joined,
         )
     }
 
@@ -200,6 +251,8 @@ class WatchPlayerViewModel(
         episode: Int?,
         preferOffline: Boolean,
         forceRefresh: Boolean = false,
+        overrideStartPositionMs: Long? = null,
+        autoPlayOnLoad: Boolean = true,
     ) {
         loadJob?.cancel()
         progressSyncJob?.cancel()
@@ -237,7 +290,11 @@ class WatchPlayerViewModel(
             val offlineCandidate = findOfflineMatch(jellyfinItemId, tmdbId, mediaType)
             if (offlineCandidate != null && offlineCandidate.isCompleted) {
                 // Playing an already-downloaded file locally is instant & zero-bandwidth
-                activateOfflineItem(offlineCandidate)
+                activateOfflineItem(
+                    item = offlineCandidate,
+                    overrideStartPositionMs = overrideStartPositionMs,
+                    autoPlayOnLoad = autoPlayOnLoad,
+                )
                 return@launch
             }
 
@@ -268,7 +325,11 @@ class WatchPlayerViewModel(
                 }
                 is ApiResult.Success -> {
                     transportManager.markTailscaleReachable()
-                    activateOnlinePlayback(res.data)
+                    activateOnlinePlayback(
+                        info = res.data,
+                        overrideStartPositionMs = overrideStartPositionMs,
+                        autoPlayOnLoad = autoPlayOnLoad,
+                    )
                 }
             }
         }
@@ -326,7 +387,11 @@ class WatchPlayerViewModel(
         }
     }
 
-    private fun activateOfflineItem(item: OfflineWatchItem) {
+    private fun activateOfflineItem(
+        item: OfflineWatchItem,
+        overrideStartPositionMs: Long? = null,
+        autoPlayOnLoad: Boolean = true,
+    ) {
         val sidecars = buildOfflineSidecarEntries(item)
         offlineSidecarTracks = sidecars
         offlineEmbeddedTracks = emptyList()
@@ -334,10 +399,12 @@ class WatchPlayerViewModel(
         userChangedSubtitle = false
         val subs = WatchPlayerHelpers.mergeOfflineSubtitles(sidecars, emptyList())
         val defaultSub = subs.firstOrNull { it.isDefault }?.id
-        val startMs = WatchPlayerHelpers.ticksToMs(item.resumePositionTicks)
+        val startMs = overrideStartPositionMs?.coerceAtLeast(0L)
+            ?: WatchPlayerHelpers.ticksToMs(item.resumePositionTicks)
         val runtimeMs = WatchPlayerHelpers.ticksToMs(item.runtimeTicks)
         pendingInitialSeekMs = startMs
         hasPlaybackStartedOrSeeked = false
+        syncPlayManager.updateLoadedItem(item.jellyfinItemId, item.mediaSourceId)
 
         _uiState.update { cur ->
             cur.copy(
@@ -354,6 +421,7 @@ class WatchPlayerViewModel(
                 streamUri = File(item.localVideoPath).toURI().toString(),
                 isHls = false,
                 streamVersion = cur.streamVersion + 1,
+                autoPlayOnLoad = autoPlayOnLoad,
                 startPositionMs = startMs,
                 currentPositionMs = startMs,
                 runtimeMs = runtimeMs,
@@ -449,7 +517,11 @@ class WatchPlayerViewModel(
         }
     }
 
-    private fun activateOnlinePlayback(info: WatchPlaybackInfoResponse) {
+    private fun activateOnlinePlayback(
+        info: WatchPlaybackInfoResponse,
+        overrideStartPositionMs: Long? = null,
+        autoPlayOnLoad: Boolean = true,
+    ) {
         val options = info.qualityOptions.map { opt ->
             opt.copy(streamUrl = playerRepo.resolveTailscaleUrl(opt.streamUrl))
         }
@@ -509,10 +581,12 @@ class WatchPlayerViewModel(
             )
         }
 
-        val startMs = WatchPlayerHelpers.ticksToMs(info.resumePositionTicks)
+        val startMs = overrideStartPositionMs?.coerceAtLeast(0L)
+            ?: WatchPlayerHelpers.ticksToMs(info.resumePositionTicks)
         val runtimeMs = WatchPlayerHelpers.ticksToMs(info.runtimeTicks)
         pendingInitialSeekMs = startMs
         hasPlaybackStartedOrSeeked = false
+        syncPlayManager.updateLoadedItem(info.jellyfinItemId, info.mediaSourceId)
 
         _uiState.update { cur ->
             cur.copy(
@@ -529,6 +603,7 @@ class WatchPlayerViewModel(
                 streamUri = chosenUrl,
                 isHls = chosenIsHls,
                 streamVersion = cur.streamVersion + 1,
+                autoPlayOnLoad = autoPlayOnLoad,
                 startPositionMs = startMs,
                 currentPositionMs = startMs,
                 runtimeMs = runtimeMs,
@@ -856,6 +931,9 @@ class WatchPlayerViewModel(
                 subtitleSearchOpen = if (sheet == WatchPlayerSheet.TRACKS) it.subtitleSearchOpen else false,
             )
         }
+        if (sheet == WatchPlayerSheet.SYNCPLAY && !syncPlayState.value.joined) {
+            syncPlayManager.refreshOpenGroups()
+        }
     }
 
     fun closeSheet() {
@@ -988,6 +1066,10 @@ class WatchPlayerViewModel(
         val next = _uiState.value.nextEpisode ?: return
         if (next.jellyfinItemId.isBlank()) return
         reportStopSync()
+        if (syncPlayState.value.joined) {
+            syncPlayManager.queueItemInGroup(next.jellyfinItemId, 0L)
+            return
+        }
         loadItem(
             jellyfinItemId = next.jellyfinItemId,
             tmdbId = null,
@@ -995,6 +1077,85 @@ class WatchPlayerViewModel(
             season = next.seasonNumber,
             episode = next.episodeNumber,
             preferOffline = false,
+        )
+    }
+
+    // ------------------------------------------------------------------ SyncPlay actions
+
+    fun refreshSyncPlayGroups() {
+        syncPlayManager.refreshOpenGroups()
+    }
+
+    fun createSyncPlayGroup() {
+        val st = _uiState.value
+        if (st.jellyfinItemId.isBlank()) {
+            showToast("Video is still loading…")
+            return
+        }
+        syncPlayManager.createGroupForCurrentItem(
+            itemId = st.jellyfinItemId,
+            positionMs = st.currentPositionMs,
+            mediaSourceId = st.mediaSourceId,
+        )
+    }
+
+    fun joinSyncPlayGroup(groupId: String) {
+        syncPlayManager.joinGroup(groupId)
+    }
+
+    fun queueCurrentItemInSyncPlay() {
+        val st = _uiState.value
+        if (st.jellyfinItemId.isBlank()) return
+        syncPlayManager.queueItemInGroup(st.jellyfinItemId, st.currentPositionMs)
+    }
+
+    fun leaveSyncPlayGroup(showToast: Boolean = true) {
+        syncPlayManager.leaveGroup(disconnectSocket = true, showLeaveToast = showToast)
+    }
+
+    fun requestSyncPlayTogglePlayPause() {
+        syncPlayManager.requestTogglePlayPause()
+    }
+
+    fun requestSyncPlaySeek(targetPositionMs: Long) {
+        val safePos = targetPositionMs.coerceAtLeast(0L)
+        hasPlaybackStartedOrSeeked = true
+        pendingInitialSeekMs = 0L
+        _uiState.update { it.copy(currentPositionMs = safePos) }
+        syncPlayManager.requestSeek(safePos)
+    }
+
+    fun onSyncPlayExoState(
+        isReady: Boolean,
+        isBuffering: Boolean,
+        isPlaying: Boolean,
+        positionMs: Long,
+    ) {
+        syncPlayManager.onExoStateChanged(
+            isReady = isReady,
+            isBuffering = isBuffering,
+            isPlaying = isPlaying,
+            positionMs = positionMs,
+        )
+    }
+
+    fun onSyncPlaySeekApplied(isReady: Boolean, positionMs: Long) {
+        syncPlayManager.onProgrammaticSeekApplied(isReady = isReady, positionMs = positionMs)
+    }
+
+    fun onSyncPlayPositionTick(
+        positionMs: Long,
+        durationMs: Long,
+        isPlaying: Boolean,
+        isBuffering: Boolean,
+        isScrubbing: Boolean,
+    ) {
+        syncPlayManager.onPositionTick(
+            positionMs = positionMs,
+            durationMs = durationMs,
+            isPlaying = isPlaying,
+            isBuffering = isBuffering,
+            isScrubbing = isScrubbing,
         )
     }
 
@@ -1017,6 +1178,7 @@ class WatchPlayerViewModel(
                     val dev = res.data.device?.takeIf { it.isNotBlank() } ?: deviceName ?: "TV"
                     showToast("Handed off to $dev")
                     _uiState.update { it.copy(castingToTv = false) }
+                    syncPlayManager.leaveGroup(disconnectSocket = true, showLeaveToast = false)
                     reportStopSync()
                     _events.tryEmit(WatchPlayerEvent.HandedOffToTv)
                 }
@@ -1123,6 +1285,7 @@ class WatchPlayerViewModel(
     }
 
     override fun onCleared() {
+        syncPlayManager.release()
         reportStopSync()
         progressSyncJob?.cancel()
         seekDebounceJob?.cancel()

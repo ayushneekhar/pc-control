@@ -979,6 +979,7 @@ class PcApiClient(
                 normalized.startsWith("/pc/api/watch/stream/") ||
                 normalized == "/pc/api/watch/download" ||
                 normalized.startsWith("/pc/api/watch/download/") ||
+                normalized == "/pc/api/watch/syncplay/session" ||
                 normalized == "/pc/api/watch/subtitles" ||
                 normalized.startsWith("/pc/api/watch/subtitles/")
         }

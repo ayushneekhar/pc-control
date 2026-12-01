@@ -91,6 +91,7 @@ sealed interface PcRoute {
         val season: Int? = null,
         val episode: Int? = null,
         val preferOffline: Boolean = false,
+        val syncPlayGroupId: String? = null,
     ) : PcRoute
 }
 

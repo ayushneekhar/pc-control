@@ -490,6 +490,17 @@ fun PcAppShell(
                                     ),
                                 )
                             },
+                            onJoinSyncPlay = { groupId, jfId, tmdbId, mType, preferOffline ->
+                                nav.navigate(
+                                    PcRoute.WatchPlayer(
+                                        jellyfinItemId = jfId,
+                                        tmdbId = tmdbId,
+                                        mediaType = mType,
+                                        preferOffline = preferOffline,
+                                        syncPlayGroupId = groupId,
+                                    ),
+                                )
+                            },
                             tvRemoteViewModel = tvRemoteViewModel,
                             onOpenTvRemote = { nav.navigate(PcRoute.TvRemote) { launchSingleTop = true } },
                             embeddedInPane = true,
@@ -557,6 +568,17 @@ fun PcAppShell(
                                 season = season,
                                 episode = episode,
                                 preferOffline = preferOffline,
+                            ),
+                        )
+                    },
+                    onJoinSyncPlay = { groupId, jfId, tmdbId, mediaType, preferOffline ->
+                        nav.navigate(
+                            PcRoute.WatchPlayer(
+                                jellyfinItemId = jfId,
+                                tmdbId = tmdbId,
+                                mediaType = mediaType,
+                                preferOffline = preferOffline,
+                                syncPlayGroupId = groupId,
                             ),
                         )
                     },
@@ -657,7 +679,7 @@ fun PcAppShell(
                 )
             },
             watchPlayer = { nav, route ->
-                val playerKey = "watch_player_${route.jellyfinItemId.orEmpty()}_${route.tmdbId ?: 0}_${route.season ?: -1}_${route.episode ?: -1}_${route.preferOffline}"
+                val playerKey = "watch_player_${route.jellyfinItemId.orEmpty()}_${route.tmdbId ?: 0}_${route.season ?: -1}_${route.episode ?: -1}_${route.preferOffline}_${route.syncPlayGroupId.orEmpty()}"
                 val playerVm: WatchPlayerViewModel = viewModel(
                     key = playerKey,
                     factory = simpleViewModelFactory {
@@ -671,6 +693,8 @@ fun PcAppShell(
                             initialSeason = route.season,
                             initialEpisode = route.episode,
                             preferOffline = route.preferOffline,
+                            prefs = container.prefs,
+                            initialSyncPlayGroupId = route.syncPlayGroupId,
                         )
                     },
                 )

@@ -47,7 +47,9 @@ TMDB_ORIG_RE = re.compile(r"^https?://image\.tmdb\.org/t/p/original(/.*)$")
 
 PLAYER_DEVICE_ID = "pc-control-watch"
 PLAYER_CLIENT_NAME = "PC Control"
-PLAYER_CLIENT_VERSION = "2.5.0"
+PLAYER_CLIENT_VERSION = "2.8.0"
+SYNCPLAY_OBSERVER_DEVICE_ID = "pc-control-syncplay-observer"
+SYNCPLAY_DEVICE_ID_RE = re.compile(r"^[0-9a-zA-Z._:-]{3,96}$")
 MAX_HERO_ITEMS = 6
 USERDATA_PROGRESS_THROTTLE_SEC = 2.0
 
@@ -633,17 +635,25 @@ class WatchService:
         downloads_fn=None,
         preferred_user_fn=None,
         watchlist_store=None,
+        jellyfin_public_url_fn=None,
+        syncplay_store_path=None,
     ):
         self._seerr_client_fn = seerr_client_fn
         self._jellyfin_url_fn = jellyfin_url_fn
         self._jellyfin_key_fn = jellyfin_key_fn
+        self._jellyfin_public_url_fn = jellyfin_public_url_fn or (lambda: "")
         self._arr_config_fn = arr_config_fn
         self._downloads_fn = downloads_fn
         self._preferred_user_fn = preferred_user_fn or (lambda: "ayush")
         self.watchlist = watchlist_store or WatchlistStore()
+        self._syncplay_store_path = syncplay_store_path or os.path.join(
+            os.path.expanduser("~"), ".local", "share", "pc-control", "syncplay-sessions.json"
+        )
 
         self._lock = threading.Lock()
+        self._syncplay_lock = threading.Lock()
         self._user_id_cache = (0.0, None)
+        self._user_name_cache = None
         self._home_cache = (0.0, None)
         self._library_index_cache = (0.0, None)
         self._genres_cache = {}  # "movie"|"tv" -> (ts, list)
@@ -987,19 +997,23 @@ class WatchService:
             raise ValueError("No Jellyfin users found")
         pref = str(self._preferred_user_fn() or "ayush").strip().lower()
         chosen = None
+        chosen_name = None
         for u in users:
             if isinstance(u, dict) and str(u.get("Name") or "").strip().lower() == pref and u.get("Id"):
                 chosen = str(u["Id"])
+                chosen_name = str(u.get("Name") or "").strip() or pref
                 break
         if not chosen:
             for u in users:
                 if isinstance(u, dict) and u.get("Id"):
                     chosen = str(u["Id"])
+                    chosen_name = str(u.get("Name") or "").strip() or pref
                     break
         if not chosen:
             raise ValueError("No valid Jellyfin user ID")
         with self._lock:
             self._user_id_cache = (time.time(), chosen)
+            self._user_name_cache = chosen_name
         return chosen
 
     def _seerr_get(self, path, timeout=8):
@@ -3344,6 +3358,292 @@ class WatchService:
             "stillUrl": ctx["stillUrl"],
             "subtitles": subtitles,
         }
+
+    # ------------------------------------------------------------------ SyncPlay Session & Group Discovery
+
+    @staticmethod
+    def _sanitize_auth_token_field(value, default, limit=80):
+        cleaned = re.sub(r'["\r\n\\]+', " ", str(value or "")).strip()
+        cleaned = re.sub(r"\s+", " ", cleaned)
+        return (cleaned[:limit] or default)
+
+    def _syncplay_auth_header(self, device_id, device_name, token=None):
+        safe_dev_name = self._sanitize_auth_token_field(device_name, "Android", 64)
+        safe_dev_id = self._sanitize_auth_token_field(device_id, "pc-control-android", 96)
+        parts = [
+            f'Client="{PLAYER_CLIENT_NAME}"',
+            f'Device="{safe_dev_name}"',
+            f'DeviceId="{safe_dev_id}"',
+            f'Version="{PLAYER_CLIENT_VERSION}"',
+        ]
+        if token:
+            safe_tok = self._sanitize_auth_token_field(token, "", 256)
+            if safe_tok:
+                parts.append(f'Token="{safe_tok}"')
+        return "MediaBrowser " + ", ".join(parts)
+
+    def _jf_user_request(self, method, path, auth_header, body=None, timeout=8):
+        base = self._jellyfin_url_fn().rstrip("/")
+        headers = {"Authorization": auth_header, "Accept": "application/json"}
+        data = None
+        if body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        elif method in ("POST", "PUT"):
+            data = b""
+        req = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+        return json.loads(raw) if raw.strip() else {}
+
+    def _load_syncplay_store_locked(self):
+        try:
+            with open(self._syncplay_store_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except (FileNotFoundError, ValueError, OSError):
+            return {}
+
+    def _save_syncplay_store_locked(self, data):
+        path = self._syncplay_store_path
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".syncplay-", suffix=".tmp", dir=parent or ".")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def _get_or_mint_syncplay_token(self, uid, user_name, device_id, device_name, force_refresh=False):
+        base = self._jellyfin_url_fn().rstrip("/")
+        store_key = f"{base}|{uid}|{device_id}"
+        with self._syncplay_lock:
+            store = self._load_syncplay_store_locked()
+            cached = store.get(store_key) if not force_refresh else None
+            if isinstance(cached, dict) and cached.get("accessToken"):
+                tok = str(cached["accessToken"]).strip()
+                if tok:
+                    auth_hdr = self._syncplay_auth_header(device_id, device_name, token=tok)
+                    try:
+                        me = self._jf_user_request("GET", "/Users/Me", auth_hdr, timeout=5)
+                        if isinstance(me, dict) and str(me.get("Id") or "").replace("-", "").lower() == uid.replace("-", "").lower():
+                            return {
+                                "accessToken": tok,
+                                "userId": uid,
+                                "userName": str(me.get("Name") or user_name or "ayush").strip(),
+                                "deviceId": device_id,
+                                "deviceName": device_name,
+                            }
+                    except Exception:
+                        pass
+
+            # Mint a real user-scoped access token via Jellyfin QuickConnect + admin Authorize
+            client_auth = self._syncplay_auth_header(device_id, device_name, token=None)
+            init_res = self._jf_user_request("POST", "/QuickConnect/Initiate", client_auth, timeout=8)
+            code = str((init_res or {}).get("Code") or "").strip()
+            secret = str((init_res or {}).get("Secret") or "").strip()
+            if not code or not secret:
+                raise ValueError("Jellyfin QuickConnect initiation failed (is QuickConnect enabled?)")
+
+            qs = urllib.parse.urlencode({"code": code, "userId": uid})
+            self._jf_request("POST", f"/QuickConnect/Authorize?{qs}", body=None, timeout=8)
+
+            auth_res = self._jf_user_request(
+                "POST",
+                "/Users/AuthenticateWithQuickConnect",
+                client_auth,
+                body={"Secret": secret},
+                timeout=8,
+            )
+            access_token = str((auth_res or {}).get("AccessToken") or "").strip()
+            if not access_token:
+                raise ValueError("Jellyfin QuickConnect authentication returned no AccessToken")
+            user_obj = (auth_res or {}).get("User") if isinstance((auth_res or {}).get("User"), dict) else {}
+            resolved_name = str(user_obj.get("Name") or user_name or "ayush").strip()
+
+            record = {
+                "accessToken": access_token,
+                "userId": uid,
+                "userName": resolved_name,
+                "deviceId": device_id,
+                "deviceName": device_name,
+                "mintedAt": int(time.time()),
+            }
+            store[store_key] = record
+            try:
+                self._save_syncplay_store_locked(store)
+            except OSError:
+                pass
+            return record
+
+    def syncplay_session(self, body):
+        """POST /pc/api/watch/syncplay/session (Tailscale-only) — bootstrap user Jellyfin session for SyncPlay."""
+        if not isinstance(body, dict):
+            return 400, {"error": "JSON object required"}
+
+        raw_dev_id = str(body.get("deviceId") or "pc-control-android").strip()
+        if not SYNCPLAY_DEVICE_ID_RE.match(raw_dev_id):
+            return 400, {"error": "Invalid deviceId"}
+        device_name = self._sanitize_auth_token_field(body.get("deviceName"), "PC Control", 64)
+        force_refresh = bool(body.get("forceRefresh", False))
+
+        try:
+            uid = self._jf_user_id(timeout=5)
+            with self._lock:
+                user_name = self._user_name_cache or str(self._preferred_user_fn() or "ayush")
+            rec = self._get_or_mint_syncplay_token(
+                uid=uid,
+                user_name=user_name,
+                device_id=raw_dev_id,
+                device_name=device_name,
+                force_refresh=force_refresh,
+            )
+        except urllib.error.HTTPError as e:
+            return 502, {"error": f"Jellyfin SyncPlay auth failed: HTTP {e.code}"}
+        except (OSError, ValueError) as e:
+            return 502, {"error": _clip(f"Jellyfin SyncPlay auth failed: {e}", 240)}
+
+        pub_url = str(self._jellyfin_public_url_fn() or "").strip().rstrip("/")
+        if not pub_url:
+            pub_url = self._jellyfin_url_fn().rstrip("/")
+
+        return 200, {
+            "jellyfinUrl": pub_url,
+            "accessToken": rec["accessToken"],
+            "userId": rec["userId"],
+            "userName": rec["userName"],
+            "deviceId": rec["deviceId"],
+            "deviceName": rec["deviceName"],
+        }
+
+    def syncplay_groups(self):
+        """GET /pc/api/watch/syncplay/groups — list open Jellyfin SyncPlay groups enriched with playing item metadata."""
+        try:
+            uid = self._jf_user_id(timeout=5)
+            with self._lock:
+                user_name = self._user_name_cache or str(self._preferred_user_fn() or "ayush")
+        except (OSError, ValueError) as e:
+            return 502, {"error": _clip(f"Jellyfin user lookup failed: {e}", 240)}
+
+        raw_groups = None
+        for attempt in range(2):
+            try:
+                rec = self._get_or_mint_syncplay_token(
+                    uid=uid,
+                    user_name=user_name,
+                    device_id=SYNCPLAY_OBSERVER_DEVICE_ID,
+                    device_name="PC Control Observer",
+                    force_refresh=(attempt > 0),
+                )
+                auth_hdr = self._syncplay_auth_header(
+                    SYNCPLAY_OBSERVER_DEVICE_ID,
+                    "PC Control Observer",
+                    token=rec["accessToken"],
+                )
+                raw_groups = self._jf_user_request("GET", "/SyncPlay/List", auth_hdr, timeout=6)
+                break
+            except urllib.error.HTTPError as e:
+                if e.code == 401 and attempt == 0:
+                    continue
+                return 502, {"error": f"Jellyfin SyncPlay list failed: HTTP {e.code}"}
+            except (OSError, ValueError) as e:
+                return 502, {"error": _clip(f"Jellyfin SyncPlay list failed: {e}", 240)}
+
+        if not isinstance(raw_groups, list):
+            raw_groups = []
+
+        # Enrich open groups with active NowPlayingItem metadata from /Sessions (best-effort)
+        playing_by_user = {}
+        if raw_groups:
+            try:
+                sessions = self._jf_get("/Sessions", timeout=5)
+                if isinstance(sessions, list):
+                    for s in sessions:
+                        if not isinstance(s, dict):
+                            continue
+                        uname = str(s.get("UserName") or "").strip().lower()
+                        npi = s.get("NowPlayingItem")
+                        if not uname or not isinstance(npi, dict) or not npi.get("Id"):
+                            continue
+                        # Prefer the most recent active playing session per user
+                        if uname not in playing_by_user:
+                            playing_by_user[uname] = (npi, s.get("PlayState") or {})
+            except Exception:
+                playing_by_user = {}
+
+        groups = []
+        for g in raw_groups:
+            if not isinstance(g, dict):
+                continue
+            gid = str(g.get("GroupId") or "").strip()
+            if not gid:
+                continue
+            participants = [
+                str(p).strip()
+                for p in (g.get("Participants") if isinstance(g.get("Participants"), list) else [])
+                if p and str(p).strip()
+            ]
+            matched_npi = None
+            matched_ps = None
+            for p in participants:
+                hit = playing_by_user.get(p.lower())
+                if hit is not None:
+                    matched_npi, matched_ps = hit
+                    break
+
+            np_item_id = None
+            np_series_id = None
+            np_title = None
+            np_ep_label = None
+            np_media_type = None
+            np_pos_ticks = None
+            if isinstance(matched_npi, dict):
+                np_item_id = normalize_jf_id(matched_npi.get("Id"))
+                itype = str(matched_npi.get("Type") or "")
+                if itype == "Episode":
+                    np_media_type = "episode"
+                    np_series_id = normalize_jf_id(matched_npi.get("SeriesId"))
+                    np_title = _clip(matched_npi.get("SeriesName") or matched_npi.get("Name") or "", 160) or None
+                    sn = _safe_int(matched_npi.get("ParentIndexNumber"))
+                    en = _safe_int(matched_npi.get("IndexNumber"))
+                    ep_name = _clip(matched_npi.get("Name") or "", 100)
+                    parts = []
+                    if sn is not None and en is not None:
+                        parts.append(f"S{sn} · E{en}")
+                    elif en is not None:
+                        parts.append(f"E{en}")
+                    if ep_name:
+                        parts.append(ep_name)
+                    np_ep_label = " · ".join(parts) if parts else None
+                else:
+                    np_media_type = "movie"
+                    np_title = _clip(matched_npi.get("Name") or "", 160) or None
+                if isinstance(matched_ps, dict):
+                    np_pos_ticks = _safe_int(matched_ps.get("PositionTicks"))
+
+            groups.append({
+                "groupId": gid,
+                "groupName": _clip(g.get("GroupName") or "SyncPlay group", 120),
+                "state": str(g.get("State") or "Idle"),
+                "participants": participants,
+                "lastUpdatedAt": str(g.get("LastUpdatedAt") or ""),
+                "nowPlayingItemId": np_item_id,
+                "nowPlayingSeriesId": np_series_id,
+                "nowPlayingTitle": np_title,
+                "nowPlayingEpisodeLabel": np_ep_label,
+                "nowPlayingMediaType": np_media_type,
+                "nowPlayingPositionTicks": np_pos_ticks,
+            })
+
+        return 200, {"groups": groups}
 
     # ------------------------------------------------------------------ Upstream URL builders for proxy
 

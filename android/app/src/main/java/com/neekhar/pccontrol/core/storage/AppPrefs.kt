@@ -45,6 +45,7 @@ data class AppPrefsSnapshot(
     val usageAlertsNotificationsEnabled: Boolean = true,
     val lastSelectedCam: String = AppPrefs.DEFAULT_CAM,
     val lastTvDeviceName: String? = null,
+    val syncPlayDeviceId: String? = null,
     val deviceFingerprint: String? = null,
     val pushToken: String? = null,
     val pushError: String? = null,
@@ -83,6 +84,7 @@ class AppPrefs internal constructor(
         val USAGE_ALERTS_NOTIFICATIONS = booleanPreferencesKey("usage_alerts_notifications_enabled")
         val LAST_SELECTED_CAM = stringPreferencesKey("last_selected_cam")
         val LAST_TV_DEVICE_NAME = stringPreferencesKey("last_tv_device_name")
+        val SYNCPLAY_DEVICE_ID = stringPreferencesKey("syncplay_device_id")
         val DEVICE_FINGERPRINT = stringPreferencesKey("device_fingerprint")
         val PUSH_TOKEN = stringPreferencesKey("push_token")
         val PUSH_ERROR = stringPreferencesKey("push_error")
@@ -246,6 +248,18 @@ class AppPrefs internal constructor(
         }
     }
 
+    suspend fun getOrCreateSyncPlayDeviceId(): String {
+        val snap = awaitLoaded()
+        val existing = snap.syncPlayDeviceId?.trim()?.takeIf { it.isNotEmpty() }
+        if (existing != null) return existing
+        val generated = "pcc-sp-${java.util.UUID.randomUUID().toString().replace("-", "").take(16)}"
+        _current.value = _current.value.copy(syncPlayDeviceId = generated)
+        dataStore.edit { prefs ->
+            prefs[Keys.SYNCPLAY_DEVICE_ID] = generated
+        }
+        return generated
+    }
+
     suspend fun setDeviceFingerprint(fingerprint: String?) {
         val clean = fingerprint?.trim()?.takeIf { it.isNotEmpty() }
         _current.value = _current.value.copy(deviceFingerprint = clean)
@@ -301,6 +315,7 @@ class AppPrefs internal constructor(
         usageAlertsNotificationsEnabled = this[Keys.USAGE_ALERTS_NOTIFICATIONS] ?: true,
         lastSelectedCam = this[Keys.LAST_SELECTED_CAM]?.takeIf { it.isNotBlank() } ?: DEFAULT_CAM,
         lastTvDeviceName = this[Keys.LAST_TV_DEVICE_NAME]?.takeIf { it.isNotBlank() },
+        syncPlayDeviceId = this[Keys.SYNCPLAY_DEVICE_ID]?.takeIf { it.isNotBlank() },
         deviceFingerprint = this[Keys.DEVICE_FINGERPRINT],
         pushToken = this[Keys.PUSH_TOKEN],
         pushError = this[Keys.PUSH_ERROR],

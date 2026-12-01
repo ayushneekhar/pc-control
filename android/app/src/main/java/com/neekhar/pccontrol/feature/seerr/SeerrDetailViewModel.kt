@@ -10,6 +10,8 @@ import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadEnqueueResult
 import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadManager
 import com.neekhar.pccontrol.feature.watch.player.WatchPlayerRepository
 import com.neekhar.pccontrol.feature.watch.player.WatchRemoteSubtitle
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayHelpers
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayOpenGroup
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -58,8 +60,24 @@ data class SeerrDetailUiState(
     val showSeasonSheet: Boolean = false,
     val collectionSheet: SeerrCollectionSheetState = SeerrCollectionSheetState(),
     val subtitleSheet: WatchSubtitleSheetState = WatchSubtitleSheetState(),
+    // Active Jellyfin SyncPlay groups (Watch together)
+    val syncPlayGroups: List<SyncPlayOpenGroup> = emptyList(),
 ) {
     val isTv: Boolean get() = mediaType == "tv"
+
+    val matchingSyncPlayGroups: List<SyncPlayOpenGroup>
+        get() {
+            val allEpisodes = episodesBySeason.values.flatMap { it.episodes }
+            val seriesJfId = episodesBySeason.values
+                .firstOrNull { !it.seriesJellyfinId.isNullOrBlank() }
+                ?.seriesJellyfinId
+            return SyncPlayHelpers.matchingGroupsForDetail(
+                groups = syncPlayGroups,
+                item = item,
+                episodes = allEpisodes,
+                seriesJellyfinId = seriesJfId,
+            )
+        }
 
     val pickableSeasons: List<SeerrSeason>
         get() = item?.seasons.orEmpty().filter { SeerrHelpers.isRequestableSeason(it.status) }
@@ -878,6 +896,7 @@ class SeerrDetailViewModel(
             val detailDef = async { fetchDetailsInternal(id) }
             val dlDef = async { repository.getWatchDownloads(tmdbId = id, mediaType = normalizedType) }
             val wlDef = async { repository.getWatchDiscover(category = "watchlist") }
+            val spDef = async { repository.getSyncPlayGroups() }
 
             detailDef.await()
 
@@ -892,6 +911,11 @@ class SeerrDetailViewModel(
                     it.id == id && it.mediaType == normalizedType
                 }
                 _uiState.update { it.copy(inWatchlist = found) }
+            }
+
+            val spRes = spDef.await()
+            if (spRes is ApiResult.Success) {
+                _uiState.update { it.copy(syncPlayGroups = spRes.data.groups) }
             }
         }
 

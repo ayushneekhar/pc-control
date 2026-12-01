@@ -4,7 +4,11 @@ import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.network.PcApiClient
 import com.neekhar.pccontrol.feature.seerr.PlayOnTvRequestBody
 import com.neekhar.pccontrol.feature.seerr.PlayOnTvResponse
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayGroupsResponse
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlaySessionBootstrapRequest
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlaySessionBootstrapResponse
 import kotlinx.coroutines.CancellationException
+import okhttp3.OkHttpClient
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -218,6 +222,32 @@ class WatchPlayerRepository(
                 subtitleId = subtitleId.trim(),
             ),
             timeoutMs = 20_000L,
+        )
+    }
+
+    fun okHttpClient(): OkHttpClient = api.okHttpClient
+
+    suspend fun bootstrapSyncPlaySession(
+        deviceId: String,
+        deviceName: String,
+        forceRefresh: Boolean = false,
+    ): ApiResult<SyncPlaySessionBootstrapResponse> {
+        return api.postJson<SyncPlaySessionBootstrapRequest, SyncPlaySessionBootstrapResponse>(
+            pathOrUrl = "/pc/api/watch/syncplay/session",
+            body = SyncPlaySessionBootstrapRequest(
+                deviceId = deviceId,
+                deviceName = deviceName,
+                forceRefresh = forceRefresh,
+            ),
+            timeoutMs = 15_000L,
+            forceTailscale = true,
+        )
+    }
+
+    suspend fun getSyncPlayGroups(): ApiResult<SyncPlayGroupsResponse> {
+        return api.getJson<SyncPlayGroupsResponse>(
+            pathOrUrl = "/pc/api/watch/syncplay/groups",
+            timeoutMs = 10_000L,
         )
     }
 

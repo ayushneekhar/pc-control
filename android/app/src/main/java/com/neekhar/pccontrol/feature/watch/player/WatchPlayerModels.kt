@@ -195,6 +195,7 @@ enum class WatchPlayerSheet {
     TRACKS,
     CHAPTERS,
     SPEED,
+    SYNCPLAY,
 }
 
 object WatchPlayerHelpers {

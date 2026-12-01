@@ -6,6 +6,7 @@ import com.neekhar.pccontrol.core.storage.LocalCache
 import com.neekhar.pccontrol.feature.watch.player.WatchSubtitleDownloadRequest
 import com.neekhar.pccontrol.feature.watch.player.WatchSubtitleDownloadResponse
 import com.neekhar.pccontrol.feature.watch.player.WatchSubtitleSearchResponse
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayGroupsResponse
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
@@ -163,6 +164,13 @@ class SeerrRepository(
         return api.getJson<WatchDownloadsResponse>(
             "/pc/api/watch/downloads$suffix",
             timeoutMs = 12_000L,
+        )
+    }
+
+    suspend fun getSyncPlayGroups(): ApiResult<SyncPlayGroupsResponse> {
+        return api.getJson<SyncPlayGroupsResponse>(
+            "/pc/api/watch/syncplay/groups",
+            timeoutMs = 10_000L,
         )
     }
 

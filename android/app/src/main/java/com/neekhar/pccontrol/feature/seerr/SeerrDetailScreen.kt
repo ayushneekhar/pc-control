@@ -124,6 +124,9 @@ import com.neekhar.pccontrol.feature.tvremote.rememberSmartCastController
 import com.neekhar.pccontrol.feature.watch.downloads.OfflineDownloadStatus
 import com.neekhar.pccontrol.feature.watch.downloads.OfflineWatchItem
 import com.neekhar.pccontrol.feature.watch.downloads.WatchOfflineHelpers
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayGroupState
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayHelpers
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayOpenGroup
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -134,6 +137,7 @@ fun SeerrDetailScreen(
     onOpenDetail: (mediaType: String, id: Int, seed: SeerrItem?) -> Unit,
     onOpenPerson: (id: Int, name: String, profilePath: String?) -> Unit,
     onPlayOnPhone: (jellyfinItemId: String?, tmdbId: Int?, mediaType: String?, season: Int?, episode: Int?, preferOffline: Boolean) -> Unit = { _, _, _, _, _, _ -> },
+    onJoinSyncPlay: (groupId: String, jellyfinItemId: String?, tmdbId: Int?, mediaType: String?, preferOffline: Boolean) -> Unit = { _, _, _, _, _ -> },
     tvRemoteViewModel: TvRemoteViewModel? = null,
     onOpenTvRemote: () -> Unit = {},
     embeddedInPane: Boolean = false,
@@ -551,6 +555,31 @@ fun SeerrDetailScreen(
                                 enabled = !state.loading,
                                 modifier = Modifier.fillMaxWidth(),
                             )
+
+                            val activeSyncGroups = state.matchingSyncPlayGroups
+                            if (activeSyncGroups.isNotEmpty()) {
+                                activeSyncGroups.forEach { spGroup ->
+                                    WatchTogetherJoinRow(
+                                        group = spGroup,
+                                        onClick = {
+                                            val targetJfId = spGroup.nowPlayingItemId?.takeIf { it.isNotBlank() }
+                                                ?: item.resumeJellyfinItemId?.takeIf { it.isNotBlank() }
+                                                ?: item.jellyfinItemId?.takeIf { it.isNotBlank() }
+                                            val localMatch = targetJfId?.let { offlineById[it] }?.takeIf { it.isCompleted }
+                                                ?: if (!state.isTv && movieOfflineItem?.isCompleted == true) movieOfflineItem else null
+                                            val targetType = spGroup.nowPlayingMediaType?.takeIf { it.isNotBlank() }
+                                                ?: if (state.isTv && targetJfId != null && targetJfId != item.jellyfinItemId) "episode" else state.mediaType
+                                            onJoinSyncPlay(
+                                                spGroup.groupId,
+                                                localMatch?.jellyfinItemId ?: targetJfId,
+                                                if (localMatch != null) null else item.id,
+                                                localMatch?.mediaType ?: targetType,
+                                                localMatch != null,
+                                            )
+                                        },
+                                    )
+                                }
+                            }
                         }
 
                         if (isAvailable) {
@@ -2350,6 +2379,96 @@ private fun WatchEpisodeRow(
                 lineHeight = 17.5.sp,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun WatchTogetherJoinRow(
+    group: SyncPlayOpenGroup,
+    onClick: () -> Unit,
+) {
+    val colors = LocalPcColors.current
+    val dotColor = when (group.parsedState) {
+        SyncPlayGroupState.PLAYING -> colors.accent
+        SyncPlayGroupState.WAITING -> colors.warn
+        else -> colors.textDim
+    }
+    val subtitle = buildList {
+        val people = group.participants.map { SyncPlayHelpers.formatDisplayName(it) }
+        if (people.isNotEmpty()) {
+            add(people.joinToString(", "))
+        }
+        group.nowPlayingEpisodeLabel?.takeIf { it.isNotBlank() }?.let { add(it) }
+        add(group.state)
+    }.joinToString(" · ")
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(colors.surface)
+            .pcHoverHighlight()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Group,
+            contentDescription = null,
+            tint = colors.textDim,
+            modifier = Modifier.size(20.dp),
+        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(dotColor),
+                )
+                Text(
+                    text = "Watch together",
+                    color = colors.text,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (subtitle.isNotBlank()) {
+                Text(
+                    text = subtitle,
+                    color = colors.textFaint,
+                    fontSize = 12.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = "Join",
+                color = colors.accent,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Icon(
+                imageVector = Icons.Rounded.ChevronRight,
+                contentDescription = "Join Watch together group",
+                tint = colors.textFaint,
+                modifier = Modifier.size(18.dp),
             )
         }
     }

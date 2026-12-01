@@ -106,6 +106,7 @@ def _watch_service():
             arr_config_fn=lambda: ARR,
             downloads_fn=lambda: DOWNLOADS,
             preferred_user_fn=lambda: str(CONFIG.get("jellyfin_user") or "ayush"),
+            jellyfin_public_url_fn=lambda: str(CONFIG.get("jellyfin_public_url") or "").strip(),
         )
     return WATCH
 
@@ -7403,6 +7404,8 @@ def route_round4_get(path, qs):
             jellyfin_item_id_raw=(qs.get("jellyfinItemId") or [None])[0],
             language_raw=(qs.get("language") or ["eng"])[0],
         )
+    if path == "/api/watch/syncplay/groups":
+        return _watch_service().syncplay_groups()
     return None
 
 
@@ -7457,6 +7460,8 @@ def route_round4_post(path, b):
         if code == 200 and _TV_SESSION_HUB is not None:
             _TV_SESSION_HUB.notify_activity()
         return code, res
+    if path == "/api/watch/syncplay/session":
+        return _watch_service().syncplay_session(b)
     return None
 
 
@@ -7472,6 +7477,7 @@ def _is_watch_tailscale_only_path(path):
     return (
         path == "/pc/api/watch/playback-info"
         or path == "/pc/api/watch/download-info"
+        or path == "/pc/api/watch/syncplay/session"
         or path == "/pc/api/watch/stream"
         or path.startswith("/pc/api/watch/stream/")
         or path == "/pc/api/watch/download"

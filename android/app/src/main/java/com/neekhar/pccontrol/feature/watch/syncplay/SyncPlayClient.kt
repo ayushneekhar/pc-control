@@ -47,8 +47,8 @@ sealed interface SyncPlayHttpResult<out T> {
 
 /**
  * Direct Jellyfin SyncPlay HTTP + WebSocket client implementing the exact stock
- * jellyfin-web / jellyfin-android wire protocol against Jellyfin's `/SyncPlay/*`,
- * `/GetUtcTime`, `/Sessions/Playing*`, and `/socket` endpoints.
+ * jellyfin-web / jellyfin-android wire protocol against Jellyfin's SyncPlay endpoints,
+ * `/GetUtcTime`, `/Sessions/Playing`, and `/socket`.
  */
 class SyncPlayClient(
     baseOkHttpClient: OkHttpClient,

@@ -5,25 +5,36 @@
 #   "mcp>=1.2.0,<2",
 # ]
 # ///
-"""Read-only MCP server for querying synced Apex fitness SQLite snapshots.
+"""MCP server for reading and writing Ayush's Apex fitness database.
 
-Reads from ~/.local/share/apex/apex.db (override with APEX_DATA_DIR or APEX_DB_PATH).
-Every query opens a fresh read-only connection with PRAGMA query_only=ON, a strict
-SELECT/READ/FUNCTION authorizer, a row limit, and a progress-handler timeout.
+Reads from ~/.local/share/apex/apex.db (override with APEX_DATA_DIR or APEX_DB_PATH)
+using read-only SQLite connections with PRAGMA query_only=ON, a strict SELECT/READ/FUNCTION
+authorizer, a row limit, and a progress-handler timeout.
+
+Writes enqueue validated, idempotent operations into ~/.local/share/apex/ops.db (shared with
+pc-api.service). The Apex phone app pulls and applies ops on its next sync, stamps agent
+provenance, records lossless before/after undo snapshots, acknowledges per-op results, and
+uploads the updated snapshot.
 """
 
 from __future__ import annotations
 
 import datetime
-import difflib
 import json
 import os
 import re
 import sqlite3
+import sys
 import time
 import urllib.parse
 from collections import defaultdict
 from typing import Any
+
+_SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SERVER_DIR not in sys.path:
+    sys.path.insert(0, _SERVER_DIR)
+
+import apex_ops  # noqa: E402
 
 APEX_DATA_DIR = os.environ.get("APEX_DATA_DIR", os.path.expanduser("~/.local/share/apex"))
 DEFAULT_ROW_LIMIT = 500
@@ -58,8 +69,15 @@ _SCHEMA_NOTES: dict[str, Any] = {
         ),
         "timestamps": (
             "All timestamps (workouts.created_at, workouts.archived_at, workout_sessions.performed_at, "
-            "active_workout_session.updated_at) are UTC Unix epoch milliseconds (JS Date.now()). "
-            "workout_sessions.duration_ms is session duration in milliseconds (nullable)."
+            "active_workout_session.updated_at, agent_modified_at, agent_change_log.created_at) are UTC "
+            "Unix epoch milliseconds (JS Date.now()). workout_sessions.duration_ms is session duration in ms (nullable)."
+        ),
+        "provenance": (
+            "workouts, workout_exercises, workout_sessions, workout_session_sets, and "
+            "workout_session_exercise_notes carry provenance columns: "
+            "source ('user' | 'agent', default 'user'), agent_name (nullable text), and "
+            "agent_modified_at (nullable epoch ms). Editing a user-made row as an agent preserves "
+            "source='user' and stamps agent_name + agent_modified_at."
         ),
     },
     "relationships": [
@@ -68,7 +86,7 @@ _SCHEMA_NOTES: dict[str, Any] = {
         "workout_sessions (1) -> workout_session_sets (many) via workout_session_sets.session_id = workout_sessions.id.",
         "workout_sessions (1) -> workout_session_exercise_notes (many) via workout_session_exercise_notes.session_id = workout_sessions.id.",
         (
-            "IMPORTANT: Editing a workout template deletes and recreates workout_exercises rows with new IDs, "
+            "IMPORTANT: User template edits in the app recreate workout_exercises rows with new IDs, "
             "so historical workout_session_sets.workout_exercise_id may not match current workout_exercises.id. "
             "Always group/filter exercise history by workout_session_sets.exercise_name."
         ),
@@ -79,6 +97,10 @@ _SCHEMA_NOTES: dict[str, Any] = {
         (
             "workout_exercises.superset_with_exercise_id optionally links two exercises in the same template "
             "as a superset pair."
+        ),
+        (
+            "agent_change_log records every applied agent op with lossless before_json/after_json snapshots "
+            "so Ayush or an agent can undo any single change or batch."
         ),
     ],
     "tableNotes": {
@@ -105,6 +127,13 @@ _SCHEMA_NOTES: dict[str, Any] = {
             "Singleton (id = 1) holding JSON payload and updated_at (epoch ms) if a workout was in progress "
             "when the snapshot was exported."
         ),
+        "agent_applied_ops": (
+            "Phone-side idempotency ledger of processed PC -> phone op_ids with status, error, and applied_at."
+        ),
+        "agent_change_log": (
+            "Phone-side undoable history of applied agent changes with before_json/after_json snapshots, "
+            "optional batch_id, and undone_at timestamp."
+        ),
     },
 }
 
@@ -129,6 +158,10 @@ def _meta_path() -> str:
 
 def _snapshots_dir() -> str:
     return os.path.join(os.path.dirname(_db_path()), "snapshots")
+
+
+def _ops_store() -> apex_ops.ApexOpsStore:
+    return apex_ops.ApexOpsStore(data_dir=os.path.dirname(_db_path()))
 
 
 def _ms_to_iso(ms: int | float | None) -> str | None:
@@ -188,59 +221,80 @@ def _open_ro_db(*, apply_authorizer: bool = True, timeout_sec: float = QUERY_TIM
     return conn
 
 
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", table):
+        return set()
+    try:
+        rows = conn.execute(f'PRAGMA table_info("{table}")').fetchall()
+        return {str(r["name"]) for r in rows}
+    except sqlite3.Error:
+        return set()
+
+
 def _match_exercise_names(query: str, available: list[str]) -> list[str]:
-    cleaned = query.strip()
-    if not cleaned:
-        return []
-    q_low = cleaned.lower()
+    return apex_ops.match_exercise_names(query, available)
 
-    # 1. Exact case-insensitive match
-    exact = [name for name in available if name.lower() == q_low]
-    if exact:
-        return exact
 
-    # 2. Substring match or all whitespace tokens match
-    tokens = [t for t in re.split(r"\s+", q_low) if t]
-    sub_or_tokens = [
-        name
-        for name in available
-        if q_low in name.lower() or (len(tokens) > 1 and all(tok in name.lower() for tok in tokens))
-    ]
-    if sub_or_tokens:
-        return sub_or_tokens
+def _provenance_dict(row: sqlite3.Row) -> dict[str, Any]:
+    keys = row.keys()
+    source = row["source"] if "source" in keys and row["source"] else "user"
+    agent_name = row["agent_name"] if "agent_name" in keys else None
+    agent_mod_at = row["agent_modified_at"] if "agent_modified_at" in keys else None
+    out: dict[str, Any] = {"source": source}
+    if agent_name is not None:
+        out["agentName"] = agent_name
+    if agent_mod_at is not None:
+        out["agentModifiedAt"] = agent_mod_at
+        out["agentModifiedAtIso"] = _ms_to_iso(agent_mod_at)
+    return out
 
-    # 3. Close fuzzy match via difflib + token overlap
-    lower_to_names: dict[str, list[str]] = defaultdict(list)
-    for name in available:
-        lower_to_names[name.lower()].append(name)
 
-    matched: list[str] = []
-    seen: set[str] = set()
+def _enqueue_write(
+    op_type: str,
+    payload: dict[str, Any],
+    *,
+    agent_name: str | None = None,
+    batch_id: str | None = None,
+    op_id: str | None = None,
+    reason: str | None = None,
+    strict_exercise_match: bool = False,
+) -> dict[str, Any]:
+    try:
+        op = _ops_store().enqueue(
+            op_type,
+            payload,
+            agent_name=agent_name,
+            op_id=op_id,
+            batch_id=batch_id,
+            reason=reason,
+            strict_exercise_match=strict_exercise_match,
+        )
+        res: dict[str, Any] = {
+            "ok": True,
+            "opId": op["opId"],
+            "type": op["type"],
+            "status": op["status"],
+            "agentName": op["agentName"],
+            "batchId": op["batchId"],
+            "deduplicated": op.get("deduplicated", False),
+            "payload": op["payload"],
+            "warnings": op.get("warnings", []),
+            "note": "Queued for phone sync. Will be applied on the phone's next Apex sync.",
+        }
+        if "createdEntityId" in op:
+            res["createdEntityId"] = op["createdEntityId"]
+        return res
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+    except sqlite3.Error as e:
+        return {"ok": False, "error": f"Ops queue database error: {e}"}
 
-    for low_match in difflib.get_close_matches(q_low, list(lower_to_names.keys()), n=8, cutoff=0.45):
-        for orig in lower_to_names[low_match]:
-            if orig not in seen:
-                seen.add(orig)
-                matched.append(orig)
 
-    if not matched and tokens:
-        q_set = set(tokens)
-        scored: list[tuple[float, str]] = []
-        for name in available:
-            name_tokens = set(re.findall(r"[a-z0-9]+", name.lower()))
-            if not name_tokens:
-                continue
-            overlap = len(q_set & name_tokens) / max(len(q_set), 1)
-            if overlap >= 0.5:
-                scored.append((overlap, name))
-        scored.sort(key=lambda item: (-item[0], item[1]))
-        matched = [name for _, name in scored]
-
-    return matched
+# ---------------------------------------------------------------- Read Tools
 
 
 def apex_status() -> dict[str, Any]:
-    """Return last Apex DB sync time, snapshot age, metadata, and basic DB counts."""
+    """Return last Apex DB sync time, snapshot age, metadata, basic DB counts, and pending write ops counts."""
     db_path = _db_path()
     meta_path = _meta_path()
     snap_dir = _snapshots_dir()
@@ -284,6 +338,8 @@ def apex_status() -> dict[str, Any]:
         except ValueError:
             pass
 
+    ops_counts = _ops_store().counts()
+
     result: dict[str, Any] = {
         "synced": bool(db_exists and received_at),
         "dbExists": db_exists,
@@ -298,6 +354,8 @@ def apex_status() -> dict[str, Any]:
         "clientTime": meta.get("clientTime"),
         "appVersion": meta.get("appVersion"),
         "sha256": meta.get("sha256"),
+        "pendingOpsCount": ops_counts["pending"],
+        "opsCounts": ops_counts,
     }
 
     if not db_exists:
@@ -328,7 +386,7 @@ def apex_status() -> dict[str, Any]:
 
 
 def apex_schema() -> dict[str, Any]:
-    """Return Apex SQLite tables, columns, and semantic notes (units, assisted weights, warm-ups, timestamps)."""
+    """Return Apex SQLite tables, columns, and semantic notes (units, assisted weights, warm-ups, provenance)."""
     tables: dict[str, Any] = {}
     db_loaded = False
     conn = None
@@ -358,7 +416,6 @@ def apex_schema() -> dict[str, Any]:
                 "createSql": row["sql"],
             }
     except FileNotFoundError:
-        # Provide documented schema even before the first snapshot arrives
         for name, note in _SCHEMA_NOTES["tableNotes"].items():
             tables[name] = {"note": note, "columns": []}
     except sqlite3.Error as e:
@@ -416,14 +473,92 @@ def apex_query(sql: str, limit: int = DEFAULT_ROW_LIMIT) -> dict[str, Any]:
             conn.close()
 
 
+def list_templates(include_archived: bool = False) -> dict[str, Any]:
+    """List workout templates and their exercises (with provenance metadata) from the latest synced snapshot."""
+    conn = None
+    try:
+        conn = _open_ro_db(apply_authorizer=False)
+        w_cols = _table_columns(conn, "workouts")
+        ex_cols = _table_columns(conn, "workout_exercises")
+        w_prov = ", source, agent_name, agent_modified_at" if "source" in w_cols else ""
+        ex_prov = ", source, agent_name, agent_modified_at" if "source" in ex_cols else ""
+
+        where = "WHERE id != ?" if include_archived else "WHERE archived_at IS NULL AND id != ?"
+        w_rows = conn.execute(
+            f"""
+            SELECT id, name, template_order, created_at, weeks_completed, archived_at{w_prov}
+            FROM workouts
+            {where}
+            ORDER BY (archived_at IS NOT NULL) ASC, template_order ASC, created_at DESC
+            """,
+            (apex_ops.QUICK_WORKOUT_ID,),
+        ).fetchall()
+
+        ex_rows = conn.execute(
+            f"""
+            SELECT id, workout_id, name, sets, reps, rest_seconds, start_weight_kg,
+                   overload_increment_kg, sort_order, superset_with_exercise_id{ex_prov}
+            FROM workout_exercises
+            ORDER BY sort_order ASC
+            """
+        ).fetchall()
+
+        ex_by_w: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for er in ex_rows:
+            ex_by_w[er["workout_id"]].append(
+                {
+                    "exerciseId": er["id"],
+                    "name": er["name"],
+                    "sets": int(er["sets"]),
+                    "reps": int(er["reps"]),
+                    "restSeconds": int(er["rest_seconds"]),
+                    "startWeightKg": float(er["start_weight_kg"]),
+                    "overloadIncrementKg": float(er["overload_increment_kg"]),
+                    "sortOrder": int(er["sort_order"]),
+                    "supersetWithExerciseId": er["superset_with_exercise_id"],
+                    **_provenance_dict(er),
+                }
+            )
+
+        templates = []
+        for wr in w_rows:
+            templates.append(
+                {
+                    "workoutId": wr["id"],
+                    "name": wr["name"],
+                    "templateOrder": int(wr["template_order"]),
+                    "createdAt": wr["created_at"],
+                    "createdAtIso": _ms_to_iso(wr["created_at"]),
+                    "weeksCompleted": int(wr["weeks_completed"]),
+                    "archivedAt": wr["archived_at"],
+                    "archivedAtIso": _ms_to_iso(wr["archived_at"]),
+                    **_provenance_dict(wr),
+                    "exercises": ex_by_w.get(wr["id"], []),
+                }
+            )
+        return {"templates": templates, "count": len(templates)}
+    except FileNotFoundError as e:
+        return {"error": str(e)}
+    except sqlite3.Error as e:
+        return {"error": f"SQL error: {e}"}
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def recent_sessions(limit: int = 10) -> dict[str, Any]:
-    """Return the most recent workout sessions with exercise summaries, sets, and notes."""
+    """Return the most recent workout sessions with exercise summaries, sets, notes, and provenance."""
     sess_limit = max(1, min(int(limit), 100))
     conn = None
     try:
-        conn = _open_ro_db(apply_authorizer=True)
+        conn = _open_ro_db(apply_authorizer=False)
+        ws_cols = _table_columns(conn, "workout_sessions")
+        set_cols = _table_columns(conn, "workout_session_sets")
+        ws_prov = ", ws.source, ws.agent_name, ws.agent_modified_at" if "source" in ws_cols else ""
+        set_prov = ", source, agent_name, agent_modified_at" if "source" in set_cols else ""
+
         sess_rows = conn.execute(
-            """
+            f"""
             SELECT
                 ws.id,
                 ws.workout_id,
@@ -431,6 +566,7 @@ def recent_sessions(limit: int = 10) -> dict[str, Any]:
                 ws.performed_at,
                 ws.duration_ms,
                 ws.bodyweight_kg
+                {ws_prov}
             FROM workout_sessions ws
             LEFT JOIN workouts w ON w.id = ws.workout_id
             ORDER BY ws.performed_at DESC
@@ -448,6 +584,7 @@ def recent_sessions(limit: int = 10) -> dict[str, Any]:
         set_rows = conn.execute(
             f"""
             SELECT
+                id,
                 session_id,
                 workout_exercise_id,
                 exercise_name,
@@ -455,6 +592,7 @@ def recent_sessions(limit: int = 10) -> dict[str, Any]:
                 reps,
                 weight_kg,
                 is_warmup
+                {set_prov}
             FROM workout_session_sets
             WHERE session_id IN ({placeholders})
             ORDER BY rowid ASC, set_number ASC
@@ -510,11 +648,13 @@ def recent_sessions(limit: int = 10) -> dict[str, Any]:
                         volume_kg += w * reps
                 ex_sets[ex_name].append(
                     {
+                        "setId": sr["id"],
                         "setNumber": int(sr["set_number"]),
                         "reps": reps,
                         "weightKg": w,
                         "isWarmup": is_warmup,
                         "assisted": assisted,
+                        **_provenance_dict(sr),
                     }
                 )
 
@@ -553,6 +693,7 @@ def recent_sessions(limit: int = 10) -> dict[str, Any]:
                     "assistedWorkingSets": assisted_working_sets,
                     "totalWorkingReps": total_working_reps,
                     "volumeKg": round(volume_kg, 2),
+                    **_provenance_dict(s),
                     "exercises": exercises_out,
                 }
             )
@@ -912,7 +1053,6 @@ def weekly_summary(weeks: int = 8) -> dict[str, Any]:
 
         if sess_to_week:
             sess_ids = list(sess_to_week.keys())
-            # Chunk IN-clause to stay well below SQLite's parameter limit
             for offset in range(0, len(sess_ids), 400):
                 chunk = sess_ids[offset : offset + 400]
                 ph = ",".join("?" for _ in chunk)
@@ -986,25 +1126,742 @@ def weekly_summary(weeks: int = 8) -> dict[str, Any]:
             conn.close()
 
 
+def list_agent_changes(limit: int = 50, include_undone: bool = False) -> dict[str, Any]:
+    """List recent applied agent changes from the phone's synced agent_change_log (for inspection or undo)."""
+    lim = max(1, min(int(limit), 200))
+    conn = None
+    try:
+        conn = _open_ro_db(apply_authorizer=True)
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_change_log'"
+        ).fetchone()
+        if not has_table:
+            return {"changes": [], "count": 0, "note": "No agent_change_log table in snapshot yet."}
+        where = "" if include_undone else "WHERE undone_at IS NULL"
+        rows = conn.execute(
+            f"""
+            SELECT id, op_id, batch_id, op_type, agent_name, entity_type, entity_id,
+                   summary, created_at, undone_at
+            FROM agent_change_log
+            {where}
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT ?
+            """,
+            (lim,),
+        ).fetchall()
+        changes = [
+            {
+                "changeId": r["id"],
+                "opId": r["op_id"],
+                "batchId": r["batch_id"],
+                "opType": r["op_type"],
+                "agentName": r["agent_name"],
+                "entityType": r["entity_type"],
+                "entityId": r["entity_id"],
+                "summary": r["summary"],
+                "createdAt": r["created_at"],
+                "createdAtIso": _ms_to_iso(r["created_at"]),
+                "undoneAt": r["undone_at"],
+                "undoneAtIso": _ms_to_iso(r["undone_at"]),
+            }
+            for r in rows
+        ]
+        return {"changes": changes, "count": len(changes)}
+    except FileNotFoundError as e:
+        return {"error": str(e)}
+    except sqlite3.Error as e:
+        return {"error": f"SQL error: {e}"}
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+# ---------------------------------------------------------------- Write Tools (Templates)
+
+
+def create_template(
+    name: str,
+    exercises: list[dict[str, Any]],
+    template_order: int | None = None,
+    weeks_completed: int = 0,
+    agent_name: str | None = None,
+    batch_id: str | None = None,
+    op_id: str | None = None,
+    reason: str | None = None,
+    strict_exercise_match: bool = False,
+) -> dict[str, Any]:
+    """Queue creation of a new workout template.
+
+    Each exercise item in `exercises` requires:
+      - name (str): exercise name (auto-canonicalized to existing casing when matched)
+      - sets (int >= 1)
+      - reps (int >= 1)
+      - startWeightKg (float, kg; 0 = bodyweight, negative = assisted counterweight)
+    Optional per-exercise fields: restSeconds (15-600, default 90), overloadIncrementKg (>0, default 2.5),
+    supersetWithNext (bool, default false).
+    """
+    payload: dict[str, Any] = {
+        "name": name,
+        "exercises": exercises,
+        "weeksCompleted": weeks_completed,
+    }
+    if template_order is not None:
+        payload["templateOrder"] = template_order
+    return _enqueue_write(
+        "create_template",
+        payload,
+        agent_name=agent_name,
+        batch_id=batch_id,
+        op_id=op_id,
+        reason=reason,
+        strict_exercise_match=strict_exercise_match,
+    )
+
+
+def update_template(
+    workout_id: str,
+    name: str | None = None,
+    template_order: int | None = None,
+    weeks_completed: int | None = None,
+    exercises: list[dict[str, Any]] | None = None,
+    agent_name: str | None = None,
+    batch_id: str | None = None,
+    op_id: str | None = None,
+    reason: str | None = None,
+    strict_exercise_match: bool = False,
+) -> dict[str, Any]:
+    """Queue an update to a workout template's name, order, weeksCompleted, and/or full exercises list."""
+    payload: dict[str, Any] = {"workoutId": workout_id}
+    if name is not None:
+        payload["name"] = name
+    if template_order is not None:
+        payload["templateOrder"] = template_order
+    if weeks_completed is not None:
+        payload["weeksCompleted"] = weeks_completed
+    if exercises is not None:
+        payload["exercises"] = exercises
+    return _enqueue_write(
+        "update_template",
+        payload,
+        agent_name=agent_name,
+        batch_id=batch_id,
+        op_id=op_id,
+        reason=reason,
+        strict_exercise_match=strict_exercise_match,
+    )
+
+
+def archive_template(
+    workout_id: str,
+    agent_name: str | None = None,
+    batch_id: str | None = None,
+    op_id: str | None = None,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """Queue archiving a workout template (hides from active list; keeps session history)."""
+    return _enqueue_write(
+        "archive_template",
+        {"workoutId": workout_id},
+        agent_name=agent_name,
+        batch_id=batch_id,
+        op_id=op_id,
+        reason=reason,
+    )
+
+
+def unarchive_template(
+    workout_id: str,
+    agent_name: str | None = None,
+    batch_id: str | None = None,
+    op_id: str | None = None,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """Queue restoring an archived workout template back to the active templates list."""
+    return _enqueue_write(
+        "unarchive_template",
+        {"workoutId": workout_id},
+        agent_name=agent_name,
+        batch_id=batch_id,
+        op_id=op_id,
+        reason=reason,
+    )
+
+
+def delete_template(
+    workout_id: str,
+    agent_name: str | None = None,
+    batch_id: str | None = None,
+    op_id: str | None = None,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """Queue deleting a workout template (undoable via full phone-side change log snapshot)."""
+    return _enqueue_write(
+        "delete_template",
+        {"workoutId": workout_id},
+        agent_name=agent_name,
+        batch_id=batch_id,
+        op_id=op_id,
+        reason=reason,
+    )
+
+
+def reorder_templates(
+    workout_ids: list[str],
+    agent_name: str | None = None,
+    batch_id: str | None = None,
+    op_id: str | None = None,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """Queue reordering active workout templates according to the given ordered list of workout_ids."""
+    return _enqueue_write(
+        "reorder_templates",
+        {"workoutIds": workout_ids},
+        agent_name=agent_name,
+        batch_id=batch_id,
+        op_id=op_id,
+        reason=reason,
+    )
+
+
+# ---------------------------------------------------------------- Write Tools (Template Exercises)
+
+
+def add_template_exercise(
+    workout_id: str,
+    name: str,
+    sets: int,
+    reps: int,
+    start_weight_kg: float,
+    overload_increment_kg: float = 2.5,
+    rest_seconds: int = 90,
+    insert_at: int | None = None,
+    superset_with_exercise_id: str | None = None,
+    agent_name: str | None = None,
+    batch_id: str | None = None,
+    op_id: str | None = None,
+    reason: str | None = None,
+    strict_exercise_match: bool = False,
+) -> dict[str, Any]:
+    """Queue adding an exercise to an existing workout template (weights in kg; negative = assisted)."""
+    payload: dict[str, Any] = {
+        "workoutId": workout_id,
+        "name": name,
+        "sets": sets,
+        "reps": reps,
+        "startWeightKg": start_weight_kg,
+        "overloadIncrementKg": overload_increment_kg,
+        "restSeconds": rest_seconds,
+    }
+    if insert_at is not None:
+        payload["insertAt"] = insert_at
+    if superset_with_exercise_id is not None:
+        payload["supersetWithExerciseId"] = superset_with_exercise_id
+    return _enqueue_write(
+        "add_template_exercise",
+        payload,
+        agent_name=agent_name,
+        batch_id=batch_id,
+        op_id=op_id,
+        reason=reason,
+        strict_exercise_match=strict_exercise_match,
+    )
+
+
+def update_template_exercise(
+    workout_id: str,
+    exercise_id: str,
+    name: str | None = None,
+    sets: int | None = None,
+    reps: int | None = None,
+    start_weight_kg: float | None = None,
+    overload_increment_kg: float | None = None,
+    rest_seconds: int | None = None,
+    superset_with_exercise_id: str | None = None,
+    clear_superset: bool = False,
+    agent_name: str | None = None,
+    batch_id: str | None = None,
+    op_id: str | None = None,
+    reason: str | None = None,
+    strict_exercise_match: bool = False,
+) -> dict[str, Any]:
+    """Queue updating one exercise inside a workout template in place (preserves ID and provenance)."""
+    payload: dict[str, Any] = {"workoutId": workout_id, "exerciseId": exercise_id}
+    if name is not None:
+        payload["name"] = name
+    if sets is not None:
+        payload["sets"] = sets
+    if reps is not None:
+        payload["reps"] = reps
+    if start_weight_kg is not None:
+        payload["startWeightKg"] = start_weight_kg
+    if overload_increment_kg is not None:
+        payload["overloadIncrementKg"] = overload_increment_kg
+    if rest_seconds is not None:
+        payload["restSeconds"] = rest_seconds
+    if clear_superset:
+        payload["supersetWithExerciseId"] = None
+    elif superset_with_exercise_id is not None:
+        payload["supersetWithExerciseId"] = superset_with_exercise_id
+    return _enqueue_write(
+        "update_template_exercise",
+        payload,
+        agent_name=agent_name,
+        batch_id=batch_id,
+        op_id=op_id,
+        reason=reason,
+        strict_exercise_match=strict_exercise_match,
+    )
+
+
+def remove_template_exercise(
+    workout_id: str,
+    exercise_id: str,
+    agent_name: str | None = None,
+    batch_id: str | None = None,
+    op_id: str | None = None,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """Queue removing an exercise from a workout template (undoable)."""
+    return _enqueue_write(
+        "remove_template_exercise",
+        {"workoutId": workout_id, "exerciseId": exercise_id},
+        agent_name=agent_name,
+        batch_id=batch_id,
+        op_id=op_id,
+        reason=reason,
+    )
+
+
+def reorder_template_exercises(
+    workout_id: str,
+    exercise_ids: list[str],
+    agent_name: str | None = None,
+    batch_id: str | None = None,
+    op_id: str | None = None,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """Queue reordering the exercises inside a workout template."""
+    return _enqueue_write(
+        "reorder_template_exercises",
+        {"workoutId": workout_id, "exerciseIds": exercise_ids},
+        agent_name=agent_name,
+        batch_id=batch_id,
+        op_id=op_id,
+        reason=reason,
+    )
+
+
+# ---------------------------------------------------------------- Write Tools (Sessions, Sets, Notes)
+
+
+def log_session(
+    sets: list[dict[str, Any]],
+    workout_id: str | None = None,
+    performed_at: int | str | None = None,
+    duration_ms: int | None = None,
+    bodyweight_kg: float | None = None,
+    notes: list[dict[str, Any]] | None = None,
+    agent_name: str | None = None,
+    batch_id: str | None = None,
+    op_id: str | None = None,
+    reason: str | None = None,
+    strict_exercise_match: bool = False,
+) -> dict[str, Any]:
+    """Queue logging a completed workout session with sets and optional per-exercise notes.
+
+    - workout_id: template ID, or omit to log under Quick Workout ('workout_quick').
+    - performed_at: UTC ISO-8601 string (e.g. '2026-12-02T14:30:00Z') or Unix epoch ms (defaults to now).
+    - sets: list of { exerciseName, setNumber (1-based), reps (>=0), weightKg (kg; 0=bw, <0=assisted), isWarmup? (bool) }.
+    - notes: optional list of { exerciseName, note }.
+    """
+    payload: dict[str, Any] = {"sets": sets}
+    if workout_id is not None:
+        payload["workoutId"] = workout_id
+    if performed_at is not None:
+        payload["performedAt"] = performed_at
+    if duration_ms is not None:
+        payload["durationMs"] = duration_ms
+    if bodyweight_kg is not None:
+        payload["bodyweightKg"] = bodyweight_kg
+    if notes is not None:
+        payload["notes"] = notes
+    return _enqueue_write(
+        "log_session",
+        payload,
+        agent_name=agent_name,
+        batch_id=batch_id,
+        op_id=op_id,
+        reason=reason,
+        strict_exercise_match=strict_exercise_match,
+    )
+
+
+def update_session(
+    session_id: str,
+    workout_id: str | None = None,
+    performed_at: int | str | None = None,
+    duration_ms: int | None = None,
+    bodyweight_kg: float | None = None,
+    clear_duration: bool = False,
+    clear_bodyweight: bool = False,
+    sets: list[dict[str, Any]] | None = None,
+    notes: list[dict[str, Any]] | None = None,
+    agent_name: str | None = None,
+    batch_id: str | None = None,
+    op_id: str | None = None,
+    reason: str | None = None,
+    strict_exercise_match: bool = False,
+) -> dict[str, Any]:
+    """Queue updating a logged session's metadata and/or replacing its sets or notes."""
+    payload: dict[str, Any] = {"sessionId": session_id}
+    if workout_id is not None:
+        payload["workoutId"] = workout_id
+    if performed_at is not None:
+        payload["performedAt"] = performed_at
+    if clear_duration:
+        payload["durationMs"] = None
+    elif duration_ms is not None:
+        payload["durationMs"] = duration_ms
+    if clear_bodyweight:
+        payload["bodyweightKg"] = None
+    elif bodyweight_kg is not None:
+        payload["bodyweightKg"] = bodyweight_kg
+    if sets is not None:
+        payload["sets"] = sets
+    if notes is not None:
+        payload["notes"] = notes
+    return _enqueue_write(
+        "update_session",
+        payload,
+        agent_name=agent_name,
+        batch_id=batch_id,
+        op_id=op_id,
+        reason=reason,
+        strict_exercise_match=strict_exercise_match,
+    )
+
+
+def delete_session(
+    session_id: str,
+    agent_name: str | None = None,
+    batch_id: str | None = None,
+    op_id: str | None = None,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """Queue deleting a logged workout session and its sets/notes (undoable)."""
+    return _enqueue_write(
+        "delete_session",
+        {"sessionId": session_id},
+        agent_name=agent_name,
+        batch_id=batch_id,
+        op_id=op_id,
+        reason=reason,
+    )
+
+
+def add_session_set(
+    session_id: str,
+    exercise_name: str,
+    reps: int,
+    weight_kg: float,
+    set_number: int | None = None,
+    is_warmup: bool = False,
+    workout_exercise_id: str | None = None,
+    agent_name: str | None = None,
+    batch_id: str | None = None,
+    op_id: str | None = None,
+    reason: str | None = None,
+    strict_exercise_match: bool = False,
+) -> dict[str, Any]:
+    """Queue adding a single set to an existing workout session (weights in kg; negative = assisted)."""
+    payload: dict[str, Any] = {
+        "sessionId": session_id,
+        "exerciseName": exercise_name,
+        "reps": reps,
+        "weightKg": weight_kg,
+        "isWarmup": is_warmup,
+    }
+    if set_number is not None:
+        payload["setNumber"] = set_number
+    if workout_exercise_id is not None:
+        payload["workoutExerciseId"] = workout_exercise_id
+    return _enqueue_write(
+        "add_session_set",
+        payload,
+        agent_name=agent_name,
+        batch_id=batch_id,
+        op_id=op_id,
+        reason=reason,
+        strict_exercise_match=strict_exercise_match,
+    )
+
+
+def update_session_set(
+    set_id: str,
+    exercise_name: str | None = None,
+    set_number: int | None = None,
+    reps: int | None = None,
+    weight_kg: float | None = None,
+    is_warmup: bool | None = None,
+    agent_name: str | None = None,
+    batch_id: str | None = None,
+    op_id: str | None = None,
+    reason: str | None = None,
+    strict_exercise_match: bool = False,
+) -> dict[str, Any]:
+    """Queue editing an existing logged set by set_id (weights in kg; negative = assisted)."""
+    payload: dict[str, Any] = {"setId": set_id}
+    if exercise_name is not None:
+        payload["exerciseName"] = exercise_name
+    if set_number is not None:
+        payload["setNumber"] = set_number
+    if reps is not None:
+        payload["reps"] = reps
+    if weight_kg is not None:
+        payload["weightKg"] = weight_kg
+    if is_warmup is not None:
+        payload["isWarmup"] = is_warmup
+    return _enqueue_write(
+        "update_session_set",
+        payload,
+        agent_name=agent_name,
+        batch_id=batch_id,
+        op_id=op_id,
+        reason=reason,
+        strict_exercise_match=strict_exercise_match,
+    )
+
+
+def delete_session_set(
+    set_id: str,
+    agent_name: str | None = None,
+    batch_id: str | None = None,
+    op_id: str | None = None,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """Queue deleting a logged set by set_id (undoable)."""
+    return _enqueue_write(
+        "delete_session_set",
+        {"setId": set_id},
+        agent_name=agent_name,
+        batch_id=batch_id,
+        op_id=op_id,
+        reason=reason,
+    )
+
+
+def upsert_session_note(
+    session_id: str,
+    exercise_name: str,
+    note: str,
+    workout_exercise_id: str | None = None,
+    agent_name: str | None = None,
+    batch_id: str | None = None,
+    op_id: str | None = None,
+    reason: str | None = None,
+    strict_exercise_match: bool = False,
+) -> dict[str, Any]:
+    """Queue creating or updating a per-exercise note on a logged workout session."""
+    payload: dict[str, Any] = {
+        "sessionId": session_id,
+        "exerciseName": exercise_name,
+        "note": note,
+    }
+    if workout_exercise_id is not None:
+        payload["workoutExerciseId"] = workout_exercise_id
+    return _enqueue_write(
+        "upsert_session_note",
+        payload,
+        agent_name=agent_name,
+        batch_id=batch_id,
+        op_id=op_id,
+        reason=reason,
+        strict_exercise_match=strict_exercise_match,
+    )
+
+
+def delete_session_note(
+    note_id: str | None = None,
+    session_id: str | None = None,
+    exercise_name: str | None = None,
+    agent_name: str | None = None,
+    batch_id: str | None = None,
+    op_id: str | None = None,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """Queue deleting a per-exercise session note (by note_id, or by session_id + exercise_name)."""
+    payload: dict[str, Any] = {}
+    if note_id is not None:
+        payload["noteId"] = note_id
+    if session_id is not None:
+        payload["sessionId"] = session_id
+    if exercise_name is not None:
+        payload["exerciseName"] = exercise_name
+    return _enqueue_write(
+        "delete_session_note",
+        payload,
+        agent_name=agent_name,
+        batch_id=batch_id,
+        op_id=op_id,
+        reason=reason,
+    )
+
+
+def update_setting(
+    key: str,
+    value: str,
+    agent_name: str | None = None,
+    batch_id: str | None = None,
+    op_id: str | None = None,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """Queue updating an Apex preference ('weight_unit': 'kg'|'lb', or 'theme_id': 'neon-noir'|'electric-ocean'|'laser-sunset')."""
+    return _enqueue_write(
+        "update_setting",
+        {"key": key, "value": value},
+        agent_name=agent_name,
+        batch_id=batch_id,
+        op_id=op_id,
+        reason=reason,
+    )
+
+
+# ---------------------------------------------------------------- Ops Queue & Undo Tools
+
+
+def undo_change(
+    change_id: str | None = None,
+    op_id: str | None = None,
+    batch_id: str | None = None,
+    agent_name: str | None = None,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """Undo an agent change (single change_id/op_id or an entire batch_id).
+
+    If op_id refers to an operation that is still pending in the queue (not yet synced to the phone),
+    it is cancelled immediately on the PC. Otherwise, an `undo_change` op is queued so the phone
+    restores the exact pre-change snapshot from `agent_change_log` on its next sync.
+    """
+    store = _ops_store()
+    if op_id and not change_id and not batch_id:
+        existing = store.get_op(op_id)
+        if existing is not None and existing["status"] == "pending":
+            ok, msg, cancelled = store.cancel_op(op_id)
+            return {
+                "ok": ok,
+                "action": "cancelled_pending_op",
+                "message": msg,
+                "op": cancelled,
+            }
+
+    payload: dict[str, Any] = {}
+    if change_id is not None:
+        payload["changeId"] = change_id
+    if op_id is not None:
+        payload["opId"] = op_id
+    if batch_id is not None:
+        payload["batchId"] = batch_id
+    return _enqueue_write(
+        "undo_change",
+        payload,
+        agent_name=agent_name,
+        reason=reason,
+    )
+
+
+def list_pending_ops(
+    limit: int = 100,
+    status: str = "pending",
+    batch_id: str | None = None,
+) -> dict[str, Any]:
+    """List queued PC -> phone operations (status='pending' by default, or 'applied'|'error'|'cancelled'|'all')."""
+    try:
+        store = _ops_store()
+        ops = store.list_ops(status=status, batch_id=batch_id, limit=limit)
+        counts = store.counts()
+        return {
+            "ok": True,
+            "status": status,
+            "ops": ops,
+            "count": len(ops),
+            "counts": counts,
+        }
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+    except sqlite3.Error as e:
+        return {"ok": False, "error": f"Ops queue error: {e}"}
+
+
+def cancel_pending_op(op_id: str) -> dict[str, Any]:
+    """Cancel a pending PC -> phone op before the phone syncs and applies it."""
+    ok, msg, op = _ops_store().cancel_op(op_id)
+    return {"ok": ok, "message": msg, "op": op}
+
+
+def op_status(op_id: str) -> dict[str, Any]:
+    """Check the current status, error, and result of a queued/applied op by op_id."""
+    op = _ops_store().get_op(op_id)
+    if op is None:
+        return {"ok": False, "error": f"Operation '{op_id}' not found."}
+    return {"ok": True, "op": op}
+
+
 def _build_mcp_server():
     from mcp.server.fastmcp import FastMCP
 
     server = FastMCP(
         "apex",
         instructions=(
-            "Read-only access to Ayush's Apex fitness workout database snapshots. "
-            "Call apex_status first to check snapshot freshness, and apex_schema for table/unit details "
-            "(all weights are in kg; negative weights are assisted; is_warmup=1 marks warm-up sets)."
+            "Read & write access to Ayush's Apex fitness workout database. "
+            "Call apex_status first to check snapshot freshness and pending ops, and apex_schema for "
+            "table/unit/provenance details (all weights are in kg; negative weights are assisted; "
+            "is_warmup=1 marks warm-up sets). Write tools enqueue validated, idempotent operations "
+            "stamped with agent_name that the phone applies and logs with full undo snapshots on next sync."
         ),
     )
 
+    # Read tools
     server.tool()(apex_status)
     server.tool()(apex_schema)
     server.tool()(apex_query)
+    server.tool()(list_templates)
     server.tool()(recent_sessions)
     server.tool()(exercise_history)
     server.tool()(personal_records)
     server.tool()(weekly_summary)
+    server.tool()(list_agent_changes)
+
+    # Write tools: templates
+    server.tool()(create_template)
+    server.tool()(update_template)
+    server.tool()(archive_template)
+    server.tool()(unarchive_template)
+    server.tool()(delete_template)
+    server.tool()(reorder_templates)
+
+    # Write tools: template exercises
+    server.tool()(add_template_exercise)
+    server.tool()(update_template_exercise)
+    server.tool()(remove_template_exercise)
+    server.tool()(reorder_template_exercises)
+
+    # Write tools: sessions, sets, notes, settings
+    server.tool()(log_session)
+    server.tool()(update_session)
+    server.tool()(delete_session)
+    server.tool()(add_session_set)
+    server.tool()(update_session_set)
+    server.tool()(delete_session_set)
+    server.tool()(upsert_session_note)
+    server.tool()(delete_session_note)
+    server.tool()(update_setting)
+
+    # Queue & undo tools
+    server.tool()(undo_change)
+    server.tool()(list_pending_ops)
+    server.tool()(cancel_pending_op)
+    server.tool()(op_status)
+
     return server
 
 

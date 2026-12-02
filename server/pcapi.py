@@ -52,7 +52,11 @@ POST /pc/api/crash                   {kind, ts, reason, where, text, trace_b64?,
                                       the app uploads on its next start (stored in DATA_DIR/crashes, newest 30)
 GET  /pc/api/crash                    stored crash reports (no traces)
 POST /pc/api/apex/sync                raw SQLite snapshot from Apex fitness app (dedicated apex-sync-token auth)
-GET  /pc/api/apex/status              Apex snapshot metadata (dedicated apex-sync-token auth)
+GET  /pc/api/apex/status              Apex snapshot metadata + pending ops counts (dedicated apex-sync-token auth)
+GET  /pc/api/apex/ops                 list queued PC -> phone Apex write ops (dedicated apex-sync-token auth)
+POST /pc/api/apex/ops                 enqueue a validated Apex write op (dedicated apex-sync-token auth)
+POST /pc/api/apex/ops/ack             acknowledge applied/errored ops by opId (dedicated apex-sync-token auth)
+POST /pc/api/apex/ops/cancel          cancel a pending op by opId (dedicated apex-sync-token auth)
 GET  /pc/app.apk                      LEGACY (pre-1.2 builds' updater): serves the last laptop-hosted APK. Releases now
                                       go to GitHub Releases (scripts/release-apk.sh); remove this with apk_info/send_apk.
 
@@ -72,6 +76,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 _SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SERVER_DIR not in sys.path:
     sys.path.insert(0, _SERVER_DIR)
+import apex_ops as apex_ops_mod  # noqa: E402
 import chat as chat_mod  # noqa: E402
 import link_preview as link_preview_mod  # noqa: E402
 import subtitle_offset as subtitle_offset_mod  # noqa: E402
@@ -3968,6 +3973,10 @@ class ApexSync:
     def meta_path(self):
         return os.path.join(self.data_dir, "meta.json")
 
+    @property
+    def ops(self):
+        return apex_ops_mod.ApexOpsStore(data_dir=self.data_dir)
+
     def _validate_sqlite(self, tmp_path):
         uri = f"file:{urllib.parse.quote(tmp_path)}?mode=ro&immutable=1"
         conn = None
@@ -4047,6 +4056,7 @@ class ApexSync:
 
     def status(self):
         meta = load_json(self.meta_path, None)
+        ops_counts = self.ops.counts()
         if not isinstance(meta, dict):
             return 200, {
                 "receivedAt": None,
@@ -4054,8 +4064,14 @@ class ApexSync:
                 "clientTime": None,
                 "appVersion": None,
                 "sha256": None,
+                "pendingOpsCount": ops_counts["pending"],
+                "opsCounts": ops_counts,
             }
-        return 200, meta
+        return 200, {
+            **meta,
+            "pendingOpsCount": ops_counts["pending"],
+            "opsCounts": ops_counts,
+        }
 
     def ingest_stream(self, rfile, content_length, client_time=None, app_version=None):
         """Read raw SQLite bytes from rfile, validate, dedupe, and store atomically."""
@@ -4126,7 +4142,13 @@ class ApexSync:
                         "sha256": digest,
                     }
                     self._write_meta(meta)
-                    return 200, {"ok": True, "receivedAt": received_at, "sizeBytes": total_read}, True
+                    pending_cnt = self.ops.counts()["pending"]
+                    return 200, {
+                        "ok": True,
+                        "receivedAt": received_at,
+                        "sizeBytes": total_read,
+                        "pendingOpsCount": pending_cnt,
+                    }, True
 
                 snap_name = f"apex-{now.strftime('%Y%m%dT%H%M%S_%fZ')}.db"
                 snap_path = os.path.join(self.snapshots_dir, snap_name)
@@ -4142,7 +4164,13 @@ class ApexSync:
                     "sha256": digest,
                 }
                 self._write_meta(meta)
-                return 200, {"ok": True, "receivedAt": received_at, "sizeBytes": total_read}, True
+                pending_cnt = self.ops.counts()["pending"]
+                return 200, {
+                    "ok": True,
+                    "receivedAt": received_at,
+                    "sizeBytes": total_read,
+                    "pendingOpsCount": pending_cnt,
+                }, True
         finally:
             if tmp_path is not None:
                 try:
@@ -7762,7 +7790,16 @@ class H(BaseHTTPRequestHandler):
         is_chat_push = method == "POST" and path == "/pc/api/chat/push"
         is_ota_trigger = method == "POST" and path == "/pc/api/ota/trigger"
         is_public_config = method == "GET" and path == "/pc/api/public-config"
-        is_apex = path in ("/pc/api/apex/sync", "/pc/api/apex/status") and not has_traversal
+        is_apex = (
+            path in (
+                "/pc/api/apex/sync",
+                "/pc/api/apex/status",
+                "/pc/api/apex/ops",
+                "/pc/api/apex/ops/ack",
+                "/pc/api/apex/ops/cancel",
+            )
+            and not has_traversal
+        )
         is_watch_tailscale_only = _is_watch_tailscale_only_path(path)
 
         auth_mode = None
@@ -7952,6 +7989,24 @@ class H(BaseHTTPRequestHandler):
             if path == "/api/jellyfin/tv/stream": return self.sse_tv_session(qs)
             if path == "/api/crash": return self.send_json(200, {"crashes": CRASHES.list()})
             if path == "/api/apex/status": return self.send_json(*APEX_SYNC.status())
+            if path == "/api/apex/ops":
+                status_filter = (qs.get("status") or ["pending"])[0]
+                batch_id = (qs.get("batchId") or [None])[0]
+                try:
+                    lim = int((qs.get("limit") or ["200"])[0])
+                except ValueError:
+                    return self.send_json(400, {"error": "invalid limit"})
+                try:
+                    ops = APEX_SYNC.ops.list_ops(status=status_filter, batch_id=batch_id, limit=lim)
+                    counts = APEX_SYNC.ops.counts()
+                except ValueError as e:
+                    return self.send_json(400, {"error": str(e)})
+                return self.send_json(200, {
+                    "ok": True,
+                    "ops": ops,
+                    "pendingCount": counts["pending"],
+                    "counts": counts,
+                })
             if path == "/api/downloads":
                 return self.send_json(200, {**DOWNLOADS.active(), "enabled": NOTIFY.wants("live")["app"],
                                             "ts": int(time.time())})
@@ -8051,10 +8106,35 @@ class H(BaseHTTPRequestHandler):
                 "/api/notify": 16 * 1024 * 1024,
                 "/api/crash": 2 * 1024 * 1024,
                 "/api/chat/upload": 22 * 1024 * 1024,
+                "/api/apex/ops": 1024 * 1024,
+                "/api/apex/ops/ack": 1024 * 1024,
             }.get(path, 64 * 1024)
             try: b = self.body(limit)
             except ValueError as e:
                 return self.send_json(400, {"error": "invalid request body" if path == "/api/keyring/unlock" else str(e)})
+            if path == "/api/apex/ops":
+                try:
+                    op = APEX_SYNC.ops.enqueue(
+                        str(b.get("type") or ""),
+                        b.get("payload") if isinstance(b.get("payload"), dict) else {},
+                        agent_name=b.get("agentName") or b.get("agent_name"),
+                        op_id=b.get("opId") or b.get("op_id"),
+                        batch_id=b.get("batchId") or b.get("batch_id"),
+                        reason=b.get("reason"),
+                        strict_exercise_match=bool(b.get("strictExerciseMatch", False)),
+                    )
+                    return self.send_json(200, {"ok": True, "op": op})
+                except ValueError as e:
+                    return self.send_json(400, {"error": str(e)})
+            if path == "/api/apex/ops/ack":
+                try:
+                    res = APEX_SYNC.ops.ack_ops(b.get("acks"))
+                    return self.send_json(200, res)
+                except ValueError as e:
+                    return self.send_json(400, {"error": str(e)})
+            if path == "/api/apex/ops/cancel":
+                ok, msg, op = APEX_SYNC.ops.cancel_op(str(b.get("opId") or b.get("op_id") or ""))
+                return self.send_json(200 if ok else 400, {"ok": ok, "message": msg, "op": op})
             m = re.fullmatch(r"/api/services/([^/]+)/(start|stop|restart)", path)
             if m: return self.send_json(*service_action(m.group(1), m.group(2)))
             if path in ("/api/root/approve", "/api/root/deny"):

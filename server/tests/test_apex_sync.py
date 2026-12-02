@@ -543,5 +543,359 @@ class ApexMcpToolsTests(unittest.TestCase):
         self.assertEqual(ws["totals"]["volumeKg"], 60.0 * 8 + 70.0 * 5)
 
 
+class ApexOpsEndpointTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+        self.local_tok_file = os.path.join(self.tmp.name, "local-token")
+        self.api_tok_file = os.path.join(self.tmp.name, "api-token")
+        self.apex_tok_file = os.path.join(self.tmp.name, "apex-sync-token")
+        self.apex_data_dir = os.path.join(self.tmp.name, "apex-data")
+
+        self.api_token = "main-api-token-" + "b" * 32
+        with open(self.api_tok_file, "w", encoding="utf-8") as f:
+            f.write(self.api_token + "\n")
+
+        self.apex_sync = pcapi.ApexSync(data_dir=self.apex_data_dir)
+        self.srv = pcapi.Server(("127.0.0.1", 0), pcapi.H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self.srv.shutdown)
+        self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
+
+        self.patches = [
+            mock.patch.object(pcapi, "LOCAL_TOKEN_FILE", self.local_tok_file),
+            mock.patch.object(pcapi, "API_TOKEN_FILE", self.api_tok_file),
+            mock.patch.object(pcapi, "APEX_SYNC_TOKEN_FILE", self.apex_tok_file),
+            mock.patch.object(pcapi, "APEX_DATA_DIR", self.apex_data_dir),
+            mock.patch.object(pcapi, "APEX_SYNC", self.apex_sync),
+            mock.patch.object(pcapi, "ALLOWED_LOGINS", {"owner@example.com"}),
+            mock.patch.dict(os.environ, {}, clear=False),
+        ]
+        for p in self.patches:
+            p.start()
+            self.addCleanup(p.stop)
+        os.environ.pop("PCAPI_API_TOKEN", None)
+
+        self.apex_token = pcapi.apex_sync_token()
+        self.auth_hdr = {"Authorization": f"Bearer {self.apex_token}"}
+
+        # Seed a snapshot so validation has known templates/sessions
+        db_bytes = _build_apex_db_bytes(populate_sample=True)
+        code, _ = self._req(
+            "POST",
+            "/pc/api/apex/sync",
+            data=db_bytes,
+            headers={**self.auth_hdr, "Content-Type": "application/vnd.sqlite3"},
+        )
+        self.assertEqual(code, 200)
+
+    def _req(self, method, path, data=None, headers=None):
+        req = urllib.request.Request(
+            f"{self.base}{path}",
+            data=data,
+            headers=headers or {},
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            try:
+                raw = e.read().decode("utf-8", errors="replace")
+            finally:
+                e.close()
+            try:
+                body = json.loads(raw)
+            except ValueError:
+                body = {"raw": raw}
+            return e.code, body
+
+    def test_ops_endpoints_require_apex_token(self):
+        for method, path, body in (
+            ("GET", "/pc/api/apex/ops", None),
+            ("POST", "/pc/api/apex/ops", b"{}"),
+            ("POST", "/pc/api/apex/ops/ack", b'{"acks":[]}'),
+            ("POST", "/pc/api/apex/ops/cancel", b'{"opId":"x"}'),
+        ):
+            for hdrs in ({}, {"Authorization": f"Bearer {self.api_token}"}):
+                code, _ = self._req(method, path, data=body, headers=hdrs)
+                self.assertEqual(code, 401, f"{method} {path} should require apex token")
+
+    def test_enqueue_list_ack_and_cancel_flow(self):
+        # Enqueue two ops via POST /pc/api/apex/ops
+        op1_body = json.dumps({
+            "type": "archive_template",
+            "agentName": "claude-test",
+            "opId": "op_fixed_1",
+            "payload": {"workoutId": "w1"},
+        }).encode()
+        code, res1 = self._req(
+            "POST", "/pc/api/apex/ops", data=op1_body,
+            headers={**self.auth_hdr, "Content-Type": "application/json"},
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue(res1["ok"])
+        self.assertEqual(res1["op"]["opId"], "op_fixed_1")
+
+        # Duplicate opId is idempotent
+        code_dup, res_dup = self._req(
+            "POST", "/pc/api/apex/ops", data=op1_body,
+            headers={**self.auth_hdr, "Content-Type": "application/json"},
+        )
+        self.assertEqual(code_dup, 200)
+        self.assertTrue(res_dup["op"]["deduplicated"])
+
+        op2_body = json.dumps({
+            "type": "archive_template",
+            "agentName": "gemini-test",
+            "opId": "op_fixed_2",
+            "payload": {"workoutId": "w2"},
+        }).encode()
+        code, _ = self._req(
+            "POST", "/pc/api/apex/ops", data=op2_body,
+            headers={**self.auth_hdr, "Content-Type": "application/json"},
+        )
+        self.assertEqual(code, 200)
+
+        # GET /pc/api/apex/ops returns FIFO order
+        code, listed = self._req("GET", "/pc/api/apex/ops", headers=self.auth_hdr)
+        self.assertEqual(code, 200)
+        self.assertEqual(listed["pendingCount"], 2)
+        self.assertEqual([o["opId"] for o in listed["ops"]], ["op_fixed_1", "op_fixed_2"])
+
+        # Status reflects pending count
+        code, st = self._req("GET", "/pc/api/apex/status", headers=self.auth_hdr)
+        self.assertEqual(code, 200)
+        self.assertEqual(st["pendingOpsCount"], 2)
+
+        # Ack op1 as applied and op2 as error + unknown op
+        ack_body = json.dumps({
+            "acks": [
+                {"opId": "op_fixed_1", "status": "applied", "result": {"changeId": "chg_1"}},
+                {"opId": "op_fixed_2", "status": "error", "error": "Template already archived"},
+                {"opId": "op_unknown", "status": "applied"},
+            ]
+        }).encode()
+        code, ack_res = self._req(
+            "POST", "/pc/api/apex/ops/ack", data=ack_body,
+            headers={**self.auth_hdr, "Content-Type": "application/json"},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(ack_res["acked"], ["op_fixed_1", "op_fixed_2"])
+        self.assertEqual(ack_res["unknown"], ["op_unknown"])
+        self.assertEqual(ack_res["pendingCount"], 0)
+
+        # Cancel on already-applied op fails cleanly
+        code, cancel_res = self._req(
+            "POST",
+            "/pc/api/apex/ops/cancel",
+            data=json.dumps({"opId": "op_fixed_1"}).encode(),
+            headers={**self.auth_hdr, "Content-Type": "application/json"},
+        )
+        self.assertEqual(code, 400)
+        self.assertFalse(cancel_res["ok"])
+
+
+class ApexMcpWriteToolsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+        self.db_bytes = _build_apex_db_bytes(populate_sample=True)
+        self.snap_dir = os.path.join(self.tmp.name, "snapshots")
+        os.makedirs(self.snap_dir, exist_ok=True)
+        self.snap_path = os.path.join(self.snap_dir, "apex-20261130T120000_000000Z.db")
+        with open(self.snap_path, "wb") as f:
+            f.write(self.db_bytes)
+        os.symlink(
+            os.path.join("snapshots", os.path.basename(self.snap_path)),
+            os.path.join(self.tmp.name, "apex.db"),
+        )
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        with open(os.path.join(self.tmp.name, "meta.json"), "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "receivedAt": now_iso,
+                    "sizeBytes": len(self.db_bytes),
+                    "clientTime": now_iso,
+                    "appVersion": "1.4.2",
+                    "sha256": hashlib.sha256(self.db_bytes).hexdigest(),
+                },
+                f,
+            )
+
+        self.p = mock.patch.dict(
+            os.environ,
+            {"APEX_DATA_DIR": self.tmp.name, "APEX_AGENT_NAME": "gemini-4-neon"},
+            clear=False,
+        )
+        self.p.start()
+        self.addCleanup(self.p.stop)
+
+    def test_create_template_and_chained_ops_validation(self):
+        # Canonicalizes exercise name case-insensitively and accepts negative assisted weight
+        res = apex_mcp.create_template(
+            name="Upper Power",
+            exercises=[
+                {"name": "incline dumbbell bench press", "sets": 4, "reps": 8, "startWeightKg": 60.0},
+                {"name": "assisted pull-up", "sets": 3, "reps": 10, "startWeightKg": -15.0, "restSeconds": 120},
+            ],
+            batch_id="batch_upper",
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["agentName"], "gemini-4-neon")
+        wid = res["createdEntityId"]
+        self.assertTrue(wid.startswith("workout_"))
+        self.assertEqual(res["payload"]["exercises"][0]["name"], "Incline Dumbbell Bench Press")
+        self.assertEqual(res["payload"]["exercises"][1]["name"], "Assisted Pull-Up")
+        self.assertEqual(res["payload"]["exercises"][1]["startWeightKg"], -15.0)
+
+        # Chained op referencing the not-yet-synced created template succeeds
+        add_ex = apex_mcp.add_template_exercise(
+            workout_id=wid,
+            name="Lateral Raise",
+            sets=3,
+            reps=15,
+            start_weight_kg=10.0,
+            batch_id="batch_upper",
+            agent_name="claude-opus",
+        )
+        self.assertTrue(add_ex["ok"], add_ex)
+        self.assertEqual(add_ex["agentName"], "claude-opus")
+
+        # Chained session referencing newly created template succeeds
+        sess = apex_mcp.log_session(
+            workout_id=wid,
+            performed_at="2026-12-02T10:00:00Z",
+            duration_ms=3200000,
+            bodyweight_kg=75.2,
+            sets=[
+                {"exerciseName": "incline dumbbell bench press", "setNumber": 1, "reps": 8, "weightKg": 40.0, "isWarmup": True},
+                {"exerciseName": "incline dumbbell bench press", "setNumber": 2, "reps": 8, "weightKg": 62.5, "isWarmup": False},
+                {"exerciseName": "assisted pull-up", "setNumber": 1, "reps": 10, "weightKg": -12.5},
+            ],
+            notes=[{"exerciseName": "incline dumbbell bench press", "note": "Strong bar speed"}],
+            batch_id="batch_upper",
+        )
+        self.assertTrue(sess["ok"], sess)
+        self.assertEqual(sess["payload"]["sets"][0]["exerciseName"], "Incline Dumbbell Bench Press")
+        self.assertTrue(sess["payload"]["sets"][0]["isWarmup"])
+        self.assertEqual(sess["payload"]["sets"][2]["weightKg"], -12.5)
+
+        # Pending ops list shows all 3 in FIFO order
+        pending = apex_mcp.list_pending_ops(batch_id="batch_upper")
+        self.assertTrue(pending["ok"])
+        self.assertEqual(pending["count"], 3)
+        self.assertEqual([o["type"] for o in pending["ops"]], ["create_template", "add_template_exercise", "log_session"])
+
+    def test_validation_rejects_bad_inputs_and_warns_on_typos(self):
+        # Negative bodyweight rejected
+        bad_bw = apex_mcp.log_session(
+            workout_id="w1",
+            bodyweight_kg=-5.0,
+            sets=[{"exerciseName": "Bench Press", "setNumber": 1, "reps": 5, "weightKg": 80.0}],
+        )
+        self.assertFalse(bad_bw["ok"])
+        self.assertIn("bodyweightKg", bad_bw["error"])
+
+        # Unix seconds instead of milliseconds rejected
+        bad_ts = apex_mcp.log_session(
+            workout_id="w1",
+            performed_at=1700000000,
+            sets=[{"exerciseName": "Bench Press", "setNumber": 1, "reps": 5, "weightKg": 80.0}],
+        )
+        self.assertFalse(bad_ts["ok"])
+        self.assertIn("seconds", bad_ts["error"])
+
+        # Zero overload increment rejected
+        bad_inc = apex_mcp.create_template(
+            name="Bad Inc",
+            exercises=[{"name": "Bench Press", "sets": 3, "reps": 5, "startWeightKg": 60, "overloadIncrementKg": 0}],
+        )
+        self.assertFalse(bad_inc["ok"])
+        self.assertIn("overloadIncrementKg", bad_inc["error"])
+
+        # Out-of-range restSeconds rejected
+        bad_rest = apex_mcp.create_template(
+            name="Bad Rest",
+            exercises=[{"name": "Bench Press", "sets": 3, "reps": 5, "startWeightKg": 60, "restSeconds": 5}],
+        )
+        self.assertFalse(bad_rest["ok"])
+        self.assertIn("restSeconds", bad_rest["error"])
+
+        # Non-existent workout rejected
+        bad_wid = apex_mcp.archive_template("workout_does_not_exist")
+        self.assertFalse(bad_wid["ok"])
+
+        # Reserved workout_quick cannot be deleted or archived
+        bad_quick = apex_mcp.delete_template("workout_quick")
+        self.assertFalse(bad_quick["ok"])
+
+        # Invalid setting key rejected
+        bad_setting = apex_mcp.update_setting("server_sync_dirty", "0")
+        self.assertFalse(bad_setting["ok"])
+
+        # Typo fails under strict_exercise_match, and emits a warning by default
+        typo_strict = apex_mcp.log_session(
+            workout_id="w1",
+            sets=[{"exerciseName": "Bench Pres", "setNumber": 1, "reps": 8, "weightKg": 60}],
+            strict_exercise_match=True,
+        )
+        self.assertFalse(typo_strict["ok"])
+        self.assertIn("Bench Press", typo_strict["error"])
+
+        typo_warn = apex_mcp.log_session(
+            workout_id="w1",
+            sets=[{"exerciseName": "Bench Pres", "setNumber": 1, "reps": 8, "weightKg": 60}],
+        )
+        self.assertTrue(typo_warn["ok"])
+        self.assertTrue(any("Bench Press" in w for w in typo_warn["warnings"]))
+
+    def test_undo_and_cancel_tools(self):
+        # Pending op: undo_change(op_id=...) cancels immediately
+        op = apex_mcp.archive_template("w1", reason="temporary pause")
+        self.assertTrue(op["ok"])
+        op_id = op["opId"]
+
+        st = apex_mcp.op_status(op_id)
+        self.assertTrue(st["ok"])
+        self.assertEqual(st["op"]["status"], "pending")
+
+        undo_pending = apex_mcp.undo_change(op_id=op_id)
+        self.assertTrue(undo_pending["ok"])
+        self.assertEqual(undo_pending["action"], "cancelled_pending_op")
+        self.assertEqual(apex_mcp.op_status(op_id)["op"]["status"], "cancelled")
+
+        # Applied op: undo_change(change_id=...) enqueues an undo_change op for the phone
+        undo_applied = apex_mcp.undo_change(change_id="chg_abc123", agent_name="claude")
+        self.assertTrue(undo_applied["ok"])
+        self.assertEqual(undo_applied["type"], "undo_change")
+        self.assertEqual(undo_applied["payload"], {"changeId": "chg_abc123"})
+
+    def test_mcp_server_registers_all_tools(self):
+        try:
+            import mcp  # noqa: F401
+        except ImportError:
+            self.skipTest("mcp package not installed in system python (runs via uv)")
+        server = apex_mcp._build_mcp_server()
+        names = set(server._tool_manager._tools.keys())
+        for expected in (
+            "apex_status",
+            "apex_schema",
+            "apex_query",
+            "list_templates",
+            "create_template",
+            "archive_template",
+            "log_session",
+            "undo_change",
+            "list_pending_ops",
+            "cancel_pending_op",
+            "op_status",
+        ):
+            self.assertIn(expected, names)
+
+
 if __name__ == "__main__":
     unittest.main()

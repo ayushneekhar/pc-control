@@ -60,7 +60,11 @@ data class ChatReplyRef(
 data class ChatProgressStep(
     val t: Double = 0.0,
     val text: String = "",
-)
+    val kind: String? = null, // "reasoning" | "tool" | "text"
+) {
+    val isReasoning: Boolean get() = kind.equals("reasoning", ignoreCase = true)
+    val isTool: Boolean get() = kind.equals("tool", ignoreCase = true)
+}
 
 @Serializable
 data class ChatProgress(
@@ -68,7 +72,34 @@ data class ChatProgress(
     val started: Double = 0.0,
     @SerialName("duration_s") val durationS: Double? = null,
     @SerialName("step_count") val stepCount: Int? = null,
+    @SerialName("tool_count") val toolCount: Int? = null,
+    @SerialName("reasoning_count") val reasoningCount: Int? = null,
     val steps: List<ChatProgressStep> = emptyList(),
+)
+
+@Serializable
+data class ChatSearchMatchItem(
+    val id: String,
+    val role: String = ChatRoles.ASSISTANT,
+    val engine: String = ChatEngines.CLAUDE,
+    @SerialName("created_at") val createdAt: Double = 0.0,
+    val snippet: String = "",
+    @SerialName("match_count") val matchCount: Int = 1,
+)
+
+@Serializable
+data class ChatSearchResponse(
+    val query: String = "",
+    val total: Int = 0,
+    val matches: List<ChatSearchMatchItem> = emptyList(),
+    val ts: Long = 0L,
+)
+
+data class ChatSearchHit(
+    val messageId: String,
+    val createdAt: Double,
+    val matchCount: Int = 1,
+    val loadedLocally: Boolean = true,
 )
 
 /**

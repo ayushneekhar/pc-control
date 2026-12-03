@@ -38,8 +38,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.BrokenImage
+import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
@@ -146,6 +148,8 @@ fun ChatMessageItem(
     onPressReplyQuote: (String) -> Unit,
     onPressImage: (PreviewImageItem) -> Unit,
     onToggleActivityExpand: ((Boolean) -> Unit)? = null,
+    searchQuery: String = "",
+    isActiveSearchMatch: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalPcColors.current
@@ -242,6 +246,8 @@ fun ChatMessageItem(
                                             ),
                                         )
                                     }
+                                } else if (isActiveSearchMatch) {
+                                    Modifier.border(1.dp, colors.accent.copy(alpha = 0.7f), UserBubbleShape)
                                 } else {
                                     Modifier
                                 }
@@ -286,6 +292,8 @@ fun ChatMessageItem(
                                     onCopyCode = onCopyCode,
                                     onPressImage = onPressImage,
                                     onLongPress = triggerLongPress,
+                                    searchQuery = searchQuery,
+                                    isActiveSearchMatch = isActiveSearchMatch,
                                 )
                                 if (previewUrl != null && !ChatLogic.isT3ThreadWebUrl(previewUrl)) {
                                     linkPreviews[previewUrl]?.let { preview ->
@@ -357,10 +365,20 @@ fun ChatMessageItem(
         verticalArrangement = Arrangement.spacedBy(6.dp),
         modifier = modifier
             .fillMaxWidth()
-            .padding(vertical = 2.dp),
+            .then(
+                if (isActiveSearchMatch) {
+                    Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(colors.surface.copy(alpha = 0.6f))
+                        .border(0.75.dp, colors.accent.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                } else {
+                    Modifier.padding(vertical = 2.dp)
+                },
+            ),
     ) {
         if (hasCompletedProgress && msg.progress != null) {
-            CompletedProgressBlock(progress = msg.progress)
+            CompletedProgressBlock(messageId = msg.id, progress = msg.progress)
         }
 
         SwipeableMessageRow(
@@ -368,6 +386,15 @@ fun ChatMessageItem(
             onSwipeReply = { onReply(msg) },
         ) {
             if (msg.isError) {
+                val errDisplay = msg.error?.takeIf { it.isNotBlank() } ?: "Request failed"
+                val errAnnotated = remember(errDisplay, searchQuery, isActiveSearchMatch, colors.bad, colors.accent, colors.onAccent) {
+                    applySearchHighlight(
+                        source = AnnotatedString(errDisplay),
+                        query = searchQuery,
+                        highlightBg = if (isActiveSearchMatch) colors.accent else colors.accent.copy(alpha = 0.28f),
+                        highlightFg = if (isActiveSearchMatch) colors.onAccent else colors.text,
+                    )
+                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -393,7 +420,7 @@ fun ChatMessageItem(
                             .padding(horizontal = 12.dp, vertical = 10.dp),
                     ) {
                         Text(
-                            text = msg.error?.takeIf { it.isNotBlank() } ?: "Request failed",
+                            text = errAnnotated,
                             color = colors.bad,
                             fontSize = 14.sp,
                             lineHeight = 20.sp,
@@ -462,6 +489,8 @@ fun ChatMessageItem(
                             onCopyCode = onCopyCode,
                             onPressImage = onPressImage,
                             onLongPress = triggerLongPress,
+                            searchQuery = searchQuery,
+                            isActiveSearchMatch = isActiveSearchMatch,
                         )
 
                         if (t3Links.isNotEmpty()) {
@@ -700,48 +729,82 @@ fun LiveStreamingActivityCard(
         }
 
         AnimatedVisibility(visible = expanded && steps.isNotEmpty()) {
-            ProgressStepTimeline(steps = steps)
+            ProgressStepTimeline(
+                steps = steps,
+                startedEpochSec = progress?.started ?: 0.0,
+            )
         }
     }
 }
 
 @Composable
-private fun CompletedProgressBlock(progress: ChatProgress) {
+private fun CompletedProgressBlock(
+    messageId: String,
+    progress: ChatProgress,
+) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
-    var expanded by remember { mutableStateOf(false) }
-    val summary = ChatLogic.formatProgressSummary(progress) ?: return
+    var expanded by remember(messageId) { mutableStateOf(false) }
+    val summary = remember(progress) { ChatLogic.formatProgressSummary(progress) } ?: return
+    val hasTools = remember(progress) {
+        (progress.toolCount ?: 0) > 0 || progress.steps.any { it.isTool }
+    }
 
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier
-                .clip(RoundedCornerShape(6.dp))
+                .clip(RoundedCornerShape(999.dp))
+                .background(colors.surface)
+                .border(0.5.dp, colors.hairline, RoundedCornerShape(999.dp))
                 .pcHoverHighlight()
                 .clickable { expanded = !expanded }
-                .padding(horizontal = 2.dp, vertical = 2.dp),
+                .padding(start = 10.dp, end = 8.dp, top = 5.dp, bottom = 5.dp),
         ) {
+            Icon(
+                imageVector = if (hasTools) Icons.Rounded.Build else Icons.Rounded.AutoAwesome,
+                contentDescription = null,
+                tint = colors.textDim,
+                modifier = Modifier.size(13.dp),
+            )
             Text(
                 text = summary,
                 style = type.caption.tabular().copy(fontWeight = FontWeight.Medium),
-                color = colors.textFaint,
+                color = colors.textDim,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             Icon(
                 imageVector = if (expanded) Icons.Rounded.ExpandMore else Icons.Rounded.KeyboardArrowRight,
-                contentDescription = if (expanded) "Hide steps" else "Show steps",
+                contentDescription = if (expanded) "Hide trace" else "Show trace",
                 tint = colors.textFaint,
                 modifier = Modifier.size(15.dp),
             )
         }
         AnimatedVisibility(visible = expanded) {
-            ProgressStepTimeline(steps = progress.steps)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.surface)
+                    .border(0.5.dp, colors.hairline, RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+            ) {
+                ProgressStepTimeline(
+                    steps = progress.steps,
+                    startedEpochSec = progress.started,
+                )
+            }
         }
     }
 }
 
 @Composable
-private fun ProgressStepTimeline(steps: List<ChatProgressStep>) {
+private fun ProgressStepTimeline(
+    steps: List<ChatProgressStep>,
+    startedEpochSec: Double = 0.0,
+) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
     Row(
@@ -757,36 +820,62 @@ private fun ProgressStepTimeline(steps: List<ChatProgressStep>) {
                 .background(colors.hairline),
         )
         Column(
-            verticalArrangement = Arrangement.spacedBy(5.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier
                 .weight(1f)
                 .padding(start = 10.dp, top = 2.dp, bottom = 2.dp),
         ) {
             for (step in steps) {
-                val stepCodeColor = colors.text.copy(alpha = 0.78f)
-                val stepAnnotated = remember(step.text, colors.textDim, stepCodeColor) {
+                val isReasoning = step.isReasoning
+                val stepTextColor = if (isReasoning) colors.textFaint else colors.textDim
+                val stepCodeColor = colors.text.copy(alpha = 0.82f)
+                val stepAnnotated = remember(step.text, stepTextColor, stepCodeColor) {
                     buildActivityStepAnnotatedString(
                         raw = step.text,
-                        textColor = colors.textDim,
+                        textColor = stepTextColor,
                         codeColor = stepCodeColor,
                         codeFontSize = 11.5.sp,
                     )
                 }
+                val relTime = remember(step.t, startedEpochSec) {
+                    ChatLogic.formatStepRelativeTime(step.t, startedEpochSec)
+                }
                 Row(
                     verticalAlignment = Alignment.Top,
                     horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
                     Box(
                         modifier = Modifier
                             .padding(top = 7.dp)
-                            .size(4.dp)
+                            .size(5.dp)
                             .clip(CircleShape)
-                            .background(colors.textFaint),
+                            .then(
+                                if (isReasoning) {
+                                    Modifier.border(1.dp, colors.textFaint, CircleShape)
+                                } else {
+                                    Modifier.background(
+                                        if (step.isTool) colors.accent.copy(alpha = 0.8f) else colors.textFaint,
+                                    )
+                                },
+                            ),
                     )
                     Text(
                         text = stepAnnotated,
-                        style = type.caption.copy(lineHeight = 19.sp),
+                        style = type.caption.copy(
+                            lineHeight = 19.sp,
+                            fontStyle = if (isReasoning) FontStyle.Italic else FontStyle.Normal,
+                        ),
+                        modifier = Modifier.weight(1f),
                     )
+                    if (relTime != null) {
+                        Text(
+                            text = relTime,
+                            style = type.micro.tabular(),
+                            color = colors.textFaint,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                    }
                 }
             }
         }
@@ -837,6 +926,8 @@ private fun MarkdownMessageBody(
     onCopyCode: (String) -> Unit,
     onPressImage: (PreviewImageItem) -> Unit,
     onLongPress: (() -> Unit)?,
+    searchQuery: String = "",
+    isActiveSearchMatch: Boolean = false,
 ) {
     val segments = remember(text) { ChatLogic.parseMessageSegments(text) }
     if (segments.isEmpty()) return
@@ -853,6 +944,8 @@ private fun MarkdownMessageBody(
                     isUser = isUser,
                     onCopyCode = onCopyCode,
                     onLongPress = onLongPress,
+                    searchQuery = searchQuery,
+                    isActiveSearchMatch = isActiveSearchMatch,
                 )
 
                 is MessageSegment.Table -> MarkdownTableCard(
@@ -862,6 +955,8 @@ private fun MarkdownMessageBody(
                     isUser = isUser,
                     onOpenUrl = onOpenUrl,
                     onLongPress = onLongPress,
+                    searchQuery = searchQuery,
+                    isActiveSearchMatch = isActiveSearchMatch,
                 )
 
                 is MessageSegment.Image -> MarkdownImageCard(
@@ -879,13 +974,15 @@ private fun MarkdownMessageBody(
                     isUser = isUser,
                     muted = muted,
                     onOpenUrl = onOpenUrl,
+                    searchQuery = searchQuery,
+                    isActiveSearchMatch = isActiveSearchMatch,
                 )
             }
         }
     }
 }
 
-private sealed interface MdBlock {
+internal sealed interface MdBlock {
     data class Heading(val level: Int, val text: String) : MdBlock
     data class Blockquote(val lines: List<String>) : MdBlock
     data class BulletItem(val indent: Int, val text: String) : MdBlock
@@ -900,7 +997,7 @@ private val mdBulletRe = Regex("""^([ \t]*)[-*+]\s+(.+)$""")
 private val mdOrderedRe = Regex("""^([ \t]*)(\d+[.)])\s+(.+)$""")
 private val mdQuoteRe = Regex("""^>\s?(.*)$""")
 
-private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
+internal fun parseMarkdownBlocks(raw: String): List<MdBlock> {
     val normalized = ChatLogic.normalizeMarkdownForDisplay(raw).replace("\r\n", "\n")
     val lines = normalized.split('\n')
     val blocks = mutableListOf<MdBlock>()
@@ -975,6 +1072,8 @@ private fun MarkdownTextBlock(
     isUser: Boolean,
     muted: Boolean,
     onOpenUrl: (String) -> Unit,
+    searchQuery: String = "",
+    isActiveSearchMatch: Boolean = false,
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
@@ -984,6 +1083,8 @@ private fun MarkdownTextBlock(
     val lineHeight = if (isUser) 22.sp else 23.5.sp
     val bodyStyle = type.body.copy(fontSize = 15.sp, lineHeight = lineHeight)
     val blocks = remember(text) { parseMarkdownBlocks(text) }
+    val hlBg = if (isActiveSearchMatch) colors.accent else colors.accent.copy(alpha = 0.26f)
+    val hlFg = if (isActiveSearchMatch) colors.onAccent else colors.text
 
     Column(
         verticalArrangement = Arrangement.spacedBy(if (isUser) 5.dp else 7.dp),
@@ -1001,12 +1102,17 @@ private fun MarkdownTextBlock(
                     }
                     val weight = if (block.level <= 4) FontWeight.SemiBold else FontWeight.Medium
                     Text(
-                        text = buildInlineAnnotatedString(
-                            raw = block.text,
-                            textColor = if (block.level == 6) colors.textDim else textColor,
-                            accentColor = colors.accent,
-                            codeBg = inlineCodeBg,
-                            onOpenUrl = onOpenUrl,
+                        text = applySearchHighlight(
+                            source = buildInlineAnnotatedString(
+                                raw = block.text,
+                                textColor = if (block.level == 6) colors.textDim else textColor,
+                                accentColor = colors.accent,
+                                codeBg = inlineCodeBg,
+                                onOpenUrl = onOpenUrl,
+                            ),
+                            query = searchQuery,
+                            highlightBg = hlBg,
+                            highlightFg = hlFg,
                         ),
                         style = type.cardTitle.copy(
                             fontSize = fontSize,
@@ -1039,12 +1145,17 @@ private fun MarkdownTextBlock(
                                 .background(bulletColor),
                         )
                         Text(
-                            text = buildInlineAnnotatedString(
-                                raw = block.lines.joinToString("\n"),
-                                textColor = colors.textDim,
-                                accentColor = colors.accent,
-                                codeBg = inlineCodeBg,
-                                onOpenUrl = onOpenUrl,
+                            text = applySearchHighlight(
+                                source = buildInlineAnnotatedString(
+                                    raw = block.lines.joinToString("\n"),
+                                    textColor = colors.textDim,
+                                    accentColor = colors.accent,
+                                    codeBg = inlineCodeBg,
+                                    onOpenUrl = onOpenUrl,
+                                ),
+                                query = searchQuery,
+                                highlightBg = hlBg,
+                                highlightFg = hlFg,
                             ),
                             style = type.body.copy(lineHeight = 21.5.sp),
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
@@ -1068,12 +1179,17 @@ private fun MarkdownTextBlock(
                                 .background(bulletColor),
                         )
                         Text(
-                            text = buildInlineAnnotatedString(
-                                raw = block.text,
-                                textColor = textColor,
-                                accentColor = colors.accent,
-                                codeBg = inlineCodeBg,
-                                onOpenUrl = onOpenUrl,
+                            text = applySearchHighlight(
+                                source = buildInlineAnnotatedString(
+                                    raw = block.text,
+                                    textColor = textColor,
+                                    accentColor = colors.accent,
+                                    codeBg = inlineCodeBg,
+                                    onOpenUrl = onOpenUrl,
+                                ),
+                                query = searchQuery,
+                                highlightBg = hlBg,
+                                highlightFg = hlFg,
                             ),
                             style = bodyStyle,
                             modifier = Modifier.weight(1f, fill = !isUser),
@@ -1100,12 +1216,17 @@ private fun MarkdownTextBlock(
                             modifier = Modifier.widthIn(min = 20.dp),
                         )
                         Text(
-                            text = buildInlineAnnotatedString(
-                                raw = block.text,
-                                textColor = textColor,
-                                accentColor = colors.accent,
-                                codeBg = inlineCodeBg,
-                                onOpenUrl = onOpenUrl,
+                            text = applySearchHighlight(
+                                source = buildInlineAnnotatedString(
+                                    raw = block.text,
+                                    textColor = textColor,
+                                    accentColor = colors.accent,
+                                    codeBg = inlineCodeBg,
+                                    onOpenUrl = onOpenUrl,
+                                ),
+                                query = searchQuery,
+                                highlightBg = hlBg,
+                                highlightFg = hlFg,
                             ),
                             style = bodyStyle,
                             modifier = Modifier.weight(1f, fill = !isUser),
@@ -1115,12 +1236,17 @@ private fun MarkdownTextBlock(
 
                 is MdBlock.Paragraph -> {
                     Text(
-                        text = buildInlineAnnotatedString(
-                            raw = block.text,
-                            textColor = textColor,
-                            accentColor = colors.accent,
-                            codeBg = inlineCodeBg,
-                            onOpenUrl = onOpenUrl,
+                        text = applySearchHighlight(
+                            source = buildInlineAnnotatedString(
+                                raw = block.text,
+                                textColor = textColor,
+                                accentColor = colors.accent,
+                                codeBg = inlineCodeBg,
+                                onOpenUrl = onOpenUrl,
+                            ),
+                            query = searchQuery,
+                            highlightBg = hlBg,
+                            highlightFg = hlFg,
                         ),
                         style = bodyStyle,
                     )
@@ -1156,12 +1282,36 @@ private fun extractInlinePlainText(tokens: List<InlineToken>): String = buildStr
     tokens.forEach(::appendPlain)
 }
 
-private fun buildInlineAnnotatedString(
+internal fun applySearchHighlight(
+    source: AnnotatedString,
+    query: String,
+    highlightBg: Color,
+    highlightFg: Color,
+): AnnotatedString {
+    val needle = query.trim()
+    if (needle.isEmpty() || source.text.isEmpty()) return source
+    val ranges = ChatLogic.findSearchMatchRanges(source.text, needle)
+    if (ranges.isEmpty()) return source
+    val style = SpanStyle(
+        background = highlightBg,
+        color = highlightFg,
+        fontWeight = FontWeight.SemiBold,
+    )
+    return buildAnnotatedString {
+        append(source)
+        for (range in ranges) {
+            addStyle(style, start = range.first, end = range.last + 1)
+        }
+    }
+}
+
+internal fun buildInlineAnnotatedString(
     raw: String,
     textColor: Color,
     accentColor: Color,
     codeBg: Color,
     codeFontSize: TextUnit = 13.sp,
+    clickableLinks: Boolean = true,
     onOpenUrl: (String) -> Unit,
 ): AnnotatedString {
     val tokens = ChatLogic.parseInlineTokens(raw)
@@ -1172,6 +1322,7 @@ private fun buildInlineAnnotatedString(
                 accentColor = accentColor,
                 codeBg = codeBg,
                 codeFontSize = codeFontSize,
+                clickableLinks = clickableLinks,
                 onOpenUrl = onOpenUrl,
             )
         }
@@ -1186,6 +1337,7 @@ private fun AnnotatedString.Builder.appendInlineTokens(
     codeFontSize: TextUnit = 13.sp,
     initialLastChar: Char? = null,
     followingChar: Char? = null,
+    clickableLinks: Boolean = true,
     onOpenUrl: (String) -> Unit,
 ): Char? {
     var lastChar = initialLastChar
@@ -1207,6 +1359,7 @@ private fun AnnotatedString.Builder.appendInlineTokens(
                         codeFontSize = codeFontSize,
                         initialLastChar = lastChar,
                         followingChar = nextChar,
+                        clickableLinks = clickableLinks,
                         onOpenUrl = onOpenUrl,
                     )
                 }
@@ -1222,6 +1375,7 @@ private fun AnnotatedString.Builder.appendInlineTokens(
                         codeFontSize = codeFontSize,
                         initialLastChar = lastChar,
                         followingChar = nextChar,
+                        clickableLinks = clickableLinks,
                         onOpenUrl = onOpenUrl,
                     )
                 }
@@ -1237,6 +1391,7 @@ private fun AnnotatedString.Builder.appendInlineTokens(
                         codeFontSize = codeFontSize,
                         initialLastChar = lastChar,
                         followingChar = nextChar,
+                        clickableLinks = clickableLinks,
                         onOpenUrl = onOpenUrl,
                     )
                 }
@@ -1278,25 +1433,34 @@ private fun AnnotatedString.Builder.appendInlineTokens(
                     if (hasPillBg && lastChar?.isWhitespace() == false) {
                         append(INLINE_CODE_OUTER_GAP)
                     }
-                    withLink(
-                        LinkAnnotation.Clickable(
-                            tag = tok.url,
-                            styles = TextLinkStyles(
-                                style = SpanStyle(
-                                    color = codeColor,
-                                    background = if (hasPillBg) codeBg else Color.Unspecified,
-                                    fontFamily = PcMonoFontFamily,
-                                    fontSize = codeFontSize,
-                                    letterSpacing = 0.sp,
-                                )
-                            ),
-                            linkInteractionListener = { onOpenUrl(tok.url) },
-                        )
-                    ) {
-                        if (hasPillBg) {
-                            append("$INLINE_CODE_INNER_PAD$labelText$INLINE_CODE_INNER_PAD")
-                        } else {
-                            append(labelText)
+                    val fileSpanStyle = SpanStyle(
+                        color = codeColor,
+                        background = if (hasPillBg) codeBg else Color.Unspecified,
+                        fontFamily = PcMonoFontFamily,
+                        fontSize = codeFontSize,
+                        letterSpacing = 0.sp,
+                    )
+                    if (clickableLinks) {
+                        withLink(
+                            LinkAnnotation.Clickable(
+                                tag = tok.url,
+                                styles = TextLinkStyles(style = fileSpanStyle),
+                                linkInteractionListener = { onOpenUrl(tok.url) },
+                            )
+                        ) {
+                            if (hasPillBg) {
+                                append("$INLINE_CODE_INNER_PAD$labelText$INLINE_CODE_INNER_PAD")
+                            } else {
+                                append(labelText)
+                            }
+                        }
+                    } else {
+                        withStyle(fileSpanStyle) {
+                            if (hasPillBg) {
+                                append("$INLINE_CODE_INNER_PAD$labelText$INLINE_CODE_INNER_PAD")
+                            } else {
+                                append(labelText)
+                            }
                         }
                     }
                     if (hasPillBg && nextChar != null && !nextChar.isWhitespace()) {
@@ -1307,7 +1471,7 @@ private fun AnnotatedString.Builder.appendInlineTokens(
                     }
                 } else {
                     val resolved = ChatLogic.resolveChatLinkUrl(tok.url)
-                    if (resolved != null) {
+                    if (resolved != null && clickableLinks) {
                         withLink(
                             LinkAnnotation.Clickable(
                                 tag = resolved,
@@ -1328,11 +1492,17 @@ private fun AnnotatedString.Builder.appendInlineTokens(
                                 codeFontSize = codeFontSize,
                                 initialLastChar = lastChar,
                                 followingChar = nextChar,
+                                clickableLinks = clickableLinks,
                                 onOpenUrl = onOpenUrl,
                             )
                         }
                     } else {
-                        withStyle(SpanStyle(color = accentColor)) {
+                        withStyle(
+                            SpanStyle(
+                                color = accentColor,
+                                textDecoration = if (resolved != null) TextDecoration.Underline else TextDecoration.None,
+                            )
+                        ) {
                             lastChar = appendInlineTokens(
                                 tokens = tok.children,
                                 accentColor = accentColor,
@@ -1341,6 +1511,7 @@ private fun AnnotatedString.Builder.appendInlineTokens(
                                 codeFontSize = codeFontSize,
                                 initialLastChar = lastChar,
                                 followingChar = nextChar,
+                                clickableLinks = clickableLinks,
                                 onOpenUrl = onOpenUrl,
                             )
                         }
@@ -1362,9 +1533,21 @@ private fun CodeBlockCard(
     isUser: Boolean,
     onCopyCode: (String) -> Unit,
     onLongPress: (() -> Unit)?,
+    searchQuery: String = "",
+    isActiveSearchMatch: Boolean = false,
 ) {
     val colors = LocalPcColors.current
     var justCopied by remember(code) { mutableStateOf(false) }
+    val hlBg = if (isActiveSearchMatch) colors.accent else colors.accent.copy(alpha = 0.26f)
+    val hlFg = if (isActiveSearchMatch) colors.onAccent else colors.text
+    val codeAnnotated = remember(code, searchQuery, isActiveSearchMatch, hlBg, hlFg) {
+        applySearchHighlight(
+            source = AnnotatedString(code),
+            query = searchQuery,
+            highlightBg = hlBg,
+            highlightFg = hlFg,
+        )
+    }
 
     LaunchedEffect(justCopied) {
         if (justCopied) {
@@ -1440,7 +1623,7 @@ private fun CodeBlockCard(
                 .padding(horizontal = 10.dp, vertical = 9.dp),
         ) {
             Text(
-                text = code,
+                text = codeAnnotated,
                 color = colors.text,
                 style = MonoTextStyle.copy(
                     fontSize = 12.5.sp,
@@ -1465,11 +1648,15 @@ private fun MarkdownTableCard(
     isUser: Boolean,
     onOpenUrl: (String) -> Unit,
     onLongPress: (() -> Unit)?,
+    searchQuery: String = "",
+    isActiveSearchMatch: Boolean = false,
 ) {
     val colors = LocalPcColors.current
     val surfaceBg = if (isUser) colors.bg else colors.surface
     val headerBg = if (isUser) colors.surface else colors.surfaceRaised
     val inlineCodeBg = if (isUser) colors.surface else colors.surfaceRaised
+    val hlBg = if (isActiveSearchMatch) colors.accent else colors.accent.copy(alpha = 0.26f)
+    val hlFg = if (isActiveSearchMatch) colors.onAccent else colors.text
 
     val colWidths = remember(headers, rows) {
         headers.mapIndexed { colIdx, header ->
@@ -1518,13 +1705,18 @@ private fun MarkdownTableCard(
                             .padding(horizontal = 10.dp, vertical = 8.dp),
                     ) {
                         Text(
-                            text = buildInlineAnnotatedString(
-                                raw = cell,
-                                textColor = colors.text,
-                                accentColor = colors.accent,
-                                codeBg = inlineCodeBg,
-                                codeFontSize = 11.5.sp,
-                                onOpenUrl = onOpenUrl,
+                            text = applySearchHighlight(
+                                source = buildInlineAnnotatedString(
+                                    raw = cell,
+                                    textColor = colors.text,
+                                    accentColor = colors.accent,
+                                    codeBg = inlineCodeBg,
+                                    codeFontSize = 11.5.sp,
+                                    onOpenUrl = onOpenUrl,
+                                ),
+                                query = searchQuery,
+                                highlightBg = hlBg,
+                                highlightFg = hlFg,
                             ),
                             style = TabularNumStyle.copy(
                                 fontSize = 13.sp,
@@ -1558,13 +1750,18 @@ private fun MarkdownTableCard(
                                 .padding(horizontal = 10.dp, vertical = 8.dp),
                         ) {
                             Text(
-                                text = buildInlineAnnotatedString(
-                                    raw = row.getOrElse(colIdx) { "" },
-                                    textColor = colors.text,
-                                    accentColor = colors.accent,
-                                    codeBg = inlineCodeBg,
-                                    codeFontSize = 12.sp,
-                                    onOpenUrl = onOpenUrl,
+                                text = applySearchHighlight(
+                                    source = buildInlineAnnotatedString(
+                                        raw = row.getOrElse(colIdx) { "" },
+                                        textColor = colors.text,
+                                        accentColor = colors.accent,
+                                        codeBg = inlineCodeBg,
+                                        codeFontSize = 12.sp,
+                                        onOpenUrl = onOpenUrl,
+                                    ),
+                                    query = searchQuery,
+                                    highlightBg = hlBg,
+                                    highlightFg = hlFg,
                                 ),
                                 style = TabularNumStyle.copy(
                                     fontSize = 13.5.sp,

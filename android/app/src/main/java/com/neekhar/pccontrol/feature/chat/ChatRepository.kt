@@ -137,14 +137,29 @@ class ChatRepository(
 
     // ---------------------------------------------------------------- Chat REST API
 
-    suspend fun fetchMessages(before: String? = null, limit: Int = 50): ChatMessagesResponse {
+    suspend fun fetchMessages(
+        before: String? = null,
+        limit: Int = 50,
+        includeId: String? = null,
+    ): ChatMessagesResponse {
         val params = buildString {
             append("?limit=").append(limit)
             if (!before.isNullOrBlank()) {
                 append("&before=").append(URLEncoder.encode(before, StandardCharsets.UTF_8.name()))
             }
+            if (!includeId.isNullOrBlank()) {
+                append("&include_id=").append(URLEncoder.encode(includeId, StandardCharsets.UTF_8.name()))
+            }
         }
         val text = executeRequest("GET", "/pc/api/chat/messages$params")
+        return json.decodeFromString(text)
+    }
+
+    suspend fun searchMessages(query: String, limit: Int = 100): ChatSearchResponse {
+        val clean = query.trim()
+        if (clean.isEmpty()) return ChatSearchResponse(query = "")
+        val encoded = URLEncoder.encode(clean, StandardCharsets.UTF_8.name())
+        val text = executeRequest("GET", "/pc/api/chat/search?q=$encoded&limit=$limit")
         return json.decodeFromString(text)
     }
 

@@ -338,6 +338,7 @@ class ChatHistoryStore:
                             del by_id[mid]
                             ordered_ids = [oid for oid in ordered_ids if oid != mid]
                         continue
+                    repositioned = bool(rec.pop("_repositioned", False))
                     if mid not in by_id:
                         ordered_ids.append(mid)
                         by_id[mid] = rec
@@ -345,6 +346,9 @@ class ChatHistoryStore:
                         merged = dict(by_id[mid])
                         merged.update(rec)
                         by_id[mid] = merged
+                        if repositioned:
+                            ordered_ids = [oid for oid in ordered_ids if oid != mid]
+                            ordered_ids.append(mid)
         except OSError:
             return
 
@@ -438,6 +442,53 @@ class ChatHistoryStore:
             self._append_raw_locked(snap)
             return snap
 
+    def latest_timestamp(self) -> float:
+        with self._lock:
+            return max(
+                (
+                    float(m.get("created_at") or 0.0)
+                    for m in self._messages
+                    if isinstance(m.get("created_at"), (int, float))
+                ),
+                default=0.0,
+            )
+
+    def reposition_to_end(
+        self,
+        msg_id: str,
+        *,
+        created_at: float | None = None,
+        **fields: Any,
+    ) -> dict[str, Any] | None:
+        """Update fields and move an existing message to the end of the timeline with a monotonic timestamp."""
+        if not msg_id:
+            return None
+        with self._lock:
+            idx = next((i for i, m in enumerate(self._messages) if m.get("id") == msg_id), None)
+            if idx is None:
+                return None
+            existing = self._messages.pop(idx)
+            last_ts = max(
+                (
+                    float(m.get("created_at") or 0.0)
+                    for m in self._messages
+                    if isinstance(m.get("created_at"), (int, float))
+                ),
+                default=0.0,
+            )
+            raw_cur_ts = existing.get("created_at")
+            cur_ts = float(raw_cur_ts) if isinstance(raw_cur_ts, (int, float)) else 0.0
+            base_ts = float(created_at) if created_at is not None else cur_ts
+            new_ts = max(base_ts, last_ts + 0.001) if self._messages else base_ts
+            existing.update(fields)
+            existing["created_at"] = new_ts
+            self._messages.append(existing)
+            snap = dict(existing)
+            disk_rec = dict(snap)
+            disk_rec["_repositioned"] = True
+            self._append_raw_locked(disk_rec)
+            return snap
+
     def get_by_id(self, msg_id: str) -> dict[str, Any] | None:
         if not msg_id:
             return None
@@ -467,6 +518,7 @@ class ChatHistoryStore:
         *,
         before: str | None = None,
         limit: int = DEFAULT_LIMIT,
+        include_id: str | None = None,
     ) -> tuple[list[dict[str, Any]], bool]:
         lim = max(1, min(MAX_LIMIT, int(limit)))
         with self._lock:
@@ -477,9 +529,74 @@ class ChatHistoryStore:
                 window = self._messages[:idx]
             else:
                 window = self._messages
+            if include_id:
+                target_idx = next((i for i, m in enumerate(window) if m.get("id") == include_id), None)
+                if target_idx is not None:
+                    start = max(0, min(len(window) - lim, target_idx - 10))
+                    chunk = window[start:]
+                    return [dict(m) for m in chunk], start > 0
             has_more = len(window) > lim
             chunk = window[-lim:]
             return [dict(m) for m in chunk], has_more
+
+    def search(
+        self,
+        query: str,
+        *,
+        limit: int = 50,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Case-insensitive substring search over persisted non-system messages (chronological order)."""
+        q = (query or "").strip()
+        if not q:
+            return [], 0
+        q_low = q.lower()
+        lim = max(1, min(MAX_LIMIT, int(limit)))
+        all_matches: list[dict[str, Any]] = []
+        with self._lock:
+            snapshot = list(self._messages)
+        for m in snapshot:
+            if m.get("role") == "system" or m.get("status") == "pending":
+                continue
+            text = str(m.get("text") or "")
+            err = str(m.get("error") or "")
+            att_names = [
+                str(a.get("name") or "")
+                for a in (m.get("attachments") or [])
+                if isinstance(a, dict) and a.get("name")
+            ]
+            haystacks = [s for s in (text, err, " ".join(att_names)) if s]
+            if not haystacks:
+                continue
+            combined_count = 0
+            snippet = ""
+            for h in haystacks:
+                h_low = h.lower()
+                c = h_low.count(q_low)
+                if c > 0:
+                    combined_count += c
+                    if not snippet:
+                        pos = h_low.find(q_low)
+                        start = max(0, pos - 48)
+                        end = min(len(h), pos + len(q) + 72)
+                        raw_snip = " ".join(h[start:end].split())
+                        if start > 0:
+                            raw_snip = "…" + raw_snip
+                        if end < len(h):
+                            raw_snip = raw_snip + "…"
+                        snippet = raw_snip
+            if combined_count > 0:
+                all_matches.append(
+                    {
+                        "id": str(m["id"]),
+                        "role": str(m.get("role") or "assistant"),
+                        "engine": str(m.get("engine") or "claude"),
+                        "created_at": float(m.get("created_at") or 0.0),
+                        "snippet": snippet,
+                        "match_count": combined_count,
+                    }
+                )
+        total = len(all_matches)
+        return all_matches[-lim:], total
 
     def has_pending(self) -> bool:
         with self._lock:
@@ -2032,6 +2149,76 @@ class T3ThreadAdapter:
                 break
             cur_after = max(cur_after, page_max_pos)
         return cur_after
+
+    def fetch_run_activity_trace(
+        self,
+        thread_id: str,
+        run_id: str | None,
+        after_pos: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Best-effort: build a persisted progress trace dict for a completed T3 run."""
+        if not thread_id or not run_id:
+            return None
+        try:
+            args: dict[str, Any] = {
+                "threadId": thread_id,
+                "view": "activity",
+                "limit": 80,
+                "maxCharsPerItem": 2000,
+            }
+            if after_pos is not None:
+                args["afterPosition"] = after_pos
+            res = self.client.call_tool("t3_thread_read", args)
+        except Exception:
+            return None
+        items = res.get("items") if isinstance(res.get("items"), list) else []
+        steps: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            item_run_id = item.get("runId")
+            if isinstance(item_run_id, str) and item_run_id and item_run_id != run_id:
+                continue
+            formatted = format_t3_activity_item(item)
+            if formatted is None:
+                continue
+            kind, step_text = formatted
+            raw_id = item.get("itemId")
+            pos = item.get("position")
+            item_id = str(raw_id) if isinstance(raw_id, str) and raw_id else (
+                f"pos:{pos}" if isinstance(pos, int) else None
+            )
+            if item_id is not None:
+                if item_id in seen_ids:
+                    continue
+                seen_ids.add(item_id)
+            ts_val = 0.0
+            for k in ("createdAt", "timestamp", "t"):
+                v = item.get(k)
+                if isinstance(v, (int, float)) and v > 0:
+                    ts_val = float(v) / 1000.0 if v > 1e12 else float(v)
+                    break
+            steps.append({"t": ts_val, "text": step_text, "kind": kind})
+        if not steps:
+            return None
+        tool_count = sum(1 for s in steps if s.get("kind") == "tool")
+        reasoning_count = sum(1 for s in steps if s.get("kind") == "reasoning")
+        ts_list = [s["t"] for s in steps if s["t"] > 0.0]
+        started = min(ts_list) if ts_list else 0.0
+        duration_s: int | None = None
+        if len(ts_list) >= 2 and max(ts_list) > min(ts_list):
+            duration_s = max(1, int(round(max(ts_list) - min(ts_list))))
+        out: dict[str, Any] = {
+            "started": started,
+            "step_count": len(steps),
+            "tool_count": tool_count,
+            "reasoning_count": reasoning_count,
+            "steps": steps[-MAX_PROGRESS_STEPS:],
+        }
+        if duration_s is not None:
+            out["duration_s"] = duration_s
+        return out
 
     @staticmethod
     def _extract_wait_state(
@@ -3693,24 +3880,31 @@ class ChatManager:
                 return ch
         return "app"
 
+    def _monotonic_now(self) -> float:
+        now = float(self.clock())
+        latest = self.store.latest_timestamp()
+        return max(now, latest + 0.001) if latest > 0.0 else now
+
     def _append_and_push_standalone(
         self,
         *,
         engine: str,
         text: str,
+        progress: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], bool]:
-        now = float(self.clock())
-        msg = self.store.append(
-            {
-                "id": self._new_id(),
-                "role": "assistant",
-                "engine": engine,
-                "text": text,
-                "created_at": now,
-                "status": "done",
-                "error": None,
-            }
-        )
+        now = self._monotonic_now()
+        rec: dict[str, Any] = {
+            "id": self._new_id(),
+            "role": "assistant",
+            "engine": engine,
+            "text": text,
+            "created_at": now,
+            "status": "done",
+            "error": None,
+        }
+        if progress is not None:
+            rec["progress"] = progress
+        msg = self.store.append(rec)
         pub = _public_message(msg)
         self._emit(
             "message",
@@ -3796,7 +3990,14 @@ class ChatManager:
         if not claimed:
             return False
 
-        self._append_and_push_standalone(engine=engine, text=final_text)
+        progress_trace: dict[str, Any] | None = None
+        if hasattr(adapter, "fetch_run_activity_trace"):
+            try:
+                progress_trace = adapter.fetch_run_activity_trace(tid, rid, last_pos)
+            except Exception:
+                progress_trace = None
+
+        self._append_and_push_standalone(engine=engine, text=final_text, progress=progress_trace)
         return True
 
     def _dispatch_unsolicited_runs(
@@ -3932,7 +4133,11 @@ class ChatManager:
                 job["queued"] = False
 
             if was_queued:
-                updated = self.store.update(job["user_id"], queued=False)
+                updated = self.store.reposition_to_end(
+                    job["user_id"],
+                    created_at=float(self.clock()),
+                    queued=False,
+                )
                 if updated is not None:
                     self._emit(
                         "message",
@@ -4014,7 +4219,10 @@ class ChatManager:
             if job_finished.is_set() or job.get("stopped"):
                 return
             with progress_lock:
-                snap_steps = [{"t": s["t"], "text": s["text"]} for s in raw_steps[-MAX_PROGRESS_STEPS:]]
+                snap_steps = [
+                    {"t": s["t"], "text": s["text"], "kind": s.get("kind") or "tool"}
+                    for s in raw_steps[-MAX_PROGRESS_STEPS:]
+                ]
             snap: dict[str, Any] | None = None
             with self._lock:
                 if not job_finished.is_set() and not job.get("stopped"):
@@ -4104,7 +4312,14 @@ class ChatManager:
                     job["t3_active_run_id"] = str(t3_state["active_run_id"])
                 cur_msg = self.store.get_by_id(user_id)
                 if cur_msg is not None and bool(cur_msg.get("queued")) != new_queued:
-                    changed_msg = self.store.update(user_id, queued=new_queued)
+                    if not new_queued:
+                        changed_msg = self.store.reposition_to_end(
+                            user_id,
+                            created_at=float(self.clock()),
+                            queued=False,
+                        )
+                    else:
+                        changed_msg = self.store.update(user_id, queued=True)
             if new_tid and self._event_watcher is not None:
                 self._event_watcher.refresh_threads()
             if changed_msg is not None:
@@ -4139,11 +4354,18 @@ class ChatManager:
             if not steps_copy:
                 return None
             duration_s = max(1, int(round(max(0.0, float(self.clock()) - started_ts))))
+            tool_count = sum(1 for s in steps_copy if (s.get("kind") or "tool") == "tool")
+            reasoning_count = sum(1 for s in steps_copy if s.get("kind") == "reasoning")
             return {
                 "started": started_ts,
                 "duration_s": duration_s,
                 "step_count": len(steps_copy),
-                "steps": [{"t": s["t"], "text": s["text"]} for s in steps_copy[-MAX_PROGRESS_STEPS:]],
+                "tool_count": tool_count,
+                "reasoning_count": reasoning_count,
+                "steps": [
+                    {"t": s["t"], "text": s["text"], "kind": s.get("kind") or "tool"}
+                    for s in steps_copy[-MAX_PROGRESS_STEPS:]
+                ],
             }
 
         msg_rec: dict[str, Any] | None = None
@@ -4176,7 +4398,7 @@ class ChatManager:
                     "role": "assistant",
                     "engine": engine,
                     "text": reply,
-                    "created_at": float(self.clock()),
+                    "created_at": self._monotonic_now(),
                     "status": "done",
                     "error": None,
                     "reply_to": user_id,
@@ -4196,7 +4418,7 @@ class ChatManager:
                     "role": "assistant",
                     "engine": engine,
                     "text": "",
-                    "created_at": float(self.clock()),
+                    "created_at": self._monotonic_now(),
                     "status": "error",
                     "error": err,
                     "reply_to": user_id,
@@ -4346,12 +4568,13 @@ class ChatManager:
 
     def handle_get_messages(self, qs: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
         before = (qs.get("before") or [""])[0].strip() or None
+        include_id = (qs.get("include_id") or [""])[0].strip() or None
         raw_limit = (qs.get("limit") or [str(DEFAULT_LIMIT)])[0]
         try:
             limit = int(raw_limit)
         except ValueError:
             return 400, {"error": "limit must be an integer"}
-        messages, has_more = self.store.get_messages(before=before, limit=limit)
+        messages, has_more = self.store.get_messages(before=before, limit=limit, include_id=include_id)
         with self._lock:
             queued_ids = self._queued_message_ids_locked()
             running = self._in_flight > 0 or bool(self._queue) or self.store.has_pending()
@@ -4372,6 +4595,28 @@ class ChatManager:
             "progress": prog,
             "queued_ids": queued_ids,
             "has_more": has_more,
+            "ts": int(self.clock()),
+        }
+
+    def handle_search(self, qs: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
+        query = (qs.get("q") or [""])[0].strip()
+        raw_limit = (qs.get("limit") or ["100"])[0]
+        try:
+            limit = int(raw_limit)
+        except ValueError:
+            return 400, {"error": "limit must be an integer"}
+        if not query:
+            return 200, {
+                "query": "",
+                "total": 0,
+                "matches": [],
+                "ts": int(self.clock()),
+            }
+        matches, total = self.store.search(query, limit=limit)
+        return 200, {
+            "query": query,
+            "total": total,
+            "matches": matches,
             "ts": int(self.clock()),
         }
 
@@ -4459,7 +4704,7 @@ class ChatManager:
                     }
 
             engine = self._current_engine()
-            now = float(self.clock())
+            now = self._monotonic_now()
             user_id = self._new_id()
 
             reply_target = self.store.get_by_id(reply_to_id) if reply_to_id else None
@@ -4563,7 +4808,10 @@ class ChatManager:
                     job["queued"] = False
                     self._queue.appendleft(job)
                     self._cond.notify()
-                    updated_msg = self.store.update(msg_id, queued=False) or msg
+                    updated_msg = (
+                        self.store.reposition_to_end(msg_id, created_at=float(self.clock()), queued=False)
+                        or msg
+                    )
                     mode = "dispatched"
                 else:
                     engine = job["engine"]
@@ -4665,7 +4913,17 @@ class ChatManager:
                         job["queued"] = False if active_gone else True
                         self._queue.appendleft(job)
                         self._cond.notify()
-                        updated = self.store.update(msg_id, queued=job["queued"]) or msg
+                        if not job["queued"]:
+                            updated = (
+                                self.store.reposition_to_end(
+                                    msg_id,
+                                    created_at=float(self.clock()),
+                                    queued=False,
+                                )
+                                or msg
+                            )
+                        else:
+                            updated = self.store.update(msg_id, queued=True) or msg
                     else:
                         # Genuine failure while active turn is still running: preserve message in queue.
                         job["queued"] = True
@@ -4703,7 +4961,15 @@ class ChatManager:
                 self._in_flight = max(0, self._in_flight - 1)
                 if active_job is not None:
                     active_job.setdefault("steered_user_ids", []).append(msg_id)
-                updated = self.store.update(msg_id, queued=False, steered=True) or msg
+                updated = (
+                    self.store.reposition_to_end(
+                        msg_id,
+                        created_at=float(self.clock()),
+                        queued=False,
+                        steered=True,
+                    )
+                    or msg
+                )
                 removed_pending_id = self.store.remove_pending_assistant_for(msg_id)
                 still_running = self._in_flight > 0 or bool(self._queue) or self.store.has_pending()
             pub = _public_message(updated)
@@ -4743,7 +5009,10 @@ class ChatManager:
                 if is_race:
                     if self._active_job is active_job:
                         active_job["t3_queued_run_id"] = None
-                    updated = self.store.update(msg_id, queued=False) or msg
+                    updated = (
+                        self.store.reposition_to_end(msg_id, created_at=float(self.clock()), queued=False)
+                        or msg
+                    )
                 else:
                     updated = self.store.get_by_id(msg_id) or msg
                 still_running = self._in_flight > 0 or bool(self._queue) or self.store.has_pending()
@@ -4787,7 +5056,15 @@ class ChatManager:
                 active_job["t3_queued_run_id"] = None
                 if promoted_target:
                     active_job["t3_promoted_target_run_id"] = promoted_target
-            updated = self.store.update(msg_id, queued=False, steered=True) or msg
+            updated = (
+                self.store.reposition_to_end(
+                    msg_id,
+                    created_at=float(self.clock()),
+                    queued=False,
+                    steered=True,
+                )
+                or msg
+            )
             removed_pending_id = self.store.remove_pending_assistant_for(msg_id)
             still_running = self._in_flight > 0 or bool(self._queue) or self.store.has_pending()
         pub = _public_message(updated)
@@ -4980,7 +5257,7 @@ class ChatManager:
 
     def handle_new(self, _body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
         engine = self._current_engine()
-        now = float(self.clock())
+        now = self._monotonic_now()
         with self._lock:
             self._fresh_next[engine] = True
             boundary = self.store.append(
@@ -5091,7 +5368,11 @@ class ChatManager:
                     removed_pending_id = self.store.remove_pending_assistant_for(uid)
                     cur_u = self.store.get_by_id(uid)
                     if cur_u is not None and cur_u.get("queued"):
-                        updated_u = self.store.update(uid, queued=False)
+                        updated_u = self.store.reposition_to_end(
+                            uid,
+                            created_at=float(self.clock()),
+                            queued=False,
+                        )
                         if updated_u is not None:
                             cleared_updates.append((updated_u, removed_pending_id))
                     elif removed_pending_id:

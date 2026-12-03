@@ -47,6 +47,10 @@ class ChatViewModel(
 
     private var sseJob: Job? = null
     private var pollJob: Job? = null
+    private var searchJob: Job? = null
+    private var searchJumpJob: Job? = null
+    private var lastServerSearchQuery: String = ""
+    private var lastServerSearchMatches: List<ChatSearchMatchItem> = emptyList()
     private val modelApplyMutex = Mutex()
     private var pendingModelApplies: Int = 0
 
@@ -337,8 +341,9 @@ class ChatViewModel(
         if ((trimmed.isEmpty() && attachments.isEmpty()) || _uiState.value.sending) return
 
         val clientId = ChatLogic.makeClientId()
-        val nowSec = System.currentTimeMillis() / 1000.0
         val currentState = _uiState.value
+        val maxExistingTs = currentState.messages.maxOfOrNull { it.createdAt } ?: 0.0
+        val nowSec = maxOf(System.currentTimeMillis() / 1000.0, maxExistingTs + 0.001)
         val wasRunning = currentState.running
         val optUser = ChatMessage(
             id = "opt-u-$clientId",
@@ -538,7 +543,201 @@ class ChatViewModel(
         val idx = _uiState.value.listItems.indexOfFirst { it.id == replyId }
         if (idx >= 0) {
             _events.tryEmit(ChatUiEvent.ScrollToMessageIndex(idx))
+            return
         }
+        if (_uiState.value.hasMore) {
+            searchJumpJob?.cancel()
+            searchJumpJob = viewModelScope.launch {
+                val loadedIdx = loadMessagesUntilAndFindIndex(replyId)
+                if (loadedIdx >= 0) {
+                    _events.tryEmit(ChatUiEvent.ScrollToMessageIndex(loadedIdx))
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- In-Chat Full-Text Search
+
+    fun openSearch() {
+        _uiState.update { state ->
+            if (state.searchActive) state else state.copy(searchActive = true)
+        }
+    }
+
+    fun closeSearch() {
+        searchJob?.cancel()
+        searchJob = null
+        searchJumpJob?.cancel()
+        searchJumpJob = null
+        lastServerSearchQuery = ""
+        lastServerSearchMatches = emptyList()
+        _uiState.update {
+            it.copy(
+                searchActive = false,
+                searchQuery = "",
+                searchHits = emptyList(),
+                activeSearchHitIndex = -1,
+                searchingServer = false,
+                jumpingToSearchHit = false,
+            )
+        }
+    }
+
+    fun onSearchQueryChanged(rawQuery: String) {
+        searchJob?.cancel()
+        searchJumpJob?.cancel()
+        val trimmed = rawQuery.trim()
+        if (trimmed.isEmpty()) {
+            lastServerSearchQuery = ""
+            lastServerSearchMatches = emptyList()
+            _uiState.update {
+                it.copy(
+                    searchQuery = rawQuery,
+                    searchHits = emptyList(),
+                    activeSearchHitIndex = -1,
+                    searchingServer = false,
+                    jumpingToSearchHit = false,
+                )
+            }
+            return
+        }
+
+        val currentMessages = _uiState.value.messages
+        val localHits = ChatLogic.findLocalSearchHits(currentMessages, trimmed)
+        val initialIdx = if (localHits.isNotEmpty()) localHits.lastIndex else -1
+        _uiState.update {
+            it.copy(
+                searchActive = true,
+                searchQuery = rawQuery,
+                searchHits = localHits,
+                activeSearchHitIndex = initialIdx,
+                searchingServer = it.hasMore,
+                jumpingToSearchHit = false,
+            )
+        }
+        if (initialIdx >= 0) {
+            val targetId = localHits[initialIdx].messageId
+            val listIdx = _uiState.value.listItems.indexOfFirst { it.id == targetId }
+            if (listIdx >= 0) {
+                _events.tryEmit(ChatUiEvent.ScrollToMessageIndex(listIdx))
+            }
+        }
+
+        // Also query /pc/api/chat/search (debounced) so older unloaded history is searchable too.
+        if (_uiState.value.hasMore || localHits.isEmpty()) {
+            searchJob = viewModelScope.launch {
+                delay(SEARCH_DEBOUNCE_MS)
+                _uiState.update { it.copy(searchingServer = true) }
+                try {
+                    val res = repository.searchMessages(trimmed, limit = 100)
+                    if (_uiState.value.searchQuery.trim() != trimmed) return@launch
+                    lastServerSearchQuery = trimmed
+                    lastServerSearchMatches = res.matches
+
+                    val latestState = _uiState.value
+                    val loadedIds = latestState.messages.mapTo(HashSet(latestState.messages.size)) { it.id }
+                    val freshLocal = ChatLogic.findLocalSearchHits(latestState.messages, trimmed)
+                    val merged = ChatLogic.mergeSearchHits(freshLocal, res.matches, loadedIds)
+                    val prevActiveId = latestState.activeSearchMessageId
+                    val preservedIdx = if (prevActiveId != null) {
+                        merged.indexOfFirst { it.messageId == prevActiveId }
+                    } else {
+                        -1
+                    }
+                    val nextIdx = when {
+                        merged.isEmpty() -> -1
+                        preservedIdx >= 0 -> preservedIdx
+                        else -> merged.lastIndex
+                    }
+                    _uiState.update {
+                        it.copy(
+                            searchHits = merged,
+                            activeSearchHitIndex = nextIdx,
+                            searchingServer = false,
+                        )
+                    }
+                    if (nextIdx >= 0 && preservedIdx < 0) {
+                        jumpToSearchHit(merged[nextIdx])
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Server might not support /search yet; gracefully keep local matches.
+                    _uiState.update { it.copy(searchingServer = false) }
+                }
+            }
+        }
+    }
+
+    fun navigateSearchMatch(delta: Int) {
+        val state = _uiState.value
+        val hits = state.searchHits
+        if (hits.isEmpty()) return
+        val nextIdx = ChatLogic.stepSearchIndex(state.activeSearchHitIndex, hits.size, delta)
+        if (nextIdx !in hits.indices) return
+        _uiState.update { it.copy(activeSearchHitIndex = nextIdx) }
+        jumpToSearchHit(hits[nextIdx])
+    }
+
+    private fun jumpToSearchHit(hit: ChatSearchHit) {
+        val directIdx = _uiState.value.listItems.indexOfFirst { it.id == hit.messageId }
+        if (directIdx >= 0) {
+            _events.tryEmit(ChatUiEvent.ScrollToMessageIndex(directIdx))
+            return
+        }
+        searchJumpJob?.cancel()
+        searchJumpJob = viewModelScope.launch {
+            _uiState.update { it.copy(jumpingToSearchHit = true) }
+            try {
+                val loadedIdx = loadMessagesUntilAndFindIndex(hit.messageId)
+                if (loadedIdx >= 0) {
+                    val cur = _uiState.value
+                    val loadedIds = cur.messages.mapTo(HashSet(cur.messages.size)) { it.id }
+                    val updatedHits = cur.searchHits.map { h ->
+                        if (!h.loadedLocally && h.messageId in loadedIds) h.copy(loadedLocally = true) else h
+                    }
+                    _uiState.update { it.copy(searchHits = updatedHits, jumpingToSearchHit = false) }
+                    _events.tryEmit(ChatUiEvent.ScrollToMessageIndex(loadedIdx))
+                } else {
+                    _uiState.update { it.copy(jumpingToSearchHit = false) }
+                    _events.tryEmit(ChatUiEvent.ShowToast("Message no longer in history"))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        jumpingToSearchHit = false,
+                        error = e.message ?: "Failed to load matched message",
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun loadMessagesUntilAndFindIndex(targetId: String): Int {
+        var guard = 0
+        while (guard < MAX_SEARCH_LOAD_PAGES) {
+            guard += 1
+            val state = _uiState.value
+            val found = state.listItems.indexOfFirst { it.id == targetId }
+            if (found >= 0) return found
+            if (!state.hasMore || state.messages.isEmpty()) return -1
+            val oldest = state.messages.firstOrNull { !it.optimistic } ?: return -1
+            val res = repository.fetchMessages(
+                before = oldest.id,
+                limit = 200,
+                includeId = targetId,
+            )
+            if (res.messages.isEmpty()) return -1
+            _uiState.update { cur ->
+                ChatReducer.onOlderMessagesLoaded(cur, res.messages, res.hasMore)
+            }
+            val afterIdx = _uiState.value.listItems.indexOfFirst { it.id == targetId }
+            if (afterIdx >= 0) return afterIdx
+            if (!res.hasMore) return -1
+        }
+        return _uiState.value.listItems.indexOfFirst { it.id == targetId }
     }
 
     // ---------------------------------------------------------------- New session & Stop/Interrupt
@@ -710,12 +909,16 @@ class ChatViewModel(
     override fun onCleared() {
         sseJob?.cancel()
         pollJob?.cancel()
+        searchJob?.cancel()
+        searchJumpJob?.cancel()
         super.onCleared()
     }
 
     companion object {
         private const val ACTIVE_POLL_MS = 1_000L
         private const val SSE_FALLBACK_POLL_MS = 3_000L
+        private const val SEARCH_DEBOUNCE_MS = 220L
+        private const val MAX_SEARCH_LOAD_PAGES = 6
 
         fun factory(repository: ChatRepository): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {

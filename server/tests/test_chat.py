@@ -288,8 +288,8 @@ class ChatManagerTests(unittest.TestCase):
             [(m["role"], m["text"], m["status"]) for m in after["messages"]],
             [
                 ("user", "msg 1", "done"),
-                ("user", "msg 2", "done"),
                 ("assistant", "First reply", "done"),
+                ("user", "msg 2", "done"),
                 ("assistant", "Second reply", "done"),
             ],
         )
@@ -2216,12 +2216,12 @@ class ChatSteeringAndSseTests(unittest.TestCase):
                 [(m["role"], m["text"]) for m in final["messages"]],
                 [
                     ("user", "turn 1"),
-                    ("user", "turn 2"),
                     ("assistant", "reply 1"),
+                    ("user", "turn 2"),
                     ("assistant", "reply for turn 2"),
                 ],
             )
-            self.assertFalse(final["messages"][1]["queued"])
+            self.assertFalse(final["messages"][2]["queued"])
 
             # Steering an already-completed message is idempotent 200 already_completed.
             c_again, r_again = mgr.handle_steer({"message_id": msg2_id})
@@ -3843,6 +3843,231 @@ class T3RunChainAndUnsolicitedDeliveryTests(unittest.TestCase):
         self.assertEqual(seen_requests[1]["mcp_version"], "2026-07-28")
         self.assertEqual(seen_requests[1]["mcp_name"], "thread.run_settled")
         self.assertEqual(seen_requests[1]["body"]["params"]["cursor"], "c-99")
+
+
+class ChatSteerOrderingSearchAndTraceTests(unittest.TestCase):
+    """Tests for steered/queued causal ordering, /chat/search, include_id pagination, and trace persistence."""
+
+    def test_steer_second_of_two_queued_messages_preserves_causal_order_across_reload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hist_path = os.path.join(tmp, "hist.jsonl")
+            first_started = threading.Event()
+            release_first = threading.Event()
+            steered_texts: list[str] = []
+
+            class OrderingAdapter:
+                def send(self, text, *, fresh=False, attachments=None, on_step=None):
+                    if text == "U1 active":
+                        first_started.set()
+                        if on_step is not None:
+                            on_step("Thinking about U1", "reasoning", step_id="r1")
+                            on_step("running `ls -la`", "tool", step_id="t1")
+                        release_first.wait(timeout=3.0)
+                        return "A1 reply for U1 + U3"
+                    return f"A2 reply for {text}"
+
+                def steer(self, text, *, attachments=None, thread_id=None):
+                    steered_texts.append(text)
+                    return {"ok": True}
+
+            t = [1000.0]
+
+            def tick():
+                t[0] += 1.0
+                return t[0]
+
+            store = chat_mod.ChatHistoryStore(hist_path)
+            mgr = chat_mod.ChatManager(
+                store=store,
+                engine_fn=lambda: "gemini",
+                gemini_adapter=OrderingAdapter(),
+                clock=tick,
+                last_channel_file=os.path.join(tmp, "last-channel.json"),
+            )
+            try:
+                mgr.handle_send({"text": "U1 active"})
+                self.assertTrue(first_started.wait(timeout=3.0))
+
+                _, r2 = mgr.handle_send({"text": "U2 stays queued"})
+                _, r3 = mgr.handle_send({"text": "U3 gets steered"})
+                u2_id = r2["user_message"]["id"]
+                u3_id = r3["user_message"]["id"]
+                self.assertTrue(r2["user_message"]["queued"])
+                self.assertTrue(r3["user_message"]["queued"])
+
+                # Steer U3 while U2 remains queued behind the active turn.
+                cs, rs = mgr.handle_steer({"message_id": u3_id})
+                self.assertEqual(cs, 200)
+                self.assertTrue(rs["steered"])
+                self.assertEqual(steered_texts, ["U3 gets steered"])
+
+                # Release U1 -> A1 finishes, then U2 dequeues and produces A2.
+                release_first.set()
+                self.assertTrue(mgr.wait_idle(timeout=3.0))
+
+                _, final = mgr.handle_get_messages({})
+                self.assertEqual(
+                    [(m["role"], m["text"]) for m in final["messages"]],
+                    [
+                        ("user", "U1 active"),
+                        ("user", "U3 gets steered"),
+                        ("assistant", "A1 reply for U1 + U3"),
+                        ("user", "U2 stays queued"),
+                        ("assistant", "A2 reply for U2 stays queued"),
+                    ],
+                )
+                # Timestamps are strictly increasing in causal order.
+                timestamps = [m["created_at"] for m in final["messages"]]
+                self.assertEqual(timestamps, sorted(timestamps))
+                self.assertEqual(len(set(timestamps)), len(timestamps))
+                self.assertTrue(final["messages"][1]["steered"])
+                self.assertFalse(final["messages"][3]["queued"])
+                self.assertEqual(final["messages"][3]["id"], u2_id)
+
+                # Persisted progress trace on A1 includes kind, tool_count, reasoning_count.
+                prog = final["messages"][2]["progress"]
+                self.assertEqual(prog["tool_count"], 1)
+                self.assertEqual(prog["reasoning_count"], 1)
+                self.assertEqual([s["kind"] for s in prog["steps"]], ["reasoning", "tool"])
+
+                # Reload from disk and verify exact same order and trace survive restart.
+                reloaded = chat_mod.ChatHistoryStore(hist_path)
+                reloaded_msgs, _ = reloaded.get_messages(limit=50)
+                self.assertEqual(
+                    [(m["role"], m["text"]) for m in reloaded_msgs],
+                    [
+                        ("user", "U1 active"),
+                        ("user", "U3 gets steered"),
+                        ("assistant", "A1 reply for U1 + U3"),
+                        ("user", "U2 stays queued"),
+                        ("assistant", "A2 reply for U2 stays queued"),
+                    ],
+                )
+                self.assertNotIn("_repositioned", reloaded_msgs[1])
+                self.assertNotIn("_repositioned", reloaded_msgs[3])
+            finally:
+                mgr.stop()
+
+    def test_steer_after_unsolicited_assistant_message_places_steered_after_unsolicited(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first_started = threading.Event()
+            release_first = threading.Event()
+
+            class SlowAdapter:
+                def send(self, text, *, fresh=False, attachments=None):
+                    first_started.set()
+                    release_first.wait(timeout=3.0)
+                    return "A1 final"
+
+                def steer(self, text, *, attachments=None, thread_id=None):
+                    return {"ok": True}
+
+            t = [2000.0]
+
+            def tick():
+                t[0] += 1.0
+                return t[0]
+
+            store = chat_mod.ChatHistoryStore(os.path.join(tmp, "hist.jsonl"))
+            mgr = chat_mod.ChatManager(
+                store=store,
+                engine_fn=lambda: "gemini",
+                gemini_adapter=SlowAdapter(),
+                clock=tick,
+                last_channel_file=os.path.join(tmp, "last-channel.json"),
+            )
+            try:
+                mgr.handle_send({"text": "U1"})
+                self.assertTrue(first_started.wait(timeout=3.0))
+                _, r2 = mgr.handle_send({"text": "U2 queued"})
+                u2_id = r2["user_message"]["id"]
+
+                # An unsolicited assistant message arrives while U2 is still queued.
+                mgr.handle_push({"text": "A_unsol update", "engine": "gemini"})
+
+                # Now user steers U2 -> U2 must land AFTER A_unsol, not before it.
+                cs, rs = mgr.handle_steer({"message_id": u2_id})
+                self.assertEqual(cs, 200)
+                self.assertTrue(rs["steered"])
+
+                release_first.set()
+                self.assertTrue(mgr.wait_idle(timeout=3.0))
+
+                _, final = mgr.handle_get_messages({})
+                self.assertEqual(
+                    [(m["role"], m["text"]) for m in final["messages"]],
+                    [
+                        ("user", "U1"),
+                        ("assistant", "A_unsol update"),
+                        ("user", "U2 queued"),
+                        ("assistant", "A1 final"),
+                    ],
+                )
+            finally:
+                mgr.stop()
+
+    def test_search_and_include_id_contiguous_history_loading(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = chat_mod.ChatHistoryStore(os.path.join(tmp, "hist.jsonl"))
+            for i in range(60):
+                store.append(
+                    {
+                        "id": f"m{i:02d}",
+                        "role": "user" if i % 2 == 0 else "assistant",
+                        "engine": "claude",
+                        "text": f"message {i}" + (" jellyfin syncplay target" if i in (5, 35, 58) else ""),
+                        "created_at": 1000.0 + i,
+                        "status": "done",
+                        "error": None,
+                    }
+                )
+            store.append(
+                {
+                    "id": "sys-break",
+                    "role": "system",
+                    "kind": "session_break",
+                    "engine": "claude",
+                    "text": "New conversation jellyfin",
+                    "created_at": 2000.0,
+                    "status": "done",
+                    "error": None,
+                }
+            )
+            mgr = chat_mod.ChatManager(
+                store=store,
+                engine_fn=lambda: "claude",
+                last_channel_file=os.path.join(tmp, "last-channel.json"),
+            )
+            try:
+                # Search ignores system boundaries and returns chronological hits.
+                code, res = mgr.handle_search({"q": ["JELLYFIN"]})
+                self.assertEqual(code, 200)
+                self.assertEqual(res["total"], 3)
+                self.assertEqual([m["id"] for m in res["matches"]], ["m05", "m35", "m58"])
+                self.assertIn("jellyfin", res["matches"][0]["snippet"].lower())
+
+                # Empty query returns 200 with empty list.
+                code_empty, res_empty = mgr.handle_search({"q": ["   "]})
+                self.assertEqual(code_empty, 200)
+                self.assertEqual(res_empty["matches"], [])
+
+                # Client initially has latest 10 messages (m51..m59 + sys-break).
+                _, latest = mgr.handle_get_messages({"limit": ["10"]})
+                oldest_id = latest["messages"][0]["id"]
+                self.assertEqual(oldest_id, "m51")
+
+                # Jump to m05 via single contiguous include_id fetch.
+                code_inc, older = mgr.handle_get_messages(
+                    {"before": [oldest_id], "limit": ["10"], "include_id": ["m05"]}
+                )
+                self.assertEqual(code_inc, 200)
+                older_ids = [m["id"] for m in older["messages"]]
+                self.assertIn("m05", older_ids)
+                self.assertEqual(older_ids[0], "m00")
+                self.assertEqual(older_ids[-1], "m50")
+                self.assertFalse(older["has_more"])
+            finally:
+                mgr.stop()
 
 
 if __name__ == "__main__":

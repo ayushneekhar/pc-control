@@ -26,7 +26,16 @@ data class ChatUiState(
     val applyModelError: String? = null,
     val unreadCount: Int = 0,
     val linkPreviews: Map<String, LinkPreview?> = emptyMap(),
+    val searchActive: Boolean = false,
+    val searchQuery: String = "",
+    val searchHits: List<ChatSearchHit> = emptyList(),
+    val activeSearchHitIndex: Int = -1,
+    val searchingServer: Boolean = false,
+    val jumpingToSearchHit: Boolean = false,
 ) {
+    val activeSearchMessageId: String?
+        get() = searchHits.getOrNull(activeSearchHitIndex)?.messageId
+
     val listItems: List<ChatMessage>
         get() = ChatLogic.buildChatListItems(
             messages = messages,

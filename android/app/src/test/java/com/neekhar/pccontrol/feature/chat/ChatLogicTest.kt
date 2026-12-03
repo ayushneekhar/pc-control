@@ -701,4 +701,221 @@ class ChatLogicTest {
         assertEquals(1, sessions[1].lastListIndex)
         assertEquals(ChatEngines.CLAUDE, sessions[1].engine)
     }
+
+    // ---------------------------------------------------------------- Steered-message ordering
+
+    @Test
+    fun buildChatListItems_keepsRemainingQueuedBelowThinkingWhenLaterQueuedMessageIsSteered() {
+        val u1 = ChatMessage(id = "u1", role = ChatRoles.USER, text = "active", createdAt = 10.0, queued = false)
+        val u2 = ChatMessage(id = "u2", role = ChatRoles.USER, text = "queued first", createdAt = 11.0, queued = true)
+        val u3 = ChatMessage(id = "u3", role = ChatRoles.USER, text = "queued second", createdAt = 12.0, queued = true)
+
+        val beforeSteer = ChatLogic.buildChatListItems(
+            messages = listOf(u1, u2, u3),
+            running = true,
+            sending = false,
+            engine = ChatEngines.GEMINI,
+            queuedIds = setOf("u2", "u3"),
+        )
+        assertEquals(listOf("u1", THINKING_INDICATOR_ID, "u2", "u3"), beforeSteer.map { it.id })
+
+        // User steers u3 while u2 remains queued behind the active turn
+        val afterOptimistic = ChatLogic.applyOptimisticSteer(listOf(u1, u2, u3), "u3")
+        val renderedAfterSteer = ChatLogic.buildChatListItems(
+            messages = afterOptimistic,
+            running = true,
+            sending = false,
+            engine = ChatEngines.GEMINI,
+            queuedIds = setOf("u2"),
+        )
+        assertEquals(
+            listOf("u1", "u3", THINKING_INDICATOR_ID, "u2"),
+            renderedAfterSteer.map { it.id },
+        )
+    }
+
+    @Test
+    fun applyOptimisticSteer_andPreserveOptimisticSteers_placeSteeredMessageAfterUnsolicitedAssistant() {
+        val u1 = ChatMessage(id = "u1", role = ChatRoles.USER, text = "start", createdAt = 10.0, queued = false)
+        val u2Queued = ChatMessage(id = "u2", role = ChatRoles.USER, text = "steer me", createdAt = 11.0, queued = true)
+        val aUnsol = ChatMessage(id = "a0", role = ChatRoles.ASSISTANT, text = "status update", createdAt = 15.0)
+
+        // Before steer: queued u2 stays below thinking, even after unsolicited assistant arrives
+        val preItems = ChatLogic.buildChatListItems(
+            messages = listOf(u1, u2Queued, aUnsol),
+            running = true,
+            sending = false,
+            engine = ChatEngines.GEMINI,
+            queuedIds = setOf("u2"),
+        )
+        assertEquals(listOf("u1", "a0", THINKING_INDICATOR_ID, "u2"), preItems.map { it.id })
+
+        // Optimistic steer moves u2 after a0 (above thinking), not before a0
+        val steered = ChatLogic.applyOptimisticSteer(listOf(u1, u2Queued, aUnsol), "u2")
+        assertEquals(listOf("u1", "a0", "u2"), steered.map { it.id })
+        assertTrue(steered.last().createdAt > aUnsol.createdAt)
+        assertTrue(steered.last().steered)
+        assertFalse(steered.last().queued)
+
+        // Stale poll before /steer completes must not flicker u2 back above a0
+        val afterStalePoll = ChatLogic.preserveOptimisticSteers(
+            ChatLogic.mergeChatMessages(steered, listOf(u1, u2Queued, aUnsol)),
+            setOf("u2"),
+        )
+        assertEquals(listOf("u1", "a0", "u2"), afterStalePoll.map { it.id })
+        assertTrue(afterStalePoll.last().steered)
+        assertFalse(afterStalePoll.last().queued)
+    }
+
+    @Test
+    fun reducer_steeredAndQueuedEndToEndOrderingMatchesCausalExecution() {
+        val u1 = ChatMessage(id = "u1", role = ChatRoles.USER, text = "U1", createdAt = 10.0, queued = false)
+        val u2 = ChatMessage(id = "u2", role = ChatRoles.USER, text = "U2", createdAt = 11.0, queued = true)
+        val u3 = ChatMessage(id = "u3", role = ChatRoles.USER, text = "U3", createdAt = 12.0, queued = true)
+        val s0 = ChatUiState(
+            messages = listOf(u1, u2, u3),
+            queuedIds = setOf("u2", "u3"),
+            running = true,
+            loadingInitial = false,
+        )
+
+        // 1. User taps "Send now" on U3
+        val s1 = ChatReducer.onOptimisticSteer(s0, "u3")
+        assertEquals(listOf("u1", "u3", THINKING_INDICATOR_ID, "u2"), s1.listItems.map { it.id })
+
+        // 2. Server confirms steer with repositioned timestamp
+        val s2 = ChatReducer.onSteerSuccess(
+            state = s1,
+            response = ChatSteerResponse(
+                ok = true,
+                status = "steered",
+                steered = true,
+                userMessage = u3.copy(queued = false, steered = true, createdAt = 13.0),
+                running = true,
+            ),
+        )
+        assertEquals(listOf("u1", "u3", THINKING_INDICATOR_ID, "u2"), s2.listItems.map { it.id })
+
+        // 3. A1 arrives for U1+U3 while U2 is still queued
+        val a1 = ChatMessage(id = "a1", role = ChatRoles.ASSISTANT, text = "A1", createdAt = 15.0)
+        val s3 = ChatReducer.onSseEvent(
+            state = s2,
+            event = ChatSseEvent.Message(
+                message = a1,
+                running = true,
+                engine = ChatEngines.CLAUDE,
+                progress = null,
+                hasProgressField = false,
+                steered = null,
+                removedMessageId = null,
+                ts = 15L,
+            ),
+        )
+        assertEquals(listOf("u1", "u3", "a1", THINKING_INDICATOR_ID, "u2"), s3.listItems.map { it.id })
+
+        // 4. Server dequeues U2 with repositioned timestamp after A1
+        val s4 = ChatReducer.onSseEvent(
+            state = s3,
+            event = ChatSseEvent.Message(
+                message = u2.copy(queued = false, createdAt = 15.01),
+                running = true,
+                engine = ChatEngines.CLAUDE,
+                progress = null,
+                hasProgressField = false,
+                steered = null,
+                removedMessageId = null,
+                ts = 16L,
+            ),
+        )
+        assertEquals(listOf("u1", "u3", "a1", "u2", THINKING_INDICATOR_ID), s4.listItems.map { it.id })
+
+        // 5. A2 arrives for U2 and run settles
+        val a2 = ChatMessage(id = "a2", role = ChatRoles.ASSISTANT, text = "A2", createdAt = 20.0)
+        val s5 = ChatReducer.onSseEvent(
+            state = s4,
+            event = ChatSseEvent.Message(
+                message = a2,
+                running = false,
+                engine = ChatEngines.CLAUDE,
+                progress = null,
+                hasProgressField = true,
+                steered = null,
+                removedMessageId = null,
+                ts = 20L,
+            ),
+        )
+        assertEquals(listOf("u1", "u3", "a1", "u2", "a2"), s5.listItems.map { it.id })
+    }
+
+    // ---------------------------------------------------------------- In-Chat Full-Text Search
+
+    @Test
+    fun searchHelpers_findHighlightRangesMergeServerHitsAndWrapNavigation() {
+        val ranges = ChatLogic.findSearchMatchRanges("Jellyfin plays JELLYFIN media", "jellyfin")
+        assertEquals(listOf(0 until 8, 15 until 23), ranges)
+        assertEquals(emptyList<IntRange>(), ChatLogic.findSearchMatchRanges("hello", "   "))
+
+        val msgs = listOf(
+            ChatMessage(id = "sys", role = ChatRoles.SYSTEM, text = "New conversation jellyfin", createdAt = 1.0),
+            ChatMessage(id = "m2", role = ChatRoles.USER, text = "check jellyfin status", createdAt = 20.0),
+            ChatMessage(id = "m3", role = ChatRoles.ASSISTANT, text = "Jellyfin is up", createdAt = 25.0),
+            ChatMessage(id = "p1", role = ChatRoles.ASSISTANT, text = "jellyfin", createdAt = 26.0, status = ChatStatuses.PENDING),
+        )
+        val localHits = ChatLogic.findLocalSearchHits(msgs, "jellyfin")
+        assertEquals(listOf("m2", "m3"), localHits.map { it.messageId })
+
+        val serverMatches = listOf(
+            ChatSearchMatchItem(id = "m0", createdAt = 5.0, snippet = "older jellyfin hit", matchCount = 1),
+            ChatSearchMatchItem(id = "m2", createdAt = 20.0, snippet = "check jellyfin status", matchCount = 1),
+        )
+        val merged = ChatLogic.mergeSearchHits(localHits, serverMatches, loadedMessageIds = setOf("m2", "m3"))
+        assertEquals(listOf("m0", "m2", "m3"), merged.map { it.messageId })
+        assertFalse(merged[0].loadedLocally)
+        assertTrue(merged[1].loadedLocally)
+        assertTrue(merged[2].loadedLocally)
+
+        assertEquals(2, ChatLogic.stepSearchIndex(0, 3, -1))
+        assertEquals(1, ChatLogic.stepSearchIndex(2, 3, -1))
+        assertEquals(0, ChatLogic.stepSearchIndex(2, 3, +1))
+        assertEquals(-1, ChatLogic.stepSearchIndex(0, 0, +1))
+    }
+
+    // ---------------------------------------------------------------- Persisted Collapsible Trace Formatting
+
+    @Test
+    fun formatProgressSummary_andStepRelativeTime_handleStructuredThinkingAndToolTraces() {
+        val mixed = ChatProgress(
+            engine = ChatEngines.GEMINI,
+            started = 100.0,
+            durationS = 8.0,
+            stepCount = 5,
+            toolCount = 4,
+            reasoningCount = 1,
+            steps = listOf(
+                ChatProgressStep(101.0, "Inspecting logs.", kind = "reasoning"),
+                ChatProgressStep(102.0, "running `journalctl`", kind = "tool"),
+            ),
+        )
+        assertEquals("Thought for 8s · 4 tools", ChatLogic.formatProgressSummary(mixed))
+
+        val singleTool = mixed.copy(durationS = 3.0, toolCount = 1)
+        assertEquals("Thought for 3s · 1 tool", ChatLogic.formatProgressSummary(singleTool))
+
+        val reasoningOnly = ChatProgress(
+            engine = ChatEngines.CLAUDE,
+            started = 200.0,
+            durationS = 12.0,
+            stepCount = 2,
+            toolCount = 0,
+            reasoningCount = 2,
+            steps = listOf(ChatProgressStep(202.0, "Thinking through options", kind = "reasoning")),
+        )
+        assertEquals("Thought for 12s", ChatLogic.formatProgressSummary(reasoningOnly))
+
+        assertEquals("+0s", ChatLogic.formatStepRelativeTime(100.0, 100.0))
+        assertEquals("+8s", ChatLogic.formatStepRelativeTime(108.0, 100.0))
+        assertEquals("+1m 5s", ChatLogic.formatStepRelativeTime(165.0, 100.0))
+        assertNull(ChatLogic.formatStepRelativeTime(95.0, 100.0))
+        assertNull(ChatLogic.formatStepRelativeTime(105.0, 0.0))
+    }
 }

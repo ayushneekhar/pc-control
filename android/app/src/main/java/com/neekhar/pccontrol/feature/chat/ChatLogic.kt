@@ -151,8 +151,10 @@ object ChatLogic {
      * Builds the rendered list, inserting a synthetic thinking/activity item whenever a reply is
      * in flight and no pending assistant message already exists.
      *
-     * Any trailing run of queued user messages (`msg.isUser && (msg.queued || msg.id in queuedIds)`)
-     * renders BELOW the active turn's live thinking trace so visual order matches execution order.
+     * All currently-queued user messages (`msg.isUser && (msg.queued || msg.id in queuedIds)`)
+     * render BELOW the active turn's live thinking trace so visual order always matches execution
+     * order, even when a later queued message is steered ahead of an earlier queued one or an
+     * unsolicited assistant message arrives mid-turn.
      */
     fun buildChatListItems(
         messages: List<ChatMessage>,
@@ -162,37 +164,36 @@ object ChatLogic {
         activeProgress: ChatProgress? = null,
         queuedIds: Set<String> = emptySet(),
     ): List<ChatMessage> {
-        val hasPendingMsg = messages.any { it.status == ChatStatuses.PENDING }
-        if ((!running && !sending) || hasPendingMsg) {
+        if (!running && !sending) {
             return messages
         }
-        val thinkingItem = ChatMessage(
-            id = THINKING_INDICATOR_ID,
-            role = ChatRoles.ASSISTANT,
-            engine = activeProgress?.engine ?: engine,
-            text = "",
-            createdAt = activeProgress?.started ?: 0.0,
-            status = ChatStatuses.PENDING,
-            progress = activeProgress,
-            optimistic = true,
-        )
-        var insertIdx = messages.size
-        while (insertIdx > 0) {
-            val candidate = messages[insertIdx - 1]
-            if (candidate.isUser && (candidate.queued || candidate.id in queuedIds)) {
-                insertIdx -= 1
+        val hasPendingMsg = messages.any { it.status == ChatStatuses.PENDING }
+        val activeItems = ArrayList<ChatMessage>(messages.size + 1)
+        val queuedItems = ArrayList<ChatMessage>()
+        for (msg in messages) {
+            val isQueuedUser = msg.isUser && (msg.queued || msg.id in queuedIds)
+            if (isQueuedUser) {
+                queuedItems.add(msg)
             } else {
-                break
+                activeItems.add(msg)
             }
         }
-        if (insertIdx == messages.size) {
-            return messages + thinkingItem
+        if (!hasPendingMsg) {
+            activeItems.add(
+                ChatMessage(
+                    id = THINKING_INDICATOR_ID,
+                    role = ChatRoles.ASSISTANT,
+                    engine = activeProgress?.engine ?: engine,
+                    text = "",
+                    createdAt = activeProgress?.started ?: 0.0,
+                    status = ChatStatuses.PENDING,
+                    progress = activeProgress,
+                    optimistic = true,
+                )
+            )
         }
-        val out = ArrayList<ChatMessage>(messages.size + 1)
-        out.addAll(messages.subList(0, insertIdx))
-        out.add(thinkingItem)
-        out.addAll(messages.subList(insertIdx, messages.size))
-        return out
+        activeItems.addAll(queuedItems)
+        return activeItems
     }
 
     fun normalizeChatUrl(raw: String): String {
@@ -378,19 +379,32 @@ object ChatLogic {
         return if (changed) next else current
     }
 
-    /** Optimistically mark a queued user message as steered immediately upon tapping "Send now". */
+    /**
+     * Optimistically mark a queued user message as steered immediately upon tapping "Send now",
+     * positioning its timestamp after any existing non-queued messages so it immediately lands in
+     * its true causal order (e.g., after any intermediate assistant updates or prior steers).
+     */
     fun applyOptimisticSteer(
         current: List<ChatMessage>,
         messageId: String,
     ): List<ChatMessage> {
-        var changed = false
-        val next = current.map { m ->
-            if (m.role != ChatRoles.USER || m.id != messageId) return@map m
-            if (!m.queued && m.steered) return@map m
-            changed = true
-            m.copy(queued = false, steered = true)
+        val target = current.firstOrNull { it.role == ChatRoles.USER && it.id == messageId } ?: return current
+        if (!target.queued && target.steered) return current
+        val maxNonQueuedTs = current
+            .asSequence()
+            .filterNot { it.id == messageId || (it.isUser && it.queued) }
+            .maxOfOrNull { it.createdAt }
+            ?: 0.0
+        val nextTs = if (maxNonQueuedTs > 0.0) max(target.createdAt, maxNonQueuedTs + 0.001) else target.createdAt
+        val next = current.mapTo(ArrayList(current.size)) { m ->
+            if (m.role == ChatRoles.USER && m.id == messageId) {
+                m.copy(queued = false, steered = true, createdAt = nextTs)
+            } else {
+                m
+            }
         }
-        return if (changed) next else current
+        next.sortBy { it.createdAt }
+        return next
     }
 
     /** Roll back an optimistic steer when the steer request fails. */
@@ -411,21 +425,36 @@ object ChatLogic {
 
     /**
      * Prevent incoming polling/SSE updates from flickering an in-flight optimistically steered
-     * message back to `queued = true` before the steer HTTP request completes.
+     * message back to `queued = true` (or back before newer non-queued messages) before the
+     * steer HTTP request completes.
      */
     fun preserveOptimisticSteers(
         current: List<ChatMessage>,
         optimisticSteeredIds: Set<String>,
     ): List<ChatMessage> {
         if (optimisticSteeredIds.isEmpty()) return current
+        val maxNonQueuedTs = current
+            .asSequence()
+            .filterNot { it.id in optimisticSteeredIds || (it.isUser && it.queued) }
+            .maxOfOrNull { it.createdAt }
+            ?: 0.0
         var changed = false
-        val next = current.map { m ->
-            if (m.role != ChatRoles.USER || m.id !in optimisticSteeredIds) return@map m
-            if (!m.queued) return@map m
+        var bumpedTs = maxNonQueuedTs
+        val next = current.mapTo(ArrayList(current.size)) { m ->
+            if (m.role != ChatRoles.USER || m.id !in optimisticSteeredIds) return@mapTo m
+            val targetTs = if (bumpedTs > 0.0 && m.createdAt <= bumpedTs) {
+                bumpedTs += 0.001
+                bumpedTs
+            } else {
+                m.createdAt
+            }
+            if (!m.queued && m.steered && m.createdAt == targetTs) return@mapTo m
             changed = true
-            m.copy(queued = false, steered = true)
+            m.copy(queued = false, steered = true, createdAt = targetTs)
         }
-        return if (changed) next else current
+        if (!changed) return current
+        next.sortBy { it.createdAt }
+        return next
     }
 
     /**
@@ -1509,14 +1538,40 @@ object ChatLogic {
 
     fun formatProgressSummary(progress: ChatProgress?): String? {
         if (progress == null || progress.steps.isEmpty()) return null
+        val dur = progress.durationS
+        val hasDur = dur != null && dur.isFinite() && dur > 0.0
+        val hasStructuredKinds = progress.toolCount != null ||
+            progress.reasoningCount != null ||
+            progress.steps.any { !it.kind.isNullOrBlank() }
+
+        if (hasStructuredKinds) {
+            val tools = progress.toolCount ?: progress.steps.count { it.isTool }
+            val toolPart = if (tools > 0) "$tools ${if (tools == 1) "tool" else "tools"}" else null
+            return when {
+                hasDur && toolPart != null -> "Thought for ${formatProgressDuration(dur!!)} · $toolPart"
+                hasDur -> "Thought for ${formatProgressDuration(dur!!)}"
+                toolPart != null -> toolPart
+                else -> {
+                    val count = if ((progress.stepCount ?: 0) > 0) progress.stepCount!! else progress.steps.size
+                    "$count ${if (count == 1) "step" else "steps"}"
+                }
+            }
+        }
+
         val count = if ((progress.stepCount ?: 0) > 0) progress.stepCount!! else progress.steps.size
         val noun = if (count == 1) "step" else "steps"
-        val dur = progress.durationS
-        return if (dur != null && dur.isFinite() && dur > 0.0) {
-            "Worked for ${formatProgressDuration(dur)} · $count $noun"
+        return if (hasDur) {
+            "Worked for ${formatProgressDuration(dur!!)} · $count $noun"
         } else {
             "$count $noun"
         }
+    }
+
+    fun formatStepRelativeTime(stepEpochSec: Double, startedEpochSec: Double): String? {
+        if (!stepEpochSec.isFinite() || !startedEpochSec.isFinite()) return null
+        if (startedEpochSec <= 0.0 || stepEpochSec < startedEpochSec) return null
+        val delta = (stepEpochSec - startedEpochSec).roundToInt().coerceAtLeast(0)
+        return "+${if (delta == 0) "0s" else formatProgressDuration(delta.toDouble())}"
     }
 
     fun currentProgressStepText(progress: ChatProgress?): String {
@@ -1922,6 +1977,98 @@ object ChatLogic {
                 isCurrent = isCurrent,
             )
         }.reversed()
+    }
+
+    // ---------------------------------------------------------------- In-Chat Full-Text Search
+
+    /**
+     * Finds all non-overlapping case-insensitive occurrences of [query] within [text].
+     */
+    fun findSearchMatchRanges(text: String, query: String): List<IntRange> {
+        val needle = query.trim()
+        if (needle.isEmpty() || text.isEmpty()) return emptyList()
+        val out = mutableListOf<IntRange>()
+        var cursor = 0
+        while (cursor <= text.length - needle.length) {
+            val found = text.indexOf(needle, startIndex = cursor, ignoreCase = true)
+            if (found < 0) break
+            out.add(found until (found + needle.length))
+            cursor = found + needle.length
+        }
+        return out
+    }
+
+    /**
+     * Finds all matching loaded messages (excluding system boundaries and pending placeholders)
+     * in chronological order.
+     */
+    fun findLocalSearchHits(messages: List<ChatMessage>, query: String): List<ChatSearchHit> {
+        val needle = query.trim()
+        if (needle.isEmpty()) return emptyList()
+        val hits = mutableListOf<ChatSearchHit>()
+        for (msg in messages) {
+            if (msg.isSystem || msg.isPending) continue
+            var count = 0
+            if (msg.text.isNotEmpty()) {
+                count += findSearchMatchRanges(msg.text, needle).size
+            }
+            if (!msg.error.isNullOrEmpty()) {
+                count += findSearchMatchRanges(msg.error, needle).size
+            }
+            val atts = msg.attachments
+            if (!atts.isNullOrEmpty()) {
+                for (att in atts) {
+                    if (att.name.isNotEmpty()) {
+                        count += findSearchMatchRanges(att.name, needle).size
+                    }
+                }
+            }
+            if (count > 0) {
+                hits.add(
+                    ChatSearchHit(
+                        messageId = msg.id,
+                        createdAt = msg.createdAt,
+                        matchCount = count,
+                        loadedLocally = true,
+                    )
+                )
+            }
+        }
+        return hits
+    }
+
+    /**
+     * Merges local search hits with older server search matches, deduplicating by message ID
+     * and preserving chronological order.
+     */
+    fun mergeSearchHits(
+        localHits: List<ChatSearchHit>,
+        serverMatches: List<ChatSearchMatchItem>,
+        loadedMessageIds: Set<String>,
+    ): List<ChatSearchHit> {
+        val byId = LinkedHashMap<String, ChatSearchHit>(localHits.size + serverMatches.size)
+        for (srv in serverMatches) {
+            if (srv.id.isBlank()) continue
+            byId[srv.id] = ChatSearchHit(
+                messageId = srv.id,
+                createdAt = srv.createdAt,
+                matchCount = max(1, srv.matchCount),
+                loadedLocally = srv.id in loadedMessageIds,
+            )
+        }
+        for (loc in localHits) {
+            byId[loc.messageId] = loc.copy(loadedLocally = true)
+        }
+        return byId.values.sortedBy { it.createdAt }
+    }
+
+    /** Steps a search match index by [delta] (+1 newer, -1 older) with wrap-around. */
+    fun stepSearchIndex(currentIndex: Int, total: Int, delta: Int): Int {
+        if (total <= 0) return -1
+        if (currentIndex !in 0 until total) {
+            return if (delta < 0) total - 1 else 0
+        }
+        return ((currentIndex + delta) % total + total) % total
     }
 }
 

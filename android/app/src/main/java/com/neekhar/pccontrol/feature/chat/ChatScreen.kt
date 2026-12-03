@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -44,6 +45,9 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Check
@@ -55,8 +59,11 @@ import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Reply
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -83,8 +90,11 @@ import androidx.compose.ui.draganddrop.mimeTypes
 import androidx.compose.ui.draganddrop.toAndroidDragEvent
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.onSizeChanged
@@ -93,6 +103,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -141,6 +152,7 @@ fun ChatScreen(
     var showModelPicker by remember { mutableStateOf(false) }
     var showNewChatDialog by remember { mutableStateOf(false) }
     var actionSheetMsg by remember { mutableStateOf<ChatMessage?>(null) }
+    var selectTextMsg by remember { mutableStateOf<ChatMessage?>(null) }
     var contextMenuMsgId by remember { mutableStateOf<String?>(null) }
     var contextMenuAnchor by remember { mutableStateOf(Offset.Zero) }
     var isDragTargetOver by remember { mutableStateOf(false) }
@@ -149,6 +161,11 @@ fun ChatScreen(
     var toastNonce by remember { mutableIntStateOf(0) }
     var focusTrigger by remember { mutableIntStateOf(0) }
     var hasInitialScrolled by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = state.searchActive) {
+        keyboard?.hide()
+        viewModel.closeSearch()
+    }
 
     fun copyToClipboard(text: String, toastLabel: String = "Copied") {
         val clean = text.trim()
@@ -261,14 +278,14 @@ fun ChatScreen(
         if (listItems.isNotEmpty() && !hasInitialScrolled) {
             hasInitialScrolled = true
             scrollToAbsoluteBottom(animated = false)
-        } else if (listItems.isNotEmpty() && isNearBottom && !isManualJumpingToBottom) {
+        } else if (listItems.isNotEmpty() && isNearBottom && !isManualJumpingToBottom && !state.searchActive) {
             scrollToAbsoluteBottom(animated = true)
         }
     }
 
     // Keep live shimmer/activity steps anchored at bottom when near bottom
     LaunchedEffect(state.activeProgress?.steps?.size) {
-        if (listItems.isNotEmpty() && isNearBottom && !isManualJumpingToBottom) {
+        if (listItems.isNotEmpty() && isNearBottom && !isManualJumpingToBottom && !state.searchActive) {
             scrollToAbsoluteBottom(animated = true)
         }
     }
@@ -286,6 +303,7 @@ fun ChatScreen(
                 }
 
                 is ChatUiEvent.ScrollToMessageIndex -> {
+                    withFrameNanos { }
                     val cur = viewModel.uiState.value
                     val size = cur.listItems.size
                     if (ev.index in 0 until size) {
@@ -598,13 +616,15 @@ fun ChatScreen(
                                         previewImage = img
                                     },
                                     onToggleActivityExpand = { expanded ->
-                                        if (expanded) {
+                                        if (expanded && !state.searchActive) {
                                             scope.launch {
                                                 delay(80L)
                                                 scrollToAbsoluteBottom(animated = true)
                                             }
                                         }
                                     },
+                                    searchQuery = if (state.searchActive) state.searchQuery.trim() else "",
+                                    isActiveSearchMatch = state.searchActive && state.activeSearchMessageId == item.id,
                                 )
 
                                 if (contextMenuMsgId == item.id) {
@@ -679,6 +699,15 @@ fun ChatScreen(
                                         }
                                         if (copyText.isNotEmpty()) {
                                             PcContextMenuItem(
+                                                label = "Select text",
+                                                icon = Icons.Rounded.SelectAll,
+                                                iconTint = colors.accent,
+                                                onClick = {
+                                                    contextMenuMsgId = null
+                                                    selectTextMsg = item
+                                                },
+                                            )
+                                            PcContextMenuItem(
                                                 label = "Copy",
                                                 icon = Icons.Rounded.ContentCopy,
                                                 onClick = {
@@ -706,123 +735,173 @@ fun ChatScreen(
                 modifier = Modifier.align(Alignment.TopCenter),
             )
 
-            // Top floating overlay below the status bar: status pill + New chat button
+            // Top floating overlay below the status bar: search bar OR status pill + Search / New chat buttons
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
                     .statusBarsPadding()
-                    .height(topOverlayBarHeight)
+                    .height(if (state.searchActive) 50.dp else topOverlayBarHeight)
                     .padding(horizontal = 14.dp),
             ) {
-                val errMsg = state.error?.takeIf { it.isNotBlank() }
-                val showOfflinePill = errMsg == null && !state.sseConnected && !state.loadingInitial
+                if (state.searchActive) {
+                    ChatSearchBar(
+                        query = state.searchQuery,
+                        matchIndex = state.activeSearchHitIndex,
+                        totalMatches = state.searchHits.size,
+                        busy = state.searchingServer || state.jumpingToSearchHit,
+                        onQueryChange = viewModel::onSearchQueryChanged,
+                        onPrevious = { viewModel.navigateSearchMatch(-1) },
+                        onNext = { viewModel.navigateSearchMatch(1) },
+                        onClose = {
+                            keyboard?.hide()
+                            viewModel.closeSearch()
+                        },
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .widthIn(max = composerMaxWidth)
+                            .fillMaxWidth(),
+                    )
+                } else {
+                    val errMsg = state.error?.takeIf { it.isNotBlank() }
+                    val showOfflinePill = errMsg == null && !state.sseConnected && !state.loadingInitial
 
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = errMsg != null || showOfflinePill,
-                    enter = fadeIn(),
-                    exit = fadeOut(),
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .padding(horizontal = 46.dp),
-                ) {
-                    if (errMsg != null) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(colors.badSoft)
-                                .border(0.5.dp, colors.bad.copy(alpha = 0.4f), RoundedCornerShape(999.dp))
-                                .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.ErrorOutline,
-                                contentDescription = null,
-                                tint = colors.bad,
-                                modifier = Modifier.size(15.dp),
-                            )
-                            Text(
-                                text = errMsg,
-                                color = colors.bad,
-                                style = type.caption.copy(fontWeight = FontWeight.Medium),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false),
-                            )
-                            Box(
-                                contentAlignment = Alignment.Center,
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = errMsg != null || showOfflinePill,
+                        enter = fadeIn(),
+                        exit = fadeOut(),
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .padding(start = 12.dp, end = 92.dp),
+                    ) {
+                        if (errMsg != null) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 modifier = Modifier
-                                    .size(22.dp)
-                                    .clip(CircleShape)
-                                    .pcHoverHighlight()
-                                    .clickable { viewModel.dismissError() },
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(colors.badSoft)
+                                    .border(0.5.dp, colors.bad.copy(alpha = 0.4f), RoundedCornerShape(999.dp))
+                                    .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.Close,
-                                    contentDescription = "Dismiss error",
+                                    imageVector = Icons.Rounded.ErrorOutline,
+                                    contentDescription = null,
                                     tint = colors.bad,
-                                    modifier = Modifier.size(14.dp),
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Text(
+                                    text = errMsg,
+                                    color = colors.bad,
+                                    style = type.caption.copy(fontWeight = FontWeight.Medium),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .clip(CircleShape)
+                                        .pcHoverHighlight()
+                                        .clickable { viewModel.dismissError() },
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Dismiss error",
+                                        tint = colors.bad,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                }
+                            }
+                        } else if (showOfflinePill) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(colors.surfaceRaised.copy(alpha = 0.92f))
+                                    .border(0.5.dp, colors.hairline, RoundedCornerShape(999.dp))
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(colors.warn),
+                                )
+                                Text(
+                                    text = "Reconnecting…",
+                                    color = colors.textDim,
+                                    style = type.caption.copy(fontWeight = FontWeight.Medium),
                                 )
                             }
                         }
-                    } else if (showOfflinePill) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    }
+
+                    // Floating Search + New chat buttons cleanly seated inside the top-right scrim
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(0.dp),
+                        modifier = Modifier.align(Alignment.CenterEnd),
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(colors.surfaceRaised.copy(alpha = 0.92f))
-                                .border(0.5.dp, colors.hairline, RoundedCornerShape(999.dp))
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .pcHoverHighlight()
+                                .clickable { viewModel.openSearch() },
                         ) {
                             Box(
+                                contentAlignment = Alignment.Center,
                                 modifier = Modifier
-                                    .size(6.dp)
+                                    .size(34.dp)
                                     .clip(CircleShape)
-                                    .background(colors.warn),
-                            )
-                            Text(
-                                text = "Reconnecting…",
-                                color = colors.textDim,
-                                style = type.caption.copy(fontWeight = FontWeight.Medium),
-                            )
+                                    .background(colors.surfaceRaised.copy(alpha = 0.92f))
+                                    .border(0.5.dp, colors.hairline, CircleShape),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Search,
+                                    contentDescription = "Search messages",
+                                    tint = colors.textDim,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
                         }
-                    }
-                }
 
-                // Floating New chat button cleanly seated inside the top-right scrim (44dp touch target)
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .size(44.dp)
-                        .alpha(if (state.resetting) 0.5f else 1f)
-                        .clip(CircleShape)
-                        .pcHoverHighlight(enabled = !state.resetting)
-                        .clickable(enabled = !state.resetting) { showNewChatDialog = true },
-                ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .background(colors.surfaceRaised.copy(alpha = 0.92f))
-                            .border(0.5.dp, colors.hairline, CircleShape),
-                    ) {
-                        if (state.resetting) {
-                            CircularProgressIndicator(
-                                color = colors.text,
-                                strokeWidth = 2.dp,
-                                modifier = Modifier.size(14.dp),
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.EditNote,
-                                contentDescription = "New conversation",
-                                tint = colors.textDim,
-                                modifier = Modifier.size(18.dp),
-                            )
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(44.dp)
+                                .alpha(if (state.resetting) 0.5f else 1f)
+                                .clip(CircleShape)
+                                .pcHoverHighlight(enabled = !state.resetting)
+                                .clickable(enabled = !state.resetting) { showNewChatDialog = true },
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.surfaceRaised.copy(alpha = 0.92f))
+                                    .border(0.5.dp, colors.hairline, CircleShape),
+                            ) {
+                                if (state.resetting) {
+                                    CircularProgressIndicator(
+                                        color = colors.text,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.EditNote,
+                                        contentDescription = "New conversation",
+                                        tint = colors.textDim,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -1176,6 +1255,16 @@ fun ChatScreen(
 
                 if (copyText.isNotEmpty()) {
                     MessageActionRow(
+                        icon = Icons.Rounded.SelectAll,
+                        iconTint = colors.accent,
+                        title = "Select text",
+                        subtitle = "Highlight and copy part of this message",
+                        onClick = {
+                            actionSheetMsg = null
+                            selectTextMsg = target
+                        },
+                    )
+                    MessageActionRow(
                         icon = Icons.Rounded.ContentCopy,
                         iconTint = colors.textDim,
                         title = "Copy",
@@ -1188,6 +1277,15 @@ fun ChatScreen(
                 }
             }
         }
+    }
+
+    // Partial text selection dialog
+    selectTextMsg?.let { target ->
+        MessageSelectTextDialog(
+            msg = target,
+            onCopyAll = { txt -> copyToClipboard(txt) },
+            onDismiss = { selectTextMsg = null },
+        )
     }
 
     // Full-screen pinch-to-zoom ImageViewerDialog
@@ -1555,6 +1653,149 @@ private fun ChatHistorySidebar(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun ChatSearchBar(
+    query: String,
+    matchIndex: Int,
+    totalMatches: Int,
+    busy: Boolean,
+    onQueryChange: (String) -> Unit,
+    onPrevious: () -> Unit,
+    onNext: () -> Unit,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalPcColors.current
+    val type = LocalPcType.current
+    val focusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        focusRequester.requestFocus()
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = modifier
+            .height(40.dp)
+            .clip(RoundedCornerShape(999.dp))
+            .background(colors.surface)
+            .border(0.5.dp, colors.hairline, RoundedCornerShape(999.dp))
+            .padding(start = 12.dp, end = 4.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Search,
+            contentDescription = null,
+            tint = colors.textFaint,
+            modifier = Modifier.size(16.dp),
+        )
+        Box(
+            contentAlignment = Alignment.CenterStart,
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 4.dp),
+        ) {
+            if (query.isEmpty()) {
+                Text(
+                    text = "Search messages…",
+                    color = colors.textFaint,
+                    style = type.body,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            BasicTextField(
+                value = query,
+                onValueChange = onQueryChange,
+                singleLine = true,
+                textStyle = type.body.copy(color = colors.text),
+                cursorBrush = SolidColor(colors.accent),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(
+                    onSearch = {
+                        if (totalMatches > 0) onPrevious()
+                    },
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(focusRequester),
+            )
+        }
+
+        if (busy) {
+            CircularProgressIndicator(
+                color = colors.accent,
+                strokeWidth = 1.75.dp,
+                modifier = Modifier
+                    .padding(horizontal = 4.dp)
+                    .size(13.dp),
+            )
+        } else if (query.isNotBlank()) {
+            val counterText = if (totalMatches > 0 && matchIndex in 0 until totalMatches) {
+                "${matchIndex + 1} / $totalMatches"
+            } else {
+                "0 / 0"
+            }
+            Text(
+                text = counterText,
+                color = if (totalMatches > 0) colors.textDim else colors.textFaint,
+                style = type.caption.tabular().copy(fontWeight = FontWeight.Medium),
+                maxLines = 1,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
+        }
+
+        val canStep = totalMatches > 0
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(30.dp)
+                .alpha(if (canStep) 1f else 0.35f)
+                .clip(CircleShape)
+                .pcHoverHighlight(enabled = canStep)
+                .clickable(enabled = canStep, onClick = onPrevious),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.KeyboardArrowUp,
+                contentDescription = "Previous match",
+                tint = colors.text,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(30.dp)
+                .alpha(if (canStep) 1f else 0.35f)
+                .clip(CircleShape)
+                .pcHoverHighlight(enabled = canStep)
+                .clickable(enabled = canStep, onClick = onNext),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.KeyboardArrowDown,
+                contentDescription = "Next match",
+                tint = colors.text,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(32.dp)
+                .clip(CircleShape)
+                .pcHoverHighlight()
+                .clickable(onClick = onClose),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = "Close search",
+                tint = colors.textDim,
+                modifier = Modifier.size(16.dp),
+            )
         }
     }
 }

@@ -8052,6 +8052,8 @@ class H(BaseHTTPRequestHandler):
                     return self.send_ota_file(ota_name, refresh=refresh)
             if path == "/api/chat/messages":
                 return self.send_json(*_chat_manager().handle_get_messages(qs))
+            if path == "/api/chat/search":
+                return self.send_json(*_chat_manager().handle_search(qs))
             if path == "/api/chat/events":
                 return self.sse_chat()
             if path == "/api/chat/agent":

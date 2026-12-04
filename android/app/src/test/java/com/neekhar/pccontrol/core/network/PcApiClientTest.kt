@@ -449,8 +449,10 @@ class PcApiClientTest {
 
             var vpnUp = true
             var probeSucceeds = true
+            val probeCalls = java.util.concurrent.atomic.AtomicInteger(0)
             val okHttp = OkHttpClient.Builder()
                 .addInterceptor { chain ->
+                    probeCalls.incrementAndGet()
                     if (probeSucceeds) {
                         jsonResponse(chain, 200, """{"ok":true}""")
                     } else {
@@ -466,6 +468,14 @@ class PcApiClientTest {
                 vpnDetector = { vpnUp },
                 autoReprobeDelayMs = 40L,
             )
+            // Wait for initial init/onConfigChanged probe to complete so it cannot reset
+            // consecutiveTailscaleFailures in the middle of the failure-threshold check below.
+            withTimeout(2_000L) {
+                while (probeCalls.get() < 1) {
+                    kotlinx.coroutines.delay(10L)
+                }
+            }
+            kotlinx.coroutines.delay(30L)
             transport.markTailscaleReachable()
             assertEquals(ApiTransport.TAILSCALE, transport.activeTransport.value)
 

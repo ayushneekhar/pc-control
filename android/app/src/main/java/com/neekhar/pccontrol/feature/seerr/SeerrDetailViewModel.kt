@@ -1,5 +1,6 @@
 package com.neekhar.pccontrol.feature.seerr
 
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.neekhar.pccontrol.core.network.ApiResult
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+@Immutable
 data class SeerrDetailUiState(
     val mediaType: String = "movie",
     val tmdbId: Int = 0,
@@ -65,22 +67,22 @@ data class SeerrDetailUiState(
 ) {
     val isTv: Boolean get() = mediaType == "tv"
 
-    val matchingSyncPlayGroups: List<SyncPlayOpenGroup>
-        get() {
-            val allEpisodes = episodesBySeason.values.flatMap { it.episodes }
-            val seriesJfId = episodesBySeason.values
-                .firstOrNull { !it.seriesJellyfinId.isNullOrBlank() }
-                ?.seriesJellyfinId
-            return SyncPlayHelpers.matchingGroupsForDetail(
-                groups = syncPlayGroups,
-                item = item,
-                episodes = allEpisodes,
-                seriesJellyfinId = seriesJfId,
-            )
-        }
+    val matchingSyncPlayGroups: List<SyncPlayOpenGroup> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val allEpisodes = episodesBySeason.values.flatMap { it.episodes }
+        val seriesJfId = episodesBySeason.values
+            .firstOrNull { !it.seriesJellyfinId.isNullOrBlank() }
+            ?.seriesJellyfinId
+        SyncPlayHelpers.matchingGroupsForDetail(
+            groups = syncPlayGroups,
+            item = item,
+            episodes = allEpisodes,
+            seriesJellyfinId = seriesJfId,
+        )
+    }
 
-    val pickableSeasons: List<SeerrSeason>
-        get() = item?.seasons.orEmpty().filter { SeerrHelpers.isRequestableSeason(it.status) }
+    val pickableSeasons: List<SeerrSeason> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        item?.seasons.orEmpty().filter { SeerrHelpers.isRequestableSeason(it.status) }
+    }
 
     val allPickableSeasonsSelected: Boolean
         get() = pickableSeasons.isNotEmpty() && pickableSeasons.all { it.seasonNumber in selectedSeasons }
@@ -91,13 +93,12 @@ data class SeerrDetailUiState(
     val currentSeasonEpisodes: WatchEpisodesResponse?
         get() = selectedEpisodeSeason?.let { episodesBySeason[it] }
 
-    val browsableSeasons: List<SeerrSeason>
-        get() {
-            val all = item?.seasons.orEmpty()
-            val regular = all.filter { it.seasonNumber > 0 }.sortedBy { it.seasonNumber }
-            val specials = all.filter { it.seasonNumber == 0 }
-            return regular + specials
-        }
+    val browsableSeasons: List<SeerrSeason> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val all = item?.seasons.orEmpty()
+        val regular = all.filter { it.seasonNumber > 0 }.sortedBy { it.seasonNumber }
+        val specials = all.filter { it.seasonNumber == 0 }
+        regular + specials
+    }
 }
 
 class SeerrDetailViewModel(

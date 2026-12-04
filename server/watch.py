@@ -22,6 +22,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import http_pool as _http_pool
+
 
 TICKS_PER_SEC = 10_000_000
 HOME_CACHE_TTL_SEC = 30.0
@@ -991,10 +993,7 @@ class WatchService:
             headers["Content-Type"] = "application/json"
         elif method in ("POST", "PUT"):
             data = b""
-        req = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            raw = r.read()
-        return json.loads(raw) if raw.strip() else {}
+        return _http_pool.request_json(method, f"{base}{path}", headers=headers, body=data, timeout=timeout)
 
     def _jf_get(self, path, timeout=8):
         return self._jf_request("GET", path, timeout=timeout)
@@ -1384,29 +1383,29 @@ class WatchService:
         if not key:
             return []
         q = "includeMovie=true" if app == "radarr" else "includeSeries=true&includeEpisode=true"
-        req = urllib.request.Request(
+        data = _http_pool.request_json(
+            "GET",
             f"{base}/api/v3/queue?pageSize=200&{q}",
             headers={"X-Api-Key": key, "Accept": "application/json"},
+            timeout=timeout,
         )
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            data = json.loads(r.read() or b"{}")
         recs = data.get("records") if isinstance(data, dict) else []
         return recs if isinstance(recs, list) else []
 
     def _fetch_active_downloads(self, filter_tmdb=None, filter_media_type=None):
         radarr_recs = []
         sonarr_recs = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            f_rad = pool.submit(self._fetch_arr_queue_raw, "radarr")
-            f_son = pool.submit(self._fetch_arr_queue_raw, "tv-sonarr")
-            try:
-                radarr_recs = f_rad.result()
-            except Exception:
-                radarr_recs = []
-            try:
-                sonarr_recs = f_son.result()
-            except Exception:
-                sonarr_recs = []
+        pool = _http_pool.SHARED_EXECUTOR
+        f_rad = pool.submit(self._fetch_arr_queue_raw, "radarr")
+        f_son = pool.submit(self._fetch_arr_queue_raw, "tv-sonarr")
+        try:
+            radarr_recs = f_rad.result()
+        except Exception:
+            radarr_recs = []
+        try:
+            sonarr_recs = f_son.result()
+        except Exception:
+            sonarr_recs = []
 
         # Aggregate by (mediaType, tmdbId) so TV season packs show a clean unified card
         grouped = {}
@@ -1578,24 +1577,18 @@ class WatchService:
     def _fetch_all_raw_rails(self, pool=None):
         degraded = []
         rails_by_idx = {}
-        own_pool = pool is None
-        if own_pool:
-            pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
-        try:
-            rail_futures = {
-                idx: pool.submit(self._fetch_rail_raw, spec)
-                for idx, spec in enumerate(HOME_RAIL_SPECS)
-            }
-            for idx, fut in rail_futures.items():
-                try:
-                    rail = fut.result()
-                    if rail:
-                        rails_by_idx[idx] = rail
-                except Exception:
-                    degraded.append(HOME_RAIL_SPECS[idx]["id"])
-        finally:
-            if own_pool:
-                pool.shutdown(wait=False)
+        eff_pool = pool or _http_pool.SHARED_EXECUTOR
+        rail_futures = {
+            idx: eff_pool.submit(self._fetch_rail_raw, spec)
+            for idx, spec in enumerate(HOME_RAIL_SPECS)
+        }
+        for idx, fut in rail_futures.items():
+            try:
+                rail = fut.result()
+                if rail:
+                    rails_by_idx[idx] = rail
+            except Exception:
+                degraded.append(HOME_RAIL_SPECS[idx]["id"])
         raw_rails = [rails_by_idx[i] for i in sorted(rails_by_idx.keys())]
         return raw_rails, degraded
 
@@ -1967,6 +1960,7 @@ class WatchService:
             rails_wait_event = None
             my_rails_event = None
             need_sync_rails = True
+            trigger_swr = False
             if not force_refresh:
                 now_r = time.time()
                 with self._lock:
@@ -1980,10 +1974,6 @@ class WatchService:
                             raw_rails = r_cached
                             need_sync_rails = False
                             trigger_swr = True
-                        else:
-                            trigger_swr = False
-                    else:
-                        trigger_swr = False
                     if need_sync_rails:
                         if self._rails_inflight_event is not None:
                             rails_wait_event = self._rails_inflight_event
@@ -1999,57 +1989,57 @@ class WatchService:
             downloads = []
             rails_by_idx = {}
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=10 if (need_sync_rails and rails_wait_event is None) else 4) as pool:
-                f_cw = pool.submit(self._fetch_continue_watching, uid, lib_index["series_tmdb"]) if uid else None
-                f_latest = pool.submit(self._fetch_recently_added, uid, watchlist_ids) if uid else None
-                f_dl = pool.submit(self._fetch_active_downloads)
-                rail_futures = None
-                if need_sync_rails and rails_wait_event is None:
-                    rail_futures = {
-                        idx: pool.submit(self._fetch_rail_raw, spec)
-                        for idx, spec in enumerate(HOME_RAIL_SPECS)
-                    }
+            pool = _http_pool.SHARED_EXECUTOR
+            f_cw = pool.submit(self._fetch_continue_watching, uid, lib_index["series_tmdb"]) if uid else None
+            f_latest = pool.submit(self._fetch_recently_added, uid, watchlist_ids) if uid else None
+            f_dl = pool.submit(self._fetch_active_downloads)
+            rail_futures = None
+            if need_sync_rails and rails_wait_event is None:
+                rail_futures = {
+                    idx: pool.submit(self._fetch_rail_raw, spec)
+                    for idx, spec in enumerate(HOME_RAIL_SPECS)
+                }
 
-                if f_cw is not None:
-                    try:
-                        continue_watching = f_cw.result()
-                    except Exception:
-                        degraded.append("continue_watching")
-
-                if f_latest is not None:
-                    try:
-                        recently_added = f_latest.result()
-                    except Exception:
-                        degraded.append("recently_added")
-
+            if f_cw is not None:
                 try:
-                    downloads = f_dl.result()
+                    continue_watching = f_cw.result()
                 except Exception:
-                    degraded.append("downloads")
+                    degraded.append("continue_watching")
 
-                if rail_futures is not None:
-                    try:
-                        for idx, fut in rail_futures.items():
-                            try:
-                                rail = fut.result()
-                                if rail:
-                                    rails_by_idx[idx] = rail
-                            except Exception:
-                                degraded.append(HOME_RAIL_SPECS[idx]["id"])
-                        raw_rails = [rails_by_idx[i] for i in sorted(rails_by_idx.keys())]
-                        if raw_rails:
-                            with self._lock:
-                                self._rails_cache = (time.time(), raw_rails)
-                    finally:
-                        if my_rails_event is not None:
-                            with self._lock:
-                                if self._rails_inflight_event is my_rails_event:
-                                    self._rails_inflight_event = None
-                                my_rails_event.set()
-                elif rails_wait_event is not None:
-                    rails_wait_event.wait(timeout=10.0)
-                    with self._lock:
-                        raw_rails = self._rails_cache[1] or []
+            if f_latest is not None:
+                try:
+                    recently_added = f_latest.result()
+                except Exception:
+                    degraded.append("recently_added")
+
+            try:
+                downloads = f_dl.result()
+            except Exception:
+                degraded.append("downloads")
+
+            if rail_futures is not None:
+                try:
+                    for idx, fut in rail_futures.items():
+                        try:
+                            rail = fut.result()
+                            if rail:
+                                rails_by_idx[idx] = rail
+                        except Exception:
+                            degraded.append(HOME_RAIL_SPECS[idx]["id"])
+                    raw_rails = [rails_by_idx[i] for i in sorted(rails_by_idx.keys())]
+                    if raw_rails:
+                        with self._lock:
+                            self._rails_cache = (time.time(), raw_rails)
+                finally:
+                    if my_rails_event is not None:
+                        with self._lock:
+                            if self._rails_inflight_event is my_rails_event:
+                                self._rails_inflight_event = None
+                            my_rails_event.set()
+            elif rails_wait_event is not None:
+                rails_wait_event.wait(timeout=10.0)
+                with self._lock:
+                    raw_rails = self._rails_cache[1] or []
 
             rails = self._enrich_rails(raw_rails or [], lib_index, watchlist_ids)
             hero_items = self._pick_hero_items(recently_added, rails, continue_watching, watchlist_ids)

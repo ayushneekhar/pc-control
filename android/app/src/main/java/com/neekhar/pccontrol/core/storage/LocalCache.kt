@@ -10,7 +10,8 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.security.MessageDigest
-import java.util.concurrent.ConcurrentHashMap
+import kotlin.reflect.KType
+import kotlin.reflect.typeOf
 
 @Serializable
 internal data class CacheEnvelope(
@@ -37,12 +38,19 @@ class LocalCache(
         json = json,
     )
 
-    private data class MemoryEntry(
+    @PublishedApi
+    internal data class MemoryEntry(
         val ts: Long,
         val payload: String,
+        val decoded: Any? = null,
+        val decodedType: KType? = null,
     )
 
-    private val memory = ConcurrentHashMap<String, MemoryEntry>()
+    private val memoryLock = Any()
+    private val memory = object : LinkedHashMap<String, MemoryEntry>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, MemoryEntry>?): Boolean =
+            size > MAX_MEMORY_ENTRIES
+    }
 
     init {
         runCatching {
@@ -54,11 +62,17 @@ class LocalCache(
 
     /**
      * Synchronous lookup for instant stale-while-revalidate initial screen state.
-     * Returns null on miss, expiry, version mismatch, or decode failure.
+     * Returns the in-memory decoded object when warm (zero JSON parsing), falling back to disk.
      */
     inline fun <reified T> get(key: String, maxAgeMs: Long? = null): T? {
-        val raw = getRawPayload(key, maxAgeMs) ?: return null
-        return runCatching { json.decodeFromString<T>(raw) }.getOrNull()
+        val targetType = typeOf<T>()
+        val entry = getEntry(key, maxAgeMs) ?: return null
+        if (entry.decodedType == targetType && entry.decoded is T) {
+            return entry.decoded
+        }
+        val parsed = runCatching { json.decodeFromString<T>(entry.payload) }.getOrNull() ?: return null
+        cacheDecoded(key, entry.ts, entry.payload, parsed, targetType)
+        return parsed
     }
 
     /** IO-dispatched lookup when reading larger blobs off the main thread. */
@@ -67,11 +81,12 @@ class LocalCache(
             get<T>(key, maxAgeMs)
         }
 
-    /** Updates memory immediately and persists atomically to disk. */
+    /** Updates memory immediately (with decoded object) and persists atomically to disk. */
     inline fun <reified T> put(key: String, value: T) {
+        val targetType = typeOf<T>()
         runCatching {
             val encoded = json.encodeToString(value)
-            putRawPayload(key, encoded)
+            putRawPayload(key, encoded, decoded = value, decodedType = targetType)
         }
     }
 
@@ -81,28 +96,36 @@ class LocalCache(
             put(key, value)
         }
 
-    fun getString(key: String, maxAgeMs: Long? = null): String? = getRawPayload(key, maxAgeMs)
+    fun getString(key: String, maxAgeMs: Long? = null): String? = getEntry(key, maxAgeMs)?.payload
 
     fun putString(key: String, value: String) {
         putRawPayload(key, value)
     }
 
     fun getTimestamp(key: String): Long? {
-        memory[key]?.let { return it.ts }
+        synchronized(memoryLock) {
+            memory[key]?.let { return it.ts }
+        }
         val env = readEnvelopeFromDisk(key) ?: return null
-        memory[key] = MemoryEntry(ts = env.ts, payload = env.payload)
+        synchronized(memoryLock) {
+            memory[key] = MemoryEntry(ts = env.ts, payload = env.payload)
+        }
         return env.ts
     }
 
     fun remove(key: String) {
-        memory.remove(key)
+        synchronized(memoryLock) {
+            memory.remove(key)
+        }
         runCatching {
             fileForKey(key).delete()
         }
     }
 
     fun clear() {
-        memory.clear()
+        synchronized(memoryLock) {
+            memory.clear()
+        }
         runCatching {
             directory.listFiles()?.forEach { it.delete() }
         }
@@ -110,18 +133,31 @@ class LocalCache(
 
     /** Clears only the in-memory layer (primarily for testing disk persistence). */
     internal fun clearMemoryOnly() {
-        memory.clear()
+        synchronized(memoryLock) {
+            memory.clear()
+        }
     }
 
     @PublishedApi
-    internal fun getRawPayload(key: String, maxAgeMs: Long? = null): String? {
+    internal fun cacheDecoded(key: String, ts: Long, payload: String, value: Any?, type: KType) {
+        synchronized(memoryLock) {
+            val cur = memory[key]
+            if (cur == null || cur.ts == ts) {
+                memory[key] = MemoryEntry(ts = ts, payload = payload, decoded = value, decodedType = type)
+            }
+        }
+    }
+
+    @PublishedApi
+    internal fun getEntry(key: String, maxAgeMs: Long? = null): MemoryEntry? {
         val now = clockMs()
-        memory[key]?.let { hit ->
+        val hit = synchronized(memoryLock) { memory[key] }
+        if (hit != null) {
             if (maxAgeMs != null && now - hit.ts > maxAgeMs) {
                 remove(key)
                 return null
             }
-            return hit.payload
+            return hit
         }
 
         val env = readEnvelopeFromDisk(key) ?: return null
@@ -129,14 +165,28 @@ class LocalCache(
             remove(key)
             return null
         }
-        memory[key] = MemoryEntry(ts = env.ts, payload = env.payload)
-        return env.payload
+        val entry = MemoryEntry(ts = env.ts, payload = env.payload)
+        synchronized(memoryLock) {
+            memory[key] = entry
+        }
+        return entry
     }
 
     @PublishedApi
-    internal fun putRawPayload(key: String, payload: String) {
+    internal fun getRawPayload(key: String, maxAgeMs: Long? = null): String? =
+        getEntry(key, maxAgeMs)?.payload
+
+    @PublishedApi
+    internal fun putRawPayload(
+        key: String,
+        payload: String,
+        decoded: Any? = null,
+        decodedType: KType? = null,
+    ) {
         val now = clockMs()
-        memory[key] = MemoryEntry(ts = now, payload = payload)
+        synchronized(memoryLock) {
+            memory[key] = MemoryEntry(ts = now, payload = payload, decoded = decoded, decodedType = decodedType)
+        }
         runCatching {
             if (!directory.exists()) directory.mkdirs()
             val target = fileForKey(key)
@@ -184,6 +234,7 @@ class LocalCache(
     companion object {
         const val CACHE_VERSION = 1
         private const val CACHE_DIR_NAME = "pc_local_cache"
+        private const val MAX_MEMORY_ENTRIES = 64
         private const val HEX_CHARS = "0123456789abcdef"
 
         val DefaultJson: Json = Json {

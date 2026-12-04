@@ -12,6 +12,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -69,6 +70,17 @@ class ApiTransportManager(
 
     private val probeLock = Any()
     private var probeJob: Job? = null
+    private var networkEventDebounceJob: Job? = null
+
+    private val configuredProbeClient: OkHttpClient by lazy {
+        probeClient.newBuilder()
+            .connectTimeout(probeTimeoutMs, TimeUnit.MILLISECONDS)
+            .readTimeout(probeTimeoutMs, TimeUnit.MILLISECONDS)
+            .writeTimeout(probeTimeoutMs, TimeUnit.MILLISECONDS)
+            .callTimeout(probeTimeoutMs, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+    }
 
     @Volatile
     private var lastVpnActive: Boolean? = null
@@ -102,19 +114,38 @@ class ApiTransportManager(
         val cm = connectivityManager ?: return
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                onNetworkEvent(networkHandle = runCatching { network.networkHandle }.getOrNull(), forceProbeIfVpn = true)
+                onNetworkEvent(
+                    networkHandle = runCatching { network.networkHandle }.getOrNull(),
+                    forceProbeIfVpn = true,
+                    directVpnHint = null,
+                )
             }
 
             override fun onLost(network: Network) {
-                onNetworkEvent(networkHandle = null, forceProbeIfVpn = false)
+                onNetworkEvent(
+                    networkHandle = null,
+                    forceProbeIfVpn = false,
+                    directVpnHint = null,
+                )
             }
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                onNetworkEvent(networkHandle = runCatching { network.networkHandle }.getOrNull(), forceProbeIfVpn = false)
+                val handle = runCatching { network.networkHandle }.getOrNull()
+                val hasVpn = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                // Fast-path: ignore noisy RSSI/bandwidth updates when VPN state & handle haven't changed
+                if (lastVpnActive == hasVpn && (handle == null || handle == lastNetworkHandle)) {
+                    return
+                }
+                scheduleDebouncedNetworkEvent(networkHandle = handle, directVpnHint = if (hasVpn) true else null)
             }
 
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                onNetworkEvent(networkHandle = runCatching { network.networkHandle }.getOrNull(), forceProbeIfVpn = false)
+                val handle = runCatching { network.networkHandle }.getOrNull()
+                val hasMagicDns = linkProperties.dnsServers.any { it.hostAddress == TAILSCALE_MAGIC_DNS }
+                if (hasMagicDns && lastVpnActive == true && (handle == null || handle == lastNetworkHandle)) {
+                    return
+                }
+                scheduleDebouncedNetworkEvent(networkHandle = handle, directVpnHint = if (hasMagicDns) true else null)
             }
         }
         networkCallback = cb
@@ -226,13 +257,31 @@ class ApiTransportManager(
         }
     }
 
-    private fun onNetworkEvent(networkHandle: Long?, forceProbeIfVpn: Boolean) {
+    private fun scheduleDebouncedNetworkEvent(networkHandle: Long?, directVpnHint: Boolean?) {
+        synchronized(probeLock) {
+            networkEventDebounceJob?.cancel()
+            networkEventDebounceJob = scope.launch {
+                delay(NETWORK_CALLBACK_DEBOUNCE_MS)
+                onNetworkEvent(
+                    networkHandle = networkHandle,
+                    forceProbeIfVpn = false,
+                    directVpnHint = directVpnHint,
+                )
+            }
+        }
+    }
+
+    private fun onNetworkEvent(
+        networkHandle: Long?,
+        forceProbeIfVpn: Boolean,
+        directVpnHint: Boolean? = null,
+    ) {
         val snap = prefs.current.value
         if (!snap.isPublicApiConfigured) {
             _activeTransport.value = ApiTransport.TAILSCALE
             return
         }
-        val vpn = isVpnActive()
+        val vpn = directVpnHint ?: isVpnActive()
         val prevVpn = lastVpnActive
         val prevHandle = lastNetworkHandle
         lastVpnActive = vpn
@@ -275,25 +324,20 @@ class ApiTransportManager(
         synchronized(probeLock) {
             probeJob?.cancel()
             probeJob = null
+            networkEventDebounceJob?.cancel()
+            networkEventDebounceJob = null
         }
     }
 
     private fun probeTailscaleOnce(serverUrl: String): Boolean {
         return try {
-            val client = probeClient.newBuilder()
-                .connectTimeout(probeTimeoutMs, TimeUnit.MILLISECONDS)
-                .readTimeout(probeTimeoutMs, TimeUnit.MILLISECONDS)
-                .writeTimeout(probeTimeoutMs, TimeUnit.MILLISECONDS)
-                .callTimeout(probeTimeoutMs, TimeUnit.MILLISECONDS)
-                .retryOnConnectionFailure(false)
-                .build()
             val req = Request.Builder()
                 .url("$serverUrl/pc/api/info")
                 .get()
                 .header("Accept", "application/json")
                 .header("User-Agent", PcApiClient.USER_AGENT)
                 .build()
-            client.newCall(req).execute().use { resp ->
+            configuredProbeClient.newCall(req).execute().use { resp ->
                 resp.code == 200
             }
         } catch (e: CancellationException) {
@@ -310,7 +354,8 @@ class ApiTransportManager(
     )
 
     companion object {
-        const val TAILSCALE_PROBE_TIMEOUT_MS = 600L
+        const val TAILSCALE_PROBE_TIMEOUT_MS = 500L
+        const val NETWORK_CALLBACK_DEBOUNCE_MS = 300L
         const val TAILSCALE_MAGIC_DNS = "100.100.100.100"
 
         internal fun initialTransport(

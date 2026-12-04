@@ -157,6 +157,7 @@ dependencies {
 
     implementation(libs.androidx.datastore.preferences)
     implementation(libs.androidx.biometric)
+    implementation(libs.androidx.profileinstaller)
 
     implementation(platform(libs.firebase.bom))
     implementation(libs.firebase.messaging)

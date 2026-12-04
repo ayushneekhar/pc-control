@@ -1,5 +1,6 @@
 package com.neekhar.pccontrol.feature.space
 
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.neekhar.pccontrol.core.network.ApiResult
@@ -39,6 +40,7 @@ data class SpaceNotice(
     val body: String? = null,
 )
 
+@Immutable
 data class SpaceUiState(
     val tab: SpaceTab = SpaceTab.MOVIES,
     val localData: SpaceResponse? = null,
@@ -69,8 +71,9 @@ data class SpaceUiState(
 
     fun posterUrlFor(item: DriveItem): String? =
         item.resolvedPosterUrl ?: posterUrls[item.posterCacheKey]
-    val activeJobs: List<TransferJob>
-        get() = activeTransferJobs(jobs)
+    val activeJobs: List<TransferJob> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        activeTransferJobs(jobs)
+    }
 
     val allCandidates: List<SpaceCandidate>
         get() = localData?.candidates.orEmpty()
@@ -78,56 +81,62 @@ data class SpaceUiState(
     val allDriveItems: List<DriveItem>
         get() = driveData?.items.orEmpty()
 
-    val activeLocalJobs: Map<String, TransferJob>
-        get() = activeOffloadJobsByLocalId(allCandidates, activeJobs)
+    val activeLocalJobs: Map<String, TransferJob> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        activeOffloadJobsByLocalId(allCandidates, activeJobs)
+    }
 
     val lockedLocalIds: Set<String>
         get() = activeLocalJobs.keys
 
-    val activeDriveJobs: Map<String, TransferJob>
-        get() = activeRestoreJobsByDrivePath(allDriveItems, activeJobs)
+    val activeDriveJobs: Map<String, TransferJob> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        activeRestoreJobsByDrivePath(allDriveItems, activeJobs)
+    }
 
     val lockedDrivePaths: Set<String>
         get() = activeDriveJobs.keys
 
-    val effectiveSelectedLocalIds: Set<String>
-        get() = pruneDisabledSelection(selectedLocalIds, lockedLocalIds)
+    val effectiveSelectedLocalIds: Set<String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        pruneDisabledSelection(selectedLocalIds, lockedLocalIds)
+    }
 
-    val effectiveSelectedDrivePaths: Set<String>
-        get() = pruneDisabledSelection(selectedDrivePaths, lockedDrivePaths)
+    val effectiveSelectedDrivePaths: Set<String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        pruneDisabledSelection(selectedDrivePaths, lockedDrivePaths)
+    }
 
-    val visibleLocal: List<SpaceCandidate>
-        get() {
-            val kindFilter = when (tab) {
-                SpaceTab.MOVIES -> SpaceFilter.MOVIE
-                SpaceTab.TV_SHOWS -> SpaceFilter.SEASON
-                SpaceTab.OFFLOADED -> SpaceFilter.ALL
-            }
-            return filterAndSortCandidates(
-                items = allCandidates,
-                filter = kindFilter,
-                sort = sort,
-                query = query,
-                statusChip = localStatusChip,
-            )
+    val visibleLocal: List<SpaceCandidate> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val kindFilter = when (tab) {
+            SpaceTab.MOVIES -> SpaceFilter.MOVIE
+            SpaceTab.TV_SHOWS -> SpaceFilter.SEASON
+            SpaceTab.OFFLOADED -> SpaceFilter.ALL
         }
+        filterAndSortCandidates(
+            items = allCandidates,
+            filter = kindFilter,
+            sort = sort,
+            query = query,
+            statusChip = localStatusChip,
+        )
+    }
 
-    val visibleDrive: List<DriveItem>
-        get() = filterAndSortDriveItems(
+    val visibleDrive: List<DriveItem> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        filterAndSortDriveItems(
             items = allDriveItems,
             filter = driveKindFilter,
             sort = sort,
             query = query,
         )
+    }
 
-    val localSelection: LocalSelectionSummary
-        get() = summarizeSelection(allCandidates, effectiveSelectedLocalIds)
+    val localSelection: LocalSelectionSummary by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        summarizeSelection(allCandidates, effectiveSelectedLocalIds)
+    }
 
-    val driveSelection: DriveSelectionSummary
-        get() = summarizeDriveSelection(allDriveItems, effectiveSelectedDrivePaths)
+    val driveSelection: DriveSelectionSummary by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        summarizeDriveSelection(allDriveItems, effectiveSelectedDrivePaths)
+    }
 
-    val visibleSelection: VisibleSelectionState
-        get() = if (tab == SpaceTab.OFFLOADED) {
+    val visibleSelection: VisibleSelectionState by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (tab == SpaceTab.OFFLOADED) {
             selectionStateForVisible(
                 visibleKeys = visibleDrive.map { it.relPath },
                 selectedKeys = effectiveSelectedDrivePaths,
@@ -140,9 +149,10 @@ data class SpaceUiState(
                 disabledKeys = lockedLocalIds,
             )
         }
+    }
 
-    val visibleSelectableTotalBytes: Long
-        get() = if (tab == SpaceTab.OFFLOADED) {
+    val visibleSelectableTotalBytes: Long by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (tab == SpaceTab.OFFLOADED) {
             visibleDrive
                 .filter { it.relPath !in lockedDrivePaths }
                 .sumOf { it.sizeBytes }
@@ -151,6 +161,7 @@ data class SpaceUiState(
                 .filter { it.id !in lockedLocalIds }
                 .sumOf { it.sizeBytes }
         }
+    }
 
     val hasSelection: Boolean
         get() = if (tab == SpaceTab.OFFLOADED) driveSelection.count > 0 else localSelection.count > 0

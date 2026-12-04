@@ -78,6 +78,7 @@ if _SERVER_DIR not in sys.path:
     sys.path.insert(0, _SERVER_DIR)
 import apex_ops as apex_ops_mod  # noqa: E402
 import chat as chat_mod  # noqa: E402
+import http_pool as http_pool_mod  # noqa: E402
 import link_preview as link_preview_mod  # noqa: E402
 import subtitle_offset as subtitle_offset_mod  # noqa: E402
 import watch as watch_mod  # noqa: E402
@@ -1298,8 +1299,12 @@ class Downloads:
         try:
             key = _read_arr_api_key(conf)
             q = "includeMovie=true" if app == "radarr" else "includeSeries=true&includeEpisode=true"
-            req = urllib.request.Request(f"{base}/api/v3/queue?pageSize=200&{q}", headers={"X-Api-Key": key})
-            with urllib.request.urlopen(req, timeout=timeout) as r: recs = json.load(r).get("records") or []
+            recs = http_pool_mod.request_json(
+                "GET",
+                f"{base}/api/v3/queue?pageSize=200&{q}",
+                headers={"X-Api-Key": key},
+                timeout=timeout,
+            ).get("records") or []
         except (OSError, ValueError, TypeError, AttributeError):
             return {}
         out = {}
@@ -3801,8 +3806,12 @@ def arr_queue(cat, timeout=HEALTH_TIMEOUT):
     app, base, conf = ARR[cat]
     key = _read_arr_api_key(conf)
     q = "includeMovie=true" if app == "radarr" else "includeSeries=true&includeEpisode=true"
-    req = urllib.request.Request(f"{base}/api/v3/queue?pageSize=200&{q}", headers={"X-Api-Key": key})
-    with urllib.request.urlopen(req, timeout=timeout) as r: recs = json.load(r).get("records") or []
+    recs = http_pool_mod.request_json(
+        "GET",
+        f"{base}/api/v3/queue?pageSize=200&{q}",
+        headers={"X-Api-Key": key},
+        timeout=timeout,
+    ).get("records") or []
     need = []
     for x in recs:
         if not isinstance(x, dict) or not _arr_needs_action(x): continue
@@ -3814,9 +3823,12 @@ def arr_queue(cat, timeout=HEALTH_TIMEOUT):
 def jellyfin_streams(timeout=HEALTH_TIMEOUT):
     """Now-playing sessions from Jellyfin's local API. Key from ~/tools/localagent/.jellyfin-key (never logged)."""
     key = _jellyfin_api_key()
-    req = urllib.request.Request(f"{JELLYFIN_URL}/Sessions",
-                                 headers={"Authorization": f'MediaBrowser Token="{key}"'})
-    with urllib.request.urlopen(req, timeout=timeout) as r: sessions = json.load(r)
+    sessions = http_pool_mod.request_json(
+        "GET",
+        f"{JELLYFIN_URL}/Sessions",
+        headers={"Authorization": f'MediaBrowser Token="{key}"'},
+        timeout=timeout,
+    )
     out = []
     for s in sessions if isinstance(sessions, list) else []:
         item, play = s.get("NowPlayingItem") or {}, s.get("PlayState") or {}
@@ -6405,15 +6417,15 @@ def jellyfin_proxy_image(item_id, image_type_name="Primary", series_id=None, max
             url = f"{JELLYFIN_URL}/Items/{candidate}/Images/Chapter/{chapter_idx}?{qs}"
         else:
             url = f"{JELLYFIN_URL}/Items/{candidate}/Images/{img_type}?{qs}"
-        req = urllib.request.Request(url, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=10) as r:
-                data = r.read(8 * 1024 * 1024)
-                raw_ct = (r.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-                ctype = raw_ct if raw_ct.startswith("image/") else (image_type(data) or "image/jpeg")
-                etag = (r.headers.get("ETag") or "").strip() or f'"{hashlib.sha256(data).hexdigest()[:16]}"'
-                _jf_image_cache_put(cache_key, data, ctype, etag)
-                return _ret(200, data, ctype, etag)
+            _, resp_hdrs, data = http_pool_mod.request_bytes(
+                "GET", url, headers=headers, timeout=10, max_bytes=8 * 1024 * 1024
+            )
+            raw_ct = (resp_hdrs.get("content-type") or "").split(";", 1)[0].strip().lower()
+            ctype = raw_ct if raw_ct.startswith("image/") else (image_type(data) or "image/jpeg")
+            etag = (resp_hdrs.get("etag") or "").strip() or f'"{hashlib.sha256(data).hexdigest()[:16]}"'
+            _jf_image_cache_put(cache_key, data, ctype, etag)
+            return _ret(200, data, ctype, etag)
         except urllib.error.HTTPError as e:
             if e.code == 404 and idx + 1 < len(candidates):
                 continue
@@ -6600,10 +6612,7 @@ class SeerrClient:
         if body is not None:
             data = json.dumps(body).encode()
             headers["Content-Type"] = "application/json"
-        req = urllib.request.Request(f"{self.url}/api/v1{path}", data=data, method=method, headers=headers)
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            raw = r.read()
-        return json.loads(raw) if raw.strip() else {}
+        return http_pool_mod.request_json(method, f"{self.url}/api/v1{path}", headers=headers, body=data, timeout=timeout)
 
     @staticmethod
     def _poster(path, size="w300"):
@@ -7041,20 +7050,20 @@ class SeerrClient:
             item["inWatchlist"] = _safe_in_watchlist()
             return 200, item
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            f_detail = pool.submit(self._req, "GET", f"/{media_type}/{tid}")
-            f_ratings = pool.submit(self._fetch_remote_ratings, media_type, tid)
-            f_recs = pool.submit(self._fetch_recommendations, media_type, tid)
-            f_resume = pool.submit(_safe_resume)
-            try:
-                d = f_detail.result()
-            except urllib.error.HTTPError as e:
-                return (404 if e.code == 404 else 502), {"error": f"Seerr HTTP {e.code}"}
-            except (OSError, ValueError) as e:
-                return 502, {"error": clip(f"Seerr details failed: {e}", 240)}
-            remote_ratings = f_ratings.result()
-            recommendations = f_recs.result()
-            resume_info = f_resume.result()
+        pool = http_pool_mod.SHARED_EXECUTOR
+        f_detail = pool.submit(self._req, "GET", f"/{media_type}/{tid}")
+        f_ratings = pool.submit(self._fetch_remote_ratings, media_type, tid)
+        f_recs = pool.submit(self._fetch_recommendations, media_type, tid)
+        f_resume = pool.submit(_safe_resume)
+        try:
+            d = f_detail.result()
+        except urllib.error.HTTPError as e:
+            return (404 if e.code == 404 else 502), {"error": f"Seerr HTTP {e.code}"}
+        except (OSError, ValueError) as e:
+            return 502, {"error": clip(f"Seerr details failed: {e}", 240)}
+        remote_ratings = f_ratings.result()
+        recommendations = f_recs.result()
+        resume_info = f_resume.result()
 
         if not isinstance(d, dict):
             return 404, {"error": "not found"}

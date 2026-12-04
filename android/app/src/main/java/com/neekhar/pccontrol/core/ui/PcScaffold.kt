@@ -118,35 +118,6 @@ fun PcScaffold(
         }
     }
 
-    val rawScrollFraction by remember(listState, collapseRangePx) {
-        derivedStateOf {
-            if (listState != null) {
-                if (listState.firstVisibleItemIndex > 0) {
-                    1f
-                } else {
-                    (listState.firstVisibleItemScrollOffset.toFloat() / collapseRangePx).coerceIn(0f, 1f)
-                }
-            } else {
-                (nestedScrolledPx / collapseRangePx).coerceIn(0f, 1f)
-            }
-        }
-    }
-
-    val targetCollapseFraction = when {
-        compactHeader -> 1f
-        collapsing -> rawScrollFraction
-        else -> 0f
-    }
-
-    val collapseFraction by animateFloatAsState(
-        targetValue = targetCollapseFraction,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioNoBouncy,
-            stiffness = Spring.StiffnessHigh,
-        ),
-        label = "pcScaffoldCollapseFraction",
-    )
-
     val statusBarTopDp = if (applyStatusBarPadding) {
         WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     } else {
@@ -203,7 +174,7 @@ fun PcScaffold(
                 }
 
                 if (title != null) {
-                    PcScaffoldTopBar(
+                    PcScaffoldCollapsingTopBar(
                         title = title,
                         statusText = statusText,
                         statusTone = statusTone,
@@ -212,17 +183,20 @@ fun PcScaffold(
                         onBack = onBack,
                         actions = actions,
                         headerBottom = headerBottom,
-                        collapseFraction = collapseFraction,
+                        listState = listState,
+                        nestedScrolledPxProvider = { nestedScrolledPx },
+                        collapseRangePx = collapseRangePx,
+                        compactHeader = compactHeader,
+                        collapsing = collapsing,
                         containerColor = containerColor,
                         applyStatusBarPadding = applyStatusBarPadding,
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .onSizeChanged { size ->
-                                val atRest = collapseFraction < 0.01f && rawScrollFraction == 0f
-                                if (size.height > 0 && (atRest || compactHeader || !collapsing || headerHeightPx == 0)) {
-                                    headerHeightPx = size.height
-                                }
-                            },
+                        onRestHeightMeasured = { measured ->
+                            if (measured > 0 && headerHeightPx != measured) {
+                                headerHeightPx = measured
+                            }
+                        },
+                        hasInitialHeight = headerHeightPx > 0,
+                        modifier = Modifier.align(Alignment.TopCenter),
                     )
                 }
 
@@ -279,6 +253,77 @@ fun PcStatusBarScrim(
                 ),
         )
     }
+}
+
+@Composable
+private fun PcScaffoldCollapsingTopBar(
+    title: String,
+    statusText: String?,
+    statusTone: PcTone,
+    statusColor: Color?,
+    showStatusDot: Boolean,
+    onBack: (() -> Unit)?,
+    actions: @Composable RowScope.() -> Unit,
+    headerBottom: (@Composable () -> Unit)?,
+    listState: LazyListState?,
+    nestedScrolledPxProvider: () -> Float,
+    collapseRangePx: Float,
+    compactHeader: Boolean,
+    collapsing: Boolean,
+    containerColor: Color,
+    applyStatusBarPadding: Boolean,
+    onRestHeightMeasured: (Int) -> Unit,
+    hasInitialHeight: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val rawScrollFraction by remember(listState, collapseRangePx) {
+        derivedStateOf {
+            if (listState != null) {
+                if (listState.firstVisibleItemIndex > 0) {
+                    1f
+                } else {
+                    (listState.firstVisibleItemScrollOffset.toFloat() / collapseRangePx).coerceIn(0f, 1f)
+                }
+            } else {
+                (nestedScrolledPxProvider() / collapseRangePx).coerceIn(0f, 1f)
+            }
+        }
+    }
+
+    val targetCollapseFraction = when {
+        compactHeader -> 1f
+        collapsing -> rawScrollFraction
+        else -> 0f
+    }
+
+    val collapseFraction by animateFloatAsState(
+        targetValue = targetCollapseFraction,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessHigh,
+        ),
+        label = "pcScaffoldCollapseFraction",
+    )
+
+    PcScaffoldTopBar(
+        title = title,
+        statusText = statusText,
+        statusTone = statusTone,
+        statusColor = statusColor,
+        showStatusDot = showStatusDot,
+        onBack = onBack,
+        actions = actions,
+        headerBottom = headerBottom,
+        collapseFraction = collapseFraction,
+        containerColor = containerColor,
+        applyStatusBarPadding = applyStatusBarPadding,
+        modifier = modifier.onSizeChanged { size ->
+            val atRest = collapseFraction < 0.01f && rawScrollFraction == 0f
+            if (size.height > 0 && (atRest || compactHeader || !collapsing || !hasInitialHeight)) {
+                onRestHeightMeasured(size.height)
+            }
+        },
+    )
 }
 
 @Composable

@@ -26,6 +26,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Cache
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.ConnectionPool
@@ -40,9 +41,11 @@ import okhttp3.Response
 import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
 import okhttp3.sse.EventSources
+import java.io.File
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.URI
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -72,6 +75,7 @@ class PcApiClient(
     val json: Json = DefaultJson
 
     val okHttpClient: OkHttpClient = okHttpClient ?: createDefaultOkHttpClient(prefs)
+    private val timeoutClients = ConcurrentHashMap<Pair<Long, Long?>, OkHttpClient>()
 
     val sseOkHttpClient: OkHttpClient = this.okHttpClient.newBuilder()
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -884,17 +888,19 @@ class PcApiClient(
 
     private fun clientWithTimeout(timeoutMs: Long, connectTimeoutMs: Long? = null): OkHttpClient {
         if (timeoutMs <= 0L && connectTimeoutMs == null) return okHttpClient
-        val builder = okHttpClient.newBuilder()
-        if (timeoutMs > 0L) {
-            builder
-                .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
-                .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
-                .writeTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+        return timeoutClients.computeIfAbsent(timeoutMs to connectTimeoutMs) { (ms, connMs) ->
+            val builder = okHttpClient.newBuilder()
+            if (ms > 0L) {
+                builder
+                    .callTimeout(ms, TimeUnit.MILLISECONDS)
+                    .readTimeout(ms, TimeUnit.MILLISECONDS)
+                    .writeTimeout(ms, TimeUnit.MILLISECONDS)
+            }
+            if (connMs != null && connMs > 0L) {
+                builder.connectTimeout(connMs, TimeUnit.MILLISECONDS)
+            }
+            builder.build()
         }
-        if (connectTimeoutMs != null && connectTimeoutMs > 0L) {
-            builder.connectTimeout(connectTimeoutMs, TimeUnit.MILLISECONDS)
-        }
-        return builder.build()
     }
 
     private fun extractErrorMessage(rawBody: String?): String? {
@@ -941,8 +947,11 @@ class PcApiClient(
         const val GET_RETRY_BACKOFF_MS = 400L
         const val OPTIMISTIC_TAILSCALE_CONNECT_TIMEOUT_MS = 1_200L
 
-        fun createDefaultOkHttpClient(prefs: AppPrefs): OkHttpClient =
-            OkHttpClient.Builder()
+        fun createDefaultOkHttpClient(
+            prefs: AppPrefs,
+            cacheDir: File? = null,
+        ): OkHttpClient {
+            val builder = OkHttpClient.Builder()
                 .connectionPool(ConnectionPool(12, 5, TimeUnit.MINUTES))
                 .dispatcher(
                     Dispatcher().apply {
@@ -952,26 +961,34 @@ class PcApiClient(
                 )
                 .addInterceptor { chain ->
                     val original = chain.request()
-                    val builder = original.newBuilder()
+                    val reqBuilder = original.newBuilder()
                     if (original.header("User-Agent").isNullOrBlank()) {
-                        builder.header("User-Agent", USER_AGENT)
+                        reqBuilder.header("User-Agent", USER_AGENT)
                     }
                     val snap = prefs.current.value
                     if (snap.isPublicApiConfigured && isSameOrigin(original.url.toString(), snap.apiUrl)) {
                         buildCloudflareAuthHeaders(snap).forEach { (k, v) ->
                             if (original.header(k) == null) {
-                                builder.header(k, v)
+                                reqBuilder.header(k, v)
                             }
                         }
                     }
-                    chain.proceed(builder.build())
+                    chain.proceed(reqBuilder.build())
                 }
                 .connectTimeout(10, TimeUnit.SECONDS)
                 .readTimeout(20, TimeUnit.SECONDS)
                 .writeTimeout(20, TimeUnit.SECONDS)
                 .pingInterval(25, TimeUnit.SECONDS)
                 .retryOnConnectionFailure(true)
-                .build()
+            if (cacheDir != null) {
+                runCatching {
+                    builder.cache(Cache(File(cacheDir, "http_cache"), HTTP_CACHE_MAX_BYTES))
+                }
+            }
+            return builder.build()
+        }
+
+        private const val HTTP_CACHE_MAX_BYTES = 15L * 1024L * 1024L
 
         internal fun isRetryableGetError(method: String, result: ApiResult<*>): Boolean {
             if (!method.equals("GET", ignoreCase = true)) return false

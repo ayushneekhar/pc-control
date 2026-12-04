@@ -2,7 +2,7 @@
 -keepattributes SourceFile,LineNumberTable,*Annotation*,Signature,InnerClasses,EnclosingMethod
 
 # ------------------------------------------------------------------
-# kotlinx.serialization
+# kotlinx.serialization (covers Navigation Compose @Serializable routes too)
 # ------------------------------------------------------------------
 -keep,includedescriptorclasses class com.neekhar.pccontrol.**$$serializer { *; }
 -keepclassmembers class com.neekhar.pccontrol.** {
@@ -19,9 +19,6 @@
     kotlinx.serialization.KSerializer serializer(...);
 }
 
-# Navigation Compose type-safe routes
--keep class com.neekhar.pccontrol.navigation.** { *; }
-
 # ------------------------------------------------------------------
 # OkHttp & Okio
 # ------------------------------------------------------------------
@@ -34,19 +31,14 @@
 -keepnames class okhttp3.internal.publicsuffix.PublicSuffixDatabase
 
 # ------------------------------------------------------------------
-# Firebase Messaging
+# Firebase Messaging (AAR bundles its own consumer rules)
 # ------------------------------------------------------------------
--keep class com.google.firebase.messaging.** { *; }
--keep class com.google.android.gms.** { *; }
 -dontwarn com.google.firebase.**
 
 # ------------------------------------------------------------------
-# WebRTC (org.webrtc / Stream WebRTC)
+# WebRTC (JNI native methods + @CalledByNative callbacks + class names for FindClass)
 # ------------------------------------------------------------------
--keep class org.webrtc.** { *; }
--keepclassmembers class org.webrtc.** { *; }
--keep class io.getstream.** { *; }
--keepclassmembers class io.getstream.** { *; }
+-keepnames class org.webrtc.**
 -keepclasseswithmembernames,includedescriptorclasses class * {
     native <methods>;
 }
@@ -59,13 +51,7 @@
 -dontwarn io.getstream.**
 
 # ------------------------------------------------------------------
-# Media3 / ExoPlayer
+# Media3 / ExoPlayer & Coil 3 (each AAR bundles its own consumer ProGuard rules)
 # ------------------------------------------------------------------
--keep class androidx.media3.** { *; }
 -dontwarn androidx.media3.**
-
-# ------------------------------------------------------------------
-# Coil 3
-# ------------------------------------------------------------------
--keep class coil3.** { *; }
 -dontwarn coil3.**

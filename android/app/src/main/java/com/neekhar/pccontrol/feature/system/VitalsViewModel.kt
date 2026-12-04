@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.network.PcApiClient
 import com.neekhar.pccontrol.core.storage.LocalCache
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -14,24 +15,32 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class VitalsViewModel(
     private val api: PcApiClient,
     private val cache: LocalCache,
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(loadCachedInitialState())
+    private val _uiState = MutableStateFlow(VitalsUiState())
     val uiState: StateFlow<VitalsUiState> = _uiState.asStateFlow()
 
     private var pollingJob: Job? = null
     private var consecutiveFailures = 0
+    private var lastCachePersistMs = 0L
 
-    private fun loadCachedInitialState(): VitalsUiState {
-        val cached = cache.get<VitalsResponse>(CACHE_KEY)
-        return VitalsUiState(
-            vitals = cached,
-            history = cached?.hist?.takeLast(MAX_HISTORY).orEmpty(),
-        )
+    init {
+        viewModelScope.launch {
+            val cached = withContext(Dispatchers.IO) { cache.get<VitalsResponse>(CACHE_KEY) }
+            if (cached != null) {
+                _uiState.update { cur ->
+                    if (cur.vitals != null) cur else cur.copy(
+                        vitals = cached,
+                        history = cached.hist.takeLast(MAX_HISTORY),
+                    )
+                }
+            }
+        }
     }
 
     fun startPolling() {
@@ -62,7 +71,11 @@ class VitalsViewModel(
                                 prev
                             }
                         }
-                        cache.putAsync(CACHE_KEY, data.copy(hist = nextHist, procs = null))
+                        val nowMs = System.currentTimeMillis()
+                        if (nowMs - lastCachePersistMs >= CACHE_PERSIST_INTERVAL_MS) {
+                            lastCachePersistMs = nowMs
+                            cache.putAsync(CACHE_KEY, data.copy(hist = nextHist, procs = null))
+                        }
                         _uiState.update { cur ->
                             cur.copy(
                                 vitals = data,
@@ -92,6 +105,14 @@ class VitalsViewModel(
     fun stopPolling() {
         pollingJob?.cancel()
         pollingJob = null
+        val cur = _uiState.value
+        val latest = cur.vitals
+        if (latest != null) {
+            lastCachePersistMs = System.currentTimeMillis()
+            viewModelScope.launch {
+                cache.putAsync(CACHE_KEY, latest.copy(hist = cur.history, procs = null))
+            }
+        }
     }
 
     fun toggleProcesses(enabled: Boolean) {
@@ -128,6 +149,7 @@ class VitalsViewModel(
 
     companion object {
         private const val POLL_INTERVAL_MS = 2_000L
+        private const val CACHE_PERSIST_INTERVAL_MS = 30_000L
         private const val MAX_HISTORY = 300
         private const val CACHE_KEY = "vitals:snapshot"
 

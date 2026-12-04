@@ -756,6 +756,7 @@ class T3DeliveryStateStore:
             "_msg_set": set(),
             "delivered_run_ids": [],
             "_run_set": set(),
+            "submitted_runs": {},
         }
 
     def _entry_locked(self, thread_id: str) -> dict[str, Any]:
@@ -808,6 +809,18 @@ class T3DeliveryStateStore:
                         rid.strip(),
                         self.max_run_ids,
                     )
+            raw_sub = info.get("submitted_runs")
+            if isinstance(raw_sub, dict):
+                for rid, uid in raw_sub.items():
+                    if isinstance(rid, str) and rid.strip():
+                        rid_s = rid.strip()
+                        if rid_s not in entry["_run_set"]:
+                            entry["submitted_runs"][rid_s] = (
+                                uid.strip() if isinstance(uid, str) and uid.strip() else ""
+                            )
+                while len(entry["submitted_runs"]) > self.max_run_ids:
+                    oldest = next(iter(entry["submitted_runs"]))
+                    entry["submitted_runs"].pop(oldest, None)
             self._threads[tid.strip()] = entry
 
     def _save_locked(self) -> None:
@@ -822,6 +835,7 @@ class T3DeliveryStateStore:
                     "last_position": entry["last_position"],
                     "delivered_message_ids": list(entry["delivered_message_ids"]),
                     "delivered_run_ids": list(entry["delivered_run_ids"]),
+                    "submitted_runs": dict(entry["submitted_runs"]),
                 }
                 for tid, entry in self._threads.items()
             },
@@ -912,6 +926,7 @@ class T3DeliveryStateStore:
                     rid_clean,
                     self.max_run_ids,
                 )
+                entry["submitted_runs"].pop(rid_clean, None)
             if isinstance(max_position, int):
                 prev = entry["last_position"]
                 if prev is None or max_position > prev:
@@ -921,6 +936,94 @@ class T3DeliveryStateStore:
             except OSError:
                 pass
             return True
+
+    def record_submitted(
+        self,
+        thread_id: str,
+        run_id: str,
+        *,
+        user_id: str | None = None,
+    ) -> None:
+        """Persist that pc-api originated `run_id` on `thread_id` (optionally paired with `user_id`)."""
+        tid = (thread_id or "").strip()
+        rid = (run_id or "").strip()
+        uid = (user_id or "").strip()
+        if not tid or not rid:
+            return
+        with self._lock:
+            entry = self._entry_locked(tid)
+            if rid in entry["_run_set"]:
+                return
+            existing = entry["submitted_runs"].get(rid)
+            if rid in entry["submitted_runs"] and (existing == uid or (not uid and existing)):
+                return
+            entry["submitted_runs"][rid] = uid
+            while len(entry["submitted_runs"]) > self.max_run_ids:
+                oldest = next(iter(entry["submitted_runs"]))
+                entry["submitted_runs"].pop(oldest, None)
+            try:
+                self._save_locked()
+            except OSError:
+                pass
+
+    def clear_submitted(self, thread_id: str, run_id: str) -> None:
+        """Remove a run from pending submitted runs (e.g. after cancellation/interrupt/reassignment)."""
+        tid = (thread_id or "").strip()
+        rid = (run_id or "").strip()
+        if not tid or not rid:
+            return
+        with self._lock:
+            entry = self._threads.get(tid)
+            if not entry or rid not in entry["submitted_runs"]:
+                return
+            entry["submitted_runs"].pop(rid, None)
+            try:
+                self._save_locked()
+            except OSError:
+                pass
+
+    def get_submitted_user_id(self, thread_id: str, run_id: str) -> tuple[bool, str | None]:
+        """Return (is_submitted_by_pcapi, user_id_or_none) for (thread_id, run_id)."""
+        tid = (thread_id or "").strip()
+        rid = (run_id or "").strip()
+        if not tid or not rid:
+            return False, None
+        with self._lock:
+            entry = self._threads.get(tid)
+            if not entry or rid not in entry["submitted_runs"]:
+                return False, None
+            uid = entry["submitted_runs"].get(rid) or ""
+            return True, (uid if uid else None)
+
+    def is_submitted_for_other_user(
+        self,
+        thread_id: str,
+        run_id: str,
+        user_id: str | None,
+    ) -> bool:
+        """Return True if `run_id` was submitted by pc-api for a different user message."""
+        tid = (thread_id or "").strip()
+        rid = (run_id or "").strip()
+        cur_uid = (user_id or "").strip()
+        if not tid or not rid:
+            return False
+        with self._lock:
+            entry = self._threads.get(tid)
+            if not entry or rid not in entry["submitted_runs"]:
+                return False
+            stored_uid = entry["submitted_runs"].get(rid) or ""
+            return bool(stored_uid and cur_uid and stored_uid != cur_uid)
+
+    def list_pending_submitted_runs(self, thread_id: str) -> list[str]:
+        """Return pc-api-submitted runIds on `thread_id` that have not been marked delivered yet."""
+        tid = (thread_id or "").strip()
+        if not tid:
+            return []
+        with self._lock:
+            entry = self._threads.get(tid)
+            if not entry:
+                return []
+            return [rid for rid in entry["submitted_runs"] if rid not in entry["_run_set"]]
 
     def record_consumed(
         self,
@@ -938,12 +1041,15 @@ class T3DeliveryStateStore:
             changed = False
             for rid in run_ids:
                 if isinstance(rid, str) and rid.strip():
+                    rid_s = rid.strip()
                     if _bounded_append_unique(
                         entry["delivered_run_ids"],
                         entry["_run_set"],
-                        rid.strip(),
+                        rid_s,
                         self.max_run_ids,
                     ):
+                        changed = True
+                    if entry["submitted_runs"].pop(rid_s, None) is not None:
                         changed = True
             for mid in message_ids:
                 if isinstance(mid, str) and mid.strip():
@@ -1007,6 +1113,11 @@ class T3RunCoordinator:
     def begin_send(self, thread_id: str) -> _ActiveSendSession:
         session = _ActiveSendSession(thread_id=thread_id)
         with self._lock:
+            prev = self._active_by_thread.get(thread_id)
+            if prev is not None and prev.deferred_settled:
+                # Preserve any deferred settled runs from an overlapping/interrupted session.
+                session.deferred_settled.extend(dict(ev) for ev in prev.deferred_settled)
+                prev.deferred_settled.clear()
             self._active_by_thread[thread_id] = session
         return session
 
@@ -2102,6 +2213,7 @@ class T3ThreadAdapter:
         after_pos: int | None,
         *,
         page_limit: int = 100,
+        strict_run_id: bool = False,
     ) -> _T3RunMessages:
         assistant_items: list[dict[str, Any]] = []
         all_items: list[dict[str, Any]] = []
@@ -2134,7 +2246,10 @@ class T3ThreadAdapter:
                     max_position = pos
                 item_type = item.get("type")
                 item_run_id = item.get("runId")
-                run_matches = not run_id or not item_run_id or item_run_id == run_id
+                if strict_run_id and run_id:
+                    run_matches = item_run_id == run_id
+                else:
+                    run_matches = not run_id or not item_run_id or item_run_id == run_id
                 if item_type == "user_message" and run_matches:
                     has_user_message = True
                     continue
@@ -2157,11 +2272,16 @@ class T3ThreadAdapter:
             next_pos = res.get("nextPosition")
             if isinstance(next_pos, int) and (max_position is None or next_pos > max_position):
                 max_position = next_pos
+            if cur_after is None:
+                # Without afterPosition, t3_thread_read returns newest-first; page 1 has the latest items.
+                break
             if not has_more or not isinstance(next_pos, int):
                 break
-            if cur_after is not None and next_pos <= cur_after:
+            if next_pos <= cur_after:
                 break
             cur_after = next_pos
+        if len(assistant_items) > 1 and all(isinstance(it.get("position"), int) for it in assistant_items):
+            assistant_items.sort(key=lambda it: int(it["position"]))
         return _T3RunMessages(
             assistant_items=assistant_items,
             has_user_message=has_user_message,
@@ -2180,8 +2300,15 @@ class T3ThreadAdapter:
         allow_fallback_latest: bool = False,
     ) -> _T3RunMessages:
         res = self._fetch_run_messages_once(thread_id, run_id, after_pos)
-        if allow_fallback_latest and after_pos is not None and not res.assistant_items and not res.has_user_message:
-            res = self._fetch_run_messages_once(thread_id, run_id, None, page_limit=50)
+        if after_pos is not None and not res.assistant_items:
+            if allow_fallback_latest and not res.has_user_message:
+                res = self._fetch_run_messages_once(thread_id, run_id, None, page_limit=50)
+            elif run_id:
+                fb = self._fetch_run_messages_once(
+                    thread_id, run_id, None, page_limit=50, strict_run_id=True
+                )
+                if fb.assistant_items or fb.has_user_message:
+                    res = fb
         return res
 
     def _fetch_run_messages_with_retries(
@@ -2232,6 +2359,7 @@ class T3ThreadAdapter:
     ) -> tuple[str | None, str]:
         """Find the next unseen run chronologically after `current_run_id`."""
         cur_ord = cls._run_ordinal(current_run_id)
+        skipped_run_ids: set[str] = set()
         runs = [r for r in (recent_runs or []) if isinstance(r, dict)]
         if runs:
             cur_idx: int | None = None
@@ -2253,7 +2381,9 @@ class T3ThreadAdapter:
                 if cur_ord is not None and isinstance(r_ord, int) and r_ord <= cur_ord:
                     continue
                 r_status = str(r.get("status") or "").strip().lower()
-                if r_status == "cancelled":
+                if r_status in ("cancelled", "queued", "pending"):
+                    # Queued/pending runs belong to separate queued user prompts, never continuations.
+                    skipped_run_ids.add(rid_s)
                     continue
                 return rid_s, r_status
 
@@ -2264,7 +2394,7 @@ class T3ThreadAdapter:
             if not isinstance(rid, str) or not rid.strip():
                 continue
             rid_s = rid.strip()
-            if rid_s in seen_run_ids:
+            if rid_s in seen_run_ids or rid_s in skipped_run_ids:
                 continue
             r_ord = cls._run_ordinal(rid_s)
             if cur_ord is not None and isinstance(r_ord, int) and r_ord <= cur_ord:
@@ -2280,7 +2410,12 @@ class T3ThreadAdapter:
             ("latestRunId", str(th.get("status") or "").strip().lower()),
         ):
             cand = th.get(key)
-            if isinstance(cand, str) and cand.strip() and cand.strip() not in seen_run_ids:
+            if (
+                isinstance(cand, str)
+                and cand.strip()
+                and cand.strip() not in seen_run_ids
+                and cand.strip() not in skipped_run_ids
+            ):
                 cand_s = cand.strip()
                 c_ord = cls._run_ordinal(cand_s)
                 if cur_ord is not None and isinstance(c_ord, int) and c_ord <= cur_ord:
@@ -2300,7 +2435,12 @@ class T3ThreadAdapter:
                 continue
             if min_position is not None and isinstance(pos, int) and pos <= min_position:
                 continue
-            if isinstance(irid, str) and irid.strip() and irid.strip() not in seen_run_ids:
+            if (
+                isinstance(irid, str)
+                and irid.strip()
+                and irid.strip() not in seen_run_ids
+                and irid.strip() not in skipped_run_ids
+            ):
                 irid_s = irid.strip()
                 i_ord = cls._run_ordinal(irid_s)
                 if cur_ord is not None and isinstance(i_ord, int) and i_ord <= cur_ord:
@@ -2725,10 +2865,39 @@ class T3ThreadAdapter:
         is_primary: bool,
         on_delta: Callable[[str], None] | None = None,
         stream_state: dict[str, Any] | None = None,
+        record_submitted: Callable[[str | None], None] | None = None,
     ) -> tuple[str | None, str, dict[str, Any], int]:
         """Block via `t3_thread_wait` with decoupled 200-250ms activity/delta polling until `run_id` settles."""
         last_waited: dict[str, Any] = {}
         poll_lock = threading.Lock()
+        prev_t3_active_run_id: str | None = (
+            active_run_id if (is_t3_queued and active_run_id and active_run_id != run_id) else None
+        )
+
+        def _recover_prev_active_before_unqueue(waited_payload: dict[str, Any]) -> None:
+            nonlocal prev_t3_active_run_id
+            prev_rid = prev_t3_active_run_id
+            prev_t3_active_run_id = None
+            if not prev_rid or prev_rid == run_id or coordinator is None or on_unsolicited_runs is None:
+                return
+            is_sub, _ = coordinator.delivery_store.get_submitted_user_id(thread_id, prev_rid)
+            if not is_sub or coordinator.delivery_store.has_run(thread_id, prev_rid):
+                return
+            w_runs = waited_payload.get("recentRuns") if isinstance(waited_payload.get("recentRuns"), list) else []
+            for r in w_runs:
+                if isinstance(r, dict) and r.get("runId") == prev_rid:
+                    st = str(r.get("status") or "").strip().lower()
+                    if st in ("failed", "cancelled", "interrupted", "rolled_back"):
+                        coordinator.delivery_store.clear_submitted(thread_id, prev_rid)
+                        return
+                    if st in _T3_IN_PROGRESS_STATUSES:
+                        return
+                    break
+            on_unsolicited_runs(
+                thread_id,
+                [{"thread_id": thread_id, "run_id": prev_rid, "outcome": "completed", "sync": True}],
+            )
+
         shared_state: dict[str, Any] = {
             "activity_pos": activity_pos,
             "run_id": run_id,
@@ -2798,12 +2967,15 @@ class T3ThreadAdapter:
                     run_id = promoted_id
                     queued_run_id = None
                     active_run_id = promoted_id
+                    prev_t3_active_run_id = None
                     is_t3_queued = False
                     if prev_latest_run_id == run_id:
                         prev_latest_run_id = None
                     with poll_lock:
                         shared_state["run_id"] = run_id
                         shared_state["prev_latest_run_id"] = prev_latest_run_id
+                    if record_submitted is not None:
+                        record_submitted(run_id)
                     if coordinator is not None and session is not None:
                         pre = coordinator.register_run(session, run_id, is_primary=is_primary)
                         if pre and on_unsolicited_runs is not None:
@@ -2834,12 +3006,15 @@ class T3ThreadAdapter:
                     run_id = promoted_after
                     queued_run_id = None
                     active_run_id = promoted_after
+                    prev_t3_active_run_id = None
                     is_t3_queued = False
                     if prev_latest_run_id == run_id:
                         prev_latest_run_id = None
                     with poll_lock:
                         shared_state["run_id"] = run_id
                         shared_state["prev_latest_run_id"] = prev_latest_run_id
+                    if record_submitted is not None:
+                        record_submitted(run_id)
                     if coordinator is not None and session is not None:
                         pre = coordinator.register_run(session, run_id, is_primary=is_primary)
                         if pre and on_unsolicited_runs is not None:
@@ -2854,7 +3029,10 @@ class T3ThreadAdapter:
                     waited_active_str = waited_active_rid.strip()
                     if waited_active_str != run_id:
                         active_run_id = waited_active_str
+                        if is_t3_queued:
+                            prev_t3_active_run_id = waited_active_str
                     elif is_t3_queued:
+                        _recover_prev_active_before_unqueue(last_waited)
                         is_t3_queued = False
                         queued_run_id = None
                         active_run_id = run_id
@@ -2867,21 +3045,27 @@ class T3ThreadAdapter:
                 with poll_lock:
                     shared_state["run_id"] = run_id
                     shared_state["allow_poll"] = not is_stale
-                if run_id and run_id != prev_run_id and coordinator is not None and session is not None:
-                    pre = coordinator.register_run(session, run_id, is_primary=is_primary)
-                    if pre and on_unsolicited_runs is not None:
-                        on_unsolicited_runs(thread_id, pre)
+                if run_id and run_id != prev_run_id:
+                    if is_primary and record_submitted is not None:
+                        record_submitted(run_id)
+                    if coordinator is not None and session is not None:
+                        pre = coordinator.register_run(session, run_id, is_primary=is_primary)
+                        if pre and on_unsolicited_runs is not None:
+                            on_unsolicited_runs(thread_id, pre)
                 waited_run_status = str(waited_run.get("status") or last_waited.get("status") or "").strip().lower()
                 if waited_run_status == "queued" and run_id:
                     if not is_t3_queued or queued_run_id != run_id:
                         is_t3_queued = True
                         queued_run_id = run_id
+                        if active_run_id and active_run_id != run_id:
+                            prev_t3_active_run_id = active_run_id
                         notify_t3_state(run_id, queued_run_id, active_run_id, is_t3_queued)
                 elif is_t3_queued and (
                     waited_run_status in ("running", "starting", "in_progress")
                     or status in _T3_TERMINAL_STATUSES
                     or status == "idle"
                 ):
+                    _recover_prev_active_before_unqueue(last_waited)
                     is_t3_queued = False
                     queued_run_id = None
                     active_run_id = run_id
@@ -3009,6 +3193,7 @@ class T3ThreadAdapter:
         coordinator: T3RunCoordinator | None = None,
         is_stopped: Callable[[], bool] | None = None,
         on_unsolicited_runs: Callable[[str, list[dict[str, Any]]], None] | None = None,
+        user_id: str | None = None,
     ) -> str:
         state = self._read_thread_state()
         thread_id = state.get("thread_id") if isinstance(state.get("thread_id"), str) else None
@@ -3021,6 +3206,10 @@ class T3ThreadAdapter:
         active_run_id: str | None = None
         is_t3_queued = False
         session: _ActiveSendSession | None = None
+
+        def _record_submitted(rid: str | None) -> None:
+            if coordinator is not None and thread_id and rid:
+                coordinator.delivery_store.record_submitted(thread_id, rid, user_id=user_id)
 
         def _notify_t3_state(
             rid: str | None = None,
@@ -3054,7 +3243,21 @@ class T3ThreadAdapter:
         consumed_run_ids: list[str] = []
         consumed_message_ids: list[str] = []
         released_unsolicited_runs: list[str] = []
+        observed_recent_runs: list[dict[str, Any]] = []
         chain_max_pos: int | None = None
+
+        def _merge_recent_runs(runs: Any) -> None:
+            if not isinstance(runs, list):
+                return
+            by_id: dict[str, dict[str, Any]] = {
+                str(r.get("runId")).strip(): r
+                for r in observed_recent_runs
+                if isinstance(r, dict) and isinstance(r.get("runId"), str) and r.get("runId").strip()
+            }
+            for r in runs:
+                if isinstance(r, dict) and isinstance(r.get("runId"), str) and r.get("runId").strip():
+                    by_id[str(r["runId"]).strip()] = r
+            observed_recent_runs[:] = list(by_id.values())
 
         try:
             if thread_id:
@@ -3166,6 +3369,7 @@ class T3ThreadAdapter:
                         queued_run_id = sent_queued_run_id
                         is_t3_queued = True
                     if coordinator is not None and session is not None and run_id:
+                        _record_submitted(run_id)
                         pre = coordinator.register_run(session, run_id, is_primary=True)
                         if pre and on_unsolicited_runs is not None:
                             on_unsolicited_runs(thread_id, pre)
@@ -3237,6 +3441,7 @@ class T3ThreadAdapter:
                 if coordinator is not None:
                     session = coordinator.begin_send(thread_id)
                     if run_id:
+                        _record_submitted(run_id)
                         coordinator.register_run(session, run_id, is_primary=True)
                 _notify_t3_state(run_id, queued_run_id, active_run_id, is_t3_queued)
 
@@ -3268,7 +3473,9 @@ class T3ThreadAdapter:
                 is_primary=True,
                 on_delta=on_delta,
                 stream_state=stream_state,
+                record_submitted=_record_submitted,
             )
+            _merge_recent_runs(last_waited.get("recentRuns"))
             if is_stopped is not None and is_stopped():
                 return "(no response)"
 
@@ -3276,6 +3483,7 @@ class T3ThreadAdapter:
                 coordinator.set_checking_continuation(session)
 
             cur_msgs = self._fetch_run_messages_with_retries(thread_id, run_id, start_pos)
+            _merge_recent_runs(cur_msgs.recent_runs)
             seen_run_ids: set[str] = set()
             if prev_latest_run_id:
                 seen_run_ids.add(prev_latest_run_id)
@@ -3316,10 +3524,16 @@ class T3ThreadAdapter:
                 if not next_run_id:
                     break
 
+                if coordinator is not None and coordinator.delivery_store.is_submitted_for_other_user(
+                    thread_id, next_run_id, user_id
+                ):
+                    break
+
                 probe_after = chain_max_pos if chain_max_pos is not None else start_pos
                 next_msgs = self._fetch_run_messages(
                     thread_id, next_run_id, probe_after, allow_fallback_latest=False
                 )
+                _merge_recent_runs(next_msgs.recent_runs)
 
                 if next_msgs.has_user_message:
                     if can_detect_unsolicited_race and cur_run_id:
@@ -3333,6 +3547,7 @@ class T3ThreadAdapter:
                         chain_texts.clear()
                         released_unsolicited_runs.append(racing_rid)
                         if coordinator is not None and session is not None:
+                            coordinator.delivery_store.clear_submitted(thread_id, racing_rid)
                             coordinator.release_run(session, racing_rid)
                         if on_unsolicited_runs is not None:
                             on_unsolicited_runs(
@@ -3341,6 +3556,7 @@ class T3ThreadAdapter:
                             )
                         seen_run_ids.add(next_run_id)
                         consumed_run_ids.append(next_run_id)
+                        _record_submitted(next_run_id)
                         if coordinator is not None and session is not None:
                             coordinator.register_run(session, next_run_id, is_primary=True)
                         _notify_t3_state(next_run_id, None, next_run_id, False)
@@ -3367,18 +3583,22 @@ class T3ThreadAdapter:
                                 is_primary=True,
                                 on_delta=on_delta,
                                 stream_state=stream_state,
+                                record_submitted=_record_submitted,
                             )
+                            _merge_recent_runs(last_waited.get("recentRuns"))
                             if is_stopped is not None and is_stopped():
                                 break
                             next_msgs = self._fetch_run_messages_with_retries(
                                 thread_id, next_run_id, probe_after
                             )
+                            _merge_recent_runs(next_msgs.recent_runs)
                         else:
                             last_waited = {}
                             if not next_msgs.assistant_items:
                                 next_msgs = self._fetch_run_messages_with_retries(
                                     thread_id, next_run_id, probe_after
                                 )
+                                _merge_recent_runs(next_msgs.recent_runs)
                         next_text = next_msgs.joined_text()
                         if next_text:
                             chain_texts.append(next_text)
@@ -3393,15 +3613,16 @@ class T3ThreadAdapter:
                     # Next run belongs to a separate user message, not a continuation of ours.
                     break
 
-                # Continuation run (no user_message item): stay in working state until it settles.
+                # Candidate continuation run (no user_message seen yet): stay in working state until it settles,
+                # then re-verify it still has no user_message before consuming it into this turn's reply.
                 can_detect_unsolicited_race = False
                 seen_run_ids.add(next_run_id)
-                consumed_run_ids.append(next_run_id)
                 if coordinator is not None and session is not None:
                     coordinator.consume_deferred_run(session, next_run_id)
                 _notify_t3_state(next_run_id, None, next_run_id, False)
 
                 if next_status in ("failed", "cancelled", "interrupted", "rolled_back"):
+                    consumed_run_ids.append(next_run_id)
                     if not chain_texts:
                         raise RuntimeError(f"{self.engine_label} run {next_status}: {next_status}")
                     break
@@ -3429,18 +3650,32 @@ class T3ThreadAdapter:
                         on_delta=on_delta,
                         stream_state=stream_state,
                     )
+                    _merge_recent_runs(last_waited.get("recentRuns"))
                     if is_stopped is not None and is_stopped():
                         break
                     next_msgs = self._fetch_run_messages_with_retries(
                         thread_id, next_run_id, probe_after
                     )
+                    _merge_recent_runs(next_msgs.recent_runs)
                 else:
                     last_waited = {}
                     if not next_msgs.assistant_items:
                         next_msgs = self._fetch_run_messages_with_retries(
                             thread_id, next_run_id, probe_after
                         )
+                        _merge_recent_runs(next_msgs.recent_runs)
 
+                if next_msgs.has_user_message:
+                    # A separate queued user turn materialized its user_message right after we probed:
+                    # do NOT swallow it into this reply; release it for its own delivery.
+                    if next_run_id:
+                        if coordinator is not None and session is not None:
+                            coordinator.release_run(session, next_run_id)
+                        released_unsolicited_runs.append(next_run_id)
+                    break
+
+                if next_run_id:
+                    consumed_run_ids.append(next_run_id)
                 next_text = next_msgs.joined_text()
                 if next_text:
                     chain_texts.append(next_text)
@@ -3457,6 +3692,25 @@ class T3ThreadAdapter:
             return "\n\n".join(chain_texts) or "(no response)"
         finally:
             if coordinator is not None and session is not None and thread_id:
+                consumed_set_final = {
+                    r.strip() for r in consumed_run_ids if isinstance(r, str) and r.strip()
+                }
+                pending_sub = coordinator.delivery_store.list_pending_submitted_runs(thread_id)
+                if pending_sub and observed_recent_runs:
+                    recent_by_id = {
+                        str(r.get("runId")).strip(): str(r.get("status") or "").strip().lower()
+                        for r in observed_recent_runs
+                        if isinstance(r, dict) and isinstance(r.get("runId"), str) and r.get("runId").strip()
+                    }
+                    for sub_rid in pending_sub:
+                        if sub_rid in consumed_set_final:
+                            continue
+                        st = recent_by_id.get(sub_rid)
+                        if st == "completed":
+                            if sub_rid not in released_unsolicited_runs:
+                                released_unsolicited_runs.append(sub_rid)
+                        elif st in ("failed", "cancelled", "interrupted", "rolled_back"):
+                            coordinator.delivery_store.clear_submitted(thread_id, sub_rid)
                 leftover = coordinator.end_send(
                     session,
                     consumed_run_ids=consumed_run_ids,
@@ -4074,9 +4328,12 @@ class T3RunEventWatcher:
                         outcome = str(data.get("outcome") or data.get("status") or "").strip().lower()
                         if tid and rid and tid in thread_map:
                             should_deliver = self.coordinator.on_run_settled(tid, rid, outcome)
-                            if should_deliver and outcome == "completed":
-                                engine, adapter = thread_map[tid]
-                                self.enqueue_delivery(engine, adapter, tid, rid)
+                            if should_deliver:
+                                if outcome == "completed":
+                                    engine, adapter = thread_map[tid]
+                                    self.enqueue_delivery(engine, adapter, tid, rid)
+                                elif outcome in ("failed", "cancelled", "interrupted", "rolled_back"):
+                                    self.delivery_store.clear_submitted(tid, rid)
                     elif method == "notifications/events/terminated":
                         saw_terminated = True
                         break
@@ -4203,6 +4460,7 @@ class ChatManager:
         self.run_coordinator = T3RunCoordinator(self.delivery_store)
         self.progress_min_interval = max(0.0, float(progress_min_interval))
         self._lock = threading.Lock()
+        self._delivery_lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._fresh_next: dict[str, bool] = {"claude": False, "gemini": False}
         self._in_flight = 0
@@ -4295,6 +4553,7 @@ class ChatManager:
         engine: str,
         text: str,
         progress: dict[str, Any] | None = None,
+        reply_to: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         now = self._monotonic_now()
         rec: dict[str, Any] = {
@@ -4306,6 +4565,8 @@ class ChatManager:
             "status": "done",
             "error": None,
         }
+        if reply_to:
+            rec["reply_to"] = reply_to
         if progress is not None:
             rec["progress"] = progress
         msg = self.store.append(rec)
@@ -4330,32 +4591,70 @@ class ChatManager:
         thread_id: str,
         run_id: str,
     ) -> bool:
-        """Fetch and deliver the final assistant message of an unsolicited T3 run (deduped by messageId)."""
+        """Fetch and deliver the assistant message of an unsolicited or orphaned T3 run (deduped by messageId)."""
         tid = (thread_id or "").strip()
         rid = (run_id or "").strip()
         if not tid or not rid:
             return False
-        if self.delivery_store.has_run(tid, rid):
-            return False
         if not hasattr(adapter, "_fetch_run_messages_with_retries"):
             return False
-        last_pos = self.delivery_store.last_position(tid)
-        try:
-            run_msgs = adapter._fetch_run_messages_with_retries(
-                tid,
-                rid,
-                last_pos,
-                allow_fallback_latest=True,
-            )
-        except Exception as exc:
-            print(f"chat unsolicited fetch failed ({tid} {rid}): {exc}", file=sys.stderr, flush=True)
-            return False
+        with self._delivery_lock:
+            if self.delivery_store.has_run(tid, rid):
+                return False
+            is_pcapi_submitted, submitted_user_id = self.delivery_store.get_submitted_user_id(tid, rid)
+            last_pos = self.delivery_store.last_position(tid)
+            try:
+                run_msgs = adapter._fetch_run_messages_with_retries(
+                    tid,
+                    rid,
+                    last_pos,
+                    allow_fallback_latest=True,
+                )
+            except Exception as exc:
+                print(f"chat unsolicited fetch failed ({tid} {rid}): {exc}", file=sys.stderr, flush=True)
+                return False
 
-        # On the Gemini thread shared with gemini-agent/bridge.py:
-        # - External runs with a user_message belong to bridge.py (Telegram or <wake>), which owns delivery.
-        # - Provider-initiated runs (no user_message) respect last_channel.json when explicitly 'telegram'.
-        if getattr(adapter, "shared_with_telegram", False):
-            if run_msgs.has_user_message or self._read_last_channel() == "telegram":
+            # Respect T3 run status if recentRuns reports a non-completed outcome or still running.
+            for r in run_msgs.recent_runs:
+                if isinstance(r, dict) and r.get("runId") == rid:
+                    r_status = str(r.get("status") or "").strip().lower()
+                    if r_status in ("failed", "cancelled", "interrupted", "rolled_back"):
+                        self.delivery_store.clear_submitted(tid, rid)
+                        return False
+                    if r_status in _T3_IN_PROGRESS_STATUSES:
+                        return False
+                    break
+
+            # On the Gemini thread shared with gemini-agent/bridge.py:
+            # - External runs with a user_message belong to bridge.py (Telegram or <wake>), which owns delivery,
+            #   UNLESS pc-api itself originated the run (e.g. orphaned by restart, failed stop, or queued race).
+            # - Provider-initiated runs (no user_message) respect last_channel.json when explicitly 'telegram'.
+            if getattr(adapter, "shared_with_telegram", False) and not is_pcapi_submitted:
+                if run_msgs.has_user_message or self._read_last_channel() == "telegram":
+                    self.delivery_store.record_consumed(
+                        tid,
+                        run_ids=[rid],
+                        message_ids=run_msgs.message_ids(),
+                        max_position=run_msgs.max_position,
+                    )
+                    return False
+
+            if not run_msgs.assistant_items:
+                self.delivery_store.record_consumed(
+                    tid,
+                    run_ids=[rid],
+                    max_position=run_msgs.max_position,
+                )
+                return False
+
+            final_item = run_msgs.assistant_items[-1]
+            final_text = (
+                run_msgs.joined_text().strip()
+                if is_pcapi_submitted
+                else str(final_item.get("text") or "").strip()
+            )
+            final_mid = final_item.get("message_id")
+            if not final_text:
                 self.delivery_store.record_consumed(
                     tid,
                     run_ids=[rid],
@@ -4364,45 +4663,59 @@ class ChatManager:
                 )
                 return False
 
-        if not run_msgs.assistant_items:
-            self.delivery_store.record_consumed(
+            claimed = self.delivery_store.claim_unsolicited(
                 tid,
-                run_ids=[rid],
+                run_id=rid,
+                message_id=str(final_mid) if isinstance(final_mid, str) and final_mid else None,
+                all_message_ids=run_msgs.message_ids(),
                 max_position=run_msgs.max_position,
             )
-            return False
+            if not claimed:
+                return False
 
-        final_item = run_msgs.assistant_items[-1]
-        final_text = str(final_item.get("text") or "").strip()
-        final_mid = final_item.get("message_id")
-        if not final_text:
-            self.delivery_store.record_consumed(
-                tid,
-                run_ids=[rid],
-                message_ids=run_msgs.message_ids(),
-                max_position=run_msgs.max_position,
+            # Keep adapter's last known runId fresh so fast-path sends don't compare against a stale run.
+            last_known_map = getattr(adapter, "_last_known_run_id", None)
+            if isinstance(last_known_map, dict):
+                prev_known = last_known_map.get(tid)
+                prev_ord = T3ThreadAdapter._run_ordinal(prev_known)
+                cur_ord = T3ThreadAdapter._run_ordinal(rid)
+                if not prev_known or (
+                    cur_ord is not None and (prev_ord is None or cur_ord > prev_ord)
+                ):
+                    last_known_map[tid] = rid
+
+            progress_trace: dict[str, Any] | None = None
+            if hasattr(adapter, "fetch_run_activity_trace"):
+                try:
+                    progress_trace = adapter.fetch_run_activity_trace(tid, rid, last_pos)
+                except Exception:
+                    progress_trace = None
+
+            reply_to_id: str | None = None
+            if is_pcapi_submitted and submitted_user_id:
+                orig_user = self.store.get_by_id(submitted_user_id)
+                if orig_user is not None:
+                    reply_to_id = submitted_user_id
+                    if orig_user.get("queued"):
+                        cleared_u = self.store.update(submitted_user_id, queued=False)
+                        if cleared_u is not None:
+                            self._emit(
+                                "message",
+                                {
+                                    "message": _public_message(cleared_u),
+                                    "running": self.is_running(),
+                                    "engine": engine,
+                                    "ts": int(self.clock()),
+                                },
+                            )
+
+            self._append_and_push_standalone(
+                engine=engine,
+                text=final_text,
+                progress=progress_trace,
+                reply_to=reply_to_id,
             )
-            return False
-
-        claimed = self.delivery_store.claim_unsolicited(
-            tid,
-            run_id=rid,
-            message_id=str(final_mid) if isinstance(final_mid, str) and final_mid else None,
-            all_message_ids=run_msgs.message_ids(),
-            max_position=run_msgs.max_position,
-        )
-        if not claimed:
-            return False
-
-        progress_trace: dict[str, Any] | None = None
-        if hasattr(adapter, "fetch_run_activity_trace"):
-            try:
-                progress_trace = adapter.fetch_run_activity_trace(tid, rid, last_pos)
-            except Exception:
-                progress_trace = None
-
-        self._append_and_push_standalone(engine=engine, text=final_text, progress=progress_trace)
-        return True
+            return True
 
     def _dispatch_unsolicited_runs(
         self,
@@ -4418,10 +4731,10 @@ class ChatManager:
             outcome = str(ev.get("outcome") or "completed").strip().lower()
             if not rid or outcome != "completed":
                 continue
-            if self._event_watcher is not None:
-                self._event_watcher.enqueue_delivery(engine, adapter, thread_id, rid)
-            else:
+            if ev.get("sync") or self._event_watcher is None:
                 self.deliver_unsolicited_run(engine, adapter, thread_id, rid)
+            else:
+                self._event_watcher.enqueue_delivery(engine, adapter, thread_id, rid)
 
     # ---- SSE pub/sub
 
@@ -4944,6 +5257,8 @@ class ChatManager:
                 send_kwargs["on_unsolicited_runs"] = (
                     lambda tid, evs, _eng=engine, _adp=adapter: self._dispatch_unsolicited_runs(_eng, _adp, tid, evs)
                 )
+            if self._callable_accepts_param(getattr(adapter, "send", None), "user_id"):
+                send_kwargs["user_id"] = user_id
             raw_reply = adapter.send(text, **send_kwargs)
             if job.get("cancelled") or job.get("stopped"):
                 msg_rec = None
@@ -5507,7 +5822,7 @@ class ChatManager:
                     steer_kwargs["attachments"] = job["attachments"]
                 if t3_thread_id and self._callable_accepts_param(adapter.steer, "thread_id"):
                     steer_kwargs["thread_id"] = t3_thread_id
-                adapter.steer(job["text"], **steer_kwargs)
+                steer_res = adapter.steer(job["text"], **steer_kwargs)
             except Exception as exc:
                 is_race = _is_not_running_steer_error(exc)
                 with self._lock:
@@ -5559,6 +5874,24 @@ class ChatManager:
                     "user_message": pub,
                     "running": running,
                 }
+
+            if isinstance(steer_res, dict):
+                steer_run_obj = steer_res.get("run") if isinstance(steer_res.get("run"), dict) else {}
+                raw_srid = steer_res.get("runId") or steer_res.get("queuedRunId") or steer_run_obj.get("runId")
+                steer_tid = t3_thread_id or (
+                    adapter.active_thread_id() if hasattr(adapter, "active_thread_id") else None
+                )
+                active_rid = active_job.get("t3_run_id") if active_job is not None else None
+                if (
+                    isinstance(steer_tid, str)
+                    and steer_tid.strip()
+                    and isinstance(raw_srid, str)
+                    and raw_srid.strip()
+                    and raw_srid.strip() != active_rid
+                ):
+                    self.delivery_store.record_submitted(
+                        steer_tid.strip(), raw_srid.strip(), user_id=msg_id
+                    )
 
             removed_pending_id: str | None = None
             with self._lock:
@@ -5799,6 +6132,7 @@ class ChatManager:
                 return 409, {"error": "Message already started running"}
             return 502, {"error": _clip(str(exc) or "Failed to cancel queued run", 240)}
 
+        self.delivery_store.clear_submitted(t3_thread_id, t3_queued_run_id)
         with self._lock:
             active_job["cancelled"] = True
             active_job["stopped"] = True

@@ -4410,5 +4410,780 @@ class ChatLatencyOptimizationTests(unittest.TestCase):
                 pcapi.ALLOWED_LOGINS = orig_allowed
 
 
+class DroppedReplyRegressionTests(unittest.TestCase):
+    """Regression tests for dropped-reply races (Run 213 + queued Run 214 162ms gap, multi-queue, restarts)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.hist_path = os.path.join(self.tmp.name, "chat-history.jsonl")
+        self.delivery_path = os.path.join(self.tmp.name, "chat-t3-delivery.json")
+        self.gemini_thread_file = os.path.join(self.tmp.name, "gemini-t3-thread.json")
+        self.claude_thread_file = os.path.join(self.tmp.name, "claude-t3-thread.json")
+        self.last_channel_file = os.path.join(self.tmp.name, "last-channel.json")
+
+    def _write_thread_file(self, path: str, tid: str) -> None:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"thread_id": tid}, f)
+
+    def _wait_for(self, predicate, timeout: float = 3.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.01)
+        return bool(predicate())
+
+    def test_run213_stop_ignored_by_t3_and_queued_run214_162ms_gap_delivers_both_in_order(self):
+        """Exact Run 213 + queued Run 214 (162ms gap) reproduction on shared Gemini thread."""
+        tid = "mcp:d6ec73f4-c600-4935-b07b-2f9647cf7e22"
+        run213 = f"run:thread:{tid}:ordinal:213"
+        run214 = f"run:thread:{tid}:ordinal:214"
+        self._write_thread_file(self.gemini_thread_file, tid)
+
+        client = _FakeEventStreamT3Client()
+        run213_started = threading.Event()
+        run214_queued = threading.Event()
+        release_run213 = threading.Event()
+        release_run214 = threading.Event()
+        state = {"r213_done": False, "r214_started": False, "r214_done": False}
+
+        def handler(name, args):
+            if name == "t3_thread_read" and args.get("limit") == 1:
+                return {
+                    "thread": {"status": "completed", "latestRunId": f"run:thread:{tid}:ordinal:212"},
+                    "items": [{"position": 1796}],
+                }
+            if name == "t3_thread_send":
+                msg = args.get("message", "")
+                if "erst" in msg:
+                    run213_started.set()
+                    return {"threadId": tid, "runId": run213, "status": "running"}
+                run214_queued.set()
+                return {
+                    "threadId": tid,
+                    "queuedRunId": run214,
+                    "status": "queued",
+                    "activeRunId": run213,
+                }
+            if name == "t3_thread_interrupt":
+                # Simulate T3/Antigravity acknowledging interrupt but failing to abort Run 213.
+                return {"interrupted": True, "threadId": tid}
+            if name == "t3_thread_wait":
+                rid = args.get("runId")
+                if rid == run213:
+                    # Wait briefly so handle_stop sets stopped=True while Run 213 keeps running in T3.
+                    time.sleep(0.05)
+                    return {"timedOut": True, "run": {"runId": run213, "status": "running"}}
+                if rid == run214:
+                    if not state["r213_done"]:
+                        release_run213.wait(timeout=3.0)
+                        time.sleep(0.02)
+                        return {
+                            "timedOut": True,
+                            "run": {"runId": run214, "status": "queued"},
+                            "thread": {"status": "running", "activeRunId": run213, "latestRunId": run214},
+                        }
+                    if not state["r214_started"]:
+                        state["r214_started"] = True
+                        return {
+                            "timedOut": True,
+                            "run": {"runId": run214, "status": "running"},
+                            "thread": {"status": "running", "activeRunId": run214, "latestRunId": run214},
+                            "recentRuns": [
+                                {"runId": run214, "ordinal": 214, "status": "running"},
+                                {"runId": run213, "ordinal": 213, "status": "completed"},
+                            ],
+                        }
+                    release_run214.wait(timeout=3.0)
+                    state["r214_done"] = True
+                    return {
+                        "status": "completed",
+                        "run": {"runId": run214, "status": "completed"},
+                        "recentRuns": [
+                            {"runId": run214, "ordinal": 214, "status": "completed"},
+                            {"runId": run213, "ordinal": 213, "status": "completed"},
+                        ],
+                    }
+            if name == "t3_thread_read" and args.get("view") == "messages":
+                after = args.get("afterPosition")
+                items = [
+                    {
+                        "position": 1798,
+                        "itemId": "ti-u213",
+                        "messageId": "msg-u213",
+                        "runId": run213,
+                        "type": "user_message",
+                        "text": "erst server restart?",
+                    }
+                ]
+                if state["r213_done"]:
+                    items.append(
+                        {
+                            "position": 1805,
+                            "itemId": "ti-a213",
+                            "messageId": "turn:84:assistant:0",
+                            "runId": run213,
+                            "type": "assistant_message",
+                            "text": "No actual server restarted — all services have been up continuously.",
+                        }
+                    )
+                if state["r214_started"]:
+                    items.append(
+                        {
+                            "position": 1807,
+                            "itemId": "ti-u214",
+                            "messageId": "msg-u214",
+                            "runId": run214,
+                            "type": "user_message",
+                            "text": "what server restart?",
+                        }
+                    )
+                if state["r214_done"]:
+                    items.append(
+                        {
+                            "position": 1808,
+                            "itemId": "ti-a214",
+                            "messageId": "turn:85:assistant:0",
+                            "runId": run214,
+                            "type": "assistant_message",
+                            "text": "Got it — answered right above!",
+                        }
+                    )
+                filtered = [it for it in items if after is None or it["position"] > after]
+                recent = [
+                    {
+                        "runId": run214,
+                        "ordinal": 214,
+                        "status": "completed" if state["r214_done"] else ("running" if state["r214_started"] else "queued"),
+                    },
+                    {
+                        "runId": run213,
+                        "ordinal": 213,
+                        "status": "completed" if state["r213_done"] else "running",
+                    },
+                ]
+                return {
+                    "thread": {
+                        "status": "completed" if state["r214_done"] else "running",
+                        "latestRunId": run214,
+                        "activeRunId": None if state["r214_done"] else (run214 if state["r214_started"] else run213),
+                    },
+                    "recentRuns": recent,
+                    "items": filtered,
+                    "hasMore": False,
+                    "nextPosition": filtered[-1]["position"] if filtered else (after or 1796),
+                }
+            return {}
+
+        client.set_tool_handler(handler)
+        gem_adapter = chat_mod.T3GeminiAdapter(
+            client=client,
+            thread_file=self.gemini_thread_file,
+            poll_wait_ms=50,
+            retry_delay=0.01,
+            continuation_grace_s=0.05,
+        )
+        notify = FakeNotify()
+        mgr = chat_mod.ChatManager(
+            store=chat_mod.ChatHistoryStore(self.hist_path),
+            engine_fn=lambda: "gemini",
+            gemini_adapter=gem_adapter,
+            claude_adapter=FakeAdapter(),
+            notify=notify,
+            last_channel_file=self.last_channel_file,
+            delivery_state_file=self.delivery_path,
+            watch_t3_events=True,
+        )
+        self.addCleanup(mgr.stop)
+        self.assertTrue(client.stream_connected.wait(timeout=2.0))
+
+        q = mgr.subscribe()
+        self.addCleanup(mgr.unsubscribe, q)
+
+        # 1. User sends "erst server restart?" -> starts Run 213.
+        c1, r1 = mgr.handle_send({"text": "erst server restart?", "client_id": "m213"})
+        self.assertEqual(c1, 202)
+        u1_id = r1["user_message"]["id"]
+        self.assertTrue(run213_started.wait(timeout=2.0))
+
+        # 2. User stops turn 1 (but T3 doesn't abort Run 213), then sends "what server restart?".
+        cs, _ = mgr.handle_stop({})
+        self.assertEqual(cs, 200)
+        c2, r2 = mgr.handle_send({"text": "what server restart?", "client_id": "m214"})
+        self.assertEqual(c2, 202)
+        u2_id = r2["user_message"]["id"]
+        self.assertTrue(run214_queued.wait(timeout=2.0))
+
+        # Wait until Job 2 flips u2 to queued=True via on_t3_state.
+        self.assertTrue(
+            self._wait_for(lambda: bool((mgr.store.get_by_id(u2_id) or {}).get("queued"))),
+            "u2 should become queued=True when T3 queues Run 214 behind active Run 213",
+        )
+
+        # 3. Run 213 completes cleanly, then Run 214 starts ~162ms later and completes.
+        state["r213_done"] = True
+        client.push_run_settled(tid, run213, "completed", cursor="c-213")
+        release_run213.set()
+        time.sleep(0.16)
+        release_run214.set()
+        client.push_run_settled(tid, run214, "completed", cursor="c-214")
+        # Replay Run 213 settled event to verify zero duplication.
+        client.push_run_settled(tid, run213, "completed", cursor="c-213-dup")
+
+        self.assertTrue(mgr.wait_idle(timeout=4.0))
+        self.assertTrue(
+            self._wait_for(lambda: len([m for m in mgr.store.get_messages()[0] if m["role"] == "assistant"]) == 2),
+            f"Expected 2 assistant replies, got: {mgr.store.get_messages()[0]}",
+        )
+        time.sleep(0.06)
+
+        # Verify persisted history order and reply_to links (including after reload from JSONL).
+        reloaded = chat_mod.ChatHistoryStore(self.hist_path)
+        msgs, _ = reloaded.get_messages(limit=20)
+        self.assertEqual(
+            [(m["role"], m["text"]) for m in msgs],
+            [
+                ("user", "erst server restart?"),
+                ("assistant", "No actual server restarted — all services have been up continuously."),
+                ("user", "what server restart?"),
+                ("assistant", "Got it — answered right above!"),
+            ],
+        )
+        self.assertEqual(msgs[1].get("reply_to"), u1_id)
+        self.assertFalse(msgs[2].get("queued"))
+        self.assertEqual(msgs[3].get("reply_to"), u2_id)
+
+        # Verify both assistant messages were emitted over SSE without duplicates.
+        sse_asst = []
+        while True:
+            try:
+                ev_name, payload = q.get_nowait()
+            except queue.Empty:
+                break
+            if ev_name == "message" and payload.get("message", {}).get("role") == "assistant":
+                sse_asst.append(payload["message"]["text"])
+        self.assertEqual(
+            sse_asst,
+            [
+                "No actual server restarted — all services have been up continuously.",
+                "Got it — answered right above!",
+            ],
+        )
+
+    def test_run213_and_run214_recovery_even_without_event_watcher(self):
+        """Even if events/stream is disconnected/off, Run 213 is recovered before Run 214 repositions u2."""
+        tid = "mcp:gemini-no-watcher"
+        run213 = f"run:thread:{tid}:ordinal:213"
+        run214 = f"run:thread:{tid}:ordinal:214"
+        self._write_thread_file(self.gemini_thread_file, tid)
+
+        client = _FakeEventStreamT3Client()
+        run213_started = threading.Event()
+        run214_queued = threading.Event()
+        release_both = threading.Event()
+        state = {"done": False}
+
+        def handler(name, args):
+            if name == "t3_thread_read" and args.get("limit") == 1:
+                return {"thread": {"status": "completed", "latestRunId": f"run:thread:{tid}:ordinal:212"}, "items": [{"position": 10}]}
+            if name == "t3_thread_send":
+                if "erst" in args.get("message", ""):
+                    run213_started.set()
+                    return {"threadId": tid, "runId": run213, "status": "running"}
+                run214_queued.set()
+                return {"threadId": tid, "queuedRunId": run214, "status": "queued", "activeRunId": run213}
+            if name == "t3_thread_interrupt":
+                return {"interrupted": True, "threadId": tid}
+            if name == "t3_thread_wait":
+                rid = args.get("runId")
+                if rid == run213:
+                    time.sleep(0.05)
+                    return {"timedOut": True, "run": {"runId": run213, "status": "running"}}
+                if rid == run214:
+                    release_both.wait(timeout=3.0)
+                    state["done"] = True
+                    return {
+                        "status": "completed",
+                        "run": {"runId": run214, "status": "completed"},
+                        "recentRuns": [
+                            {"runId": run214, "ordinal": 214, "status": "completed"},
+                            {"runId": run213, "ordinal": 213, "status": "completed"},
+                        ],
+                    }
+            if name == "t3_thread_read" and args.get("view") == "messages":
+                items = [
+                    {"position": 11, "runId": run213, "type": "user_message", "text": "erst server restart?"},
+                ]
+                if state["done"]:
+                    items.extend(
+                        [
+                            {"position": 12, "messageId": "m-213", "runId": run213, "type": "assistant_message", "text": "Reply 213"},
+                            {"position": 13, "runId": run214, "type": "user_message", "text": "what server restart?"},
+                            {"position": 14, "messageId": "m-214", "runId": run214, "type": "assistant_message", "text": "Reply 214"},
+                        ]
+                    )
+                after = args.get("afterPosition")
+                filtered = [it for it in items if after is None or it["position"] > after]
+                return {
+                    "thread": {"status": "completed", "latestRunId": run214},
+                    "recentRuns": [
+                        {"runId": run214, "ordinal": 214, "status": "completed" if state["done"] else "queued"},
+                        {"runId": run213, "ordinal": 213, "status": "completed" if state["done"] else "running"},
+                    ],
+                    "items": filtered,
+                    "hasMore": False,
+                    "nextPosition": filtered[-1]["position"] if filtered else (after or 10),
+                }
+            return {}
+
+        client.set_tool_handler(handler)
+        gem_adapter = chat_mod.T3GeminiAdapter(
+            client=client,
+            thread_file=self.gemini_thread_file,
+            poll_wait_ms=50,
+            retry_delay=0.01,
+            continuation_grace_s=0.0,
+        )
+        mgr = chat_mod.ChatManager(
+            store=chat_mod.ChatHistoryStore(self.hist_path),
+            engine_fn=lambda: "gemini",
+            gemini_adapter=gem_adapter,
+            claude_adapter=FakeAdapter(),
+            notify=FakeNotify(),
+            last_channel_file=self.last_channel_file,
+            delivery_state_file=self.delivery_path,
+            watch_t3_events=False,
+        )
+        self.addCleanup(mgr.stop)
+
+        c1, r1 = mgr.handle_send({"text": "erst server restart?"})
+        self.assertEqual(c1, 202)
+        u1_id = r1["user_message"]["id"]
+        self.assertTrue(run213_started.wait(timeout=2.0))
+
+        mgr.handle_stop({})
+        c2, r2 = mgr.handle_send({"text": "what server restart?"})
+        self.assertEqual(c2, 202)
+        u2_id = r2["user_message"]["id"]
+        self.assertTrue(run214_queued.wait(timeout=2.0))
+        self.assertTrue(self._wait_for(lambda: bool((mgr.store.get_by_id(u2_id) or {}).get("queued"))))
+
+        release_both.set()
+        self.assertTrue(mgr.wait_idle(timeout=3.0))
+
+        reloaded = chat_mod.ChatHistoryStore(self.hist_path)
+        msgs, _ = reloaded.get_messages(limit=20)
+        self.assertEqual(
+            [(m["role"], m["text"]) for m in msgs],
+            [
+                ("user", "erst server restart?"),
+                ("assistant", "Reply 213"),
+                ("user", "what server restart?"),
+                ("assistant", "Reply 214"),
+            ],
+        )
+        self.assertEqual(msgs[1].get("reply_to"), u1_id)
+        self.assertEqual(msgs[3].get("reply_to"), u2_id)
+
+    def test_multi_queued_messages_1_2_3_all_replies_persisted_in_order(self):
+        """Queueing 2 follow-up messages while Turn 1 runs delivers all 3 replies in exact order via JSONL + SSE."""
+        tid = "mcp:gemini-multi-q"
+        self._write_thread_file(self.gemini_thread_file, tid)
+        client = _FakeEventStreamT3Client()
+
+        run1_started = threading.Event()
+        release_run1 = threading.Event()
+        seq = {"ord": 100, "pos": 500}
+        items: list[dict] = []
+        recent_runs: list[dict] = []
+
+        def handler(name, args):
+            if name == "t3_thread_read" and args.get("limit") == 1:
+                return {"thread": {"status": "completed", "latestRunId": f"run:thread:{tid}:ordinal:100"}, "items": [{"position": 500}]}
+            if name == "t3_thread_send":
+                seq["ord"] += 1
+                rid = f"run:thread:{tid}:ordinal:{seq['ord']}"
+                msg = args.get("message", "")
+                seq["pos"] += 1
+                items.append({"position": seq["pos"], "runId": rid, "type": "user_message", "text": msg})
+                recent_runs.insert(0, {"runId": rid, "ordinal": seq["ord"], "status": "running"})
+                if seq["ord"] == 101:
+                    run1_started.set()
+                return {"threadId": tid, "runId": rid, "status": "running"}
+            if name == "t3_thread_wait":
+                rid = args.get("runId")
+                if rid.endswith(":101"):
+                    release_run1.wait(timeout=3.0)
+                seq["pos"] += 1
+                idx = rid.split(":")[-1]
+                items.append(
+                    {
+                        "position": seq["pos"],
+                        "messageId": f"msg-{idx}",
+                        "runId": rid,
+                        "type": "assistant_message",
+                        "text": f"Answer for {idx}",
+                    }
+                )
+                for r in recent_runs:
+                    if r["runId"] == rid:
+                        r["status"] = "completed"
+                client.push_run_settled(tid, rid, "completed", cursor=f"c-{idx}")
+                return {"status": "completed", "run": {"runId": rid, "status": "completed"}}
+            if name == "t3_thread_read" and args.get("view") == "messages":
+                after = args.get("afterPosition")
+                filtered = [it for it in items if after is None or it["position"] > after]
+                return {
+                    "thread": {"status": "completed", "latestRunId": recent_runs[0]["runId"] if recent_runs else None},
+                    "recentRuns": list(recent_runs),
+                    "items": filtered,
+                    "hasMore": False,
+                    "nextPosition": filtered[-1]["position"] if filtered else (after or 500),
+                }
+            return {}
+
+        client.set_tool_handler(handler)
+        gem_adapter = chat_mod.T3GeminiAdapter(
+            client=client,
+            thread_file=self.gemini_thread_file,
+            poll_wait_ms=50,
+            retry_delay=0.01,
+            continuation_grace_s=0.0,
+        )
+        mgr = chat_mod.ChatManager(
+            store=chat_mod.ChatHistoryStore(self.hist_path),
+            engine_fn=lambda: "gemini",
+            gemini_adapter=gem_adapter,
+            claude_adapter=FakeAdapter(),
+            notify=FakeNotify(),
+            last_channel_file=self.last_channel_file,
+            delivery_state_file=self.delivery_path,
+            watch_t3_events=True,
+        )
+        self.addCleanup(mgr.stop)
+        self.assertTrue(client.stream_connected.wait(timeout=2.0))
+
+        q = mgr.subscribe()
+        self.addCleanup(mgr.unsubscribe, q)
+
+        c1, r1 = mgr.handle_send({"text": "msg one"})
+        self.assertEqual(c1, 202)
+        self.assertTrue(run1_started.wait(timeout=2.0))
+
+        c2, r2 = mgr.handle_send({"text": "msg two"})
+        c3, r3 = mgr.handle_send({"text": "msg three"})
+        self.assertEqual((c2, c3), (202, 202))
+        self.assertTrue(r2["user_message"]["queued"])
+        self.assertTrue(r3["user_message"]["queued"])
+
+        release_run1.set()
+        self.assertTrue(mgr.wait_idle(timeout=4.0))
+        time.sleep(0.05)
+
+        reloaded = chat_mod.ChatHistoryStore(self.hist_path)
+        msgs, _ = reloaded.get_messages(limit=20)
+        self.assertEqual(
+            [(m["role"], m["text"]) for m in msgs],
+            [
+                ("user", "msg one"),
+                ("assistant", "Answer for 101"),
+                ("user", "msg two"),
+                ("assistant", "Answer for 102"),
+                ("user", "msg three"),
+                ("assistant", "Answer for 103"),
+            ],
+        )
+        self.assertEqual(msgs[1]["reply_to"], r1["user_message"]["id"])
+        self.assertEqual(msgs[3]["reply_to"], r2["user_message"]["id"])
+        self.assertEqual(msgs[5]["reply_to"], r3["user_message"]["id"])
+
+    def test_continuation_probe_never_swallows_queued_run214_during_98ms_gap(self):
+        """Run 213's continuation probe must skip queued Run 214 AND release starting Run 214 if its user_message flushes late."""
+        tid = "mcp:gemini-98ms-gap"
+        run213 = f"run:thread:{tid}:ordinal:213"
+        run214 = f"run:thread:{tid}:ordinal:214"
+        self._write_thread_file(self.gemini_thread_file, tid)
+
+        # Sub-case A: Run 214 is still 'queued' in recentRuns when Run 213 finishes (no user_message yet).
+        client_a = _FakeEventStreamT3Client()
+
+        def handler_a(name, args):
+            if name == "t3_thread_read" and args.get("limit") == 1:
+                return {"thread": {"status": "completed", "latestRunId": f"run:thread:{tid}:ordinal:212"}, "items": [{"position": 1796}]}
+            if name == "t3_thread_send":
+                return {"threadId": tid, "runId": run213}
+            if name == "t3_thread_wait":
+                return {"status": "completed", "run": {"runId": run213, "status": "completed"}}
+            if name == "t3_thread_read" and args.get("view") == "messages":
+                return {
+                    "thread": {"status": "completed", "latestRunId": run214},
+                    "recentRuns": [
+                        {"runId": run214, "ordinal": 214, "status": "queued"},
+                        {"runId": run213, "ordinal": 213, "status": "completed"},
+                    ],
+                    "items": [
+                        {"position": 1798, "runId": run213, "type": "user_message", "text": "erst server restart?"},
+                        {"position": 1805, "messageId": "m-213", "runId": run213, "type": "assistant_message", "text": "Reply 213"},
+                    ],
+                    "hasMore": False,
+                    "nextPosition": 1805,
+                }
+            return {}
+
+        client_a.set_tool_handler(handler_a)
+        adp_a = chat_mod.T3GeminiAdapter(
+            client=client_a,
+            thread_file=self.gemini_thread_file,
+            poll_wait_ms=50,
+            retry_delay=0.01,
+            continuation_grace_s=0.0,
+        )
+        delivery_a = chat_mod.T3DeliveryStateStore(os.path.join(self.tmp.name, "del-a.json"))
+        coord_a = chat_mod.T3RunCoordinator(delivery_a)
+        reply_a = adp_a.send("erst server restart?", coordinator=coord_a)
+        self.assertEqual(reply_a, "Reply 213")
+        self.assertTrue(delivery_a.has_run(tid, run213))
+        self.assertFalse(delivery_a.has_run(tid, run214))
+
+        # Sub-case B: Run 214 already flipped to 'starting' BEFORE its user_message flushed, then materializes it on settle.
+        client_b = _FakeEventStreamT3Client()
+        r214_waited = [False]
+        released_events: list[dict] = []
+
+        def handler_b(name, args):
+            if name == "t3_thread_read" and args.get("limit") == 1:
+                return {"thread": {"status": "completed", "latestRunId": f"run:thread:{tid}:ordinal:212"}, "items": [{"position": 1796}]}
+            if name == "t3_thread_send":
+                return {"threadId": tid, "runId": run213}
+            if name == "t3_thread_wait":
+                rid = args.get("runId")
+                if rid == run214:
+                    r214_waited[0] = True
+                return {"status": "completed", "run": {"runId": rid, "status": "completed"}}
+            if name == "t3_thread_read" and args.get("view") == "messages":
+                items = [
+                    {"position": 1798, "runId": run213, "type": "user_message", "text": "erst server restart?"},
+                    {"position": 1805, "messageId": "m-213", "runId": run213, "type": "assistant_message", "text": "Reply 213"},
+                ]
+                if r214_waited[0]:
+                    items.extend(
+                        [
+                            {"position": 1807, "runId": run214, "type": "user_message", "text": "what server restart?"},
+                            {"position": 1808, "messageId": "m-214", "runId": run214, "type": "assistant_message", "text": "Reply 214"},
+                        ]
+                    )
+                after = args.get("afterPosition")
+                filtered = [it for it in items if after is None or it["position"] > after]
+                return {
+                    "thread": {"status": "completed" if r214_waited[0] else "running", "latestRunId": run214},
+                    "recentRuns": [
+                        {"runId": run214, "ordinal": 214, "status": "completed" if r214_waited[0] else "starting"},
+                        {"runId": run213, "ordinal": 213, "status": "completed"},
+                    ],
+                    "items": filtered,
+                    "hasMore": False,
+                    "nextPosition": filtered[-1]["position"] if filtered else (after or 1805),
+                }
+            return {}
+
+        client_b.set_tool_handler(handler_b)
+        adp_b = chat_mod.T3GeminiAdapter(
+            client=client_b,
+            thread_file=self.gemini_thread_file,
+            poll_wait_ms=50,
+            retry_delay=0.01,
+            continuation_grace_s=0.0,
+        )
+        delivery_b = chat_mod.T3DeliveryStateStore(os.path.join(self.tmp.name, "del-b.json"))
+        coord_b = chat_mod.T3RunCoordinator(delivery_b)
+        reply_b = adp_b.send(
+            "erst server restart?",
+            coordinator=coord_b,
+            on_unsolicited_runs=lambda _t, evs: released_events.extend(evs),
+        )
+        self.assertEqual(reply_b, "Reply 213")
+        self.assertTrue(delivery_b.has_run(tid, run213))
+        self.assertFalse(delivery_b.has_run(tid, run214))
+        self.assertTrue(any(ev.get("run_id") == run214 for ev in released_events), released_events)
+
+    def test_pcapi_restart_mid_turn_recovers_orphaned_run_on_shared_gemini_thread(self):
+        """After a pc-api restart mid-turn, a pc-api-submitted Gemini run is still delivered while Telegram runs stay skipped."""
+        tid = "mcp:gemini-restart-recover"
+        run_app = f"run:thread:{tid}:ordinal:50"
+        run_tg = f"run:thread:{tid}:ordinal:51"
+        self._write_thread_file(self.gemini_thread_file, tid)
+
+        # Instance 1 submits run_app and restarts before it completes.
+        store1 = chat_mod.ChatHistoryStore(self.hist_path)
+        u1 = store1.append(
+            {
+                "id": "u-before-restart",
+                "role": "user",
+                "engine": "gemini",
+                "text": "switched to 2.4 check now",
+                "created_at": 100.0,
+                "status": "done",
+                "error": None,
+                "queued": False,
+            }
+        )
+        del1 = chat_mod.T3DeliveryStateStore(self.delivery_path)
+        del1.record_submitted(tid, run_app, user_id=u1["id"])
+
+        # Instance 2 starts fresh from disk and receives run_settled for both run_app and an external Telegram run_tg.
+        client2 = _FakeEventStreamT3Client()
+
+        def handler2(name, args):
+            if name == "t3_thread_read" and args.get("view") == "messages":
+                return {
+                    "items": [
+                        {"position": 500, "runId": run_app, "type": "user_message", "text": "switched to 2.4 check now"},
+                        {"position": 501, "messageId": "m-app-50", "runId": run_app, "type": "assistant_message", "text": "2.4 GHz link looks solid!"},
+                        {"position": 502, "runId": run_tg, "type": "user_message", "text": "telegram msg"},
+                        {"position": 503, "messageId": "m-tg-51", "runId": run_tg, "type": "assistant_message", "text": "Telegram reply"},
+                    ],
+                    "recentRuns": [
+                        {"runId": run_tg, "ordinal": 51, "status": "completed"},
+                        {"runId": run_app, "ordinal": 50, "status": "completed"},
+                    ],
+                    "hasMore": False,
+                    "nextPosition": 503,
+                }
+            return {}
+
+        client2.set_tool_handler(handler2)
+        gem_adapter2 = chat_mod.T3GeminiAdapter(
+            client=client2,
+            thread_file=self.gemini_thread_file,
+            poll_wait_ms=50,
+            retry_delay=0.01,
+        )
+        mgr2 = chat_mod.ChatManager(
+            store=chat_mod.ChatHistoryStore(self.hist_path),
+            engine_fn=lambda: "gemini",
+            gemini_adapter=gem_adapter2,
+            claude_adapter=FakeAdapter(),
+            notify=FakeNotify(),
+            last_channel_file=self.last_channel_file,
+            delivery_state_file=self.delivery_path,
+            watch_t3_events=True,
+        )
+        self.addCleanup(mgr2.stop)
+        self.assertTrue(client2.stream_connected.wait(timeout=2.0))
+
+        client2.push_run_settled(tid, run_app, "completed", cursor="c-50")
+        client2.push_run_settled(tid, run_tg, "completed", cursor="c-51")
+
+        self.assertTrue(
+            self._wait_for(lambda: any(m.get("role") == "assistant" for m in mgr2.store.get_messages()[0])),
+            "Orphaned pc-api Gemini run should be recovered after restart",
+        )
+        time.sleep(0.06)
+        self.assertTrue(mgr2.wait_idle(timeout=2.0))
+
+        msgs, _ = mgr2.store.get_messages(limit=20)
+        asst = [m for m in msgs if m["role"] == "assistant"]
+        self.assertEqual(len(asst), 1)
+        self.assertEqual(asst[0]["text"], "2.4 GHz link looks solid!")
+        self.assertEqual(asst[0]["reply_to"], "u-before-restart")
+
+    def test_stale_cached_position_and_newest_first_fallback_never_drops_reply(self):
+        """Stale high cached_pos falls back strictly by runId and sorts newest-first items chronologically."""
+        tid = "mcp:gemini-stale-pos"
+        run1 = f"run:thread:{tid}:ordinal:88"
+        self._write_thread_file(self.gemini_thread_file, tid)
+        client = _FakeEventStreamT3Client()
+
+        def handler(name, args):
+            if name == "t3_thread_send":
+                return {"threadId": tid, "runId": run1}
+            if name == "t3_thread_wait":
+                return {"status": "completed", "run": {"runId": run1, "status": "completed"}}
+            if name == "t3_thread_read" and args.get("view") == "messages":
+                after = args.get("afterPosition")
+                if after is not None and after >= 900:
+                    return {"items": [], "hasMore": False, "nextPosition": after}
+                # Newest-first ordering when afterPosition is omitted (plus an untagged legacy item).
+                return {
+                    "items": [
+                        {"position": 852, "messageId": "m-88-b", "runId": run1, "type": "assistant_message", "text": "Part 2 (final)"},
+                        {"position": 851, "messageId": "m-88-a", "runId": run1, "type": "assistant_message", "text": "Part 1"},
+                        {"position": 850, "runId": run1, "type": "user_message", "text": "hello"},
+                        {"position": 800, "messageId": "m-legacy", "type": "assistant_message", "text": "Stale legacy item"},
+                    ],
+                    "hasMore": True,
+                    "nextPosition": 852,
+                }
+            return {}
+
+        client.set_tool_handler(handler)
+        delivery = chat_mod.T3DeliveryStateStore(self.delivery_path)
+        delivery.record_consumed(tid, max_position=950)
+        coord = chat_mod.T3RunCoordinator(delivery)
+        adapter = chat_mod.T3GeminiAdapter(
+            client=client,
+            thread_file=self.gemini_thread_file,
+            poll_wait_ms=50,
+            retry_delay=0.01,
+            continuation_grace_s=0.0,
+        )
+        reply = adapter.send("hello", coordinator=coord)
+        self.assertEqual(reply, "Part 1\n\nPart 2 (final)")
+
+    def test_stopped_run_that_actually_interrupts_is_not_delivered(self):
+        """If a stopped run truly settles as 'interrupted', it is cleared and never delivered."""
+        tid = "mcp:gemini-real-interrupt"
+        run1 = f"run:thread:{tid}:ordinal:70"
+        self._write_thread_file(self.gemini_thread_file, tid)
+        client = _FakeEventStreamT3Client()
+
+        def handler(name, args):
+            if name == "t3_thread_read" and args.get("view") == "messages":
+                return {
+                    "recentRuns": [{"runId": run1, "ordinal": 70, "status": "interrupted"}],
+                    "items": [
+                        {"position": 700, "runId": run1, "type": "user_message", "text": "cancel me"},
+                        {"position": 701, "messageId": "m-70", "runId": run1, "type": "assistant_message", "text": "Partial..."},
+                    ],
+                    "hasMore": False,
+                    "nextPosition": 701,
+                }
+            return {}
+
+        client.set_tool_handler(handler)
+        gem_adapter = chat_mod.T3GeminiAdapter(
+            client=client,
+            thread_file=self.gemini_thread_file,
+            poll_wait_ms=50,
+            retry_delay=0.01,
+        )
+        mgr = chat_mod.ChatManager(
+            store=chat_mod.ChatHistoryStore(self.hist_path),
+            engine_fn=lambda: "gemini",
+            gemini_adapter=gem_adapter,
+            claude_adapter=FakeAdapter(),
+            notify=FakeNotify(),
+            last_channel_file=self.last_channel_file,
+            delivery_state_file=self.delivery_path,
+            watch_t3_events=True,
+        )
+        self.addCleanup(mgr.stop)
+        self.assertTrue(client.stream_connected.wait(timeout=2.0))
+
+        mgr.delivery_store.record_submitted(tid, run1, user_id="u-70")
+        client.push_run_settled(tid, run1, "interrupted", cursor="c-70")
+        time.sleep(0.06)
+        self.assertTrue(mgr.wait_idle(timeout=2.0))
+        self.assertEqual(mgr.store.get_messages()[0], [])
+        self.assertEqual(mgr.delivery_store.list_pending_submitted_runs(tid), [])
+
+        # Even direct deliver_unsolicited_run respects recentRuns status='interrupted'.
+        mgr.delivery_store.record_submitted(tid, run1, user_id="u-70")
+        self.assertFalse(mgr.deliver_unsolicited_run("gemini", gem_adapter, tid, run1))
+        self.assertEqual(mgr.store.get_messages()[0], [])
+        self.assertEqual(mgr.delivery_store.list_pending_submitted_runs(tid), [])
+
+
 if __name__ == "__main__":
     unittest.main()

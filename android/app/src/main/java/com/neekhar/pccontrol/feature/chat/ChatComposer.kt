@@ -42,7 +42,6 @@ import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
@@ -105,7 +104,6 @@ fun ChatComposer(
     draftFlow: StateFlow<String>,
     engine: String,
     modelChipLabel: String,
-    isFastEffort: Boolean,
     running: Boolean,
     sending: Boolean,
     pendingAttachmentsCount: Int,
@@ -117,7 +115,6 @@ fun ChatComposer(
     onDraftChange: (String) -> Unit,
     onSend: () -> Unit,
     onStopGeneration: () -> Unit,
-    onToggleFastEffort: () -> Unit,
     onOpenModelPicker: () -> Unit,
     onPrewarm: () -> Unit,
     onPickFiles: (List<PickedLocalFile>) -> Unit,
@@ -484,47 +481,6 @@ fun ChatComposer(
                         }
                         .contentReceiver(receiveContentListener),
                 )
-            }
-
-            // 1-tap Fast effort toggle (low effort vs standard effort)
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .pcHoverHighlight()
-                    .clickable {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onToggleFastEffort()
-                    },
-            ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (isFastEffort) colors.accent.copy(alpha = 0.18f) else innerButtonBg,
-                        )
-                        .then(
-                            if (isFastEffort) {
-                                Modifier.border(0.75.dp, colors.accent.copy(alpha = 0.55f), CircleShape)
-                            } else {
-                                Modifier
-                            },
-                        ),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Bolt,
-                        contentDescription = if (isFastEffort) {
-                            "Fast mode on (tap for standard effort)"
-                        } else {
-                            "Enable fast mode (low effort)"
-                        },
-                        tint = if (isFastEffort) colors.accent else colors.textFaint,
-                        modifier = Modifier.size(17.dp),
-                    )
-                }
             }
 
             // Icon-only official provider button directly left of Send/Stop (44dp touch target)

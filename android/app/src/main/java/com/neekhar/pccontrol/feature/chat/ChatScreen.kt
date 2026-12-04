@@ -472,6 +472,16 @@ fun ChatScreen(
             }
         }
     }
+    val onItemStreamingRevealGrow = remember(scope, viewModel) {
+        {
+            val cur = viewModel.uiState.value
+            if (cur.listItems.isNotEmpty() && isNearBottom && !isManualJumpingToBottom && !cur.searchActive) {
+                scope.launch {
+                    scrollToAbsoluteBottom(animated = false)
+                }
+            }
+        }
+    }
 
     // Single top-level Row keeps the conversation pane at a stable composition slot across
     // resize/DeX transitions so LazyColumn scroll position and composer state always survive.
@@ -660,6 +670,7 @@ fun ChatScreen(
                                     onPressReplyQuote = onItemPressReplyQuote,
                                     onPressImage = onItemPressImage,
                                     onToggleActivityExpand = onItemToggleActivityExpand,
+                                    onStreamingRevealGrow = if (item.isStreaming) onItemStreamingRevealGrow else null,
                                     searchQuery = if (state.searchActive) state.searchQuery.trim() else "",
                                     isActiveSearchMatch = state.searchActive && state.activeSearchMessageId == item.id,
                                 )
@@ -1054,7 +1065,6 @@ fun ChatScreen(
                 draftFlow = viewModel.draft,
                 engine = state.engine,
                 modelChipLabel = state.modelChipLabel,
-                isFastEffort = state.isFastEffort,
                 running = state.running,
                 sending = state.sending,
                 pendingAttachmentsCount = state.pendingAttachments.size,
@@ -1066,7 +1076,6 @@ fun ChatScreen(
                 onDraftChange = viewModel::onDraftChanged,
                 onSend = viewModel::sendCurrentDraft,
                 onStopGeneration = viewModel::stopGeneration,
-                onToggleFastEffort = viewModel::toggleFastEffort,
                 onOpenModelPicker = {
                     keyboard?.hide()
                     viewModel.clearApplyModelError()

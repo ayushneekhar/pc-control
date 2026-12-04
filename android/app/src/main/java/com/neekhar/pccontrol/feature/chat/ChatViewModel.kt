@@ -69,10 +69,6 @@ class ChatViewModel(
     private var pendingModelApplies: Int = 0
     private var lastAgentSettingsFetchMs: Long = repository.getAgentSettingsCacheTimestamp() ?: 0L
     private var lastPrewarmMs: Long = 0L
-    private val lastNormalEffortByEngine = mutableMapOf(
-        ChatEngines.CLAUDE to "medium",
-        ChatEngines.GEMINI to "medium",
-    )
 
     private fun buildInitialState(): ChatUiState {
         val cached = repository.loadCachedChatState()
@@ -954,38 +950,6 @@ class ChatViewModel(
         }
     }
 
-    /** 1-tap Fast effort toggle: switches active engine between "low" and prior normal effort ("medium" default). */
-    fun toggleFastEffort() {
-        val state = _uiState.value
-        val engine = state.engine
-        val settings = state.agentSettings
-        val currentEffort = if (engine == ChatEngines.CLAUDE) {
-            settings?.claude?.effort.orEmpty()
-        } else {
-            settings?.gemini?.thoughtLevel.orEmpty()
-        }
-        val isCurrentlyFast = currentEffort.equals("low", ignoreCase = true)
-        val targetEffort = if (isCurrentlyFast) {
-            lastNormalEffortByEngine[engine]?.takeIf { !it.equals("low", ignoreCase = true) } ?: "medium"
-        } else {
-            if (currentEffort.isNotBlank()) {
-                lastNormalEffortByEngine[engine] = currentEffort
-            }
-            "low"
-        }
-        val patch = if (engine == ChatEngines.CLAUDE) {
-            ChatAgentSettingsPatch(claude = ClaudeSettingsPatch(effort = targetEffort))
-        } else {
-            ChatAgentSettingsPatch(gemini = GeminiSettingsPatch(thoughtLevel = targetEffort))
-        }
-        applyModelSelection(AgentSelectionResult(engine = engine, patch = patch))
-        _events.tryEmit(
-            ChatUiEvent.ShowToast(
-                if (targetEffort == "low") "Fast mode (low effort)" else "Effort: $targetEffort",
-            ),
-        )
-    }
-
     fun clearApplyModelError() {
         _uiState.update { it.copy(applyModelError = null) }
     }
@@ -1102,7 +1066,7 @@ class ChatViewModel(
         private const val PAUSE_SSE_GRACE_MS = 30_000L
         private const val AGENT_SETTINGS_TTL_MS = 5L * 60L * 1000L
         private const val CACHE_PERSIST_DEBOUNCE_MS = 500L
-        private const val DELTA_UI_BATCH_MS = 65L
+        private const val DELTA_UI_BATCH_MS = 40L
         private const val PREWARM_THROTTLE_MS = 45_000L
         private const val SEARCH_DEBOUNCE_MS = 220L
         private const val MAX_SEARCH_LOAD_PAGES = 6

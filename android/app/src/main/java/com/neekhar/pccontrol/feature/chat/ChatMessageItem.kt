@@ -62,7 +62,10 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -120,6 +123,7 @@ import com.neekhar.pccontrol.core.ui.pcHorizontalWheelScroll
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import com.neekhar.pccontrol.core.ui.pcPointerHand
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlin.math.ceil
 import kotlin.math.max
@@ -152,6 +156,7 @@ fun ChatMessageItem(
     onPressReplyQuote: (String) -> Unit,
     onPressImage: (PreviewImageItem) -> Unit,
     onToggleActivityExpand: ((Boolean) -> Unit)? = null,
+    onStreamingRevealGrow: (() -> Unit)? = null,
     searchQuery: String = "",
     isActiveSearchMatch: Boolean = false,
     modifier: Modifier = Modifier,
@@ -487,18 +492,26 @@ fun ChatMessageItem(
                         )
                     }
                     if (hasText) {
-                        MarkdownMessageBody(
-                            text = msg.text,
-                            isUser = false,
-                            muted = false,
-                            resolveAttachmentSource = resolveAttachmentSource,
-                            onOpenUrl = onOpenUrl,
-                            onCopyCode = onCopyCode,
-                            onPressImage = onPressImage,
-                            onLongPress = triggerLongPress,
-                            searchQuery = searchQuery,
-                            isActiveSearchMatch = isActiveSearchMatch,
+                        val displayText = rememberStreamingDisplayText(
+                            messageId = msg.id,
+                            status = msg.status,
+                            fullText = msg.text,
+                            onRevealGrow = if (msg.isStreaming) onStreamingRevealGrow else null,
                         )
+                        if (displayText.isNotEmpty()) {
+                            MarkdownMessageBody(
+                                text = displayText,
+                                isUser = false,
+                                muted = false,
+                                resolveAttachmentSource = resolveAttachmentSource,
+                                onOpenUrl = onOpenUrl,
+                                onCopyCode = onCopyCode,
+                                onPressImage = onPressImage,
+                                onLongPress = triggerLongPress,
+                                searchQuery = searchQuery,
+                                isActiveSearchMatch = isActiveSearchMatch,
+                            )
+                        }
 
                         if (t3Links.isNotEmpty()) {
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -632,6 +645,120 @@ private fun SwipeableMessageRow(
 }
 
 // ---------------------------------------------------------------- Live Activity Shimmer & Completed Progress
+
+internal fun computeStreamingRevealCharsPerSec(remainingChars: Int): Float = when {
+    remainingChars <= 0 -> 0f
+    remainingChars <= 40 -> 120f
+    remainingChars <= 300 -> max(120f, remainingChars / 0.36f)
+    else -> max(840f, remainingChars / 0.22f)
+}
+
+internal fun nextStreamingRevealLength(
+    targetText: String,
+    currentLength: Int,
+    stepChars: Int,
+): Int {
+    val len = targetText.length
+    if (len <= 0 || currentLength >= len) return len
+    val step = stepChars.coerceAtLeast(1)
+    var next = (currentLength + step).coerceAtMost(len)
+    if (next < len && step >= 2) {
+        val lookaheadEnd = (next + 5).coerceAtMost(len)
+        var boundary = -1
+        for (i in next until lookaheadEnd) {
+            val ch = targetText[i]
+            if (ch == ' ' || ch == '\n' || ch == '\t') {
+                boundary = i + 1
+                break
+            }
+        }
+        if (boundary > currentLength) {
+            next = boundary
+        }
+    }
+    if (next in 1 until len && targetText[next - 1].isHighSurrogate()) {
+        next += 1
+    }
+    return next.coerceAtMost(len)
+}
+
+@Composable
+private fun rememberStreamingDisplayText(
+    messageId: String,
+    status: String,
+    fullText: String,
+    onRevealGrow: (() -> Unit)? = null,
+): String {
+    val isStreaming = status == ChatStatuses.STREAMING
+    val latestText by rememberUpdatedState(fullText)
+    val latestOnRevealGrow by rememberUpdatedState(onRevealGrow)
+
+    var displayedLength by remember(messageId) {
+        mutableIntStateOf(
+            if (isStreaming && fullText.length <= 400) 0 else fullText.length,
+        )
+    }
+
+    LaunchedEffect(messageId, status) {
+        if (!isStreaming) {
+            displayedLength = latestText.length
+            return@LaunchedEffect
+        }
+        var lastNotifiedLen = displayedLength
+        while (true) {
+            val target = latestText
+            if (displayedLength > target.length) {
+                displayedLength = target.length
+                lastNotifiedLen = displayedLength
+            }
+            if (displayedLength >= target.length) {
+                snapshotFlow { latestText.length }
+                    .first { it != displayedLength }
+                continue
+            }
+            var lastFrameNs = 0L
+            var charAccumulator = 0f
+            while (true) {
+                val frameNs = withFrameNanos { it }
+                val curTarget = latestText
+                if (displayedLength > curTarget.length) {
+                    displayedLength = curTarget.length
+                    lastNotifiedLen = displayedLength
+                }
+                val remaining = curTarget.length - displayedLength
+                if (remaining <= 0) break
+
+                val dtSec = if (lastFrameNs == 0L) {
+                    1f / 60f
+                } else {
+                    ((frameNs - lastFrameNs) / 1_000_000_000f).coerceIn(0.004f, 0.05f)
+                }
+                lastFrameNs = frameNs
+
+                val charsPerSec = computeStreamingRevealCharsPerSec(remaining)
+                charAccumulator += charsPerSec * dtSec
+                val wholeChars = charAccumulator.toInt()
+                if (wholeChars > 0) {
+                    charAccumulator -= wholeChars
+                    val prevLen = displayedLength
+                    val nextLen = nextStreamingRevealLength(curTarget, prevLen, wholeChars)
+                    if (nextLen != prevLen) {
+                        displayedLength = nextLen
+                        val crossedNewline = curTarget.indexOf('\n', startIndex = prevLen) in prevLen until nextLen
+                        if (crossedNewline || (nextLen - lastNotifiedLen) >= 48 || nextLen == curTarget.length) {
+                            lastNotifiedLen = nextLen
+                            latestOnRevealGrow?.invoke()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!isStreaming) return fullText
+    val clamped = displayedLength.coerceIn(0, fullText.length)
+    return if (clamped >= fullText.length) fullText else fullText.substring(0, clamped)
+}
 
 @Composable
 private fun StreamingCursorIndicator(
@@ -1140,9 +1267,8 @@ private fun MarkdownTextBlock(
     val blocks = remember(text) { parseMarkdownBlocks(text) }
     val hlBg = if (isActiveSearchMatch) colors.accent else colors.accent.copy(alpha = 0.26f)
     val hlFg = if (isActiveSearchMatch) colors.onAccent else colors.text
-    // Memoize parsed & highlighted AnnotatedStrings across all blocks so recompositions never re-run regex/inline parsing.
-    val blockAnnotatedStrings = remember(
-        blocks,
+    // Per-block inline cache so streaming updates only re-parse the single growing tail block (O(1) hits for prior blocks).
+    val inlineCache = remember(
         textColor,
         colors.textDim,
         colors.accent,
@@ -1151,77 +1277,90 @@ private fun MarkdownTextBlock(
         hlBg,
         hlFg,
         onOpenUrl,
-    ) {
-        blocks.map { block ->
-            when (block) {
-                is MdBlock.Heading -> applySearchHighlight(
-                    source = buildInlineAnnotatedString(
-                        raw = block.text,
-                        textColor = if (block.level == 6) colors.textDim else textColor,
-                        accentColor = colors.accent,
-                        codeBg = inlineCodeBg,
-                        onOpenUrl = onOpenUrl,
-                    ),
-                    query = searchQuery,
-                    highlightBg = hlBg,
-                    highlightFg = hlFg,
-                )
+    ) { HashMap<MdBlock, AnnotatedString?>() }
+    val blockAnnotatedStrings = remember(blocks, inlineCache) {
+        val currentKeys = HashSet<MdBlock>(blocks.size * 2)
+        val result = blocks.map { block ->
+            currentKeys.add(block)
+            if (inlineCache.containsKey(block)) {
+                inlineCache[block]
+            } else {
+                val built = when (block) {
+                    is MdBlock.Heading -> applySearchHighlight(
+                        source = buildInlineAnnotatedString(
+                            raw = block.text,
+                            textColor = if (block.level == 6) colors.textDim else textColor,
+                            accentColor = colors.accent,
+                            codeBg = inlineCodeBg,
+                            onOpenUrl = onOpenUrl,
+                        ),
+                        query = searchQuery,
+                        highlightBg = hlBg,
+                        highlightFg = hlFg,
+                    )
 
-                is MdBlock.HorizontalRule -> null
+                    is MdBlock.HorizontalRule -> null
 
-                is MdBlock.Blockquote -> applySearchHighlight(
-                    source = buildInlineAnnotatedString(
-                        raw = block.lines.joinToString("\n"),
-                        textColor = colors.textDim,
-                        accentColor = colors.accent,
-                        codeBg = inlineCodeBg,
-                        onOpenUrl = onOpenUrl,
-                    ),
-                    query = searchQuery,
-                    highlightBg = hlBg,
-                    highlightFg = hlFg,
-                )
+                    is MdBlock.Blockquote -> applySearchHighlight(
+                        source = buildInlineAnnotatedString(
+                            raw = block.lines.joinToString("\n"),
+                            textColor = colors.textDim,
+                            accentColor = colors.accent,
+                            codeBg = inlineCodeBg,
+                            onOpenUrl = onOpenUrl,
+                        ),
+                        query = searchQuery,
+                        highlightBg = hlBg,
+                        highlightFg = hlFg,
+                    )
 
-                is MdBlock.BulletItem -> applySearchHighlight(
-                    source = buildInlineAnnotatedString(
-                        raw = block.text,
-                        textColor = textColor,
-                        accentColor = colors.accent,
-                        codeBg = inlineCodeBg,
-                        onOpenUrl = onOpenUrl,
-                    ),
-                    query = searchQuery,
-                    highlightBg = hlBg,
-                    highlightFg = hlFg,
-                )
+                    is MdBlock.BulletItem -> applySearchHighlight(
+                        source = buildInlineAnnotatedString(
+                            raw = block.text,
+                            textColor = textColor,
+                            accentColor = colors.accent,
+                            codeBg = inlineCodeBg,
+                            onOpenUrl = onOpenUrl,
+                        ),
+                        query = searchQuery,
+                        highlightBg = hlBg,
+                        highlightFg = hlFg,
+                    )
 
-                is MdBlock.OrderedItem -> applySearchHighlight(
-                    source = buildInlineAnnotatedString(
-                        raw = block.text,
-                        textColor = textColor,
-                        accentColor = colors.accent,
-                        codeBg = inlineCodeBg,
-                        onOpenUrl = onOpenUrl,
-                    ),
-                    query = searchQuery,
-                    highlightBg = hlBg,
-                    highlightFg = hlFg,
-                )
+                    is MdBlock.OrderedItem -> applySearchHighlight(
+                        source = buildInlineAnnotatedString(
+                            raw = block.text,
+                            textColor = textColor,
+                            accentColor = colors.accent,
+                            codeBg = inlineCodeBg,
+                            onOpenUrl = onOpenUrl,
+                        ),
+                        query = searchQuery,
+                        highlightBg = hlBg,
+                        highlightFg = hlFg,
+                    )
 
-                is MdBlock.Paragraph -> applySearchHighlight(
-                    source = buildInlineAnnotatedString(
-                        raw = block.text,
-                        textColor = textColor,
-                        accentColor = colors.accent,
-                        codeBg = inlineCodeBg,
-                        onOpenUrl = onOpenUrl,
-                    ),
-                    query = searchQuery,
-                    highlightBg = hlBg,
-                    highlightFg = hlFg,
-                )
+                    is MdBlock.Paragraph -> applySearchHighlight(
+                        source = buildInlineAnnotatedString(
+                            raw = block.text,
+                            textColor = textColor,
+                            accentColor = colors.accent,
+                            codeBg = inlineCodeBg,
+                            onOpenUrl = onOpenUrl,
+                        ),
+                        query = searchQuery,
+                        highlightBg = hlBg,
+                        highlightFg = hlFg,
+                    )
+                }
+                inlineCache[block] = built
+                built
             }
         }
+        if (inlineCache.size > currentKeys.size + 16) {
+            inlineCache.keys.retainAll(currentKeys)
+        }
+        result
     }
 
     Column(

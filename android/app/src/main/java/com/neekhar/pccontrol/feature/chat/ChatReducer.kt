@@ -56,13 +56,6 @@ data class ChatUiState(
     val hasActiveDraft: Boolean
         get() = draft.isNotBlank() || pendingAttachments.isNotEmpty() || uploadingCount > 0
 
-    val isFastEffort: Boolean
-        get() {
-            val s = agentSettings ?: return false
-            val cur = if (engine == ChatEngines.CLAUDE) s.claude.effort else s.gemini.thoughtLevel
-            return cur.equals("low", ignoreCase = true)
-        }
-
     val modelChipLabel: String
         get() {
             val s = agentSettings ?: return ChatLogic.formatEngineLabel(engine)

@@ -4428,6 +4428,7 @@ KNOWN = {
     ":8989": ("Sonarr", "television-classic", "TV shows", "page"),
     ":8096": ("Jellyfin", "play-box-multiple-outline", "Media server", "page"),
     ":8920": ("Jellyfin", "play-box-multiple-outline", "Media server", "page"),
+    ":8925": ("Watch Together Transcoder", "video-outline", "Watch Together backend API", "api"),
     ":9696": ("Prowlarr", "radar", "Indexers", "page"),
     ":8080": ("qBittorrent", "download-outline", "Torrents", "page"),
 }

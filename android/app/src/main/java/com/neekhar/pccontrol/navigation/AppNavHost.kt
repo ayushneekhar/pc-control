@@ -156,6 +156,7 @@ import com.neekhar.pccontrol.feature.system.ServiceDetailScreen
 import com.neekhar.pccontrol.feature.system.ServicesScreen
 import com.neekhar.pccontrol.feature.system.SystemScreen
 import com.neekhar.pccontrol.feature.system.VitalsScreen
+import com.neekhar.pccontrol.feature.tvremote.TvMediaControlController
 import com.neekhar.pccontrol.feature.tvremote.TvRemoteScreen
 import com.neekhar.pccontrol.feature.tvremote.TvRemoteViewModel
 import com.neekhar.pccontrol.feature.watch.player.WatchPlayerScreen
@@ -329,6 +330,7 @@ fun PcAppShell(
                 repository = container.tvRemoteRepository,
                 prefs = container.prefs,
                 watchPlayerRepository = container.watchPlayerRepository,
+                appContext = context.applicationContext,
             )
         },
     )
@@ -760,6 +762,7 @@ fun PcAppShell(
                     tvRemoteViewModel = tvRemoteViewModel,
                     onBack = { nav.popBackStack() },
                     onHandedOffToTv = {
+                        TvMediaControlController.setLocalWatchActive(context.applicationContext, false)
                         tvRemoteViewModel.notifyPlaybackStarted()
                         nav.popBackStack()
                         nav.navigate(PcRoute.TvRemote) { launchSingleTop = true }

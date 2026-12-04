@@ -181,6 +181,7 @@ import com.neekhar.pccontrol.MainActivity
 import com.neekhar.pccontrol.core.network.PcApiClient
 import com.neekhar.pccontrol.core.theme.DarkPcColors
 import com.neekhar.pccontrol.core.theme.TabularNumStyle
+import com.neekhar.pccontrol.feature.tvremote.TvMediaControlController
 import com.neekhar.pccontrol.feature.tvremote.TvRemoteViewModel
 import com.neekhar.pccontrol.feature.tvremote.rememberSmartCastController
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayChipTone
@@ -265,6 +266,15 @@ fun WatchPlayerScreen(
 
     val audioManager = remember(context) {
         context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    }
+
+    // Suppress TV lock screen media controls while watching locally on this phone
+    DisposableEffect(context) {
+        val appCtx = context.applicationContext
+        TvMediaControlController.setLocalWatchActive(appCtx, true)
+        onDispose {
+            TvMediaControlController.setLocalWatchActive(appCtx, false)
+        }
     }
 
     // Memory-safe LRU cache for Trickplay sprite sheets (evicted on item change or player exit)

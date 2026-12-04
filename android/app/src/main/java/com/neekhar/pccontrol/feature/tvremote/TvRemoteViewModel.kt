@@ -1,5 +1,6 @@
 package com.neekhar.pccontrol.feature.tvremote
 
+import android.content.Context
 import android.os.SystemClock
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
@@ -131,6 +132,7 @@ class TvRemoteViewModel(
     private val repository: TvRemoteRepository,
     private val prefs: AppPrefs? = null,
     private val watchPlayerRepository: WatchPlayerRepository? = null,
+    private val appContext: Context? = null,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -140,6 +142,18 @@ class TvRemoteViewModel(
         ),
     )
     val uiState: StateFlow<TvRemoteUiState> = _uiState.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            TvMediaControlController.serviceSessionUpdates.collect { session ->
+                applySessionPayload(
+                    data = session,
+                    devices = null,
+                    fromMediaService = true,
+                )
+            }
+        }
+    }
 
     private var fullScreenActive: Boolean = false
     private val miniBarOwners = mutableSetOf<String>()
@@ -340,6 +354,14 @@ class TvRemoteViewModel(
     }
 
     fun notifyPlaybackStarted() {
+        appContext?.let { ctx ->
+            val st = _uiState.value
+            TvMediaControlController.onPlaybackStarted(
+                ctx = ctx,
+                sessionId = st.selectedSessionId,
+                deviceName = st.selectedDeviceName ?: st.projectorName,
+            )
+        }
         scheduleResync(delayMs = 900L)
     }
 
@@ -369,6 +391,14 @@ class TvRemoteViewModel(
                 interpolatedPositionSeconds = targetSec,
             )
         }
+        state.session?.let { cur ->
+            syncMediaControlSession(
+                cur.copy(
+                    positionSeconds = targetSec,
+                    positionTicks = WatchPlayerHelpers.msToTicks((targetSec * 1_000.0).toLong()),
+                ),
+            )
+        }
         sendCommand(
             request = TvCommandRequest(
                 sessionId = state.session?.sessionId,
@@ -382,9 +412,15 @@ class TvRemoteViewModel(
     fun togglePlayPause() {
         val state = _uiState.value
         val cur = state.session ?: return
+        val optimistic = cur.copy(
+            isPaused = !cur.isPaused,
+            positionSeconds = state.displayedPositionSeconds,
+            positionTicks = WatchPlayerHelpers.msToTicks(state.displayedPositionMs),
+        )
         _uiState.update {
-            it.copy(session = cur.copy(isPaused = !cur.isPaused))
+            it.copy(session = optimistic)
         }
+        syncMediaControlSession(optimistic)
         sendCommand(
             request = TvCommandRequest(
                 sessionId = cur.sessionId,
@@ -395,7 +431,19 @@ class TvRemoteViewModel(
     }
 
     fun stop() {
-        val sid = _uiState.value.session?.sessionId
+        val cur = _uiState.value.session
+        val sid = cur?.sessionId
+        if (cur != null) {
+            syncMediaControlSession(
+                cur.copy(
+                    isPlaying = false,
+                    isPaused = false,
+                    positionTicks = 0L,
+                    positionSeconds = 0.0,
+                    nowPlaying = null,
+                ),
+            )
+        }
         sendCommand(
             request = TvCommandRequest(sessionId = sid, command = "Stop"),
             resyncDelayMs = 500L,
@@ -448,6 +496,14 @@ class TvRemoteViewModel(
                 interpolatedPositionSeconds = targetSec,
             )
         }
+        state.session?.let { cur ->
+            syncMediaControlSession(
+                cur.copy(
+                    positionSeconds = targetSec,
+                    positionTicks = WatchPlayerHelpers.msToTicks((targetSec * 1_000.0).toLong()),
+                ),
+            )
+        }
         sendCommand(
             request = TvCommandRequest(
                 sessionId = state.session?.sessionId,
@@ -466,6 +522,14 @@ class TvRemoteViewModel(
         }
         seekPositionLockUntilMs = SystemClock.elapsedRealtime() + SEEK_LOCK_MS
         _uiState.update { it.copy(interpolatedPositionSeconds = next) }
+        state.session?.let { cur ->
+            syncMediaControlSession(
+                cur.copy(
+                    positionSeconds = next,
+                    positionTicks = WatchPlayerHelpers.msToTicks((next * 1_000.0).toLong()),
+                ),
+            )
+        }
         sendCommand(
             request = TvCommandRequest(
                 sessionId = state.session?.sessionId,
@@ -477,6 +541,14 @@ class TvRemoteViewModel(
                 resp.positionSeconds?.let { serverPos ->
                     _uiState.update { cur ->
                         if (cur.isScrubbing) cur else cur.copy(interpolatedPositionSeconds = serverPos)
+                    }
+                    _uiState.value.session?.let { cur ->
+                        syncMediaControlSession(
+                            cur.copy(
+                                positionSeconds = serverPos,
+                                positionTicks = WatchPlayerHelpers.msToTicks((serverPos * 1_000.0).toLong()),
+                            ),
+                        )
                     }
                 }
             },
@@ -516,9 +588,16 @@ class TvRemoteViewModel(
     }
 
     fun setPlaybackRate(rate: Float) {
-        val cur = _uiState.value.session ?: return
+        val state = _uiState.value
+        val cur = state.session ?: return
         val clamped = rate.coerceIn(0.25f, 4.0f)
-        _uiState.update { it.copy(session = cur.copy(playbackRate = clamped)) }
+        val optimistic = cur.copy(
+            playbackRate = clamped,
+            positionSeconds = state.displayedPositionSeconds,
+            positionTicks = WatchPlayerHelpers.msToTicks(state.displayedPositionMs),
+        )
+        _uiState.update { it.copy(session = optimistic) }
+        syncMediaControlSession(optimistic)
         sendCommand(
             request = TvCommandRequest(
                 sessionId = cur.sessionId,
@@ -826,6 +905,7 @@ class TvRemoteViewModel(
 
     private fun reconcileLiveConnection(forceRestart: Boolean) {
         val active = fullScreenActive || miniBarOwners.isNotEmpty()
+        TvMediaControlController.setViewModelStreamActive(active)
         if (!active) {
             streamJob?.cancel()
             streamJob = null
@@ -941,6 +1021,7 @@ class TvRemoteViewModel(
     private fun applySessionPayload(
         data: TvSessionResponse,
         devices: List<TvDeviceInfo>? = null,
+        fromMediaService: Boolean = false,
     ) {
         val nowMs = SystemClock.elapsedRealtime()
         val nowEpoch = System.currentTimeMillis()
@@ -1008,7 +1089,23 @@ class TvRemoteViewModel(
                 subtitleOffsetError = if (itemChanged) null else cur.subtitleOffsetError,
             )
         }
+        if (!fromMediaService) {
+            _uiState.value.session?.let { latest ->
+                syncMediaControlSession(latest)
+            }
+        }
         reconcileTickJob()
+    }
+
+    private fun syncMediaControlSession(session: TvSessionResponse) {
+        val ctx = appContext ?: return
+        val cur = _uiState.value
+        TvMediaControlController.syncFromViewModel(
+            ctx = ctx,
+            session = session,
+            selectedSessionId = cur.selectedSessionId,
+            selectedDeviceName = cur.selectedDeviceName,
+        )
     }
 
     private suspend fun fetchSessionInternal() {
@@ -1031,6 +1128,7 @@ class TvRemoteViewModel(
     }
 
     override fun onCleared() {
+        TvMediaControlController.setViewModelStreamActive(false)
         streamJob?.cancel()
         tickJob?.cancel()
         resyncJob?.cancel()

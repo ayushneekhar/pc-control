@@ -6815,15 +6815,18 @@ def jellyfin_play_on_tv(body):
         if not item_id:
             return 404, {"ok": False, "error": "Item not found in Jellyfin library."}
 
-        # For 1-tap SyncPlay on a TV series, resolve the resume / next-up episode so the projector plays directly.
-        if start_syncplay and media_type == "tv" and not explicit_item_id:
+        # For a TV series, resolve the resume / next-up / first episode so the projector plays directly
+        # instead of only opening the Series details page (/Sessions/{sid}/Viewing).
+        if media_type == "tv":
             try:
                 ws = _watch_service()
                 uid = ws._jf_user_id(timeout=4)
-                resolved_ep = ws._resolve_series_episode_id(uid, item_id)
+                resolved_ep, resolved_pos_ticks = ws._resolve_series_episode(uid, item_id)
                 if resolved_ep:
                     item_id = resolved_ep
                     media_type = "episode"
+                    if start_pos_ticks is None and resolved_pos_ticks:
+                        start_pos_ticks = resolved_pos_ticks
             except Exception:
                 pass
 

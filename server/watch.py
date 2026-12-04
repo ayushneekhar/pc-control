@@ -2911,41 +2911,96 @@ class WatchService:
             return self._resolve_series_episode_id(uid, jf_id, season=season, episode=episode)
         return jf_id
 
-    def _resolve_series_episode_id(self, uid, series_id, season=None, episode=None):
+    def _resolve_series_episode(self, uid, series_id, season=None, episode=None):
+        """Resolve a TV series to (episode_id, resume_position_ticks).
+        Prefers explicit season/episode if provided, then an in-progress (resumable) episode
+        of the series, then NextUp (with EnableResumable=true), then the first episode."""
+        norm_series_id = normalize_jf_id(series_id)
+
+        def _extract_ep_resume(ep):
+            if not isinstance(ep, dict):
+                return None, None
+            eid = normalize_jf_id(ep.get("Id"))
+            if not eid:
+                return None, None
+            ud = ep.get("UserData") if isinstance(ep.get("UserData"), dict) else {}
+            played = bool(ud.get("Played"))
+            pos_ticks = 0 if played else max(0, _safe_int(ud.get("PlaybackPositionTicks")) or 0)
+            return eid, (pos_ticks if pos_ticks > 0 else None)
+
         sn = _safe_int(season)
         en = _safe_int(episode)
         if sn is not None and en is not None:
-            qs = urllib.parse.urlencode({"UserId": uid, "Season": str(sn)})
+            qs = urllib.parse.urlencode({"UserId": uid, "Season": str(sn), "Fields": "UserData"})
             edata = self._jf_get(f"/Shows/{series_id}/Episodes?{qs}", timeout=6)
             for ep in (edata.get("Items") if isinstance(edata, dict) else []) or []:
                 if isinstance(ep, dict) and _safe_int(ep.get("IndexNumber")) == en:
-                    eid = normalize_jf_id(ep.get("Id"))
+                    eid, pos_ticks = _extract_ep_resume(ep)
                     if eid:
-                        return eid
+                        return eid, pos_ticks
 
-        # Try NextUp for this series first
+        # Prefer an in-progress (resumable) episode of this series first
         try:
-            qs_nu = urllib.parse.urlencode({"UserId": uid, "SeriesId": series_id, "Limit": "1"})
+            qs_res = urllib.parse.urlencode({
+                "ParentId": series_id,
+                "IncludeItemTypes": "Episode",
+                "Recursive": "true",
+                "Limit": "1",
+                "Fields": "UserData",
+            })
+            rdata = self._jf_get(f"/Users/{uid}/Items/Resume?{qs_res}", timeout=6)
+            ritems = rdata.get("Items") if isinstance(rdata, dict) else []
+            for ep in ritems if isinstance(ritems, list) else []:
+                if not isinstance(ep, dict):
+                    continue
+                ep_type = str(ep.get("Type") or "").strip()
+                if ep_type and ep_type != "Episode":
+                    continue
+                ep_series = normalize_jf_id(ep.get("SeriesId"))
+                if ep_series and norm_series_id and ep_series != norm_series_id:
+                    continue
+                eid, pos_ticks = _extract_ep_resume(ep)
+                if eid:
+                    return eid, pos_ticks
+        except Exception:
+            pass
+
+        # Next, try NextUp for this series (including resumable episodes if Jellyfin returns them)
+        try:
+            qs_nu = urllib.parse.urlencode({
+                "UserId": uid,
+                "SeriesId": series_id,
+                "Limit": "1",
+                "EnableResumable": "true",
+                "Fields": "UserData",
+            })
             nu = self._jf_get(f"/Shows/NextUp?{qs_nu}", timeout=6)
             nu_items = nu.get("Items") if isinstance(nu, dict) else []
-            if isinstance(nu_items, list) and nu_items:
-                eid = normalize_jf_id(nu_items[0].get("Id"))
+            for ep in nu_items if isinstance(nu_items, list) else []:
+                if not isinstance(ep, dict):
+                    continue
+                ep_series = normalize_jf_id(ep.get("SeriesId"))
+                if ep_series and norm_series_id and ep_series != norm_series_id:
+                    continue
+                eid, pos_ticks = _extract_ep_resume(ep)
                 if eid:
-                    return eid
+                    return eid, pos_ticks
         except Exception:
             pass
 
         # Fallback: first episode of the series
-        qs_all = urllib.parse.urlencode({"UserId": uid, "Limit": "50"})
+        qs_all = urllib.parse.urlencode({"UserId": uid, "Limit": "50", "Fields": "UserData"})
         all_eps = self._jf_get(f"/Shows/{series_id}/Episodes?{qs_all}", timeout=6)
         ep_items = all_eps.get("Items") if isinstance(all_eps, dict) else []
         for ep in ep_items if isinstance(ep_items, list) else []:
-            if not isinstance(ep, dict):
-                continue
-            eid = normalize_jf_id(ep.get("Id"))
+            eid, pos_ticks = _extract_ep_resume(ep)
             if eid:
-                return eid
-        return None
+                return eid, pos_ticks
+        return None, None
+
+    def _resolve_series_episode_id(self, uid, series_id, season=None, episode=None):
+        ep_id, _ = self._resolve_series_episode(uid, series_id, season=season, episode=episode)
+        return ep_id
 
     def _build_hls_url(self, item_id, media_source_id, play_session_id, max_bitrate, max_width=None, audio_bitrate=192_000, audio_stream_index=None):
         eff_audio = min(int(audio_bitrate or 192_000), max(64_000, int(max_bitrate) // 4))

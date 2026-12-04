@@ -53,6 +53,8 @@ data class TvSubtitleTrack(
     val isDefault: Boolean = false,
 )
 
+const val PROJECTOR_WAKE_SESSION_ID = "projector:wake"
+
 @Serializable
 data class TvDeviceInfo(
     val sessionId: String = "",
@@ -62,7 +64,21 @@ data class TvDeviceInfo(
     val isTv: Boolean = false,
     val isPlaying: Boolean = false,
     val nowPlayingTitle: String? = null,
-)
+) {
+    val isStandbyProjector: Boolean
+        get() = sessionId == PROJECTOR_WAKE_SESSION_ID
+}
+
+fun standbyProjectorDevice(name: String): TvDeviceInfo {
+    val label = name.trim().ifBlank { "Lumio Arc 7" }
+    return TvDeviceInfo(
+        sessionId = PROJECTOR_WAKE_SESSION_ID,
+        deviceName = label,
+        client = "Standby — tap to wake & play",
+        isTv = true,
+        isPlaying = false,
+    )
+}
 
 @Serializable
 data class TvDevicesResponse(
@@ -148,6 +164,44 @@ data class TvSubtitleOffsetResponse(
     val subtitleStreamIndex: Int? = null,
     val shiftedPath: String? = null,
     val subtitleTracks: List<TvSubtitleTrack> = emptyList(),
+    val error: String? = null,
+)
+
+enum class ProjectorPowerStatus {
+    UNKNOWN,
+    ON,
+    ASLEEP,
+    OFF,
+    ;
+
+    companion object {
+        fun fromApi(raw: String?): ProjectorPowerStatus = when (raw?.trim()?.lowercase(Locale.US)) {
+            "on", "awake" -> ON
+            "asleep", "standby", "dozing" -> ASLEEP
+            "off" -> OFF
+            else -> UNKNOWN
+        }
+    }
+}
+
+@Serializable
+data class ProjectorPowerRequest(
+    val action: String,
+)
+
+@Serializable
+data class ProjectorPowerResponse(
+    val ok: Boolean = false,
+    val state: String = "off",
+    val ip: String? = null,
+    val mac: String? = null,
+    val name: String? = null,
+    val adbReachable: Boolean = false,
+    val action: String? = null,
+    val wolSent: Boolean? = null,
+    val alreadyOff: Boolean? = null,
+    val latencyMs: Int? = null,
+    val cached: Boolean = false,
     val error: String? = null,
 )
 

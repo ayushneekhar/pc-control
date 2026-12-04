@@ -96,6 +96,22 @@ class TvRemoteRepository(
         )
     }
 
+    suspend fun getProjectorPower(refresh: Boolean = false): ApiResult<ProjectorPowerResponse> {
+        val suffix = if (refresh) "?refresh=1" else ""
+        return api.getJson<ProjectorPowerResponse>(
+            pathOrUrl = "/pc/api/tv/projector/power$suffix",
+            timeoutMs = 8_000L,
+        )
+    }
+
+    suspend fun setProjectorPower(action: String): ApiResult<ProjectorPowerResponse> {
+        return api.postJson<ProjectorPowerRequest, ProjectorPowerResponse>(
+            pathOrUrl = "/pc/api/tv/projector/power",
+            body = ProjectorPowerRequest(action = action),
+            timeoutMs = 20_000L,
+        )
+    }
+
     suspend fun playOnTv(
         mediaUrl: String? = null,
         tmdbId: Int? = null,
@@ -111,6 +127,7 @@ class TvRemoteRepository(
             "tv" -> "tv"
             else -> "movie"
         }
+        val isProjectorWake = sessionId == PROJECTOR_WAKE_SESSION_ID
         return api.postJson<PlayOnTvRequestBody, PlayOnTvResponse>(
             pathOrUrl = "/pc/api/jellyfin/play-on-tv",
             body = PlayOnTvRequestBody(
@@ -120,10 +137,11 @@ class TvRemoteRepository(
                 title = title?.takeIf { it.isNotBlank() },
                 jellyfinItemId = jellyfinItemId?.takeIf { it.isNotBlank() },
                 startPositionTicks = startPositionTicks?.takeIf { it > 0L },
-                sessionId = sessionId?.takeIf { it.isNotBlank() },
+                sessionId = if (isProjectorWake) null else sessionId?.takeIf { it.isNotBlank() },
                 deviceName = deviceName?.takeIf { it.isNotBlank() },
+                autoWake = if (isProjectorWake) true else null,
             ),
-            timeoutMs = 12_000L,
+            timeoutMs = if (isProjectorWake) 35_000L else 12_000L,
         )
     }
 

@@ -4,6 +4,7 @@ import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.network.PcApiClient
 import com.neekhar.pccontrol.feature.seerr.PlayOnTvRequestBody
 import com.neekhar.pccontrol.feature.seerr.PlayOnTvResponse
+import com.neekhar.pccontrol.feature.tvremote.PROJECTOR_WAKE_SESSION_ID
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayGroupsResponse
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlaySessionBootstrapRequest
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlaySessionBootstrapResponse
@@ -279,6 +280,7 @@ class WatchPlayerRepository(
         deviceName: String? = null,
     ): ApiResult<PlayOnTvResponse> {
         val normType = if (mediaType.equals("episode", ignoreCase = true)) "episode" else "movie"
+        val isProjectorWake = sessionId == PROJECTOR_WAKE_SESSION_ID
         return api.postJson<PlayOnTvRequestBody, PlayOnTvResponse>(
             pathOrUrl = "/pc/api/jellyfin/play-on-tv",
             body = PlayOnTvRequestBody(
@@ -286,10 +288,11 @@ class WatchPlayerRepository(
                 mediaType = normType,
                 title = title,
                 startPositionTicks = positionTicks.takeIf { it > 0L },
-                sessionId = sessionId?.takeIf { it.isNotBlank() },
+                sessionId = if (isProjectorWake) null else sessionId?.takeIf { it.isNotBlank() },
                 deviceName = deviceName?.takeIf { it.isNotBlank() },
+                autoWake = if (isProjectorWake) true else null,
             ),
-            timeoutMs = 12_000L,
+            timeoutMs = if (isProjectorWake) 35_000L else 12_000L,
         )
     }
 }

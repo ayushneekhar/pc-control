@@ -53,7 +53,23 @@ data class TvRemoteUiState(
     val subtitleOffsetSeconds: Double = 0.0,
     val subtitleOffsetApplying: Boolean = false,
     val subtitleOffsetError: String? = null,
+    val projectorPowerState: ProjectorPowerStatus = ProjectorPowerStatus.UNKNOWN,
+    val projectorName: String = "Lumio Arc 7",
+    val projectorPowerLoading: Boolean = false,
+    val projectorPowerBusy: Boolean = false,
+    val projectorPowerPendingAction: String? = null,
+    val projectorPowerError: String? = null,
 ) {
+    val isProjectorOn: Boolean
+        get() = projectorPowerState == ProjectorPowerStatus.ON
+
+    val projectorPowerActionLabel: String?
+        get() = when {
+            !projectorPowerBusy -> null
+            projectorPowerPendingAction == "on" -> "Waking $projectorName…"
+            projectorPowerPendingAction == "off" -> "Putting $projectorName to sleep…"
+            else -> "Updating projector power…"
+        }
     val connected: Boolean
         get() = session?.connected == true
 
@@ -135,6 +151,9 @@ class TvRemoteViewModel(
     private var clearCommandErrorJob: Job? = null
     private var subtitleSearchJob: Job? = null
     private var subtitleOffsetDebounceJob: Job? = null
+    private var projectorPowerJob: Job? = null
+    private var clearProjectorErrorJob: Job? = null
+    private var postWakeRefreshJob: Job? = null
     private var seekPositionLockUntilMs: Long = 0L
 
     // Preserves newly downloaded subtitle tracks against any transient stale /Sessions snapshot
@@ -146,6 +165,9 @@ class TvRemoteViewModel(
         if (fullScreenActive == active) return
         fullScreenActive = active
         reconcileLiveConnection(forceRestart = false)
+        if (active) {
+            refreshProjectorPower(forceRefresh = false)
+        }
     }
 
     fun setMiniBarOwnerActive(owner: String, active: Boolean) {
@@ -157,12 +179,110 @@ class TvRemoteViewModel(
     fun refreshNow(userInitiated: Boolean = false) {
         viewModelScope.launch {
             if (userInitiated) {
-                _uiState.update { it.copy(refreshing = true, commandError = null) }
+                _uiState.update { it.copy(refreshing = true, commandError = null, projectorPowerError = null) }
             }
             fetchDevicesInternal()
             fetchSessionInternal()
+            fetchProjectorPowerInternal(forceRefresh = userInitiated)
             if (userInitiated) {
                 _uiState.update { it.copy(refreshing = false) }
+            }
+        }
+    }
+
+    fun refreshProjectorPower(forceRefresh: Boolean = false) {
+        viewModelScope.launch {
+            fetchProjectorPowerInternal(forceRefresh = forceRefresh)
+        }
+    }
+
+    fun powerOnProjector() {
+        setProjectorPowerInternal("on")
+    }
+
+    fun powerOffProjector() {
+        setProjectorPowerInternal("off")
+    }
+
+    fun toggleProjectorPower() {
+        val cur = _uiState.value
+        if (cur.projectorPowerBusy) return
+        val action = if (cur.isProjectorOn) "off" else "on"
+        setProjectorPowerInternal(action)
+    }
+
+    private suspend fun fetchProjectorPowerInternal(forceRefresh: Boolean) {
+        if (_uiState.value.projectorPowerBusy) return
+        _uiState.update { it.copy(projectorPowerLoading = true) }
+        when (val res = repository.getProjectorPower(refresh = forceRefresh)) {
+            is ApiResult.Success -> {
+                val data = res.data
+                _uiState.update { cur ->
+                    cur.copy(
+                        projectorPowerState = ProjectorPowerStatus.fromApi(data.state),
+                        projectorName = data.name?.takeIf { it.isNotBlank() } ?: cur.projectorName,
+                        projectorPowerLoading = false,
+                    )
+                }
+            }
+            is ApiResult.Error -> {
+                _uiState.update { it.copy(projectorPowerLoading = false) }
+            }
+        }
+    }
+
+    private fun setProjectorPowerInternal(action: String) {
+        if (_uiState.value.projectorPowerBusy) return
+        clearProjectorErrorJob?.cancel()
+        postWakeRefreshJob?.cancel()
+        projectorPowerJob?.cancel()
+        projectorPowerJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    projectorPowerBusy = true,
+                    projectorPowerPendingAction = action,
+                    projectorPowerError = null,
+                )
+            }
+            when (val res = repository.setProjectorPower(action)) {
+                is ApiResult.Success -> {
+                    val data = res.data
+                    val nextState = ProjectorPowerStatus.fromApi(data.state)
+                    _uiState.update { cur ->
+                        cur.copy(
+                            projectorPowerState = nextState,
+                            projectorName = data.name?.takeIf { it.isNotBlank() } ?: cur.projectorName,
+                            projectorPowerBusy = false,
+                            projectorPowerPendingAction = null,
+                            projectorPowerError = null,
+                        )
+                    }
+                    if (action == "on") {
+                        postWakeRefreshJob = viewModelScope.launch {
+                            delay(2_000L)
+                            fetchDevicesInternal()
+                            fetchSessionInternal()
+                            delay(4_000L)
+                            fetchDevicesInternal()
+                            fetchSessionInternal()
+                        }
+                    } else {
+                        scheduleResync(delayMs = 1_500L)
+                    }
+                }
+                is ApiResult.Error -> {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            projectorPowerBusy = false,
+                            projectorPowerPendingAction = null,
+                            projectorPowerError = res.message,
+                        )
+                    }
+                    clearProjectorErrorJob = viewModelScope.launch {
+                        delay(6_000L)
+                        _uiState.update { it.copy(projectorPowerError = null) }
+                    }
+                }
             }
         }
     }
@@ -917,6 +1037,9 @@ class TvRemoteViewModel(
         clearCommandErrorJob?.cancel()
         subtitleSearchJob?.cancel()
         subtitleOffsetDebounceJob?.cancel()
+        projectorPowerJob?.cancel()
+        clearProjectorErrorJob?.cancel()
+        postWakeRefreshJob?.cancel()
         super.onCleared()
     }
 

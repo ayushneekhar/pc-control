@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material3.CircularProgressIndicator
@@ -67,6 +68,23 @@ class SmartCastController(
     }
 }
 
+private fun mergeStandbyProjector(
+    onlineDevices: List<TvDeviceInfo>,
+    projectorName: String,
+): List<TvDeviceInfo> {
+    val cleanName = projectorName.trim().ifBlank { "Lumio Arc 7" }
+    val projectorAlreadyOnline = onlineDevices.any { dev ->
+        dev.deviceName.equals(cleanName, ignoreCase = true) ||
+            dev.deviceName.contains(cleanName, ignoreCase = true) ||
+            dev.deviceName.contains("lumio", ignoreCase = true)
+    }
+    return if (projectorAlreadyOnline) {
+        onlineDevices
+    } else {
+        onlineDevices + standbyProjectorDevice(cleanName)
+    }
+}
+
 @Composable
 fun rememberSmartCastController(
     tvRemoteViewModel: TvRemoteViewModel?,
@@ -79,14 +97,20 @@ fun rememberSmartCastController(
     val tvState = tvRemoteViewModel?.uiState?.collectAsStateWithLifecycle()?.value
 
     if (showPicker && tvRemoteViewModel != null && tvState != null) {
+        val pickerDevices = mergeStandbyProjector(
+            onlineDevices = tvState.availableDevices,
+            projectorName = tvState.projectorName,
+        )
         TvDevicePickerSheet(
-            devices = tvState.availableDevices,
+            devices = pickerDevices,
             loading = tvState.loadingDevices,
             selectedSessionId = tvState.selectedSessionId,
             selectedDeviceName = tvState.selectedDeviceName,
             onSelect = { device ->
                 showPicker = false
-                tvRemoteViewModel.selectDevice(device)
+                if (!device.isStandbyProjector) {
+                    tvRemoteViewModel.selectDevice(device)
+                }
                 val action = pendingCastAction
                 pendingCastAction = null
                 action?.invoke(device)
@@ -95,6 +119,12 @@ fun rememberSmartCastController(
             onDismiss = {
                 showPicker = false
                 pendingCastAction = null
+            },
+            projectorName = tvState.projectorName,
+            projectorIsOn = tvState.isProjectorOn,
+            projectorPowerBusy = tvState.projectorPowerBusy,
+            onPowerOnProjector = {
+                tvRemoteViewModel.powerOnProjector()
             },
         )
     }
@@ -106,6 +136,7 @@ fun rememberSmartCastController(
                 return@SmartCastController
             }
             scope.launch {
+                val projectorName = tvRemoteViewModel.uiState.value.projectorName
                 when (val res = tvRemoteViewModel.fetchActiveDevices()) {
                     is ApiResult.Error -> {
                         onNoDevices(res.message)
@@ -114,7 +145,13 @@ fun rememberSmartCastController(
                         val devices = res.data
                         when {
                             devices.isEmpty() -> {
-                                onNoDevices("Open Jellyfin on any TV to cast")
+                                val standby = standbyProjectorDevice(projectorName)
+                                if (!forcePicker) {
+                                    onTargetSelected(standby)
+                                } else {
+                                    pendingCastAction = { picked -> onTargetSelected(picked) }
+                                    showPicker = true
+                                }
                             }
                             !forcePicker && devices.size == 1 -> {
                                 val only = devices.first()
@@ -144,6 +181,10 @@ fun TvDevicePickerSheet(
     onRefresh: () -> Unit,
     onDismiss: () -> Unit,
     title: String = "Cast to TV",
+    projectorName: String = "Lumio Arc 7",
+    projectorIsOn: Boolean = false,
+    projectorPowerBusy: Boolean = false,
+    onPowerOnProjector: (() -> Unit)? = null,
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
@@ -164,11 +205,12 @@ fun TvDevicePickerSheet(
                     color = colors.text,
                     style = type.collapsedTitle,
                 )
+                val onlineCount = devices.count { !it.isStandbyProjector }
                 Text(
-                    text = if (devices.isEmpty()) {
-                        "Active Jellyfin sessions"
+                    text = if (onlineCount == 0) {
+                        "Tap projector to wake & play"
                     } else {
-                        "${devices.size} ${if (devices.size == 1) "device" else "devices"} online"
+                        "$onlineCount ${if (onlineCount == 1) "device" else "devices"} online"
                     },
                     color = colors.textDim,
                     fontSize = 12.5.sp,
@@ -194,15 +236,30 @@ fun TvDevicePickerSheet(
             PcEmptyState(
                 icon = Icons.Rounded.Tv,
                 title = "No TVs open in Jellyfin",
-                body = "Open Jellyfin on any TV or projector, then tap Refresh.",
+                body = if (onPowerOnProjector != null && !projectorIsOn) {
+                    "Power on $projectorName or open Jellyfin on any TV, then tap Refresh."
+                } else {
+                    "Open Jellyfin on any TV or projector, then tap Refresh."
+                },
                 action = {
-                    PcButton(
-                        label = "Refresh",
-                        onClick = onRefresh,
-                        variant = PcButtonVariant.Subtle,
-                        icon = Icons.Rounded.Refresh,
-                        busy = loading,
-                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (onPowerOnProjector != null && !projectorIsOn) {
+                            PcButton(
+                                label = if (projectorPowerBusy) "Waking…" else "Power on",
+                                onClick = onPowerOnProjector,
+                                variant = PcButtonVariant.Primary,
+                                icon = Icons.Rounded.PowerSettingsNew,
+                                busy = projectorPowerBusy,
+                            )
+                        }
+                        PcButton(
+                            label = "Refresh",
+                            onClick = onRefresh,
+                            variant = PcButtonVariant.Subtle,
+                            icon = Icons.Rounded.Refresh,
+                            busy = loading,
+                        )
+                    }
                 },
             )
         } else {
@@ -213,21 +270,30 @@ fun TvDevicePickerSheet(
                     .background(colors.surfaceRaised),
             ) {
                 devices.forEachIndexed { idx, device ->
-                    val isSelected = when {
-                        !selectedSessionId.isNullOrBlank() -> device.sessionId == selectedSessionId
-                        !selectedDeviceName.isNullOrBlank() -> device.deviceName.equals(selectedDeviceName, ignoreCase = true)
-                        else -> idx == 0
-                    }
-                    val subtitle = buildList {
-                        device.client?.takeIf { it.isNotBlank() }?.let { add(it) }
-                        if (device.isPlaying && !device.nowPlayingTitle.isNullOrBlank()) {
-                            add("Playing ${device.nowPlayingTitle}")
-                        } else if (device.isPlaying) {
-                            add("Playing")
-                        } else {
-                            add("Ready")
+                    val isStandby = device.isStandbyProjector
+                    val isSelected = if (isStandby) {
+                        false
+                    } else {
+                        when {
+                            !selectedSessionId.isNullOrBlank() -> device.sessionId == selectedSessionId
+                            !selectedDeviceName.isNullOrBlank() -> device.deviceName.equals(selectedDeviceName, ignoreCase = true)
+                            else -> idx == 0
                         }
-                    }.joinToString(" · ")
+                    }
+                    val subtitle = if (isStandby) {
+                        device.client?.takeIf { it.isNotBlank() } ?: "Standby — tap to wake & play"
+                    } else {
+                        buildList {
+                            device.client?.takeIf { it.isNotBlank() }?.let { add(it) }
+                            if (device.isPlaying && !device.nowPlayingTitle.isNullOrBlank()) {
+                                add("Playing ${device.nowPlayingTitle}")
+                            } else if (device.isPlaying) {
+                                add("Playing")
+                            } else {
+                                add("Ready")
+                            }
+                        }.joinToString(" · ")
+                    }
 
                     Row(
                         modifier = Modifier
@@ -246,7 +312,11 @@ fun TvDevicePickerSheet(
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
-                                imageVector = if (device.isTv) Icons.Rounded.Tv else Icons.Rounded.Devices,
+                                imageVector = when {
+                                    isStandby -> Icons.Rounded.PowerSettingsNew
+                                    device.isTv -> Icons.Rounded.Tv
+                                    else -> Icons.Rounded.Devices
+                                },
                                 contentDescription = null,
                                 tint = if (isSelected) colors.accent else colors.textDim,
                                 modifier = Modifier.size(20.dp),

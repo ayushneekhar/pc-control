@@ -80,12 +80,24 @@ import apex_ops as apex_ops_mod  # noqa: E402
 import chat as chat_mod  # noqa: E402
 import http_pool as http_pool_mod  # noqa: E402
 import link_preview as link_preview_mod  # noqa: E402
+import projector as projector_mod  # noqa: E402
 import subtitle_offset as subtitle_offset_mod  # noqa: E402
 import watch as watch_mod  # noqa: E402
 
 CHAT = None
 WATCH = None
 SUBTITLE_OFFSETS = None
+PROJECTOR = None
+
+
+def _projector_controller():
+    global PROJECTOR
+    if PROJECTOR is None:
+        PROJECTOR = projector_mod.ProjectorController(
+            config_fn=lambda: CONFIG,
+            save_config_fn=save_config,
+        )
+    return PROJECTOR
 
 
 def _subtitle_offset_store():
@@ -6467,11 +6479,52 @@ def _jellyfin_send_remote_command(key, session_id, item_id, media_type, title=""
     return action
 
 
+_PROJECTOR_WAKE_SESSION_ID = "projector:wake"
+_PROJECTOR_SESSION_WAIT_TIMEOUT = 15.0
+_PROJECTOR_SESSION_POLL_INTERVAL = 0.5
+
+
+def _is_projector_target_device(target_device, projector_name):
+    t = str(target_device or "").strip().lower()
+    p = str(projector_name or "").strip().lower()
+    if not t:
+        return True
+    if p and (t == p or p in t or t in p):
+        return True
+    return "projector" in t or "lumio" in t
+
+
+def _wait_for_projector_jellyfin_session(api_key, projector_name, timeout_sec=None, poll_interval=None):
+    """Poll Jellyfin /Sessions until the projector's Jellyfin TV session registers."""
+    wait_s = _PROJECTOR_SESSION_WAIT_TIMEOUT if timeout_sec is None else float(timeout_sec)
+    step_s = _PROJECTOR_SESSION_POLL_INTERVAL if poll_interval is None else float(poll_interval)
+    deadline = time.monotonic() + max(wait_s, 0.0)
+    while True:
+        try:
+            sessions = _jellyfin_get_sessions(api_key, timeout=6)
+        except (OSError, ValueError):
+            sessions = []
+        session = _jellyfin_find_tv_session(
+            sessions,
+            projector_name,
+            explicit_device=True,
+        ) or _jellyfin_find_tv_session(
+            sessions,
+            projector_name,
+            explicit_device=False,
+        )
+        if session:
+            return session
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(step_s)
+
+
 def jellyfin_play_on_tv(body):
     """Send an available movie, TV show, or specific episode to the configured Jellyfin Android TV session.
     Accepts optional `jellyfinItemId` (32-hex) to play a specific item/episode directly on TV.
-    Level 2 (auto-launching org.jellyfin.androidtv via Android TV Remote v2 / ADB when no
-    session is active) can hook in right after `_jellyfin_find_tv_session` returns None."""
+    When `autoWake=True` (or `sessionId="projector:wake"`) and no session is active for the projector,
+    wakes the Lumio Arc 7 via WoL + ADB, launches Jellyfin TV, waits for its session, and dispatches playback."""
     raw_jf_item_id = body.get("jellyfinItemId")
     explicit_item_id = None
     if raw_jf_item_id is not None and str(raw_jf_item_id).strip():
@@ -6502,6 +6555,10 @@ def jellyfin_play_on_tv(body):
         start_pos_ticks = None
     title = str(body.get("title") or "").strip()
     explicit_sid = str(body.get("sessionId") or "").strip() or None
+    auto_wake = bool(body.get("autoWake"))
+    if explicit_sid == _PROJECTOR_WAKE_SESSION_ID:
+        explicit_sid = None
+        auto_wake = True
     target_device, explicit_device = _jellyfin_resolve_target_device(body.get("deviceName"))
 
     try:
@@ -6520,6 +6577,30 @@ def jellyfin_play_on_tv(body):
             explicit_device=explicit_device,
             session_id=explicit_sid,
         )
+        woke_projector = False
+        if not session and auto_wake:
+            proj_ctrl = _projector_controller()
+            proj_name = proj_ctrl.projector_name()
+            if not explicit_device or _is_projector_target_device(target_device, proj_name):
+                wcode, wres = proj_ctrl.wake_and_launch_jellyfin()
+                if wcode != 200 or not wres.get("ok"):
+                    return wcode, {
+                        "ok": False,
+                        "code": "projector_wake_failed",
+                        "error": wres.get("error") or f"Failed to wake {proj_name}.",
+                    }
+                session = _wait_for_projector_jellyfin_session(key, proj_name)
+                if not session:
+                    return 504, {
+                        "ok": False,
+                        "code": "tv_session_timeout",
+                        "error": (
+                            f"{proj_name} woke up, but Jellyfin TV did not connect "
+                            f"within {int(_PROJECTOR_SESSION_WAIT_TIMEOUT)}s."
+                        ),
+                    }
+                woke_projector = True
+
         if not session:
             return _jellyfin_tv_offline_response(target_device, explicit_device=explicit_device)
 
@@ -6528,7 +6609,10 @@ def jellyfin_play_on_tv(body):
             key, sid, item_id, media_type, title=title, start_position_ticks=start_pos_ticks
         )
         device_label = str(session.get("DeviceName") or session.get("Client") or target_device)
-        return 200, {"ok": True, "device": device_label, "sessionId": sid, "action": action, "itemId": item_id}
+        out = {"ok": True, "device": device_label, "sessionId": sid, "action": action, "itemId": item_id}
+        if woke_projector:
+            out["wokeProjector"] = True
+        return 200, out
     except (OSError, ValueError) as e:
         return 502, {"ok": False, "error": clip(f"Jellyfin play on TV failed: {e}", 240)}
 
@@ -7736,6 +7820,9 @@ def route_round4_get(path, qs):
             device_name=(qs.get("deviceName") or [None])[0],
             session_id=(qs.get("sessionId") or [None])[0],
         )
+    if path == "/api/tv/projector/power":
+        refresh = (qs.get("refresh") or [""])[0] in ("1", "true", "yes")
+        return _projector_controller().get_status(force_refresh=refresh)
     if path == "/api/watch/home":
         refresh = (qs.get("refresh") or [""])[0] in ("1", "true", "yes")
         return _watch_service().home(force_refresh=refresh)
@@ -7817,6 +7904,8 @@ def route_round4_post(path, b):
         return jellyfin_tv_command(b)
     if path == "/api/jellyfin/tv/subtitle-offset":
         return jellyfin_tv_subtitle_offset(b)
+    if path == "/api/tv/projector/power":
+        return _projector_controller().handle_power_action(b)
     if path == "/api/kbd-lock":
         return kbd_lock_set(b)
     if path == "/api/seerr/request":

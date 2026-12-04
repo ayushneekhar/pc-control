@@ -4,6 +4,7 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.neekhar.pccontrol.core.network.ApiResult
+import com.neekhar.pccontrol.feature.tvremote.PROJECTOR_WAKE_SESSION_ID
 import com.neekhar.pccontrol.core.network.ApiTransport
 import com.neekhar.pccontrol.core.network.ApiTransportManager
 import com.neekhar.pccontrol.core.storage.AppPrefs
@@ -1227,6 +1228,9 @@ class WatchPlayerViewModel(
     fun castToTv(sessionId: String? = null, deviceName: String? = null) {
         val st = _uiState.value
         if (st.castingToTv || st.jellyfinItemId.isBlank()) return
+        if (sessionId == PROJECTOR_WAKE_SESSION_ID) {
+            showToast("Waking ${deviceName?.takeIf { it.isNotBlank() } ?: "Lumio Arc 7"} & launching Jellyfin…")
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(castingToTv = true) }
             val posTicks = WatchPlayerHelpers.msToTicks(latestPositionMs)

@@ -3,6 +3,7 @@ package com.neekhar.pccontrol.feature.seerr
 import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.network.PcApiClient
 import com.neekhar.pccontrol.core.storage.LocalCache
+import com.neekhar.pccontrol.feature.tvremote.PROJECTOR_WAKE_SESSION_ID
 import com.neekhar.pccontrol.feature.watch.player.WatchSubtitleDownloadRequest
 import com.neekhar.pccontrol.feature.watch.player.WatchSubtitleDownloadResponse
 import com.neekhar.pccontrol.feature.watch.player.WatchSubtitleSearchResponse
@@ -324,6 +325,7 @@ class SeerrRepository(
             "tv" -> "tv"
             else -> "movie"
         }
+        val isProjectorWake = sessionId == PROJECTOR_WAKE_SESSION_ID
         return api.postJson<PlayOnTvRequestBody, PlayOnTvResponse>(
             pathOrUrl = "/pc/api/jellyfin/play-on-tv",
             body = PlayOnTvRequestBody(
@@ -333,9 +335,11 @@ class SeerrRepository(
                 title = title?.takeIf { it.isNotBlank() },
                 jellyfinItemId = jellyfinItemId?.takeIf { it.isNotBlank() },
                 startPositionTicks = startPositionTicks?.takeIf { it > 0L },
-                sessionId = sessionId?.takeIf { it.isNotBlank() },
+                sessionId = if (isProjectorWake) null else sessionId?.takeIf { it.isNotBlank() },
                 deviceName = deviceName?.takeIf { it.isNotBlank() },
+                autoWake = if (isProjectorWake) true else null,
             ),
+            timeoutMs = if (isProjectorWake) 35_000L else 12_000L,
         )
     }
 

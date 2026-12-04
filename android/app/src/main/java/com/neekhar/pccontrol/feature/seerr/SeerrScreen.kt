@@ -329,13 +329,21 @@ fun SeerrScreen(
                         tint = if (state.isSearchMode) colors.accent else colors.text,
                         containerColor = if (state.isSearchMode) colors.accentSoft else Color.Transparent,
                     )
-                    if (tvConnected) {
+                    if (tvRemoteViewModel != null) {
                         PcIconButton(
                             icon = Icons.Rounded.Tv,
                             contentDescription = "Open TV Remote",
                             onClick = onOpenTvRemote,
-                            tint = if (tvState?.isPlaying == true) colors.accent else colors.textDim,
-                            containerColor = if (tvState?.isPlaying == true) colors.accentSoft else colors.surface,
+                            tint = when {
+                                tvState?.isPlaying == true -> colors.accent
+                                tvConnected -> colors.text
+                                else -> colors.textDim
+                            },
+                            containerColor = when {
+                                tvState?.isPlaying == true -> colors.accentSoft
+                                tvConnected -> colors.surface
+                                else -> Color.Transparent
+                            },
                         )
                     }
                 },

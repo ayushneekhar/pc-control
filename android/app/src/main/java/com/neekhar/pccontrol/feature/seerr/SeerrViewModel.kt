@@ -3,6 +3,7 @@ package com.neekhar.pccontrol.feature.seerr
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.neekhar.pccontrol.core.network.ApiResult
+import com.neekhar.pccontrol.feature.tvremote.PROJECTOR_WAKE_SESSION_ID
 import com.neekhar.pccontrol.core.network.ApiTransport
 import com.neekhar.pccontrol.core.network.ApiTransportManager
 import com.neekhar.pccontrol.feature.watch.downloads.OfflineWatchItem
@@ -579,8 +580,14 @@ class SeerrViewModel(
     ) {
         val key = "hero:${item.mediaType}:${item.id}"
         if (_uiState.value.playingOnTvKey != null) return
+        val wakingNotice = if (sessionId == PROJECTOR_WAKE_SESSION_ID) {
+            "Waking ${deviceName?.takeIf { it.isNotBlank() } ?: "Lumio Arc 7"} & launching Jellyfin…"
+        } else {
+            null
+        }
         viewModelScope.launch {
-            _uiState.update { it.copy(playingOnTvKey = key, error = null) }
+            noticeClearJob?.cancel()
+            _uiState.update { it.copy(playingOnTvKey = key, playOnTvNotice = wakingNotice, error = null) }
             val targetJfId = item.resumeJellyfinItemId?.takeIf { it.isNotBlank() } ?: item.jellyfinItemId
             val targetMediaType = if (item.isTv && !item.resumeJellyfinItemId.isNullOrBlank()) "episode" else item.mediaType
             val res = repository.playOnTv(
@@ -603,8 +610,14 @@ class SeerrViewModel(
     ) {
         val key = "cw:${item.jellyfinItemId}"
         if (_uiState.value.playingOnTvKey != null) return
+        val wakingNotice = if (sessionId == PROJECTOR_WAKE_SESSION_ID) {
+            "Waking ${deviceName?.takeIf { it.isNotBlank() } ?: "Lumio Arc 7"} & launching Jellyfin…"
+        } else {
+            null
+        }
         viewModelScope.launch {
-            _uiState.update { it.copy(playingOnTvKey = key, error = null) }
+            noticeClearJob?.cancel()
+            _uiState.update { it.copy(playingOnTvKey = key, playOnTvNotice = wakingNotice, error = null) }
             val res = repository.playOnTv(
                 tmdbId = item.id.takeIf { it > 0 },
                 mediaType = if (item.isTv) "episode" else "movie",
@@ -635,7 +648,7 @@ class SeerrViewModel(
                 }
             }
             is ApiResult.Error -> {
-                _uiState.update { it.copy(playingOnTvKey = null, error = res.message) }
+                _uiState.update { it.copy(playingOnTvKey = null, playOnTvNotice = null, error = res.message) }
             }
         }
     }

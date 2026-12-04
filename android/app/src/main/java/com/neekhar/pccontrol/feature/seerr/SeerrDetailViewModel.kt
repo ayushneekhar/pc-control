@@ -4,6 +4,7 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.neekhar.pccontrol.core.network.ApiResult
+import com.neekhar.pccontrol.feature.tvremote.PROJECTOR_WAKE_SESSION_ID
 import com.neekhar.pccontrol.core.network.ApiTransport
 import com.neekhar.pccontrol.core.network.ApiTransportManager
 import com.neekhar.pccontrol.feature.watch.downloads.OfflineWatchItem
@@ -596,11 +597,16 @@ class SeerrDetailViewModel(
         val current = _uiState.value.item ?: return
         if (_uiState.value.playingOnTv) return
         playOnTvClearJob?.cancel()
+        val wakingStatus = if (sessionId == PROJECTOR_WAKE_SESSION_ID) {
+            "Waking ${deviceName?.takeIf { it.isNotBlank() } ?: "Lumio Arc 7"} & launching Jellyfin…"
+        } else {
+            null
+        }
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     playingOnTv = true,
-                    playOnTvStatus = null,
+                    playOnTvStatus = wakingStatus,
                     playOnTvError = null,
                 )
             }
@@ -629,11 +635,16 @@ class SeerrDetailViewModel(
         val jfId = episode.jellyfinItemId?.takeIf { it.isNotBlank() } ?: return
         if (_uiState.value.playingEpisodeId != null || _uiState.value.playingOnTv) return
         playOnTvClearJob?.cancel()
+        val wakingStatus = if (sessionId == PROJECTOR_WAKE_SESSION_ID) {
+            "Waking ${deviceName?.takeIf { it.isNotBlank() } ?: "Lumio Arc 7"} & launching Jellyfin…"
+        } else {
+            null
+        }
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     playingEpisodeId = jfId,
-                    playOnTvStatus = null,
+                    playOnTvStatus = wakingStatus,
                     playOnTvError = null,
                 )
             }

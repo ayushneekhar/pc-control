@@ -50,6 +50,7 @@ import androidx.compose.material.icons.rounded.Forward30
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.RadioButtonChecked
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Refresh
@@ -190,14 +191,25 @@ fun TvRemoteScreen(
             onRefresh = { viewModel.refreshDevices() },
             onDismiss = { showDevicePicker = false },
             title = "Switch TV",
+            projectorName = state.projectorName,
+            projectorIsOn = state.isProjectorOn,
+            projectorPowerBusy = state.projectorPowerBusy,
+            onPowerOnProjector = {
+                showDevicePicker = false
+                viewModel.powerOnProjector()
+            },
         )
     }
 
     val (statusText, statusTone) = when {
+        state.projectorPowerBusy && state.projectorPowerPendingAction == "on" -> "Waking projector…" to PcTone.Warn
+        state.projectorPowerBusy && state.projectorPowerPendingAction == "off" -> "Putting projector to sleep…" to PcTone.Dim
         !state.loaded && state.session == null -> "Connecting…" to PcTone.Faint
         state.isPlaying && !state.isPaused -> "Playing" to PcTone.Ok
         state.isPlaying && state.isPaused -> "Paused" to PcTone.Warn
         state.connected -> "Connected · Idle" to PcTone.Dim
+        state.projectorPowerState == ProjectorPowerStatus.ON -> "Projector on · Jellyfin idle" to PcTone.Dim
+        state.projectorPowerState == ProjectorPowerStatus.ASLEEP -> "Standby" to PcTone.Dim
         else -> "Offline" to PcTone.Faint
     }
 
@@ -216,35 +228,88 @@ fun TvRemoteScreen(
         collapsing = false,
         actions = {
             Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(PcDimens.RadiusPill))
-                    .background(colors.surfaceRaised)
-                    .border(0.5.dp, colors.hairline, RoundedCornerShape(PcDimens.RadiusPill))
-                    .pcPointerHand()
-                    .clickable {
-                        viewModel.refreshDevices()
-                        showDevicePicker = true
-                    }
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Tv,
-                    contentDescription = "Switch TV",
-                    tint = if (state.connected) colors.accent else colors.textDim,
-                    modifier = Modifier.size(14.dp),
-                )
-                Text(
-                    text = if (state.availableDevices.size > 1) {
-                        "${state.availableDevices.size} TVs"
+                val powerOn = state.isProjectorOn
+                val powerBg = if (powerOn) colors.accentSoft else colors.surfaceRaised
+                val powerBorder = if (powerOn) colors.accent.copy(alpha = 0.35f) else colors.hairline
+                val powerTint = if (powerOn) colors.accent else colors.textDim
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(PcDimens.RadiusPill))
+                        .background(powerBg)
+                        .border(0.5.dp, powerBorder, RoundedCornerShape(PcDimens.RadiusPill))
+                        .pcPointerHand()
+                        .clickable(
+                            enabled = !state.projectorPowerBusy,
+                            role = Role.Button,
+                        ) {
+                            viewModel.toggleProjectorPower()
+                        }
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    if (state.projectorPowerBusy) {
+                        CircularProgressIndicator(
+                            color = colors.accent,
+                            strokeWidth = 1.75.dp,
+                            modifier = Modifier.size(14.dp),
+                        )
                     } else {
-                        "Devices"
-                    },
-                    color = colors.text,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                )
+                        Icon(
+                            imageVector = Icons.Rounded.PowerSettingsNew,
+                            contentDescription = if (powerOn) "Turn projector off" else "Turn projector on",
+                            tint = powerTint,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                    Text(
+                        text = when {
+                            state.projectorPowerBusy && state.projectorPowerPendingAction == "on" -> "Waking"
+                            state.projectorPowerBusy && state.projectorPowerPendingAction == "off" -> "Sleeping"
+                            powerOn -> "On"
+                            state.projectorPowerState == ProjectorPowerStatus.ASLEEP -> "Standby"
+                            else -> "Power"
+                        },
+                        color = if (powerOn) colors.accent else colors.text,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(PcDimens.RadiusPill))
+                        .background(colors.surfaceRaised)
+                        .border(0.5.dp, colors.hairline, RoundedCornerShape(PcDimens.RadiusPill))
+                        .pcPointerHand()
+                        .clickable {
+                            viewModel.refreshDevices()
+                            showDevicePicker = true
+                        }
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Tv,
+                        contentDescription = "Switch TV",
+                        tint = if (state.connected) colors.accent else colors.textDim,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = if (state.availableDevices.size > 1) {
+                            "${state.availableDevices.size} TVs"
+                        } else {
+                            "Devices"
+                        },
+                        color = colors.text,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
             }
         },
     ) { innerPadding ->
@@ -278,6 +343,36 @@ fun TvRemoteScreen(
                     ),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
+                state.projectorPowerActionLabel?.takeIf { it.isNotBlank() }?.let { powerLabel ->
+                    PcCard(contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                color = colors.accent,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = powerLabel,
+                                color = colors.text,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
+                }
+
+                state.projectorPowerError?.takeIf { it.isNotBlank() }?.let { powerErr ->
+                    PcErrorBanner(
+                        title = "Projector power",
+                        message = powerErr,
+                        tone = PcTone.Warn,
+                    )
+                }
+
                 if (!state.commandError.isNullOrBlank()) {
                     PcErrorBanner(
                         title = "TV Remote",
@@ -315,27 +410,65 @@ fun TvRemoteScreen(
                             )
                         } else {
                             PcCard {
+                                val emptyTitle = when {
+                                    state.projectorPowerBusy && state.projectorPowerPendingAction == "on" ->
+                                        "Waking ${state.projectorName}…"
+                                    state.isProjectorOn ->
+                                        "${state.projectorName} is on"
+                                    state.projectorPowerState == ProjectorPowerStatus.ASLEEP ->
+                                        "${state.projectorName} is in standby"
+                                    else ->
+                                        "${state.deviceName} isn't connected"
+                                }
+                                val emptyBody = if (state.isProjectorOn) {
+                                    "Open Jellyfin on your projector to control playback from here."
+                                } else {
+                                    "Power on ${state.projectorName} or open Jellyfin on any TV to control playback."
+                                }
                                 PcEmptyState(
                                     icon = Icons.Rounded.Tv,
-                                    title = "${state.deviceName} isn't connected",
-                                    body = "Open Jellyfin on any TV to control playback from here.",
+                                    title = emptyTitle,
+                                    body = emptyBody,
                                     action = {
-                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            PcButton(
-                                                label = "Switch TV",
-                                                onClick = {
-                                                    viewModel.refreshDevices()
-                                                    showDevicePicker = true
-                                                },
-                                                variant = PcButtonVariant.Subtle,
-                                                icon = Icons.Rounded.Tv,
-                                            )
-                                            PcButton(
-                                                label = "Retry",
-                                                onClick = { viewModel.refreshNow(userInitiated = true) },
-                                                variant = PcButtonVariant.Subtle,
-                                                icon = Icons.Rounded.Refresh,
-                                            )
+                                        Column(
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
+                                            if (!state.isProjectorOn) {
+                                                PcButton(
+                                                    label = if (state.projectorPowerBusy) "Waking projector…" else "Power on",
+                                                    onClick = { viewModel.powerOnProjector() },
+                                                    variant = PcButtonVariant.Primary,
+                                                    icon = Icons.Rounded.PowerSettingsNew,
+                                                    busy = state.projectorPowerBusy,
+                                                )
+                                            }
+                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                if (state.isProjectorOn) {
+                                                    PcButton(
+                                                        label = "Power off",
+                                                        onClick = { viewModel.powerOffProjector() },
+                                                        variant = PcButtonVariant.Subtle,
+                                                        icon = Icons.Rounded.PowerSettingsNew,
+                                                        busy = state.projectorPowerBusy,
+                                                    )
+                                                }
+                                                PcButton(
+                                                    label = "Switch TV",
+                                                    onClick = {
+                                                        viewModel.refreshDevices()
+                                                        showDevicePicker = true
+                                                    },
+                                                    variant = PcButtonVariant.Subtle,
+                                                    icon = Icons.Rounded.Tv,
+                                                )
+                                                PcButton(
+                                                    label = "Retry",
+                                                    onClick = { viewModel.refreshNow(userInitiated = true) },
+                                                    variant = PcButtonVariant.Subtle,
+                                                    icon = Icons.Rounded.Refresh,
+                                                )
+                                            }
                                         }
                                     },
                                 )

@@ -359,6 +359,7 @@ data class PlayOnTvRequestBody(
     val startPositionTicks: Long? = null,
     val sessionId: String? = null,
     val deviceName: String? = null,
+    val autoWake: Boolean? = null,
 )
 
 @Serializable
@@ -368,6 +369,7 @@ data class PlayOnTvResponse(
     val sessionId: String? = null,
     val action: String? = null,
     val itemId: String? = null,
+    val wokeProjector: Boolean = false,
     val code: String? = null,
     val error: String? = null,
 )

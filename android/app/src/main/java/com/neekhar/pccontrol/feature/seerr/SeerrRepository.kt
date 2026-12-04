@@ -22,6 +22,7 @@ class SeerrRepository(
         private const val CACHE_KEY_REQUESTS = "seerr:requests"
         private const val CACHE_KEY_COUNTS = "seerr:requestCounts"
         private const val CACHE_KEY_WATCH_HOME = "watch:home"
+        private const val CACHE_KEY_WATCHLIST_IDS = "watch:watchlistIds"
         private const val SEERR_TIMEOUT_MS = 25_000L
     }
 
@@ -182,11 +183,32 @@ class SeerrRepository(
     }
 
     fun getCachedWatchlistIds(): Set<String> {
-        return getCachedWatchHome()?.watchlistIds?.toSet().orEmpty()
+        val raw = cache?.getString(CACHE_KEY_WATCHLIST_IDS)
+        if (raw != null) {
+            val parsed = runCatching {
+                api.json.decodeFromString(ListSerializer(String.serializer()), raw)
+            }.getOrNull()
+            if (parsed != null) return parsed.toSet()
+        }
+        val fallback = getCachedWatchHome()?.watchlistIds
+        if (fallback != null) {
+            saveCachedWatchlistIds(fallback)
+            return fallback.toSet()
+        }
+        return emptySet()
+    }
+
+    private fun saveCachedWatchlistIds(ids: List<String>) {
+        val localCache = cache ?: return
+        runCatching {
+            val encoded = api.json.encodeToString(ListSerializer(String.serializer()), ids)
+            localCache.putString(CACHE_KEY_WATCHLIST_IDS, encoded)
+        }
     }
 
     private fun saveCachedWatchHome(home: WatchHomeResponse) {
         val localCache = cache ?: return
+        saveCachedWatchlistIds(home.watchlistIds)
         runCatching {
             val encoded = api.json.encodeToString(WatchHomeResponse.serializer(), home)
             localCache.putString(CACHE_KEY_WATCH_HOME, encoded)
@@ -194,6 +216,7 @@ class SeerrRepository(
     }
 
     private fun updateCachedWatchlistIds(ids: List<String>) {
+        saveCachedWatchlistIds(ids)
         val prev = getCachedWatchHome() ?: return
         val idSet = ids.toSet()
         val updated = prev.copy(
@@ -218,9 +241,10 @@ class SeerrRepository(
         }
     }
 
-    suspend fun getDetails(mediaType: String, id: Int): ApiResult<SeerrItem> {
+    suspend fun getDetails(mediaType: String, id: Int, forceRefresh: Boolean = false): ApiResult<SeerrItem> {
         val type = if (mediaType == "tv") "tv" else "movie"
-        return api.getJson<SeerrItem>("/pc/api/seerr/details?type=$type&id=$id", timeoutMs = SEERR_TIMEOUT_MS)
+        val suffix = if (forceRefresh) "&refresh=1" else ""
+        return api.getJson<SeerrItem>("/pc/api/seerr/details?type=$type&id=$id$suffix", timeoutMs = SEERR_TIMEOUT_MS)
     }
 
     suspend fun getCollection(id: Int): ApiResult<SeerrCollection> {

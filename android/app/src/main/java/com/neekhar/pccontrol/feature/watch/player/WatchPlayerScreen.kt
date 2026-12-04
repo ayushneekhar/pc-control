@@ -172,6 +172,7 @@ import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayHelpers
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayPlayerCommand
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayStatusChip
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayUiState
+import kotlinx.coroutines.flow.StateFlow
 import com.neekhar.pccontrol.core.ui.HiddenPointerIcon
 import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcButton
@@ -1264,8 +1265,9 @@ fun WatchPlayerScreen(
                     }
 
                     // Bottom bar: floating scrub preview + scrubber + timestamps + utility actions
+                    val playbackTick by viewModel.playbackTick.collectAsStateWithLifecycle()
                     val effectiveDuration = state.durationMs.takeIf { it > 0L } ?: state.runtimeMs
-                    val displayPosition = if (isScrubbing) scrubPositionMs else state.currentPositionMs
+                    val displayPosition = if (isScrubbing) scrubPositionMs else playbackTick.positionMs
                     val remainingMs = (effectiveDuration - displayPosition).coerceAtLeast(0L)
                     var safeBottomOriginX by remember { mutableFloatStateOf(0f) }
                     var safeBottomWidthPx by remember { mutableFloatStateOf(0f) }
@@ -1306,7 +1308,7 @@ fun WatchPlayerScreen(
                                 )
                                 WatchScrubberBar(
                                     positionMs = displayPosition,
-                                    bufferedMs = state.bufferedPositionMs,
+                                    bufferedMs = playbackTick.bufferedMs,
                                     durationMs = effectiveDuration,
                                     chapters = state.chapters,
                                     hoverPositionMs = hoverScrubPositionMs,
@@ -1553,6 +1555,7 @@ fun WatchPlayerScreen(
             PlayerSelectionOverlay(
                 sheet = state.activeSheet,
                 state = state,
+                playbackTickFlow = viewModel.playbackTick,
                 syncPlayState = syncPlayState,
                 onSelectQuality = viewModel::selectQuality,
                 onSelectAudio = viewModel::selectAudioTrack,
@@ -2510,6 +2513,7 @@ private fun SyncPlayStatusPill(
 private fun PlayerSelectionOverlay(
     sheet: WatchPlayerSheet,
     state: WatchPlayerUiState,
+    playbackTickFlow: StateFlow<PlaybackTick>,
     syncPlayState: SyncPlayUiState,
     onSelectQuality: (String) -> Unit,
     onSelectAudio: (Int) -> Unit,
@@ -2664,9 +2668,10 @@ private fun PlayerSelectionOverlay(
                 }
 
                 WatchPlayerSheet.CHAPTERS -> {
+                    val chapterTick by playbackTickFlow.collectAsStateWithLifecycle()
                     val activeIdx = WatchPlayerHelpers.activeChapterIndex(
                         state.chapters,
-                        state.currentPositionMs,
+                        chapterTick.positionMs,
                     )
                     LazyColumn(
                         modifier = Modifier.weight(1f),

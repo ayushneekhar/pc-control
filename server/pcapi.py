@@ -1144,10 +1144,14 @@ def _handle_jellyfin_hook(p):
     if nt == "itemdeleted":
         _watch_service().invalidate_caches(clear_library=True, clear_segments=True)
         _watch_service().notify_item_updated(p.get("ItemId"))
+        if SEERR is not None:
+            SEERR.clear_details_cache()
         return 200, {"ok": True, "action": "cache_invalidated"}
     if nt == "itemadded":
         _watch_service().invalidate_caches(clear_library=True)
         _watch_service().notify_item_updated(p.get("ItemId"))
+        if SEERR is not None:
+            SEERR.clear_details_cache()
         item_type = str(p.get("ItemType") or "").strip().lower()
         if item_type not in ("movie", "episode"):
             return 200, {"ok": True, "action": "cache_invalidated"}
@@ -6296,6 +6300,63 @@ def _tv_session_hub():
         return _TV_SESSION_HUB
 
 
+_JF_IMAGE_CACHE_LOCK = threading.Lock()
+_JF_IMAGE_CACHE = collections.OrderedDict()  # key -> (ts, data, ctype, etag)
+_JF_IMAGE_CACHE_BYTES = 0
+_JF_IMAGE_CACHE_MAX_BYTES = 20 * 1024 * 1024
+_JF_IMAGE_CACHE_MAX_ITEM_BYTES = 4 * 1024 * 1024
+_JF_IMAGE_CACHE_TTL_SEC = 3600.0
+
+
+def _etag_matches(if_none_match, etag):
+    if not if_none_match or not etag:
+        return False
+    def _norm(tag):
+        t = tag.strip()
+        if t.startswith("W/"):
+            t = t[2:].strip()
+        return t
+    target = _norm(etag)
+    for cand in if_none_match.split(","):
+        c = cand.strip()
+        if c == "*" or _norm(c) == target:
+            return True
+    return False
+
+
+def _jf_image_cache_get(cache_key):
+    global _JF_IMAGE_CACHE_BYTES
+    now = time.monotonic()
+    with _JF_IMAGE_CACHE_LOCK:
+        entry = _JF_IMAGE_CACHE.get(cache_key)
+        if not entry:
+            return None
+        ts, data, ctype, etag = entry
+        if (now - ts) > _JF_IMAGE_CACHE_TTL_SEC:
+            _JF_IMAGE_CACHE.pop(cache_key, None)
+            _JF_IMAGE_CACHE_BYTES = max(0, _JF_IMAGE_CACHE_BYTES - len(data))
+            return None
+        _JF_IMAGE_CACHE.move_to_end(cache_key)
+        return data, ctype, etag
+
+
+def _jf_image_cache_put(cache_key, data, ctype, etag):
+    global _JF_IMAGE_CACHE_BYTES
+    n = len(data)
+    if n <= 0 or n > _JF_IMAGE_CACHE_MAX_ITEM_BYTES:
+        return
+    now = time.monotonic()
+    with _JF_IMAGE_CACHE_LOCK:
+        prev = _JF_IMAGE_CACHE.pop(cache_key, None)
+        if prev is not None:
+            _JF_IMAGE_CACHE_BYTES = max(0, _JF_IMAGE_CACHE_BYTES - len(prev[1]))
+        _JF_IMAGE_CACHE[cache_key] = (now, data, ctype, etag)
+        _JF_IMAGE_CACHE_BYTES += n
+        while _JF_IMAGE_CACHE_BYTES > _JF_IMAGE_CACHE_MAX_BYTES and len(_JF_IMAGE_CACHE) > 1:
+            _, evicted = _JF_IMAGE_CACHE.popitem(last=False)
+            _JF_IMAGE_CACHE_BYTES = max(0, _JF_IMAGE_CACHE_BYTES - len(evicted[1]))
+
+
 def jellyfin_proxy_image(item_id, image_type_name="Primary", series_id=None, max_width=None, quality=None, include_etag=False, image_index=None):
     """Fetch a Jellyfin item image (Primary/Backdrop/Thumb/Logo/Chapter) server-side without exposing API credentials."""
     def _ret(code, payload, ctype, etag=None):
@@ -6324,6 +6385,12 @@ def jellyfin_proxy_image(item_id, image_type_name="Primary", series_id=None, max
         else None
     )
 
+    cache_key = (JELLYFIN_URL, item_id, img_type, fallback_series_id, mw, qual, chapter_idx)
+    cached = _jf_image_cache_get(cache_key)
+    if cached is not None:
+        c_data, c_ctype, c_etag = cached
+        return _ret(200, c_data, c_ctype, c_etag)
+
     try:
         key = _jellyfin_api_key()
     except (OSError, ValueError) as e:
@@ -6344,7 +6411,8 @@ def jellyfin_proxy_image(item_id, image_type_name="Primary", series_id=None, max
                 data = r.read(8 * 1024 * 1024)
                 raw_ct = (r.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
                 ctype = raw_ct if raw_ct.startswith("image/") else (image_type(data) or "image/jpeg")
-                etag = (r.headers.get("ETag") or "").strip() or None
+                etag = (r.headers.get("ETag") or "").strip() or f'"{hashlib.sha256(data).hexdigest()[:16]}"'
+                _jf_image_cache_put(cache_key, data, ctype, etag)
                 return _ret(200, data, ctype, etag)
         except urllib.error.HTTPError as e:
             if e.code == 404 and idx + 1 < len(candidates):
@@ -6499,11 +6567,28 @@ _SEERR_REQ_STATUS_MAP = {
 class SeerrClient:
     """Thin authenticated proxy to the local Seerr API + IMDb/TMDB/Letterboxd link resolver."""
 
+    _DETAILS_CACHE_TTL_SEC = 600.0
+    _DETAILS_CACHE_MAX_ITEMS = 128
+
     def __init__(self, url=SEERR_URL, settings_file=SEERR_SETTINGS):
         self.url = url.rstrip("/")
         self.settings_file = settings_file
         self._lock = threading.Lock()
         self._meta_cache = {}  # (media_type, tmdb_id) -> {title, year, poster, collection}
+        self._details_static_cache = collections.OrderedDict()  # (media_type, tid) -> (ts, dict)
+
+    def invalidate_details(self, media_type=None, tmdb_id=None):
+        with self._lock:
+            if media_type and tmdb_id is not None:
+                try:
+                    self._details_static_cache.pop((str(media_type), int(tmdb_id)), None)
+                except (TypeError, ValueError):
+                    pass
+            else:
+                self._details_static_cache.clear()
+
+    def clear_details_cache(self):
+        self.invalidate_details()
 
     def _api_key(self):
         return _read_seerr_api_key(self.settings_file)
@@ -6910,7 +6995,7 @@ class SeerrClient:
             out = discovered + out
         return 200, {"results": out}
 
-    def details(self, media_type, tmdb_id):
+    def details(self, media_type, tmdb_id, force_refresh=False):
         if media_type not in ("movie", "tv"):
             return 400, {"error": "type must be movie or tv"}
         try:
@@ -6920,10 +7005,47 @@ class SeerrClient:
         except (TypeError, ValueError):
             return 400, {"error": "invalid tmdb id"}
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        def _safe_resume():
+            try:
+                return _watch_service().get_resume_state(media_type, tid)
+            except Exception:
+                return None
+
+        def _safe_in_watchlist():
+            try:
+                return bool(_watch_service().watchlist.contains(media_type, tid))
+            except Exception:
+                return False
+
+        cache_key = (media_type, tid)
+        cached_item = None
+        if not force_refresh:
+            now = time.monotonic()
+            with self._lock:
+                entry = self._details_static_cache.get(cache_key)
+                if entry is not None:
+                    ts, base_item = entry
+                    if (now - ts) < self._DETAILS_CACHE_TTL_SEC:
+                        self._details_static_cache.move_to_end(cache_key)
+                        cached_item = dict(base_item)
+                    else:
+                        self._details_static_cache.pop(cache_key, None)
+
+        if cached_item is not None:
+            item = cached_item
+            resume_info = _safe_resume()
+            if isinstance(resume_info, dict):
+                item.update(resume_info)
+                if resume_info.get("jellyfinItemId") and item.get("status") in ("none", "deleted", "requested", "grabbing"):
+                    item["status"] = "available"
+            item["inWatchlist"] = _safe_in_watchlist()
+            return 200, item
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             f_detail = pool.submit(self._req, "GET", f"/{media_type}/{tid}")
             f_ratings = pool.submit(self._fetch_remote_ratings, media_type, tid)
             f_recs = pool.submit(self._fetch_recommendations, media_type, tid)
+            f_resume = pool.submit(_safe_resume)
             try:
                 d = f_detail.result()
             except urllib.error.HTTPError as e:
@@ -6932,6 +7054,7 @@ class SeerrClient:
                 return 502, {"error": clip(f"Seerr details failed: {e}", 240)}
             remote_ratings = f_ratings.result()
             recommendations = f_recs.result()
+            resume_info = f_resume.result()
 
         if not isinstance(d, dict):
             return 404, {"error": "not found"}
@@ -7067,13 +7190,20 @@ class SeerrClient:
                     season_obj["overview"] = clip(s.get("overview"), 400)
                 seasons.append(season_obj)
             item["seasons"] = seasons
-        if item.get("status") in ("available", "partial"):
-            try:
-                resume_info = _watch_service().get_resume_state(media_type, tid)
-                if isinstance(resume_info, dict):
-                    item.update(resume_info)
-            except Exception:
-                pass
+        # Cache static metadata snapshot (pre-resume/watchlist overlay) for 10 min
+        with self._lock:
+            self._details_static_cache[cache_key] = (time.monotonic(), dict(item))
+            self._details_static_cache.move_to_end(cache_key)
+            while len(self._details_static_cache) > self._DETAILS_CACHE_MAX_ITEMS:
+                self._details_static_cache.popitem(last=False)
+
+        if isinstance(resume_info, dict) and (
+            item.get("status") in ("available", "partial") or resume_info.get("jellyfinItemId")
+        ):
+            item.update(resume_info)
+            if resume_info.get("jellyfinItemId") and item.get("status") in ("none", "deleted", "requested", "grabbing"):
+                item["status"] = "available"
+        item["inWatchlist"] = _safe_in_watchlist()
         return 200, item
 
     def person(self, person_id):
@@ -7456,6 +7586,7 @@ class SeerrClient:
             return (e.code if 400 <= e.code < 500 else 502), {"error": clip(str(msg), 240)}
         except (OSError, ValueError) as e:
             return 502, {"error": clip(f"Seerr request failed: {e}", 240)}
+        self.invalidate_details(mtype, mid)
         return 200, {"ok": True, "id": res.get("id"), "status": res.get("status")}
 
     def _arr_imdb_lookup(self, imdb_id):
@@ -7574,7 +7705,8 @@ def route_round4_get(path, qs):
     if path == "/api/seerr/search":
         return SEERR.search(qs.get("q", [""])[0])
     if path == "/api/seerr/details":
-        return SEERR.details(qs.get("type", [""])[0], qs.get("id", [""])[0])
+        refresh = (qs.get("refresh") or [""])[0] in ("1", "true", "yes")
+        return SEERR.details(qs.get("type", [""])[0], qs.get("id", [""])[0], force_refresh=refresh)
     if path == "/api/seerr/collection":
         return SEERR.collection(qs.get("id", [""])[0])
     if path == "/api/seerr/person":
@@ -8300,6 +8432,15 @@ class H(BaseHTTPRequestHandler):
                 )
                 if code != 200:
                     return self.send_json(code, data_or_err)
+                inm = self.headers.get("If-None-Match") or ""
+                if etag and _etag_matches(inm, etag):
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", "public, max-age=86400")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 extra_hdrs = [("X-Content-Type-Options", "nosniff")]
                 if etag:
                     extra_hdrs.append(("ETag", etag))

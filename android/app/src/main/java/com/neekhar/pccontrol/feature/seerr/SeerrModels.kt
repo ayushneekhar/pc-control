@@ -242,6 +242,7 @@ data class SeerrItem(
     val resumeEpisodeLabel: String? = null,
     val resumeSeasonNumber: Int? = null,
     val resumeEpisodeNumber: Int? = null,
+    val inWatchlist: Boolean? = null,
 ) {
     val isMovie: Boolean get() = mediaType == "movie"
     val isTv: Boolean get() = mediaType == "tv"

@@ -892,49 +892,70 @@ class SeerrDetailViewModel(
     }
 
     private suspend fun fetchAllInternal(id: Int, forceEpisodes: Boolean) {
-        coroutineScope {
-            val detailDef = async { fetchDetailsInternal(id) }
-            val dlDef = async { repository.getWatchDownloads(tmdbId = id, mediaType = normalizedType) }
-            val wlDef = async { repository.getWatchDiscover(category = "watchlist") }
-            val spDef = async { repository.getSyncPlayGroups() }
+        fetchDetailsInternal(id, forceRefresh = forceEpisodes)
 
-            detailDef.await()
-
-            val dlRes = dlDef.await()
-            if (dlRes is ApiResult.Success) {
-                _uiState.update { it.copy(activeDownload = dlRes.data.items.firstOrNull()) }
-            }
-
-            val wlRes = wlDef.await()
-            if (wlRes is ApiResult.Success) {
-                val found = wlRes.data.items.any {
-                    it.id == id && it.mediaType == normalizedType
-                }
-                _uiState.update { it.copy(inWatchlist = found) }
-            }
-
-            val spRes = spDef.await()
-            if (spRes is ApiResult.Success) {
-                _uiState.update { it.copy(syncPlayGroups = spRes.data.groups) }
-            }
-        }
-
-        // Load Episode Browser automatically for TV shows
         val detail = _uiState.value.item
-        if (normalizedType == "tv" && detail != null && detail.seasons.isNotEmpty()) {
-            val targetSeason = _uiState.value.selectedEpisodeSeason
-                ?: SeerrHelpers.defaultEpisodeSeason(detail.seasons)
-            if (targetSeason != null) {
-                _uiState.update { it.copy(selectedEpisodeSeason = targetSeason) }
-                if (forceEpisodes || !_uiState.value.episodesBySeason.containsKey(targetSeason)) {
-                    loadSeasonEpisodes(targetSeason)
-                }
+        val st = detail?.status
+        val needsDownloads = st == SeerrStatus.REQUESTED ||
+            st == SeerrStatus.GRABBING ||
+            st == SeerrStatus.PARTIAL ||
+            st == SeerrStatus.PENDING
+        val needsSyncPlay = st == SeerrStatus.AVAILABLE ||
+            st == SeerrStatus.PARTIAL ||
+            !detail?.jellyfinItemId.isNullOrBlank()
+
+        coroutineScope {
+            val dlDef = if (needsDownloads) {
+                async { repository.getWatchDownloads(tmdbId = id, mediaType = normalizedType) }
+            } else {
+                null
             }
+            val spDef = if (needsSyncPlay) {
+                async { repository.getSyncPlayGroups() }
+            } else {
+                null
+            }
+            val epJob = if (normalizedType == "tv" && detail != null && detail.seasons.isNotEmpty()) {
+                val targetSeason = _uiState.value.selectedEpisodeSeason
+                    ?: SeerrHelpers.defaultEpisodeSeason(detail.seasons)
+                if (targetSeason != null) {
+                    _uiState.update { it.copy(selectedEpisodeSeason = targetSeason) }
+                    if (forceEpisodes || !_uiState.value.episodesBySeason.containsKey(targetSeason)) {
+                        async { loadSeasonEpisodes(targetSeason) }
+                    } else {
+                        null
+                    }
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+
+            if (dlDef != null) {
+                val dlRes = dlDef.await()
+                if (dlRes is ApiResult.Success) {
+                    _uiState.update { it.copy(activeDownload = dlRes.data.items.firstOrNull()) }
+                }
+            } else {
+                _uiState.update { it.copy(activeDownload = null) }
+            }
+
+            if (spDef != null) {
+                val spRes = spDef.await()
+                if (spRes is ApiResult.Success) {
+                    _uiState.update { it.copy(syncPlayGroups = spRes.data.groups) }
+                }
+            } else {
+                _uiState.update { it.copy(syncPlayGroups = emptyList()) }
+            }
+
+            epJob?.await()
         }
     }
 
-    private suspend fun fetchDetailsInternal(id: Int) {
-        when (val res = repository.getDetails(normalizedType, id)) {
+    private suspend fun fetchDetailsInternal(id: Int, forceRefresh: Boolean = false) {
+        when (val res = repository.getDetails(normalizedType, id, forceRefresh = forceRefresh)) {
             is ApiResult.Success -> {
                 val detail = res.data
                 val defaultSelected = if (detail.isTv) {
@@ -948,6 +969,7 @@ class SeerrDetailViewModel(
                 _uiState.update {
                     it.copy(
                         item = detail,
+                        inWatchlist = detail.inWatchlist ?: it.inWatchlist,
                         error = null,
                         selectedSeasons = defaultSelected,
                     )

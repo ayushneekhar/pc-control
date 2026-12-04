@@ -3,6 +3,7 @@ package com.neekhar.pccontrol.feature.watch.downloads
 import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -24,7 +25,8 @@ internal object WatchDownloadTransfer {
     val RETRY_BACKOFF_MS = longArrayOf(1_000L, 2_000L, 4_000L, 8_000L, 12_000L, 15_000L)
     private const val SLEEP_SLICE_MS = 200L
     private const val PROGRESS_INTERVAL_MS = 500L
-    private const val BUFFER_SIZE_BYTES = 64 * 1024
+    private const val BUFFER_SIZE_BYTES = 256 * 1024
+    private const val WRITE_BUFFER_BYTES = 512 * 1024
 
     fun backoffMsForFailure(consecutiveFailures: Int): Long {
         if (consecutiveFailures <= 0) return RETRY_BACKOFF_MS[0]
@@ -111,7 +113,7 @@ internal object WatchDownloadTransfer {
                     var writtenBytes = if (isResume) startOffset else 0L
                     val body = resp.body ?: throw IOException("Empty download response body")
 
-                    FileOutputStream(videoFile, isResume).use { out ->
+                    BufferedOutputStream(FileOutputStream(videoFile, isResume), WRITE_BUFFER_BYTES).use { out ->
                         val buf = ByteArray(BUFFER_SIZE_BYTES)
                         val input = body.byteStream()
                         var lastTickMs = clockMs()

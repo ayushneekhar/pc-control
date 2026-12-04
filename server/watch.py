@@ -24,7 +24,9 @@ import urllib.request
 
 
 TICKS_PER_SEC = 10_000_000
-HOME_CACHE_TTL_SEC = 45.0
+HOME_CACHE_TTL_SEC = 30.0
+RAILS_CACHE_TTL_SEC = 1500.0  # 25 min fresh TTL for Seerr/TMDB discovery rails
+RAILS_CACHE_STALE_SEC = 3600.0  # up to 60 min stale-while-revalidate window
 LIBRARY_INDEX_TTL_SEC = 45.0
 GENRES_CACHE_TTL_SEC = 3600.0
 USER_ID_CACHE_TTL_SEC = 300.0
@@ -577,6 +579,13 @@ class WatchlistStore:
             items = self._read_locked()
         return {_watchlist_key(x.get("mediaType"), x["id"]) for x in items}
 
+    def contains(self, media_type, tmdb_id):
+        mt = "tv" if str(media_type or "").strip().lower() == "tv" else "movie"
+        tid = _safe_int(tmdb_id)
+        if not tid or tid <= 0:
+            return False
+        return _watchlist_key(mt, tid) in self.id_set()
+
     def mutate(self, tmdb_id, media_type, action="toggle", meta=None):
         mt = "tv" if str(media_type).strip().lower() == "tv" else "movie"
         key = _watchlist_key(mt, tmdb_id)
@@ -655,6 +664,10 @@ class WatchService:
         self._user_id_cache = (0.0, None)
         self._user_name_cache = None
         self._home_cache = (0.0, None)
+        self._home_inflight_event = None
+        self._rails_cache = (0.0, None)  # (ts, raw_rails_list)
+        self._rails_inflight_event = None
+        self._rails_swr_running = False
         self._library_index_cache = (0.0, None)
         self._genres_cache = {}  # "movie"|"tv" -> (ts, list)
         self._segments_cache = {}  # (jf_base_url, item_id) -> (ts, list)
@@ -1508,7 +1521,7 @@ class WatchService:
         items.sort(key=lambda x: (0 if x["status"] == "downloading" else 1, -x["percent"], x["title"].lower()))
         return items
 
-    def _fetch_rail(self, spec, lib_index, watchlist_ids):
+    def _fetch_rail_raw(self, spec):
         data = self._seerr_get(spec["path"], timeout=7)
         results = data.get("results") if isinstance(data, dict) else []
         items = []
@@ -1516,8 +1529,8 @@ class WatchService:
             norm = self._normalize_seerr_item(
                 raw,
                 forced_type=spec.get("forcedType"),
-                lib_index=lib_index,
-                watchlist_ids=watchlist_ids,
+                lib_index=None,
+                watchlist_ids=None,
             )
             if norm:
                 items.append(norm)
@@ -1536,6 +1549,82 @@ class WatchService:
         if spec.get("networkId") is not None:
             rail["networkId"] = spec["networkId"]
         return rail
+
+    def _enrich_rails(self, raw_rails, lib_index, watchlist_ids):
+        by_tmdb = lib_index.get("by_tmdb") if isinstance(lib_index, dict) else {}
+        has_logo = lib_index.get("has_logo") if isinstance(lib_index, dict) else ()
+        enriched_rails = []
+        for rail in raw_rails or []:
+            enriched_items = []
+            for it in rail.get("items") or []:
+                item = dict(it)
+                mtype = item.get("mediaType")
+                tid = item.get("id")
+                jf_id = by_tmdb.get((mtype, tid)) if (by_tmdb and mtype and tid) else None
+                status = item.get("status") or "none"
+                if jf_id and status in ("none", "deleted", "requested", "partial"):
+                    status = "available"
+                item["status"] = status
+                item["jellyfinItemId"] = jf_id
+                item["logoUrl"] = _jf_img_url(jf_id, "Logo", max_width=600) if (jf_id and jf_id in has_logo) else None
+                key = _watchlist_key(mtype, tid) if (mtype and tid) else ""
+                item["inWatchlist"] = bool(key and watchlist_ids is not None and key in watchlist_ids)
+                enriched_items.append(item)
+            out_rail = dict(rail)
+            out_rail["items"] = enriched_items
+            enriched_rails.append(out_rail)
+        return enriched_rails
+
+    def _fetch_all_raw_rails(self, pool=None):
+        degraded = []
+        rails_by_idx = {}
+        own_pool = pool is None
+        if own_pool:
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+        try:
+            rail_futures = {
+                idx: pool.submit(self._fetch_rail_raw, spec)
+                for idx, spec in enumerate(HOME_RAIL_SPECS)
+            }
+            for idx, fut in rail_futures.items():
+                try:
+                    rail = fut.result()
+                    if rail:
+                        rails_by_idx[idx] = rail
+                except Exception:
+                    degraded.append(HOME_RAIL_SPECS[idx]["id"])
+        finally:
+            if own_pool:
+                pool.shutdown(wait=False)
+        raw_rails = [rails_by_idx[i] for i in sorted(rails_by_idx.keys())]
+        return raw_rails, degraded
+
+    def _trigger_rails_swr(self):
+        with self._lock:
+            if self._rails_swr_running or self._rails_inflight_event is not None:
+                return
+            self._rails_swr_running = True
+
+        def _bg():
+            try:
+                raw_rails, _ = self._fetch_all_raw_rails()
+                if raw_rails:
+                    with self._lock:
+                        self._rails_cache = (time.time(), raw_rails)
+            except Exception:
+                pass
+            finally:
+                with self._lock:
+                    self._rails_swr_running = False
+
+        threading.Thread(target=_bg, daemon=True, name="watch-rails-swr").start()
+
+    def _fetch_rail(self, spec, lib_index, watchlist_ids):
+        raw = self._fetch_rail_raw(spec)
+        if not raw:
+            return None
+        enriched = self._enrich_rails([raw], lib_index, watchlist_ids)
+        return enriched[0] if enriched else None
 
     def _upgrade_hero_item(self, item, cw_by_tmdb, cw_by_jf):
         hero = dict(item)
@@ -1835,83 +1924,158 @@ class WatchService:
     def home(self, force_refresh=False):
         """GET /pc/api/watch/home"""
         now = time.time()
+        wait_event = None
+        my_event = None
         if not force_refresh:
             with self._lock:
                 ts, cached = self._home_cache
                 if cached is not None and (now - ts) < HOME_CACHE_TTL_SEC:
                     return 200, cached
+                if self._home_inflight_event is not None:
+                    wait_event = self._home_inflight_event
+                else:
+                    my_event = threading.Event()
+                    self._home_inflight_event = my_event
 
-        watchlist_ids = self.watchlist.id_set()
-        degraded = []
+            if wait_event is not None:
+                wait_event.wait(timeout=12.0)
+                with self._lock:
+                    ts, cached = self._home_cache
+                    if cached is not None and (time.time() - ts) < HOME_CACHE_TTL_SEC:
+                        return 200, cached
+                # Leader failed or timed out; fall through and compute ourselves
+                with self._lock:
+                    if self._home_inflight_event is None:
+                        my_event = threading.Event()
+                        self._home_inflight_event = my_event
 
-        # Step 1: fetch Jellyfin user + library index (fast, ~15-30ms) so rails & continueWatching can enrich accurately
-        uid = None
-        lib_index = {"by_tmdb": {}, "series_tmdb": {}, "total": 0}
         try:
-            uid = self._jf_user_id(timeout=5)
-            lib_index = self._library_index(force_refresh=force_refresh)
-        except Exception:
-            degraded.append("jellyfin")
+            watchlist_ids = self.watchlist.id_set()
+            degraded = []
 
-        # Step 2: concurrently fetch Continue Watching, Recently Added, Active Downloads, and all Seerr Discovery Rails
-        continue_watching = []
-        recently_added = []
-        downloads = []
-        rails_by_idx = {}
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
-            f_cw = pool.submit(self._fetch_continue_watching, uid, lib_index["series_tmdb"]) if uid else None
-            f_latest = pool.submit(self._fetch_recently_added, uid, watchlist_ids) if uid else None
-            f_dl = pool.submit(self._fetch_active_downloads)
-            rail_futures = {
-                idx: pool.submit(self._fetch_rail, spec, lib_index, watchlist_ids)
-                for idx, spec in enumerate(HOME_RAIL_SPECS)
-            }
-
-            if f_cw is not None:
-                try:
-                    continue_watching = f_cw.result()
-                except Exception:
-                    degraded.append("continue_watching")
-
-            if f_latest is not None:
-                try:
-                    recently_added = f_latest.result()
-                except Exception:
-                    degraded.append("recently_added")
-
+            # Step 1: fetch Jellyfin user + library index (fast, ~15-30ms) so rails & continueWatching can enrich accurately
+            uid = None
+            lib_index = {"by_tmdb": {}, "series_tmdb": {}, "total": 0}
             try:
-                downloads = f_dl.result()
+                uid = self._jf_user_id(timeout=5)
+                lib_index = self._library_index(force_refresh=force_refresh)
             except Exception:
-                degraded.append("downloads")
+                degraded.append("jellyfin")
 
-            for idx, fut in rail_futures.items():
+            # Check split discovery rails cache (25m fresh TTL + SWR background refresh; bypassed on force_refresh)
+            raw_rails = None
+            rails_wait_event = None
+            my_rails_event = None
+            need_sync_rails = True
+            if not force_refresh:
+                now_r = time.time()
+                with self._lock:
+                    r_ts, r_cached = self._rails_cache
+                    if r_cached is not None:
+                        age = now_r - r_ts
+                        if age < RAILS_CACHE_TTL_SEC:
+                            raw_rails = r_cached
+                            need_sync_rails = False
+                        elif age < RAILS_CACHE_STALE_SEC:
+                            raw_rails = r_cached
+                            need_sync_rails = False
+                            trigger_swr = True
+                        else:
+                            trigger_swr = False
+                    else:
+                        trigger_swr = False
+                    if need_sync_rails:
+                        if self._rails_inflight_event is not None:
+                            rails_wait_event = self._rails_inflight_event
+                        else:
+                            my_rails_event = threading.Event()
+                            self._rails_inflight_event = my_rails_event
+                if trigger_swr:
+                    self._trigger_rails_swr()
+
+            # Step 2: concurrently fetch Continue Watching, Recently Added, Active Downloads, and (if needed) Seerr Rails
+            continue_watching = []
+            recently_added = []
+            downloads = []
+            rails_by_idx = {}
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=10 if (need_sync_rails and rails_wait_event is None) else 4) as pool:
+                f_cw = pool.submit(self._fetch_continue_watching, uid, lib_index["series_tmdb"]) if uid else None
+                f_latest = pool.submit(self._fetch_recently_added, uid, watchlist_ids) if uid else None
+                f_dl = pool.submit(self._fetch_active_downloads)
+                rail_futures = None
+                if need_sync_rails and rails_wait_event is None:
+                    rail_futures = {
+                        idx: pool.submit(self._fetch_rail_raw, spec)
+                        for idx, spec in enumerate(HOME_RAIL_SPECS)
+                    }
+
+                if f_cw is not None:
+                    try:
+                        continue_watching = f_cw.result()
+                    except Exception:
+                        degraded.append("continue_watching")
+
+                if f_latest is not None:
+                    try:
+                        recently_added = f_latest.result()
+                    except Exception:
+                        degraded.append("recently_added")
+
                 try:
-                    rail = fut.result()
-                    if rail:
-                        rails_by_idx[idx] = rail
+                    downloads = f_dl.result()
                 except Exception:
-                    degraded.append(HOME_RAIL_SPECS[idx]["id"])
+                    degraded.append("downloads")
 
-        rails = [rails_by_idx[i] for i in sorted(rails_by_idx.keys())]
-        hero_items = self._pick_hero_items(recently_added, rails, continue_watching, watchlist_ids)
-        hero = hero_items[0] if hero_items else None
+                if rail_futures is not None:
+                    try:
+                        for idx, fut in rail_futures.items():
+                            try:
+                                rail = fut.result()
+                                if rail:
+                                    rails_by_idx[idx] = rail
+                            except Exception:
+                                degraded.append(HOME_RAIL_SPECS[idx]["id"])
+                        raw_rails = [rails_by_idx[i] for i in sorted(rails_by_idx.keys())]
+                        if raw_rails:
+                            with self._lock:
+                                self._rails_cache = (time.time(), raw_rails)
+                    finally:
+                        if my_rails_event is not None:
+                            with self._lock:
+                                if self._rails_inflight_event is my_rails_event:
+                                    self._rails_inflight_event = None
+                                my_rails_event.set()
+                elif rails_wait_event is not None:
+                    rails_wait_event.wait(timeout=10.0)
+                    with self._lock:
+                        raw_rails = self._rails_cache[1] or []
 
-        payload = {
-            "hero": hero,
-            "heroItems": hero_items,
-            "continueWatching": continue_watching,
-            "recentlyAdded": recently_added,
-            "downloads": downloads,
-            "rails": rails,
-            "watchlistIds": sorted(watchlist_ids),
-            "libraryCount": lib_index.get("total", 0),
-            "ts": int(time.time()),
-            "degraded": degraded,
-        }
-        with self._lock:
-            self._home_cache = (time.time(), payload)
-        return 200, payload
+            rails = self._enrich_rails(raw_rails or [], lib_index, watchlist_ids)
+            hero_items = self._pick_hero_items(recently_added, rails, continue_watching, watchlist_ids)
+            hero = hero_items[0] if hero_items else None
+
+            payload = {
+                "hero": hero,
+                "heroItems": hero_items,
+                "continueWatching": continue_watching,
+                "recentlyAdded": recently_added,
+                "downloads": downloads,
+                "rails": rails,
+                "watchlistIds": sorted(watchlist_ids),
+                "libraryCount": lib_index.get("total", 0),
+                "ts": int(time.time()),
+                "degraded": degraded,
+            }
+            with self._lock:
+                self._home_cache = (time.time(), payload)
+            return 200, payload
+        finally:
+            if my_event is not None:
+                with self._lock:
+                    if self._home_inflight_event is my_event:
+                        self._home_inflight_event = None
+                    my_event.set()
 
     def discover(self, category="all", media_type=None, genre_id=None, network_id=None, page=1, sort=None):
         """GET /pc/api/watch/discover"""

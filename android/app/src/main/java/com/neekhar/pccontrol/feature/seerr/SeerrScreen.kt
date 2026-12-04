@@ -91,7 +91,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
@@ -1406,8 +1408,23 @@ private fun WatchHeroCarousel(
     val safeIndex = currentIndex.coerceIn(0, items.lastIndex)
     val currentItem = items[safeIndex]
 
-    // Preload the next slide's backdrop & ClearLogo into Coil so the crossfade dissolve has zero pop-in
-    LaunchedEffect(items, safeIndex) {
+    val density = LocalDensity.current
+    val configuration = LocalConfiguration.current
+    val heroWidthPx = remember(density, configuration.screenWidthDp) {
+        with(density) { configuration.screenWidthDp.dp.roundToPx() }.coerceAtLeast(1)
+    }
+    val heroHeightPx = remember(density) {
+        with(density) { 430.dp.roundToPx() }.coerceAtLeast(1)
+    }
+    val logoMaxWidthPx = remember(density) {
+        with(density) { 260.dp.roundToPx() }.coerceAtLeast(1)
+    }
+    val logoMaxHeightPx = remember(density) {
+        with(density) { 96.dp.roundToPx() }.coerceAtLeast(1)
+    }
+
+    // Preload the next slide's backdrop & ClearLogo at target pixel dimensions so crossfade has zero pop-in
+    LaunchedEffect(items, safeIndex, heroWidthPx, heroHeightPx) {
         if (items.size <= 1) return@LaunchedEffect
         val nextItem = items[(safeIndex + 1) % items.size]
         val nextArtUrl = resolveImageUrl(nextItem.backdrop ?: nextItem.poster)
@@ -1415,6 +1432,7 @@ private fun WatchHeroCarousel(
             SingletonImageLoader.get(context).enqueue(
                 ImageRequest.Builder(context)
                     .data(nextArtUrl)
+                    .size(heroWidthPx, heroHeightPx)
                     .build(),
             )
         }
@@ -1423,6 +1441,7 @@ private fun WatchHeroCarousel(
             SingletonImageLoader.get(context).enqueue(
                 ImageRequest.Builder(context)
                     .data(nextLogoUrl)
+                    .size(logoMaxWidthPx, logoMaxHeightPx)
                     .build(),
             )
         }

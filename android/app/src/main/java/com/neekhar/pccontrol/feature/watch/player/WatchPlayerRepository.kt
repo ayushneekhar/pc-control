@@ -8,6 +8,9 @@ import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayGroupsResponse
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlaySessionBootstrapRequest
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlaySessionBootstrapResponse
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import okhttp3.OkHttpClient
 import java.net.URLEncoder
 import java.util.Locale
@@ -24,10 +27,11 @@ class WatchPlayerRepository(
     )
 
     private val playbackCache = ConcurrentHashMap<String, CachedPlaybackInfo>()
-    private val inFlightPrefetches = ConcurrentHashMap.newKeySet<String>()
+    private val inFlightPrefetches =
+        ConcurrentHashMap<String, CompletableDeferred<ApiResult<WatchPlaybackInfoResponse>>>()
 
     companion object {
-        const val PLAYBACK_INFO_CACHE_TTL_MS = 20_000L
+        const val PLAYBACK_INFO_CACHE_TTL_MS = 60_000L
         private const val MAX_CACHE_ENTRIES = 24
     }
 
@@ -107,7 +111,8 @@ class WatchPlayerRepository(
     ) {
         val key = cacheKey(jellyfinItemId, tmdbId, mediaType, season, episode) ?: return
         if (getFreshCached(key) != null) return
-        if (!inFlightPrefetches.add(key)) return
+        val deferred = CompletableDeferred<ApiResult<WatchPlaybackInfoResponse>>()
+        if (inFlightPrefetches.putIfAbsent(key, deferred) != null) return
         try {
             val res = fetchPlaybackInfoRaw(
                 jellyfinItemId = jellyfinItemId,
@@ -121,12 +126,15 @@ class WatchPlayerRepository(
             if (res is ApiResult.Success) {
                 storeCached(key, res.data)
             }
+            deferred.complete(res)
         } catch (e: CancellationException) {
+            deferred.cancel(e)
             throw e
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
             // Best-effort prefetch; swallow network/serialization errors silently.
+            deferred.complete(ApiResult.Error(t.message ?: "Prefetch failed"))
         } finally {
-            inFlightPrefetches.remove(key)
+            inFlightPrefetches.remove(key, deferred)
         }
     }
 
@@ -149,6 +157,17 @@ class WatchPlayerRepository(
         if (useCache && key != null) {
             getFreshCached(key)?.let { cached ->
                 return ApiResult.Success(cached, statusCode = 200)
+            }
+            inFlightPrefetches[key]?.let { inFlight ->
+                val awaited = try {
+                    inFlight.await()
+                } catch (_: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    null
+                }
+                if (awaited is ApiResult.Success) {
+                    return awaited
+                }
             }
         }
         val res = fetchPlaybackInfoRaw(

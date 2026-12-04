@@ -1,5 +1,6 @@
 package com.neekhar.pccontrol.feature.watch.player
 
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.neekhar.pccontrol.core.network.ApiResult
@@ -53,6 +54,13 @@ data class PlayerAudioEntry(
     val isDefault: Boolean = false,
 )
 
+@Immutable
+data class PlaybackTick(
+    val positionMs: Long = 0L,
+    val bufferedMs: Long = 0L,
+)
+
+@Immutable
 data class WatchPlayerUiState(
     val loading: Boolean = true,
     val error: String? = null,
@@ -88,9 +96,9 @@ data class WatchPlayerUiState(
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = true,
     val isEnded: Boolean = false,
-    val currentPositionMs: Long = 0L,
-    val bufferedPositionMs: Long = 0L,
     val durationMs: Long = 0L,
+    val activeSegment: WatchMediaSegment? = null,
+    val showNextEpisodeCard: Boolean = false,
     val controlsVisible: Boolean = true,
     val isLocked: Boolean = false,
     val activeSheet: WatchPlayerSheet = WatchPlayerSheet.NONE,
@@ -104,21 +112,8 @@ data class WatchPlayerUiState(
     val subtitleSearchResults: List<WatchRemoteSubtitle> = emptyList(),
     val downloadingSubtitleId: String? = null,
 ) {
-    val activeSegment: WatchMediaSegment?
-        get() = WatchPlayerHelpers.activeSegment(segments, currentPositionMs)
-
     val isInOutroSegment: Boolean
         get() = activeSegment?.type?.equals("Outro", ignoreCase = true) == true
-
-    val showNextEpisodeCard: Boolean
-        get() = WatchPlayerHelpers.shouldShowNextEpisodeOverlay(
-            positionMs = currentPositionMs,
-            durationMs = durationMs.takeIf { it > 0L } ?: runtimeMs,
-            isEnded = isEnded,
-            hasNextEpisode = nextEpisode != null,
-            dismissed = nextEpisodeDismissed,
-            inOutroSegment = isInOutroSegment,
-        )
 
     val selectedQualityLabel: String
         get() = qualityOptions.firstOrNull { it.id == selectedQualityId }?.label
@@ -145,6 +140,12 @@ class WatchPlayerViewModel(
 
     private val _uiState = MutableStateFlow(WatchPlayerUiState())
     val uiState: StateFlow<WatchPlayerUiState> = _uiState.asStateFlow()
+
+    private val _playbackTick = MutableStateFlow(PlaybackTick())
+    val playbackTick: StateFlow<PlaybackTick> = _playbackTick.asStateFlow()
+
+    @Volatile
+    private var latestPositionMs: Long = 0L
 
     private val _events = MutableSharedFlow<WatchPlayerEvent>(extraBufferCapacity = 2)
     val events: SharedFlow<WatchPlayerEvent> = _events.asSharedFlow()
@@ -406,6 +407,8 @@ class WatchPlayerViewModel(
         hasPlaybackStartedOrSeeked = false
         syncPlayManager.updateLoadedItem(item.jellyfinItemId, item.mediaSourceId)
 
+        latestPositionMs = startMs
+        _playbackTick.value = PlaybackTick(positionMs = startMs, bufferedMs = startMs)
         _uiState.update { cur ->
             cur.copy(
                 loading = false,
@@ -423,9 +426,10 @@ class WatchPlayerViewModel(
                 streamVersion = cur.streamVersion + 1,
                 autoPlayOnLoad = autoPlayOnLoad,
                 startPositionMs = startMs,
-                currentPositionMs = startMs,
                 runtimeMs = runtimeMs,
                 durationMs = runtimeMs,
+                activeSegment = null,
+                showNextEpisodeCard = false,
                 qualityOptions = emptyList(),
                 selectedQualityId = "offline",
                 audioTracks = emptyList(),
@@ -497,7 +501,7 @@ class WatchPlayerViewModel(
                     cur.copy(
                         subtitleTracks = merged,
                         selectedSubtitleId = newlyAddedDefault.id,
-                        startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
+                        startPositionMs = latestPositionMs.coerceAtLeast(0L),
                         streamVersion = cur.streamVersion + 1,
                         isBuffering = true,
                     )
@@ -588,6 +592,19 @@ class WatchPlayerViewModel(
         hasPlaybackStartedOrSeeked = false
         syncPlayManager.updateLoadedItem(info.jellyfinItemId, info.mediaSourceId)
 
+        latestPositionMs = startMs
+        _playbackTick.value = PlaybackTick(positionMs = startMs, bufferedMs = startMs)
+        val initialActiveSeg = WatchPlayerHelpers.activeSegment(info.segments, startMs)
+        val initialInOutro = initialActiveSeg?.type?.equals("Outro", ignoreCase = true) == true
+        val initialShowNext = WatchPlayerHelpers.shouldShowNextEpisodeOverlay(
+            positionMs = startMs,
+            durationMs = runtimeMs,
+            isEnded = false,
+            hasNextEpisode = info.nextEpisode != null,
+            dismissed = false,
+            inOutroSegment = initialInOutro,
+        )
+
         _uiState.update { cur ->
             cur.copy(
                 loading = false,
@@ -605,9 +622,10 @@ class WatchPlayerViewModel(
                 streamVersion = cur.streamVersion + 1,
                 autoPlayOnLoad = autoPlayOnLoad,
                 startPositionMs = startMs,
-                currentPositionMs = startMs,
                 runtimeMs = runtimeMs,
                 durationMs = runtimeMs,
+                activeSegment = initialActiveSeg,
+                showNextEpisodeCard = initialShowNext,
                 qualityOptions = options,
                 selectedQualityId = chosen?.id ?: "original",
                 audioTracks = audioEntries,
@@ -648,20 +666,40 @@ class WatchPlayerViewModel(
      * Guard against the classic `0:00` overwrite bug: do not report `position == 0`
      * before an initial resume seek (`pendingInitialSeekMs > 0`) has settled and playback started.
      */
-    private fun canPersistPosition(st: WatchPlayerUiState): Boolean {
+    private fun canPersistPosition(st: WatchPlayerUiState, positionMs: Long = latestPositionMs): Boolean {
         if (st.jellyfinItemId.isBlank()) return false
         if (pendingInitialSeekMs > 0L && !hasPlaybackStartedOrSeeked) return false
-        if (st.currentPositionMs <= 0L && !hasPlaybackStartedOrSeeked && !st.isEnded) return false
+        if (positionMs <= 0L && !hasPlaybackStartedOrSeeked && !st.isEnded) return false
         return true
     }
+
+    private fun computeNextEpisodeVisible(
+        st: WatchPlayerUiState,
+        positionMs: Long,
+        durationMs: Long,
+        isEnded: Boolean,
+        activeSeg: WatchMediaSegment?,
+    ): Boolean = WatchPlayerHelpers.shouldShowNextEpisodeOverlay(
+        positionMs = positionMs,
+        durationMs = durationMs.takeIf { it > 0L } ?: st.runtimeMs,
+        isEnded = isEnded,
+        hasNextEpisode = st.nextEpisode != null,
+        dismissed = st.nextEpisodeDismissed,
+        inOutroSegment = activeSeg?.type?.equals("Outro", ignoreCase = true) == true,
+    )
 
     fun onUserSeek(targetPositionMs: Long) {
         val safePos = targetPositionMs.coerceAtLeast(0L)
         hasPlaybackStartedOrSeeked = true
         pendingInitialSeekMs = 0L
         lastStopReportedPosMs = -1L
-        _uiState.update { cur ->
-            cur.copy(currentPositionMs = safePos)
+        latestPositionMs = safePos
+        _playbackTick.value = _playbackTick.value.copy(positionMs = safePos)
+        val cur = _uiState.value
+        val nextSeg = WatchPlayerHelpers.activeSegment(cur.segments, safePos)
+        val nextShow = computeNextEpisodeVisible(cur, safePos, cur.durationMs, cur.isEnded, nextSeg)
+        if (nextSeg != cur.activeSegment || nextShow != cur.showNextEpisodeCard) {
+            _uiState.update { it.copy(activeSegment = nextSeg, showNextEpisodeCard = nextShow) }
         }
         seekDebounceJob?.cancel()
         seekDebounceJob = viewModelScope.launch {
@@ -688,7 +726,7 @@ class WatchPlayerViewModel(
         // Guard against ExoPlayer reporting 0ms while preparing an initial resume seek
         val waitingForInitialSeek = pendingInitialSeekMs > 0L && !hasPlaybackStartedOrSeeked
         val effectivePos = if (waitingForInitialSeek && rawPos < 1_000L && !isEnded) {
-            prev.currentPositionMs.coerceAtLeast(pendingInitialSeekMs)
+            latestPositionMs.coerceAtLeast(pendingInitialSeekMs)
         } else {
             if (isPlaying && (pendingInitialSeekMs <= 0L || rawPos >= 1_000L)) {
                 hasPlaybackStartedOrSeeked = true
@@ -701,28 +739,48 @@ class WatchPlayerViewModel(
             lastStopReportedPosMs = -1L
         }
 
-        _uiState.update { cur ->
-            cur.copy(
-                currentPositionMs = effectivePos,
-                bufferedPositionMs = bufferedMs.coerceAtLeast(effectivePos),
-                durationMs = safeDur,
-                isPlaying = isPlaying,
-                isBuffering = isBuffering,
-                isEnded = isEnded,
-            )
+        val effectiveBuf = bufferedMs.coerceAtLeast(effectivePos)
+        latestPositionMs = effectivePos
+        val prevTick = _playbackTick.value
+        if (prevTick.positionMs != effectivePos || prevTick.bufferedMs != effectiveBuf) {
+            _playbackTick.value = PlaybackTick(positionMs = effectivePos, bufferedMs = effectiveBuf)
+        }
+
+        val nextActiveSeg = WatchPlayerHelpers.activeSegment(prev.segments, effectivePos)
+        val nextShowNextEp = computeNextEpisodeVisible(prev, effectivePos, safeDur, isEnded, nextActiveSeg)
+
+        // Only emit top-level UiState when non-tick fields or segment/outro visibility actually change.
+        if (
+            safeDur != prev.durationMs ||
+            isPlaying != prev.isPlaying ||
+            isBuffering != prev.isBuffering ||
+            isEnded != prev.isEnded ||
+            nextActiveSeg != prev.activeSegment ||
+            nextShowNextEp != prev.showNextEpisodeCard
+        ) {
+            _uiState.update { cur ->
+                cur.copy(
+                    durationMs = safeDur,
+                    isPlaying = isPlaying,
+                    isBuffering = isBuffering,
+                    isEnded = isEnded,
+                    activeSegment = nextActiveSeg,
+                    showNextEpisodeCard = nextShowNextEp,
+                )
+            }
         }
 
         val updated = _uiState.value
-        if (!startedReported && isPlaying && updated.jellyfinItemId.isNotBlank() && !updated.isOffline && canPersistPosition(updated)) {
+        if (!startedReported && isPlaying && updated.jellyfinItemId.isNotBlank() && !updated.isOffline && canPersistPosition(updated, effectivePos)) {
             startedReported = true
             progressScope.launch {
                 withContext(NonCancellable) {
-                    sendOnlineProgressSnapshot(updated, event = "start", isPaused = false)
+                    sendOnlineProgressSnapshot(updated, positionMs = effectivePos, event = "start", isPaused = false)
                 }
             }
         }
 
-        if (prev.isPlaying && !isPlaying && !isEnded && canPersistPosition(updated)) {
+        if (prev.isPlaying && !isPlaying && !isEnded && canPersistPosition(updated, effectivePos)) {
             persistCurrentPosition(event = "progress", isPaused = true)
         }
 
@@ -801,7 +859,7 @@ class WatchPlayerViewModel(
                 selectedQualityId = opt.id,
                 streamUri = url,
                 isHls = opt.isHls,
-                startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
+                startPositionMs = latestPositionMs.coerceAtLeast(0L),
                 streamVersion = cur.streamVersion + 1,
                 selectedSubtitleId = nextSelectedSub,
                 hlsAttachedSubtitleId = null,
@@ -825,7 +883,7 @@ class WatchPlayerViewModel(
                 cur.copy(
                     selectedAudioIndex = audioIndex,
                     streamUri = updatedUrl,
-                    startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
+                    startPositionMs = latestPositionMs.coerceAtLeast(0L),
                     streamVersion = cur.streamVersion + 1,
                     activeSheet = WatchPlayerSheet.NONE,
                     isBuffering = true,
@@ -858,7 +916,7 @@ class WatchPlayerViewModel(
                 _uiState.update { cur ->
                     cur.copy(
                         selectedSubtitleId = subtitleId,
-                        startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
+                        startPositionMs = latestPositionMs.coerceAtLeast(0L),
                         streamVersion = cur.streamVersion + 1,
                         activeSheet = WatchPlayerSheet.NONE,
                         isBuffering = true,
@@ -878,7 +936,7 @@ class WatchPlayerViewModel(
                     cur.copy(
                         selectedSubtitleId = subtitleId,
                         hlsAttachedSubtitleId = subtitleId,
-                        startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
+                        startPositionMs = latestPositionMs.coerceAtLeast(0L),
                         streamVersion = cur.streamVersion + 1,
                         activeSheet = WatchPlayerSheet.NONE,
                         isBuffering = true,
@@ -1027,7 +1085,7 @@ class WatchPlayerViewModel(
                         cur.copy(
                             subtitleTracks = nextTracks,
                             selectedSubtitleId = nextSelected,
-                            startPositionMs = cur.currentPositionMs.coerceAtLeast(0L),
+                            startPositionMs = latestPositionMs.coerceAtLeast(0L),
                             streamVersion = if (updatedEntries.isNotEmpty()) cur.streamVersion + 1 else cur.streamVersion,
                             downloadingSubtitleId = null,
                             subtitleSearchOpen = false,
@@ -1051,7 +1109,13 @@ class WatchPlayerViewModel(
 
     fun dismissNextEpisode() {
         nextEpCountdownJob?.cancel()
-        _uiState.update { it.copy(nextEpisodeDismissed = true, nextEpisodeCountdownSec = null) }
+        _uiState.update {
+            it.copy(
+                nextEpisodeDismissed = true,
+                nextEpisodeCountdownSec = null,
+                showNextEpisodeCard = false,
+            )
+        }
     }
 
     fun dismissSegment(segmentKey: String) {
@@ -1094,7 +1158,7 @@ class WatchPlayerViewModel(
         }
         syncPlayManager.createGroupForCurrentItem(
             itemId = st.jellyfinItemId,
-            positionMs = st.currentPositionMs,
+            positionMs = latestPositionMs,
             mediaSourceId = st.mediaSourceId,
         )
     }
@@ -1106,7 +1170,7 @@ class WatchPlayerViewModel(
     fun queueCurrentItemInSyncPlay() {
         val st = _uiState.value
         if (st.jellyfinItemId.isBlank()) return
-        syncPlayManager.queueItemInGroup(st.jellyfinItemId, st.currentPositionMs)
+        syncPlayManager.queueItemInGroup(st.jellyfinItemId, latestPositionMs)
     }
 
     fun leaveSyncPlayGroup(showToast: Boolean = true) {
@@ -1121,7 +1185,8 @@ class WatchPlayerViewModel(
         val safePos = targetPositionMs.coerceAtLeast(0L)
         hasPlaybackStartedOrSeeked = true
         pendingInitialSeekMs = 0L
-        _uiState.update { it.copy(currentPositionMs = safePos) }
+        latestPositionMs = safePos
+        _playbackTick.value = _playbackTick.value.copy(positionMs = safePos)
         syncPlayManager.requestSeek(safePos)
     }
 
@@ -1164,7 +1229,7 @@ class WatchPlayerViewModel(
         if (st.castingToTv || st.jellyfinItemId.isBlank()) return
         viewModelScope.launch {
             _uiState.update { it.copy(castingToTv = true) }
-            val posTicks = WatchPlayerHelpers.msToTicks(st.currentPositionMs)
+            val posTicks = WatchPlayerHelpers.msToTicks(latestPositionMs)
             val res = playerRepo.handoffToTv(
                 jellyfinItemId = st.jellyfinItemId,
                 mediaType = st.mediaType,
@@ -1196,33 +1261,40 @@ class WatchPlayerViewModel(
 
     fun reportStopSync(explicitPositionMs: Long? = null) {
         val st = _uiState.value
-        val effectiveSt = if (explicitPositionMs != null && explicitPositionMs > 0L) {
+        val posMs = if (explicitPositionMs != null && explicitPositionMs > 0L) {
             hasPlaybackStartedOrSeeked = true
-            st.copy(currentPositionMs = explicitPositionMs)
+            latestPositionMs = explicitPositionMs
+            explicitPositionMs
         } else {
-            st
+            latestPositionMs
         }
-        if (!canPersistPosition(effectiveSt)) return
+        if (!canPersistPosition(st, posMs)) return
         // Dedupe back-to-back stop reports for the same item & position (e.g. ON_STOP -> onDispose -> onCleared)
-        if (lastStopReportedItemId == effectiveSt.jellyfinItemId &&
+        if (lastStopReportedItemId == st.jellyfinItemId &&
             lastStopReportedPosMs >= 0L &&
-            kotlin.math.abs(effectiveSt.currentPositionMs - lastStopReportedPosMs) < 1_000L
+            kotlin.math.abs(posMs - lastStopReportedPosMs) < 1_000L
         ) {
             return
         }
-        lastStopReportedItemId = effectiveSt.jellyfinItemId
-        lastStopReportedPosMs = effectiveSt.currentPositionMs
-        persistSnapshot(effectiveSt, event = "stop", isPaused = false)
+        lastStopReportedItemId = st.jellyfinItemId
+        lastStopReportedPosMs = posMs
+        persistSnapshot(st, positionMs = posMs, event = "stop", isPaused = false)
     }
 
     private fun persistCurrentPosition(event: String, isPaused: Boolean) {
         val st = _uiState.value
-        if (!canPersistPosition(st)) return
-        persistSnapshot(st, event = event, isPaused = isPaused)
+        val posMs = latestPositionMs
+        if (!canPersistPosition(st, posMs)) return
+        persistSnapshot(st, positionMs = posMs, event = event, isPaused = isPaused)
     }
 
-    private fun persistSnapshot(st: WatchPlayerUiState, event: String, isPaused: Boolean) {
-        val posTicks = WatchPlayerHelpers.msToTicks(st.currentPositionMs)
+    private fun persistSnapshot(
+        st: WatchPlayerUiState,
+        positionMs: Long,
+        event: String,
+        isPaused: Boolean,
+    ) {
+        val posTicks = WatchPlayerHelpers.msToTicks(positionMs)
         val runTicks = WatchPlayerHelpers.msToTicks(st.durationMs.takeIf { it > 0L } ?: st.runtimeMs)
 
         if (st.isOffline) {
@@ -1240,20 +1312,25 @@ class WatchPlayerViewModel(
         } else {
             progressScope.launch {
                 withContext(NonCancellable) {
-                    sendOnlineProgressSnapshot(st, event = event, isPaused = isPaused)
+                    sendOnlineProgressSnapshot(st, positionMs = positionMs, event = event, isPaused = isPaused)
                 }
             }
         }
     }
 
-    private suspend fun sendOnlineProgressSnapshot(st: WatchPlayerUiState, event: String, isPaused: Boolean) {
+    private suspend fun sendOnlineProgressSnapshot(
+        st: WatchPlayerUiState,
+        positionMs: Long,
+        event: String,
+        isPaused: Boolean,
+    ) {
         if (st.jellyfinItemId.isBlank() || st.isOffline) return
         playerRepo.reportProgress(
             WatchProgressRequest(
                 jellyfinItemId = st.jellyfinItemId,
                 mediaSourceId = st.mediaSourceId.ifBlank { st.jellyfinItemId },
                 playSessionId = st.playSessionId,
-                positionTicks = WatchPlayerHelpers.msToTicks(st.currentPositionMs),
+                positionTicks = WatchPlayerHelpers.msToTicks(positionMs),
                 runtimeTicks = WatchPlayerHelpers.msToTicks(st.durationMs.takeIf { it > 0L } ?: st.runtimeMs),
                 event = event,
                 isPaused = isPaused,

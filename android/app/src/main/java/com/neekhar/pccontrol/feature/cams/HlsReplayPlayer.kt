@@ -25,7 +25,7 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
@@ -33,6 +33,7 @@ import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import com.neekhar.pccontrol.PcControlApp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.ByteArrayOutputStream
@@ -110,11 +111,14 @@ fun HlsReplayPlayer(
         controller.setRate(rate)
     }
 
-    LaunchedEffect(controller, source) {
+    LaunchedEffect(controller, source, playing) {
         if (source != null) {
-            while (true) {
-                controller.emitProgress(seeking = false)
-                delay(250L)
+            controller.emitProgress(seeking = false)
+            if (playing) {
+                while (true) {
+                    delay(250L)
+                    controller.emitProgress(seeking = false)
+                }
             }
         }
     }
@@ -161,10 +165,9 @@ private class HlsPlayerController(
     private var decoderName: String = ""
     private var videoSize: VideoSize = VideoSize.UNKNOWN
 
-    private val dataSourceFactory = DefaultHttpDataSource.Factory()
-        .setAllowCrossProtocolRedirects(true)
-        .setConnectTimeoutMs(10_000)
-        .setReadTimeoutMs(15_000)
+    private val dataSourceFactory = OkHttpDataSource.Factory(
+        PcControlApp.instance.apiClient.mediaStreamingClient(),
+    )
 
     private val hlsFactory = HlsMediaSource.Factory(dataSourceFactory)
 

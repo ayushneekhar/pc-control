@@ -7,7 +7,12 @@ import androidx.fragment.app.FragmentActivity
 import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
+import coil3.disk.DiskCache
+import coil3.disk.directory
+import coil3.intercept.Interceptor
+import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import coil3.request.ImageResult
 import coil3.request.crossfade
 import com.neekhar.pccontrol.core.network.ApiTransportManager
 import com.neekhar.pccontrol.core.network.PcApiClient
@@ -412,7 +417,19 @@ class PcControlApp : Application(), SingletonImageLoader.Factory {
 
     override fun newImageLoader(context: PlatformContext): ImageLoader =
         ImageLoader.Builder(context)
+            .memoryCache {
+                MemoryCache.Builder()
+                    .maxSizePercent(context, 0.25)
+                    .build()
+            }
+            .diskCache {
+                DiskCache.Builder()
+                    .directory(context.cacheDir.resolve("coil_image_cache"))
+                    .maxSizeBytes(200L * 1024L * 1024L)
+                    .build()
+            }
             .components {
+                add(JellyfinImageCacheKeyInterceptor())
                 add(
                     OkHttpNetworkFetcherFactory(
                         callFactory = { container.apiClient.okHttpClient },
@@ -421,6 +438,41 @@ class PcControlApp : Application(), SingletonImageLoader.Factory {
             }
             .crossfade(true)
             .build()
+
+    /**
+     * Normalizes Jellyfin image proxy URLs to path+query (stripping Cloudflare vs Tailscale origin)
+     * so posters, backdrops, and ClearLogos stay cached across Wi-Fi / Tailscale transport switches.
+     */
+    private class JellyfinImageCacheKeyInterceptor : Interceptor {
+        override suspend fun intercept(chain: Interceptor.Chain): ImageResult {
+            val req = chain.request
+            val normalizedKey = normalizeJellyfinImageCacheKey(req.data)
+            val effectiveReq = if (
+                normalizedKey != null &&
+                (req.memoryCacheKey == null || req.diskCacheKey == null)
+            ) {
+                req.newBuilder()
+                    .memoryCacheKey(req.memoryCacheKey ?: normalizedKey)
+                    .diskCacheKey(req.diskCacheKey ?: normalizedKey)
+                    .build()
+            } else {
+                req
+            }
+            return chain.withRequest(effectiveReq).proceed()
+        }
+
+        private fun normalizeJellyfinImageCacheKey(data: Any): String? {
+            val raw = when (data) {
+                is String -> data
+                is coil3.Uri -> data.toString()
+                is android.net.Uri -> data.toString()
+                else -> return null
+            }
+            val idx = raw.indexOf("/pc/api/jellyfin/image/")
+            if (idx < 0) return null
+            return "jf:${raw.substring(idx)}"
+        }
+    }
 
     companion object {
         lateinit var instance: PcControlApp

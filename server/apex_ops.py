@@ -15,10 +15,20 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
 import time
 import urllib.parse
 from collections import defaultdict
 from typing import Any
+
+_OPS_INIT_LOCK = threading.Lock()
+_INITIALIZED_OPS_DBS: dict[str, tuple[int, int]] = {}
+_SNAPSHOT_CACHE_LOCK = threading.Lock()
+# Maps real snapshot db_path -> (stat_sig, base_data_tuple)
+_BASE_SNAPSHOT_CACHE: dict[str, tuple[tuple[int, int, int, int], tuple[Any, ...]]] = {}
+# Maps (data_dir, snapshot_db_path) -> (combined_sig, SnapshotContext)
+_FULL_SNAPSHOT_CACHE: dict[tuple[str, str], tuple[tuple[Any, ...], "SnapshotContext"]] = {}
+_MAX_SNAPSHOT_CACHE_ENTRIES = 16
 
 DEFAULT_APEX_DATA_DIR = os.path.expanduser("~/.local/share/apex")
 
@@ -272,7 +282,52 @@ class SnapshotContext:
         self.note_ids: set[str] = set(note_ids or set())
 
     @classmethod
-    def load(cls, db_path: str | None, pending_ops: list[dict[str, Any]] | None = None) -> "SnapshotContext":
+    def _load_base_db(
+        cls, db_path: str | None
+    ) -> tuple[
+        bool,
+        dict[str, str],
+        set[str],
+        set[str],
+        dict[str, dict[str, str]],
+        set[str],
+        set[str],
+        set[str],
+    ]:
+        if not db_path or not os.path.exists(db_path):
+            return False, {}, {QUICK_WORKOUT_ID}, {QUICK_WORKOUT_ID}, {}, set(), set(), set()
+
+        try:
+            real_path = os.path.realpath(db_path)
+            st = os.stat(real_path)
+            sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            return False, {}, {QUICK_WORKOUT_ID}, {QUICK_WORKOUT_ID}, {}, set(), set(), set()
+
+        with _SNAPSHOT_CACHE_LOCK:
+            cached = _BASE_SNAPSHOT_CACHE.get(real_path)
+            if cached is not None and cached[0] == sig:
+                (
+                    db_loaded,
+                    ex_names,
+                    w_ids,
+                    arch_w_ids,
+                    ex_by_w,
+                    s_ids,
+                    st_ids,
+                    n_ids,
+                ) = cached[1]
+                return (
+                    db_loaded,
+                    dict(ex_names),
+                    set(w_ids),
+                    set(arch_w_ids),
+                    {k: dict(v) for k, v in ex_by_w.items()},
+                    set(s_ids),
+                    set(st_ids),
+                    set(n_ids),
+                )
+
         exercise_names_seen: dict[str, str] = {}
         workout_ids: set[str] = {QUICK_WORKOUT_ID}
         archived_workout_ids: set[str] = {QUICK_WORKOUT_ID}
@@ -282,49 +337,91 @@ class SnapshotContext:
         note_ids: set[str] = set()
         db_loaded = False
 
-        if db_path and os.path.exists(db_path):
-            conn = None
-            try:
-                real_path = os.path.realpath(db_path)
-                uri = f"file:{urllib.parse.quote(real_path)}?mode=ro&immutable=1"
-                conn = sqlite3.connect(uri, uri=True, timeout=3.0)
-                conn.row_factory = sqlite3.Row
-                conn.execute("PRAGMA query_only = ON")
-                db_loaded = True
+        conn = None
+        try:
+            uri = f"file:{urllib.parse.quote(real_path)}?mode=ro&immutable=1"
+            conn = sqlite3.connect(uri, uri=True, timeout=3.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only = ON")
+            db_loaded = True
 
-                for r in conn.execute("SELECT id, archived_at FROM workouts").fetchall():
-                    wid = str(r["id"])
-                    workout_ids.add(wid)
-                    if r["archived_at"] is not None:
-                        archived_workout_ids.add(wid)
+            for r in conn.execute("SELECT id, archived_at FROM workouts").fetchall():
+                wid = str(r["id"])
+                workout_ids.add(wid)
+                if r["archived_at"] is not None:
+                    archived_workout_ids.add(wid)
 
-                for r in conn.execute("SELECT id, workout_id, name FROM workout_exercises").fetchall():
-                    eid, wid, name = str(r["id"]), str(r["workout_id"]), str(r["name"])
-                    exercises_by_workout[wid][eid] = name
-                    exercise_names_seen.setdefault(name.lower(), name)
+            for r in conn.execute("SELECT id, workout_id, name FROM workout_exercises").fetchall():
+                eid, wid, name = str(r["id"]), str(r["workout_id"]), str(r["name"])
+                exercises_by_workout[wid][eid] = name
+                exercise_names_seen.setdefault(name.lower(), name)
 
-                for r in conn.execute("SELECT id FROM workout_sessions").fetchall():
-                    session_ids.add(str(r["id"]))
+            for r in conn.execute("SELECT id FROM workout_sessions").fetchall():
+                session_ids.add(str(r["id"]))
 
-                for r in conn.execute("SELECT id, exercise_name FROM workout_session_sets").fetchall():
-                    set_ids.add(str(r["id"]))
-                    ename = str(r["exercise_name"])
-                    exercise_names_seen.setdefault(ename.lower(), ename)
+            for r in conn.execute("SELECT id, exercise_name FROM workout_session_sets").fetchall():
+                set_ids.add(str(r["id"]))
+                ename = str(r["exercise_name"])
+                exercise_names_seen.setdefault(ename.lower(), ename)
 
-                tables = {
-                    row[0]
-                    for row in conn.execute(
-                        "SELECT name FROM sqlite_master WHERE type = 'table'"
-                    ).fetchall()
-                }
-                if "workout_session_exercise_notes" in tables:
-                    for r in conn.execute("SELECT id FROM workout_session_exercise_notes").fetchall():
-                        note_ids.add(str(r["id"]))
-            except sqlite3.Error:
-                db_loaded = False
-            finally:
-                if conn is not None:
-                    conn.close()
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            if "workout_session_exercise_notes" in tables:
+                for r in conn.execute("SELECT id FROM workout_session_exercise_notes").fetchall():
+                    note_ids.add(str(r["id"]))
+        except sqlite3.Error:
+            db_loaded = False
+        finally:
+            if conn is not None:
+                conn.close()
+
+        frozen_ex_by_w = {k: dict(v) for k, v in exercises_by_workout.items()}
+        if db_loaded:
+            with _SNAPSHOT_CACHE_LOCK:
+                if len(_BASE_SNAPSHOT_CACHE) >= _MAX_SNAPSHOT_CACHE_ENTRIES:
+                    _BASE_SNAPSHOT_CACHE.clear()
+                _BASE_SNAPSHOT_CACHE[real_path] = (
+                    sig,
+                    (
+                        db_loaded,
+                        dict(exercise_names_seen),
+                        frozenset(workout_ids),
+                        frozenset(archived_workout_ids),
+                        {k: dict(v) for k, v in frozen_ex_by_w.items()},
+                        frozenset(session_ids),
+                        frozenset(set_ids),
+                        frozenset(note_ids),
+                    ),
+                )
+
+        return (
+            db_loaded,
+            exercise_names_seen,
+            workout_ids,
+            archived_workout_ids,
+            frozen_ex_by_w,
+            session_ids,
+            set_ids,
+            note_ids,
+        )
+
+    @classmethod
+    def load(cls, db_path: str | None, pending_ops: list[dict[str, Any]] | None = None) -> "SnapshotContext":
+        (
+            db_loaded,
+            exercise_names_seen,
+            workout_ids,
+            archived_workout_ids,
+            raw_ex_by_w,
+            session_ids,
+            set_ids,
+            note_ids,
+        ) = cls._load_base_db(db_path)
+        exercises_by_workout: dict[str, dict[str, str]] = defaultdict(dict, raw_ex_by_w)
 
         # Include built-in Apex exercise library names (lower priority than user's own casing)
         for lib_name in EXERCISE_LIBRARY:
@@ -1075,45 +1172,69 @@ class ApexOpsStore:
         return os.path.join(self.data_dir, "apex.db")
 
     def _connect(self) -> sqlite3.Connection:
-        os.makedirs(self.data_dir, mode=0o700, exist_ok=True)
         path = self.ops_db_path
-        is_new = not os.path.exists(path)
-        conn = sqlite3.connect(path, timeout=5.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA busy_timeout = 5000")
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS apex_ops (
-                seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                op_id TEXT UNIQUE NOT NULL,
-                op_type TEXT NOT NULL,
-                agent_name TEXT NOT NULL,
-                batch_id TEXT,
-                reason TEXT,
-                payload_json TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'pending',
-                error TEXT,
-                result_json TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                acked_at TEXT
-            );
-            """
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_apex_ops_status_seq ON apex_ops(status, seq ASC);"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_apex_ops_batch_id ON apex_ops(batch_id);"
-        )
-        conn.commit()
-        if is_new:
+        need_init = True
+        try:
+            st = os.stat(path)
+            inode_key = (st.st_dev, st.st_ino)
+            with _OPS_INIT_LOCK:
+                if _INITIALIZED_OPS_DBS.get(path) == inode_key:
+                    need_init = False
+        except OSError:
+            need_init = True
+
+        if not need_init:
+            conn = sqlite3.connect(path, timeout=5.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout = 5000")
+            return conn
+
+        with _OPS_INIT_LOCK:
+            os.makedirs(self.data_dir, mode=0o700, exist_ok=True)
+            is_new = not os.path.exists(path)
+            conn = sqlite3.connect(path, timeout=5.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS apex_ops (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    op_id TEXT UNIQUE NOT NULL,
+                    op_type TEXT NOT NULL,
+                    agent_name TEXT NOT NULL,
+                    batch_id TEXT,
+                    reason TEXT,
+                    payload_json TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    error TEXT,
+                    result_json TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    acked_at TEXT
+                );
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_apex_ops_status_seq ON apex_ops(status, seq ASC);"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_apex_ops_batch_id ON apex_ops(batch_id);"
+            )
+            conn.commit()
+            if is_new:
+                try:
+                    os.chmod(path, 0o600)
+                except OSError:
+                    pass
             try:
-                os.chmod(path, 0o600)
+                st = os.stat(path)
+                if len(_INITIALIZED_OPS_DBS) >= 64:
+                    _INITIALIZED_OPS_DBS.clear()
+                _INITIALIZED_OPS_DBS[path] = (st.st_dev, st.st_ino)
             except OSError:
                 pass
-        return conn
+            return conn
 
     @staticmethod
     def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -1143,9 +1264,47 @@ class ApexOpsStore:
             "ackedAt": row["acked_at"],
         }
 
+    def _pending_signature(self) -> tuple[int, int, str]:
+        if not os.path.exists(self.ops_db_path):
+            return (0, 0, "")
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt, COALESCE(MAX(seq), 0) AS max_seq, COALESCE(MAX(updated_at), '') AS max_upd "
+                "FROM apex_ops WHERE status = 'pending'"
+            ).fetchone()
+            return (int(row["cnt"]), int(row["max_seq"]), str(row["max_upd"]))
+        finally:
+            conn.close()
+
     def snapshot_context(self) -> SnapshotContext:
-        pending = self.list_pending(limit=500)
-        return SnapshotContext.load(self.snapshot_db_path, pending_ops=pending)
+        db_path = self.snapshot_db_path
+        db_sig: tuple[Any, ...] | None = None
+        if db_path and os.path.exists(db_path):
+            try:
+                real_path = os.path.realpath(db_path)
+                st = os.stat(real_path)
+                db_sig = (real_path, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+            except OSError:
+                db_sig = None
+
+        pending_sig = self._pending_signature()
+        cache_key = (self.data_dir, db_path)
+        combined_sig = (db_sig, pending_sig)
+
+        with _SNAPSHOT_CACHE_LOCK:
+            cached = _FULL_SNAPSHOT_CACHE.get(cache_key)
+            if cached is not None and cached[0] == combined_sig:
+                return cached[1]
+
+        pending = self.list_pending(limit=500) if pending_sig[0] > 0 else []
+        ctx = SnapshotContext.load(db_path, pending_ops=pending)
+
+        with _SNAPSHOT_CACHE_LOCK:
+            if len(_FULL_SNAPSHOT_CACHE) >= _MAX_SNAPSHOT_CACHE_ENTRIES:
+                _FULL_SNAPSHOT_CACHE.clear()
+            _FULL_SNAPSHOT_CACHE[cache_key] = (combined_sig, ctx)
+        return ctx
 
     def enqueue(
         self,

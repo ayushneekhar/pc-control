@@ -69,7 +69,7 @@ pc-api is NOT a security boundary for root: it runs as the agent's user, so it i
 by rootd. Only the phone's signature releases a command. The tailnet identity check below just keeps
 other tailnet nodes/users away from the service controls.
 """
-import base64, concurrent.futures, datetime, glob, hashlib, hmac, ipaddress, json, math, os, queue, secrets, re, signal, socket, sqlite3, stat, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse
+import base64, concurrent.futures, datetime, glob, hashlib, hmac, ipaddress, json, math, os, queue, secrets, re, signal, socket, sqlite3, stat, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, zlib
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -3956,6 +3956,8 @@ class ApexSync:
     def __init__(self, data_dir=None):
         self._data_dir = data_dir
         self.lock = threading.Lock()
+        self._ops_store = None
+        self._ops_store_dir = None
 
     @property
     def data_dir(self):
@@ -3975,7 +3977,11 @@ class ApexSync:
 
     @property
     def ops(self):
-        return apex_ops_mod.ApexOpsStore(data_dir=self.data_dir)
+        cur_dir = self.data_dir
+        if self._ops_store is None or self._ops_store_dir != cur_dir:
+            self._ops_store = apex_ops_mod.ApexOpsStore(data_dir=cur_dir)
+            self._ops_store_dir = cur_dir
+        return self._ops_store
 
     def _validate_sqlite(self, tmp_path):
         uri = f"file:{urllib.parse.quote(tmp_path)}?mode=ro&immutable=1"
@@ -3983,9 +3989,9 @@ class ApexSync:
         try:
             conn = sqlite3.connect(uri, uri=True, timeout=5.0)
             conn.execute("PRAGMA query_only = ON")
-            rows = conn.execute("PRAGMA integrity_check").fetchall()
+            rows = conn.execute("PRAGMA quick_check").fetchall()
             if rows != [("ok",)]:
-                return f"sqlite integrity_check failed: {rows[:3]}"
+                return f"sqlite quick_check failed: {rows[:3]}"
             tables = {
                 row[0]
                 for row in conn.execute(
@@ -4073,14 +4079,21 @@ class ApexSync:
             "opsCounts": ops_counts,
         }
 
-    def ingest_stream(self, rfile, content_length, client_time=None, app_version=None):
-        """Read raw SQLite bytes from rfile, validate, dedupe, and store atomically."""
+    def ingest_stream(self, rfile, content_length, client_time=None, app_version=None, content_encoding=None):
+        """Read raw or gzip-compressed SQLite bytes from rfile, validate, dedupe, and store atomically."""
+        encoding = (content_encoding or "").strip().lower()
+        if encoding not in ("", "identity", "gzip"):
+            return 415, {"error": f"unsupported Content-Encoding: {encoding}"}, False
+        is_gzip = encoding == "gzip"
+
         os.makedirs(self.snapshots_dir, mode=0o700, exist_ok=True)
         tmp_path = None
         hasher = hashlib.sha256()
         total_read = 0
+        total_written = 0
         header = bytearray()
         drained = True
+        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS) if is_gzip else None
         try:
             fd, tmp_path = tempfile.mkstemp(prefix=".tmp-apex-", suffix=".db", dir=self.snapshots_dir)
             try:
@@ -4098,22 +4111,64 @@ class ApexSync:
                     if total_read > APEX_MAX_UPLOAD_BYTES:
                         drained = False
                         return 413, {"error": "payload too large"}, drained
-                    if len(header) < len(APEX_SQLITE_MAGIC):
-                        need = len(APEX_SQLITE_MAGIC) - len(header)
-                        header.extend(chunk[:need])
-                        if len(header) == len(APEX_SQLITE_MAGIC) and bytes(header) != APEX_SQLITE_MAGIC:
+
+                    if decompressor is not None:
+                        try:
+                            max_out = APEX_MAX_UPLOAD_BYTES - total_written + 1
+                            out_chunk = decompressor.decompress(chunk, max_out)
+                        except zlib.error as e:
                             if 0 < remaining <= 256 * 1024:
                                 rfile.read(remaining)
                             elif remaining > 256 * 1024:
                                 drained = False
-                            return 400, {"error": "invalid SQLite header"}, drained
-                    hasher.update(chunk)
-                    f.write(chunk)
+                            return 400, {"error": f"invalid gzip payload: {e}"}, drained
+                        if len(out_chunk) > APEX_MAX_UPLOAD_BYTES - total_written or decompressor.unconsumed_tail:
+                            drained = False
+                            return 413, {"error": "decompressed payload too large"}, drained
+                    else:
+                        out_chunk = chunk
+
+                    if out_chunk:
+                        total_written += len(out_chunk)
+                        if total_written > APEX_MAX_UPLOAD_BYTES:
+                            drained = False
+                            return 413, {"error": "payload too large"}, drained
+                        if len(header) < len(APEX_SQLITE_MAGIC):
+                            need = len(APEX_SQLITE_MAGIC) - len(header)
+                            header.extend(out_chunk[:need])
+                            if len(header) == len(APEX_SQLITE_MAGIC) and bytes(header) != APEX_SQLITE_MAGIC:
+                                if 0 < remaining <= 256 * 1024:
+                                    rfile.read(remaining)
+                                elif remaining > 256 * 1024:
+                                    drained = False
+                                return 400, {"error": "invalid SQLite header"}, drained
+                        hasher.update(out_chunk)
+                        f.write(out_chunk)
+
+                if total_read != content_length:
+                    return 400, {"error": "incomplete request body"}, False
+
+                if decompressor is not None:
+                    try:
+                        max_out = APEX_MAX_UPLOAD_BYTES - total_written + 1
+                        tail = decompressor.flush(max_out)
+                    except zlib.error as e:
+                        return 400, {"error": f"invalid gzip payload: {e}"}, True
+                    if not decompressor.eof:
+                        return 400, {"error": "incomplete gzip payload"}, True
+                    if tail:
+                        if len(tail) > APEX_MAX_UPLOAD_BYTES - total_written:
+                            return 413, {"error": "decompressed payload too large"}, True
+                        total_written += len(tail)
+                        if len(header) < len(APEX_SQLITE_MAGIC):
+                            need = len(APEX_SQLITE_MAGIC) - len(header)
+                            header.extend(tail[:need])
+                        hasher.update(tail)
+                        f.write(tail)
+
                 f.flush()
                 os.fsync(f.fileno())
 
-            if total_read != content_length:
-                return 400, {"error": "incomplete request body"}, False
             if len(header) < len(APEX_SQLITE_MAGIC) or bytes(header) != APEX_SQLITE_MAGIC:
                 return 400, {"error": "invalid SQLite header"}, True
 
@@ -4136,7 +4191,7 @@ class ApexSync:
                 ):
                     meta = {
                         "receivedAt": received_at,
-                        "sizeBytes": total_read,
+                        "sizeBytes": total_written,
                         "clientTime": clean_client_time if clean_client_time is not None else existing.get("clientTime"),
                         "appVersion": clean_app_version if clean_app_version is not None else existing.get("appVersion"),
                         "sha256": digest,
@@ -4146,7 +4201,7 @@ class ApexSync:
                     return 200, {
                         "ok": True,
                         "receivedAt": received_at,
-                        "sizeBytes": total_read,
+                        "sizeBytes": total_written,
                         "pendingOpsCount": pending_cnt,
                     }, True
 
@@ -4158,7 +4213,7 @@ class ApexSync:
                 self._prune(keep_name=snap_name)
                 meta = {
                     "receivedAt": received_at,
-                    "sizeBytes": total_read,
+                    "sizeBytes": total_written,
                     "clientTime": clean_client_time,
                     "appVersion": clean_app_version,
                     "sha256": digest,
@@ -4168,7 +4223,7 @@ class ApexSync:
                 return 200, {
                     "ok": True,
                     "receivedAt": received_at,
-                    "sizeBytes": total_read,
+                    "sizeBytes": total_written,
                     "pendingOpsCount": pending_cnt,
                 }, True
         finally:
@@ -8249,8 +8304,13 @@ class H(BaseHTTPRequestHandler):
             return self.send_json(413, {"error": "payload too large"})
         client_time = (self.headers.get("X-Apex-Client-Time") or "").strip() or None
         app_version = (self.headers.get("X-Apex-App-Version") or "").strip() or None
+        content_encoding = self.headers.get("Content-Encoding")
         code, payload, drained = APEX_SYNC.ingest_stream(
-            self.rfile, n, client_time=client_time, app_version=app_version
+            self.rfile,
+            n,
+            client_time=client_time,
+            app_version=app_version,
+            content_encoding=content_encoding,
         )
         if not drained:
             self.close_connection = True

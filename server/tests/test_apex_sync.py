@@ -1,6 +1,7 @@
 """Unit tests for Apex SQLite sync endpoints (/pc/api/apex/*) and apex_mcp read-only tools."""
 
 import datetime
+import gzip
 import hashlib
 import json
 import os
@@ -276,6 +277,84 @@ class ApexSyncEndpointTests(unittest.TestCase):
         self.assertEqual(meta["clientTime"], "2026-11-30T13:00:00Z")
         self.assertEqual(meta["appVersion"], "1.4.2")
         self.assertEqual(meta["sha256"], expected_sha)
+
+    def test_gzip_upload_and_cross_dedupe_with_raw(self):
+        db_bytes = _build_apex_db_bytes(populate_sample=True)
+        expected_sha = hashlib.sha256(db_bytes).hexdigest()
+        gz_bytes = gzip.compress(db_bytes, compresslevel=6)
+        self.assertLess(len(gz_bytes), len(db_bytes))
+
+        code, body = self._req(
+            "POST",
+            "/pc/api/apex/sync",
+            data=gz_bytes,
+            headers={
+                "Authorization": f"Bearer {self.apex_token}",
+                "Content-Type": "application/vnd.sqlite3",
+                "Content-Encoding": "gzip",
+                "X-Apex-Client-Time": "2026-12-04T10:00:00Z",
+                "X-Apex-App-Version": "1.1.1",
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["sizeBytes"], len(db_bytes))
+
+        # Re-uploading raw identical DB should dedupe against the gzip-uploaded snapshot
+        code2, body2 = self._req(
+            "POST",
+            "/pc/api/apex/sync",
+            data=db_bytes,
+            headers={
+                "Authorization": f"Bearer {self.apex_token}",
+                "Content-Type": "application/vnd.sqlite3",
+            },
+        )
+        self.assertEqual(code2, 200)
+        self.assertTrue(body2["ok"])
+        snaps = [
+            f
+            for f in os.listdir(os.path.join(self.apex_data_dir, "snapshots"))
+            if f.startswith("apex-") and f.endswith(".db")
+        ]
+        self.assertEqual(len(snaps), 1)
+
+        code_st, meta = self._req(
+            "GET",
+            "/pc/api/apex/status",
+            headers={"Authorization": f"Bearer {self.apex_token}"},
+        )
+        self.assertEqual(code_st, 200)
+        self.assertEqual(meta["sha256"], expected_sha)
+        self.assertEqual(meta["sizeBytes"], len(db_bytes))
+
+        # Corrupt gzip rejected with 400
+        code_bad, bad_body = self._req(
+            "POST",
+            "/pc/api/apex/sync",
+            data=b"not gzip bytes at all",
+            headers={
+                "Authorization": f"Bearer {self.apex_token}",
+                "Content-Type": "application/vnd.sqlite3",
+                "Content-Encoding": "gzip",
+            },
+        )
+        self.assertEqual(code_bad, 400)
+        self.assertIn("gzip", bad_body["error"].lower())
+
+        # Unsupported Content-Encoding rejected with 415
+        code_enc, enc_body = self._req(
+            "POST",
+            "/pc/api/apex/sync",
+            data=db_bytes,
+            headers={
+                "Authorization": f"Bearer {self.apex_token}",
+                "Content-Type": "application/vnd.sqlite3",
+                "Content-Encoding": "br",
+            },
+        )
+        self.assertEqual(code_enc, 415)
+        self.assertIn("unsupported", enc_body["error"].lower())
 
     def test_bad_magic_rejected(self):
         code, body = self._req(

@@ -160,8 +160,18 @@ def _snapshots_dir() -> str:
     return os.path.join(os.path.dirname(_db_path()), "snapshots")
 
 
+_OPS_STORE_CACHE: dict[str, apex_ops.ApexOpsStore] = {}
+
+
 def _ops_store() -> apex_ops.ApexOpsStore:
-    return apex_ops.ApexOpsStore(data_dir=os.path.dirname(_db_path()))
+    data_dir = os.path.dirname(_db_path())
+    store = _OPS_STORE_CACHE.get(data_dir)
+    if store is None:
+        store = apex_ops.ApexOpsStore(data_dir=data_dir)
+        if len(_OPS_STORE_CACHE) >= 16:
+            _OPS_STORE_CACHE.clear()
+        _OPS_STORE_CACHE[data_dir] = store
+    return store
 
 
 def _ms_to_iso(ms: int | float | None) -> str | None:
@@ -870,18 +880,73 @@ def personal_records(exercise_name: str | None = None) -> dict[str, Any]:
 
         rows = conn.execute(
             f"""
+            WITH working AS (
+                SELECT
+                    wss.exercise_name,
+                    CAST(wss.weight_kg AS REAL) AS weight_kg,
+                    CAST(wss.reps AS INTEGER) AS reps,
+                    ws.id AS session_id,
+                    ws.performed_at,
+                    COALESCE(w.name, 'Unknown Workout') AS workout_name,
+                    CASE
+                        WHEN wss.weight_kg > 0 THEN
+                            CASE WHEN wss.reps = 1 THEN CAST(wss.weight_kg AS REAL)
+                                 ELSE CAST(wss.weight_kg AS REAL) * (1.0 + CAST(wss.reps AS REAL) / 30.0)
+                            END
+                        ELSE NULL
+                    END AS est_1rm,
+                    CASE
+                        WHEN wss.weight_kg > 0 THEN CAST(wss.weight_kg AS REAL) * wss.reps
+                        ELSE NULL
+                    END AS set_vol
+                FROM workout_session_sets wss
+                JOIN workout_sessions ws ON ws.id = wss.session_id
+                LEFT JOIN workouts w ON w.id = ws.workout_id
+                WHERE {' AND '.join(where)}
+            ),
+            ranked AS (
+                SELECT
+                    exercise_name,
+                    weight_kg,
+                    reps,
+                    session_id,
+                    performed_at,
+                    workout_name,
+                    est_1rm,
+                    set_vol,
+                    COUNT(*) OVER (PARTITION BY exercise_name) AS total_working_sets,
+                    MAX(performed_at) OVER (PARTITION BY exercise_name) AS last_performed_at,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY exercise_name
+                        ORDER BY weight_kg DESC, reps DESC, performed_at DESC
+                    ) AS rn_w,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY exercise_name
+                        ORDER BY (est_1rm IS NULL) ASC, est_1rm DESC, weight_kg DESC, reps DESC, performed_at DESC
+                    ) AS rn_e1rm,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY exercise_name
+                        ORDER BY (set_vol IS NULL) ASC, set_vol DESC, weight_kg DESC, reps DESC, performed_at DESC
+                    ) AS rn_vol
+                FROM working
+            )
             SELECT
-                wss.exercise_name,
-                wss.weight_kg,
-                wss.reps,
-                ws.id AS session_id,
-                ws.performed_at,
-                COALESCE(w.name, 'Unknown Workout') AS workout_name
-            FROM workout_session_sets wss
-            JOIN workout_sessions ws ON ws.id = wss.session_id
-            LEFT JOIN workouts w ON w.id = ws.workout_id
-            WHERE {' AND '.join(where)}
-            ORDER BY wss.exercise_name ASC, ws.performed_at DESC
+                exercise_name,
+                weight_kg,
+                reps,
+                session_id,
+                performed_at,
+                workout_name,
+                est_1rm,
+                set_vol,
+                total_working_sets,
+                last_performed_at,
+                rn_w,
+                rn_e1rm,
+                rn_vol
+            FROM ranked
+            WHERE rn_w = 1 OR (est_1rm IS NOT NULL AND rn_e1rm = 1) OR (set_vol IS NOT NULL AND rn_vol = 1)
+            ORDER BY exercise_name ASC
             """,
             params,
         ).fetchall()
@@ -897,28 +962,18 @@ def personal_records(exercise_name: str | None = None) -> dict[str, Any]:
 
             rec = per_ex.get(ex)
             if rec is None:
+                last_ts = int(r["last_performed_at"])
                 rec = {
                     "exerciseName": ex,
-                    "totalWorkingSets": 0,
-                    "lastPerformedAt": ts,
-                    "lastPerformedAtIso": _ms_to_iso(ts),
-                    "_bestWeightKey": None,
+                    "totalWorkingSets": int(r["total_working_sets"]),
+                    "lastPerformedAtIso": _ms_to_iso(last_ts),
                     "bestWeight": None,
-                    "_best1rmKey": None,
                     "bestEstimated1rm": None,
-                    "_bestVolKey": None,
                     "bestVolumeSet": None,
                 }
                 per_ex[ex] = rec
 
-            rec["totalWorkingSets"] += 1
-            if ts > rec["lastPerformedAt"]:
-                rec["lastPerformedAt"] = ts
-                rec["lastPerformedAtIso"] = _ms_to_iso(ts)
-
-            w_key = (w, reps, ts)
-            if rec["_bestWeightKey"] is None or w_key > rec["_bestWeightKey"]:
-                rec["_bestWeightKey"] = w_key
+            if r["rn_w"] == 1:
                 rec["bestWeight"] = {
                     "weightKg": w,
                     "reps": reps,
@@ -928,11 +983,9 @@ def personal_records(exercise_name: str | None = None) -> dict[str, Any]:
                     "workoutName": wname,
                 }
 
-            est = _epley_1rm(w, reps)
-            if est is not None:
-                e_key = (est, w, reps, ts)
-                if rec["_best1rmKey"] is None or e_key > rec["_best1rmKey"]:
-                    rec["_best1rmKey"] = e_key
+            if r["est_1rm"] is not None and r["rn_e1rm"] == 1:
+                est = _epley_1rm(w, reps)
+                if est is not None:
                     rec["bestEstimated1rm"] = {
                         "estimated1rmKg": est,
                         "weightKg": w,
@@ -942,33 +995,17 @@ def personal_records(exercise_name: str | None = None) -> dict[str, Any]:
                         "workoutName": wname,
                     }
 
-            if w > 0:
-                vol = round(w * reps, 2)
-                v_key = (vol, w, reps, ts)
-                if rec["_bestVolKey"] is None or v_key > rec["_bestVolKey"]:
-                    rec["_bestVolKey"] = v_key
-                    rec["bestVolumeSet"] = {
-                        "volumeKg": vol,
-                        "weightKg": w,
-                        "reps": reps,
-                        "performedAtIso": _ms_to_iso(ts),
-                        "sessionId": sid,
-                        "workoutName": wname,
-                    }
-
-        records: list[dict[str, Any]] = []
-        for ex in sorted(per_ex.keys())[:DEFAULT_ROW_LIMIT]:
-            rec = per_ex[ex]
-            records.append(
-                {
-                    "exerciseName": rec["exerciseName"],
-                    "totalWorkingSets": rec["totalWorkingSets"],
-                    "lastPerformedAtIso": rec["lastPerformedAtIso"],
-                    "bestWeight": rec["bestWeight"],
-                    "bestEstimated1rm": rec["bestEstimated1rm"],
-                    "bestVolumeSet": rec["bestVolumeSet"],
+            if r["set_vol"] is not None and r["rn_vol"] == 1:
+                rec["bestVolumeSet"] = {
+                    "volumeKg": round(w * reps, 2),
+                    "weightKg": w,
+                    "reps": reps,
+                    "performedAtIso": _ms_to_iso(ts),
+                    "sessionId": sid,
+                    "workoutName": wname,
                 }
-            )
+
+        records: list[dict[str, Any]] = [per_ex[ex] for ex in sorted(per_ex.keys())[:DEFAULT_ROW_LIMIT]]
 
         out: dict[str, Any] = {"records": records, "count": len(records)}
         if exercise_name is not None:

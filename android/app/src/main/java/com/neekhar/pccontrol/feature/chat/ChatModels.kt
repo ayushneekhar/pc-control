@@ -25,6 +25,7 @@ object ChatRoles {
 
 object ChatStatuses {
     const val PENDING = "pending"
+    const val STREAMING = "streaming"
     const val DONE = "done"
     const val ERROR = "error"
 }
@@ -129,6 +130,7 @@ data class ChatMessage(
     val isAssistant: Boolean get() = role == ChatRoles.ASSISTANT
     val isSystem: Boolean get() = role == ChatRoles.SYSTEM
     val isPending: Boolean get() = status == ChatStatuses.PENDING
+    val isStreaming: Boolean get() = status == ChatStatuses.STREAMING
     val isError: Boolean get() = status == ChatStatuses.ERROR
 
     /** Extracts a structured quoted [ChatReplyRef], ignoring legacy string `reply_to` IDs. */
@@ -155,8 +157,12 @@ data class ChatMessagesResponse(
     val engine: String = ChatEngines.CLAUDE,
     val running: Boolean = false,
     val progress: ChatProgress? = null,
+    val streaming: ChatMessage? = null,
     @SerialName("queued_ids") val queuedIds: List<String> = emptyList(),
     @SerialName("has_more") val hasMore: Boolean = false,
+    val delta: Boolean = false,
+    @SerialName("after_found") val afterFound: Boolean? = null,
+    @SerialName("last_event_id") val lastEventId: Long? = null,
     val ts: Long = 0L,
 )
 
@@ -235,6 +241,9 @@ sealed interface ChatSseEvent {
         val progress: ChatProgress?,
         val queuedIds: List<String>,
         val ts: Long,
+        val streaming: ChatMessage? = null,
+        val lastEventId: Long? = null,
+        val replayGap: Boolean = false,
     ) : ChatSseEvent
 
     data class Message(
@@ -245,6 +254,17 @@ sealed interface ChatSseEvent {
         val hasProgressField: Boolean,
         val steered: Boolean?,
         val removedMessageId: String?,
+        val ts: Long,
+    ) : ChatSseEvent
+
+    data class Delta(
+        val id: String,
+        val replyTo: String?,
+        val engine: String?,
+        val text: String,
+        val delta: String?,
+        val createdAt: Double,
+        val running: Boolean,
         val ts: Long,
     ) : ChatSseEvent
 

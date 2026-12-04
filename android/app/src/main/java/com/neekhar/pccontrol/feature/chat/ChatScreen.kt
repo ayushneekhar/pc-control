@@ -283,10 +283,13 @@ fun ChatScreen(
         }
     }
 
-    // Keep live shimmer/activity steps anchored at bottom when near bottom
-    LaunchedEffect(state.activeProgress?.steps?.size) {
+    // Keep live shimmer/activity steps and live streaming tokens anchored at bottom when near bottom
+    val streamingTextLen = remember(state.messages) {
+        state.messages.lastOrNull { it.isStreaming }?.text?.length ?: 0
+    }
+    LaunchedEffect(state.activeProgress?.steps?.size, streamingTextLen) {
         if (listItems.isNotEmpty() && isNearBottom && !isManualJumpingToBottom && !state.searchActive) {
-            scrollToAbsoluteBottom(animated = true)
+            scrollToAbsoluteBottom(animated = streamingTextLen == 0)
         }
     }
 
@@ -408,7 +411,7 @@ fun ChatScreen(
                 }
 
                 if (droppedTexts.isNotEmpty()) {
-                    val existing = viewModel.uiState.value.draft.trimEnd()
+                    val existing = viewModel.draft.value.trimEnd()
                     val joined = droppedTexts.joinToString("\n")
                     val merged = if (existing.isEmpty()) joined else "$existing\n$joined"
                     viewModel.onDraftChanged(merged)
@@ -416,6 +419,56 @@ fun ChatScreen(
                 }
 
                 return false
+            }
+        }
+    }
+
+    // Stable item-level callbacks so LazyColumn items skip recomposition unless their own data changes
+    val onItemLongPress = remember(keyboard, windowInfo.widthClass) {
+        { pressed: ChatMessage ->
+            keyboard?.hide()
+            if (AdaptiveLayoutMetrics.useContextDropdownMenu(windowInfo.widthClass, triggeredByMouse = false)) {
+                contextMenuAnchor = Offset(24f, 16f)
+                contextMenuMsgId = pressed.id
+            } else {
+                actionSheetMsg = pressed
+            }
+        }
+    }
+    val onItemReply = remember(haptic, viewModel) {
+        { target: ChatMessage ->
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            viewModel.startReply(target)
+        }
+    }
+    val onItemCopyCode = remember(context, haptic, viewModel) {
+        { code: String -> copyToClipboard(code, "Copied code") }
+    }
+    val onItemRetry = remember(viewModel) {
+        { errMsg: ChatMessage -> viewModel.retryAssistantError(errMsg) }
+    }
+    val onItemSteer = remember(haptic, viewModel) {
+        { queuedMsg: ChatMessage ->
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            viewModel.steerQueuedMessage(queuedMsg)
+        }
+    }
+    val onItemPressReplyQuote = remember(viewModel) {
+        { replyId: String -> viewModel.jumpToQuotedMessage(replyId) }
+    }
+    val onItemPressImage = remember(keyboard) {
+        { img: PreviewImageItem ->
+            keyboard?.hide()
+            previewImage = img
+        }
+    }
+    val onItemToggleActivityExpand = remember(scope, viewModel) {
+        { expanded: Boolean ->
+            if (expanded && !viewModel.uiState.value.searchActive) {
+                scope.launch {
+                    delay(80L)
+                    scrollToAbsoluteBottom(animated = true)
+                }
             }
         }
     }
@@ -570,8 +623,16 @@ fun ChatScreen(
                                 if (isQueued && !item.queued) item.copy(queued = true) else item,
                                 state.running,
                             )
-                            val canOpenActions = !item.isSystem && !item.isPending &&
+                            val canOpenActions = !item.isSystem && !item.isPending && !item.isStreaming &&
                                 (item.isUser || item.isError || item.text.isNotBlank() || !item.attachments.isNullOrEmpty())
+                            val itemPreviewUrl = remember(item.role, item.status, item.text) {
+                                if (!item.isSystem && !item.isPending && !item.isStreaming && !item.isError) {
+                                    ChatLogic.extractPreviewUrl(item.text)
+                                } else {
+                                    null
+                                }
+                            }
+                            val itemLinkPreview = if (itemPreviewUrl != null) state.linkPreviews[itemPreviewUrl] else null
 
                             Box(
                                 modifier = Modifier
@@ -587,42 +648,18 @@ fun ChatScreen(
                                     canRetry = canRetry,
                                     isQueued = isQueued,
                                     canSteer = canSteer,
-                                    linkPreviews = state.linkPreviews,
+                                    linkPreview = itemLinkPreview,
                                     resolveAttachmentSource = viewModel::resolveAttachmentSource,
                                     onRequestLinkPreview = viewModel::requestLinkPreview,
                                     onOpenUrl = openUrl,
-                                    onLongPress = { pressed ->
-                                        keyboard?.hide()
-                                        if (AdaptiveLayoutMetrics.useContextDropdownMenu(windowInfo.widthClass, triggeredByMouse = false)) {
-                                            contextMenuAnchor = Offset(24f, 16f)
-                                            contextMenuMsgId = pressed.id
-                                        } else {
-                                            actionSheetMsg = pressed
-                                        }
-                                    },
-                                    onReply = { target ->
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        viewModel.startReply(target)
-                                    },
-                                    onCopyCode = { code -> copyToClipboard(code, "Copied code") },
-                                    onRetry = { errMsg -> viewModel.retryAssistantError(errMsg) },
-                                    onSteer = { queuedMsg ->
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        viewModel.steerQueuedMessage(queuedMsg)
-                                    },
-                                    onPressReplyQuote = { replyId -> viewModel.jumpToQuotedMessage(replyId) },
-                                    onPressImage = { img ->
-                                        keyboard?.hide()
-                                        previewImage = img
-                                    },
-                                    onToggleActivityExpand = { expanded ->
-                                        if (expanded && !state.searchActive) {
-                                            scope.launch {
-                                                delay(80L)
-                                                scrollToAbsoluteBottom(animated = true)
-                                            }
-                                        }
-                                    },
+                                    onLongPress = onItemLongPress,
+                                    onReply = onItemReply,
+                                    onCopyCode = onItemCopyCode,
+                                    onRetry = onItemRetry,
+                                    onSteer = onItemSteer,
+                                    onPressReplyQuote = onItemPressReplyQuote,
+                                    onPressImage = onItemPressImage,
+                                    onToggleActivityExpand = onItemToggleActivityExpand,
                                     searchQuery = if (state.searchActive) state.searchQuery.trim() else "",
                                     isActiveSearchMatch = state.searchActive && state.activeSearchMessageId == item.id,
                                 )
@@ -1014,12 +1051,12 @@ fun ChatScreen(
 
             // Translucent floating Composer pill overlaid at the bottom with soft gradient fade
             ChatComposer(
-                draft = state.draft,
+                draftFlow = viewModel.draft,
                 engine = state.engine,
                 modelChipLabel = state.modelChipLabel,
+                isFastEffort = state.isFastEffort,
                 running = state.running,
                 sending = state.sending,
-                canSend = state.canSend,
                 pendingAttachmentsCount = state.pendingAttachments.size,
                 uploadingCount = state.uploadingCount,
                 replyTo = state.replyTo,
@@ -1029,14 +1066,16 @@ fun ChatScreen(
                 onDraftChange = viewModel::onDraftChanged,
                 onSend = viewModel::sendCurrentDraft,
                 onStopGeneration = viewModel::stopGeneration,
+                onToggleFastEffort = viewModel::toggleFastEffort,
                 onOpenModelPicker = {
                     keyboard?.hide()
                     viewModel.clearApplyModelError()
                     showModelPicker = true
                     if (state.agentSettings == null) {
-                        viewModel.refreshAgentSettings()
+                        viewModel.refreshAgentSettings(force = true)
                     }
                 },
+                onPrewarm = viewModel::triggerPrewarm,
                 onPickFiles = viewModel::uploadFiles,
                 onCancelReply = viewModel::cancelReply,
                 onCancelEdit = viewModel::cancelEdit,
@@ -1109,7 +1148,7 @@ fun ChatScreen(
             loadError = state.settingsError,
             applying = state.applyingModel,
             applyError = state.applyModelError,
-            onRetryLoad = viewModel::refreshAgentSettings,
+            onRetryLoad = { viewModel.refreshAgentSettings(force = true) },
             onApply = viewModel::applyModelSelection,
             onOpenAgentSettings = onOpenAgentSettings,
             onDismiss = { showModelPicker = false },

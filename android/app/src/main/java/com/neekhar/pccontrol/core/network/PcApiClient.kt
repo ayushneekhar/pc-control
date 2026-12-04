@@ -28,6 +28,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
@@ -70,35 +71,7 @@ class PcApiClient(
 ) {
     val json: Json = DefaultJson
 
-    val okHttpClient: OkHttpClient = okHttpClient ?: OkHttpClient.Builder()
-        .dispatcher(
-            Dispatcher().apply {
-                maxRequests = 64
-                maxRequestsPerHost = 20
-            },
-        )
-        .addInterceptor { chain ->
-            val original = chain.request()
-            val builder = original.newBuilder()
-            if (original.header("User-Agent").isNullOrBlank()) {
-                builder.header("User-Agent", USER_AGENT)
-            }
-            val snap = prefs.current.value
-            if (snap.isPublicApiConfigured && isSameOrigin(original.url.toString(), snap.apiUrl)) {
-                buildCloudflareAuthHeaders(snap).forEach { (k, v) ->
-                    if (original.header(k) == null) {
-                        builder.header(k, v)
-                    }
-                }
-            }
-            chain.proceed(builder.build())
-        }
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
-        .pingInterval(25, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(true)
-        .build()
+    val okHttpClient: OkHttpClient = okHttpClient ?: createDefaultOkHttpClient(prefs)
 
     val sseOkHttpClient: OkHttpClient = this.okHttpClient.newBuilder()
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -530,6 +503,13 @@ class PcApiClient(
             putAll(target.headers)
             putAll(headers)
         }
+        val firstConnectTimeoutMs = if (
+            target.transport == ApiTransport.TAILSCALE && snap.isPublicApiConfigured
+        ) {
+            minOf(timeoutMs, OPTIMISTIC_TAILSCALE_CONNECT_TIMEOUT_MS)
+        } else {
+            null
+        }
         val first = executeStringOnce(
             method = method,
             url = url,
@@ -537,6 +517,7 @@ class PcApiClient(
             headers = mergedHeaders,
             timeoutMs = timeoutMs,
             isCloudflare = target.transport == ApiTransport.CLOUDFLARE,
+            connectTimeoutMs = firstConnectTimeoutMs,
         )
         // If Tailscale failed with a network/connection error, flip immediately to Cloudflare and retry.
         if (first is ApiResult.Error &&
@@ -798,9 +779,10 @@ class PcApiClient(
         headers: Map<String, String>,
         timeoutMs: Long,
         isCloudflare: Boolean,
+        connectTimeoutMs: Long? = null,
     ): ApiResult<String> = withContext(Dispatchers.IO) {
         val request = buildRequest(method, url, requestBody, headers)
-        val client = clientWithTimeout(timeoutMs)
+        val client = clientWithTimeout(timeoutMs, connectTimeoutMs)
         try {
             client.newCall(request).await().use { response ->
                 val text = response.body?.string().orEmpty()
@@ -900,13 +882,19 @@ class PcApiClient(
         return builder.build()
     }
 
-    private fun clientWithTimeout(timeoutMs: Long): OkHttpClient {
-        if (timeoutMs <= 0L) return okHttpClient
-        return okHttpClient.newBuilder()
-            .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
-            .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
-            .writeTimeout(timeoutMs, TimeUnit.MILLISECONDS)
-            .build()
+    private fun clientWithTimeout(timeoutMs: Long, connectTimeoutMs: Long? = null): OkHttpClient {
+        if (timeoutMs <= 0L && connectTimeoutMs == null) return okHttpClient
+        val builder = okHttpClient.newBuilder()
+        if (timeoutMs > 0L) {
+            builder
+                .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .writeTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+        }
+        if (connectTimeoutMs != null && connectTimeoutMs > 0L) {
+            builder.connectTimeout(connectTimeoutMs, TimeUnit.MILLISECONDS)
+        }
+        return builder.build()
     }
 
     private fun extractErrorMessage(rawBody: String?): String? {
@@ -951,6 +939,39 @@ class PcApiClient(
         const val DEFAULT_BYTES_TIMEOUT_MS = 20_000L
         const val DEFAULT_UPLOAD_TIMEOUT_MS = 60_000L
         const val GET_RETRY_BACKOFF_MS = 400L
+        const val OPTIMISTIC_TAILSCALE_CONNECT_TIMEOUT_MS = 1_200L
+
+        fun createDefaultOkHttpClient(prefs: AppPrefs): OkHttpClient =
+            OkHttpClient.Builder()
+                .connectionPool(ConnectionPool(12, 5, TimeUnit.MINUTES))
+                .dispatcher(
+                    Dispatcher().apply {
+                        maxRequests = 64
+                        maxRequestsPerHost = 20
+                    },
+                )
+                .addInterceptor { chain ->
+                    val original = chain.request()
+                    val builder = original.newBuilder()
+                    if (original.header("User-Agent").isNullOrBlank()) {
+                        builder.header("User-Agent", USER_AGENT)
+                    }
+                    val snap = prefs.current.value
+                    if (snap.isPublicApiConfigured && isSameOrigin(original.url.toString(), snap.apiUrl)) {
+                        buildCloudflareAuthHeaders(snap).forEach { (k, v) ->
+                            if (original.header(k) == null) {
+                                builder.header(k, v)
+                            }
+                        }
+                    }
+                    chain.proceed(builder.build())
+                }
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
+                .writeTimeout(20, TimeUnit.SECONDS)
+                .pingInterval(25, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(true)
+                .build()
 
         internal fun isRetryableGetError(method: String, result: ApiResult<*>): Boolean {
             if (!method.equals("GET", ignoreCase = true)) return false

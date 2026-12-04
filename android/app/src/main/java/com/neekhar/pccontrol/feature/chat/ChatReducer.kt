@@ -1,5 +1,7 @@
 package com.neekhar.pccontrol.feature.chat
 
+import kotlinx.serialization.json.JsonPrimitive
+
 data class ChatUiState(
     val messages: List<ChatMessage> = emptyList(),
     val queuedIds: Set<String> = emptySet(),
@@ -11,6 +13,7 @@ data class ChatUiState(
     val loadingInitial: Boolean = true,
     val loadingOlder: Boolean = false,
     val sending: Boolean = false,
+    val sendingCount: Int = 0,
     val resetting: Boolean = false,
     val draft: String = "",
     val pendingAttachments: List<ChatAttachment> = emptyList(),
@@ -36,8 +39,8 @@ data class ChatUiState(
     val activeSearchMessageId: String?
         get() = searchHits.getOrNull(activeSearchHitIndex)?.messageId
 
-    val listItems: List<ChatMessage>
-        get() = ChatLogic.buildChatListItems(
+    val listItems: List<ChatMessage> by lazy(LazyThreadSafetyMode.NONE) {
+        ChatLogic.buildChatListItems(
             messages = messages,
             running = running,
             sending = sending,
@@ -45,12 +48,20 @@ data class ChatUiState(
             activeProgress = activeProgress,
             queuedIds = queuedIds,
         )
+    }
 
     val canSend: Boolean
-        get() = (draft.isNotBlank() || pendingAttachments.isNotEmpty()) && !sending && uploadingCount == 0
+        get() = (draft.isNotBlank() || pendingAttachments.isNotEmpty()) && uploadingCount == 0
 
     val hasActiveDraft: Boolean
         get() = draft.isNotBlank() || pendingAttachments.isNotEmpty() || uploadingCount > 0
+
+    val isFastEffort: Boolean
+        get() {
+            val s = agentSettings ?: return false
+            val cur = if (engine == ChatEngines.CLAUDE) s.claude.effort else s.gemini.thoughtLevel
+            return cur.equals("low", ignoreCase = true)
+        }
 
     val modelChipLabel: String
         get() {
@@ -86,22 +97,49 @@ object ChatReducer {
         return messages.filter { it.isUser && it.queued }.mapTo(LinkedHashSet()) { it.id }
     }
 
+    private fun stripStaleStreaming(messages: List<ChatMessage>, keepId: String? = null): List<ChatMessage> {
+        if (messages.none { it.isStreaming && it.id != keepId }) return messages
+        return messages.filterNot { it.isStreaming && it.id != keepId }
+    }
+
     fun onMessagesLoaded(
         state: ChatUiState,
         response: ChatMessagesResponse,
         optimisticSteeredIds: Set<String> = emptySet(),
     ): ChatUiState {
+        val baseMerged = if (response.delta && response.afterFound == true) {
+            ChatLogic.mergeDeltaMessages(state.messages, response.messages)
+        } else {
+            ChatLogic.mergeChatMessages(state.messages, response.messages)
+        }
+        val withStreaming = if (response.running && response.streaming != null) {
+            val streamMsg = response.streaming.copy(
+                status = ChatStatuses.STREAMING,
+                progress = ChatLogic.mergeProgress(state.activeProgress, response.progress),
+                optimistic = false,
+            )
+            ChatLogic.upsertChatMessage(stripStaleStreaming(baseMerged, keepId = streamMsg.id), streamMsg)
+        } else if (!response.running) {
+            stripStaleStreaming(baseMerged)
+        } else {
+            baseMerged
+        }
         val merged = ChatLogic.preserveOptimisticSteers(
-            ChatLogic.mergeChatMessages(state.messages, response.messages),
+            withStreaming,
             optimisticSteeredIds,
         )
+        val nextHasMore = if (response.delta && response.afterFound == true) {
+            state.hasMore || response.hasMore
+        } else {
+            response.hasMore
+        }
         return state.copy(
             messages = merged,
             queuedIds = deriveQueuedIds(merged, response.running),
             engine = ChatEngines.normalize(response.engine),
             running = response.running,
             activeProgress = if (response.running) ChatLogic.mergeProgress(state.activeProgress, response.progress) else null,
-            hasMore = response.hasMore,
+            hasMore = nextHasMore,
             loadingInitial = false,
             error = null,
         )
@@ -124,10 +162,12 @@ object ChatReducer {
     ): ChatUiState {
         val wasRunning = state.running
         val nextMessages = state.messages + optUser
+        val nextSendingCount = state.sendingCount + 1
         return state.copy(
             messages = nextMessages,
             queuedIds = if (optUser.queued) state.queuedIds + optUser.id else state.queuedIds,
             sending = true,
+            sendingCount = nextSendingCount,
             running = true,
             activeProgress = if (!wasRunning) {
                 ChatProgress(engine = state.engine, started = optUser.createdAt, steps = emptyList())
@@ -160,13 +200,15 @@ object ChatReducer {
             ChatLogic.mergeChatMessages(withoutOpt, nonOptimistic + confirmed),
             optimisticSteeredIds,
         )
+        val nextSendingCount = (state.sendingCount - 1).coerceAtLeast(0)
         return state.copy(
             messages = nextMessages,
             queuedIds = deriveQueuedIds(nextMessages, response.running),
             engine = ChatEngines.normalize(response.engine),
             running = response.running,
             activeProgress = if (response.running) state.activeProgress else null,
-            sending = false,
+            sending = nextSendingCount > 0,
+            sendingCount = nextSendingCount,
         )
     }
 
@@ -183,7 +225,8 @@ object ChatReducer {
         restoreEditingQueuedId: String? = null,
     ): ChatUiState {
         val nextMessages = state.messages.filterNot { it.id == optUserId }
-        val nextRunning = if (!wasRunning) false else state.running
+        val nextSendingCount = (state.sendingCount - 1).coerceAtLeast(0)
+        val nextRunning = if (!wasRunning && nextSendingCount == 0) false else state.running
         return state.copy(
             messages = nextMessages,
             queuedIds = deriveQueuedIds(nextMessages, nextRunning),
@@ -193,8 +236,9 @@ object ChatReducer {
             editingQueuedMessageId = if (restoreComposer) restoreEditingQueuedId else state.editingQueuedMessageId,
             replyTo = if (restoreComposer) restoreReply else state.replyTo,
             running = nextRunning,
-            activeProgress = if (!wasRunning) null else state.activeProgress,
-            sending = false,
+            activeProgress = if (!nextRunning) null else state.activeProgress,
+            sending = nextSendingCount > 0,
+            sendingCount = nextSendingCount,
             error = error,
         )
     }
@@ -285,8 +329,25 @@ object ChatReducer {
         isNearBottom: Boolean = true,
     ): ChatUiState = when (event) {
         is ChatSseEvent.Snapshot -> {
+            val mergedProgress = if (event.running) {
+                ChatLogic.mergeProgress(state.activeProgress, event.progress)
+            } else {
+                null
+            }
+            val baseMsgs = if (event.running && event.streaming != null) {
+                val streamMsg = event.streaming.copy(
+                    status = ChatStatuses.STREAMING,
+                    progress = mergedProgress,
+                    optimistic = false,
+                )
+                ChatLogic.upsertChatMessage(stripStaleStreaming(state.messages, keepId = streamMsg.id), streamMsg)
+            } else if (!event.running) {
+                stripStaleStreaming(state.messages)
+            } else {
+                state.messages
+            }
             val reconciled = ChatLogic.reconcileQueuedMessages(
-                current = state.messages,
+                current = baseMsgs,
                 queuedIds = event.queuedIds,
                 running = event.running,
                 optimisticSteeredIds = optimisticSteeredIds,
@@ -294,30 +355,32 @@ object ChatReducer {
             state.copy(
                 engine = ChatEngines.normalize(event.engine),
                 running = event.running,
-                activeProgress = if (event.running) {
-                    ChatLogic.mergeProgress(state.activeProgress, event.progress)
-                } else {
-                    null
-                },
+                activeProgress = mergedProgress,
                 messages = reconciled,
                 queuedIds = if (event.running) event.queuedIds.toSet() else emptySet(),
             )
         }
 
         is ChatSseEvent.Message -> {
-            val hadMessage = state.messages.any { it.id == event.message.id }
+            val existing = state.messages.firstOrNull { it.id == event.message.id }
+            val hadCompletedMessage = existing != null && !existing.isStreaming
             val nextEngine = event.engine?.let { ChatEngines.normalize(it) } ?: state.engine
             val nextProgress = when {
                 !event.running -> null
                 event.hasProgressField -> ChatLogic.mergeProgress(state.activeProgress, event.progress)
                 else -> state.activeProgress
             }
+            val cleanedCurrent = if (!event.running) {
+                stripStaleStreaming(state.messages, keepId = event.message.id)
+            } else {
+                state.messages
+            }
             val nextMessages = ChatLogic.preserveOptimisticSteers(
-                ChatLogic.upsertChatMessage(state.messages, event.message, event.removedMessageId),
+                ChatLogic.upsertChatMessage(cleanedCurrent, event.message, event.removedMessageId),
                 optimisticSteeredIds,
             )
             val shouldIncrementUnread = !isNearBottom &&
-                !hadMessage &&
+                !hadCompletedMessage &&
                 event.message.role == ChatRoles.ASSISTANT &&
                 event.message.status == ChatStatuses.DONE
             state.copy(
@@ -328,6 +391,41 @@ object ChatReducer {
                 queuedIds = deriveQueuedIds(nextMessages, event.running),
                 unreadCount = if (shouldIncrementUnread) state.unreadCount + 1 else state.unreadCount,
             )
+        }
+
+        is ChatSseEvent.Delta -> {
+            val nextEngine = event.engine?.let { ChatEngines.normalize(it) } ?: state.engine
+            val existing = state.messages.firstOrNull { it.id == event.id }
+            // Never overwrite an already-completed message with a late delta.
+            if (existing != null && !existing.isStreaming && existing.status == ChatStatuses.DONE) {
+                state
+            } else {
+                val createdAt = when {
+                    existing != null && existing.createdAt > 0.0 -> existing.createdAt
+                    event.createdAt > 0.0 -> event.createdAt
+                    else -> (state.messages.maxOfOrNull { it.createdAt } ?: 0.0) + 0.001
+                }
+                val streamMsg = ChatMessage(
+                    id = event.id,
+                    role = ChatRoles.ASSISTANT,
+                    engine = nextEngine,
+                    text = event.text,
+                    createdAt = createdAt,
+                    status = ChatStatuses.STREAMING,
+                    replyTo = event.replyTo?.takeIf { it.isNotBlank() }?.let { JsonPrimitive(it) } ?: existing?.replyTo,
+                    progress = state.activeProgress ?: existing?.progress,
+                    optimistic = false,
+                )
+                val nextMessages = ChatLogic.upsertChatMessage(
+                    stripStaleStreaming(state.messages, keepId = event.id),
+                    streamMsg,
+                )
+                state.copy(
+                    engine = nextEngine,
+                    running = event.running,
+                    messages = nextMessages,
+                )
+            }
         }
 
         is ChatSseEvent.Progress -> state.copy(
@@ -346,8 +444,9 @@ object ChatReducer {
         )
 
         is ChatSseEvent.State -> {
+            val baseMsgs = if (!event.running) stripStaleStreaming(state.messages) else state.messages
             val reconciled = ChatLogic.reconcileQueuedMessages(
-                current = state.messages,
+                current = baseMsgs,
                 queuedIds = event.queuedIds,
                 running = event.running,
                 optimisticSteeredIds = optimisticSteeredIds,

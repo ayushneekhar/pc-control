@@ -69,16 +69,16 @@ class AppContainer(
     val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
 ) {
     val prefs: AppPrefs = AppPrefs(appContext)
+    private val sharedOkHttpClient: OkHttpClient = PcApiClient.createDefaultOkHttpClient(prefs)
     val transportManager: ApiTransportManager = ApiTransportManager(
         prefs = prefs,
-        probeClient = OkHttpClient.Builder()
-            .retryOnConnectionFailure(false)
-            .build(),
+        probeClient = sharedOkHttpClient,
         context = appContext,
         scope = appScope,
     )
     val apiClient: PcApiClient = PcApiClient(
         prefs = prefs,
+        okHttpClient = sharedOkHttpClient,
         transportManager = transportManager,
     )
     val cache: LocalCache = LocalCache(appContext, apiClient.json)

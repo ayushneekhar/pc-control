@@ -9,6 +9,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.longOrNull
 import java.net.URLDecoder
 import java.net.URLEncoder
@@ -52,6 +53,7 @@ data class ChatAttachmentSource(
 data class ChatSseParseResult(
     val events: List<ChatSseEvent>,
     val rest: String,
+    val lastEventId: String? = null,
 )
 
 enum class TableAlignment {
@@ -167,7 +169,9 @@ object ChatLogic {
         if (!running && !sending) {
             return messages
         }
-        val hasPendingMsg = messages.any { it.status == ChatStatuses.PENDING }
+        val hasPendingOrStreaming = messages.any {
+            it.status == ChatStatuses.PENDING || it.status == ChatStatuses.STREAMING
+        }
         val activeItems = ArrayList<ChatMessage>(messages.size + 1)
         val queuedItems = ArrayList<ChatMessage>()
         for (msg in messages) {
@@ -178,7 +182,7 @@ object ChatLogic {
                 activeItems.add(msg)
             }
         }
-        if (!hasPendingMsg) {
+        if (!hasPendingOrStreaming) {
             activeItems.add(
                 ChatMessage(
                     id = THINKING_INDICATOR_ID,
@@ -301,14 +305,34 @@ object ChatLogic {
         return prefix + current
     }
 
+    /**
+     * Merge delta-synced messages (`GET /pc/api/chat/messages?after=<id>`) into the existing
+     * timeline without dropping older messages, deduplicating by id and client_id.
+     */
+    fun mergeDeltaMessages(
+        current: List<ChatMessage>,
+        incoming: List<ChatMessage>,
+    ): List<ChatMessage> {
+        if (incoming.isEmpty()) return current
+        var acc = current
+        for (msg in incoming) {
+            acc = upsertChatMessage(acc, msg)
+        }
+        return acc
+    }
+
     fun shouldPollChat(
         messages: List<ChatMessage>,
         running: Boolean,
         isForeground: Boolean,
+        sseConnected: Boolean = false,
     ): Boolean {
         if (!isForeground) return false
+        if (sseConnected) return false
         if (running) return true
-        return messages.any { it.status == ChatStatuses.PENDING || it.queued }
+        return messages.any {
+            it.status == ChatStatuses.PENDING || it.status == ChatStatuses.STREAMING || it.queued
+        }
     }
 
     /** Returns true when a user message should show the clickable "Send now" steering action. */
@@ -473,6 +497,7 @@ object ChatLogic {
     /** Parse complete SSE event blocks from a raw text buffer for `/pc/api/chat/events`. */
     fun parseChatSseBlocks(buf: String, json: Json = chatJson): ChatSseParseResult {
         val events = mutableListOf<ChatSseEvent>()
+        var lastEventId: String? = null
         var rem = buf.replace("\r\n", "\n")
 
         while (true) {
@@ -482,15 +507,22 @@ object ChatLogic {
             rem = rem.substring(idx + 2)
 
             var eventName = "message"
+            var blockId: String? = null
             val dataLines = mutableListOf<String>()
             for (line in block.split('\n')) {
                 if (line.startsWith(":")) continue
-                if (line.startsWith("event:")) {
+                if (line.startsWith("id:")) {
+                    val parsedId = line.substring(3).trim()
+                    if (parsedId.isNotEmpty()) blockId = parsedId
+                } else if (line.startsWith("event:")) {
                     eventName = line.substring(6).trim()
                 } else if (line.startsWith("data:")) {
                     val raw = line.substring(5)
                     dataLines.add(if (raw.startsWith(" ")) raw.substring(1) else raw)
                 }
+            }
+            if (blockId != null) {
+                lastEventId = blockId
             }
             if (dataLines.isEmpty()) continue
             val payloadStr = dataLines.joinToString("\n")
@@ -507,9 +539,14 @@ object ChatLogic {
                     val progress = obj["progress"]?.takeIf { it !is JsonNull }?.let {
                         runCatching { json.decodeFromJsonElement<ChatProgress>(it) }.getOrNull()
                     }
+                    val streaming = obj["streaming"]?.takeIf { it !is JsonNull }?.let {
+                        runCatching { json.decodeFromJsonElement<ChatMessage>(it) }.getOrNull()
+                    }
                     val queuedIds = (obj["queued_ids"] as? JsonArray)
                         ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
                         ?: emptyList()
+                    val lastEvId = (obj["last_event_id"] as? JsonPrimitive)?.longOrNull
+                    val replayGap = (obj["replay_gap"] as? JsonPrimitive)?.booleanOrNull ?: false
                     val ts = (obj["ts"] as? JsonPrimitive)?.longOrNull ?: 0L
                     events.add(
                         ChatSseEvent.Snapshot(
@@ -518,8 +555,41 @@ object ChatLogic {
                             progress = progress,
                             queuedIds = queuedIds,
                             ts = ts,
+                            streaming = streaming,
+                            lastEventId = lastEvId,
+                            replayGap = replayGap,
                         )
                     )
+                }
+
+                "delta" -> {
+                    val id = (obj["id"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                    val text = (obj["text"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                    if (id.isNotEmpty() && text.isNotEmpty()) {
+                        val replyTo = (obj["reply_to"] as? JsonPrimitive)?.contentOrNull
+                        val engineRaw = (obj["engine"] as? JsonPrimitive)?.contentOrNull
+                        val engine = when (engineRaw?.lowercase(Locale.US)) {
+                            ChatEngines.GEMINI -> ChatEngines.GEMINI
+                            ChatEngines.CLAUDE -> ChatEngines.CLAUDE
+                            else -> null
+                        }
+                        val delta = (obj["delta"] as? JsonPrimitive)?.contentOrNull
+                        val createdAt = (obj["created_at"] as? JsonPrimitive)?.doubleOrNull ?: 0.0
+                        val running = (obj["running"] as? JsonPrimitive)?.booleanOrNull ?: true
+                        val ts = (obj["ts"] as? JsonPrimitive)?.longOrNull ?: 0L
+                        events.add(
+                            ChatSseEvent.Delta(
+                                id = id,
+                                replyTo = replyTo,
+                                engine = engine,
+                                text = text,
+                                delta = delta,
+                                createdAt = createdAt,
+                                running = running,
+                                ts = ts,
+                            )
+                        )
+                    }
                 }
 
                 "message" -> {
@@ -600,7 +670,7 @@ object ChatLogic {
                 }
             }
         }
-        return ChatSseParseResult(events = events, rest = rem)
+        return ChatSseParseResult(events = events, rest = rem, lastEventId = lastEventId)
     }
 
     // ---------------------------------------------------------------- Links & Markdown

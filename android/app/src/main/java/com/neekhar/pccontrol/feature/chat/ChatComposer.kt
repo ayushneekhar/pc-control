@@ -42,6 +42,7 @@ import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
@@ -63,6 +64,8 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -91,6 +94,7 @@ import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import com.neekhar.pccontrol.core.ui.pcPointerHand
 import com.neekhar.pccontrol.core.ui.pcTextCursor
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -98,12 +102,12 @@ import java.io.ByteArrayOutputStream
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ChatComposer(
-    draft: String,
+    draftFlow: StateFlow<String>,
     engine: String,
     modelChipLabel: String,
+    isFastEffort: Boolean,
     running: Boolean,
     sending: Boolean,
-    canSend: Boolean,
     pendingAttachmentsCount: Int,
     uploadingCount: Int,
     replyTo: ChatReplyRef?,
@@ -113,13 +117,16 @@ fun ChatComposer(
     onDraftChange: (String) -> Unit,
     onSend: () -> Unit,
     onStopGeneration: () -> Unit,
+    onToggleFastEffort: () -> Unit,
     onOpenModelPicker: () -> Unit,
+    onPrewarm: () -> Unit,
     onPickFiles: (List<PickedLocalFile>) -> Unit,
     onCancelReply: () -> Unit,
     onCancelEdit: () -> Unit,
     onError: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val draft by draftFlow.collectAsStateWithLifecycle()
     val colors = LocalPcColors.current
     val type = LocalPcType.current
     val context = LocalContext.current
@@ -233,8 +240,9 @@ fun ChatComposer(
         }
     }
 
-    val canAddAttachment = !sending && (pendingAttachmentsCount + uploadingCount) < MAX_ATTACHMENTS
-    val showStopAction = running && draft.isBlank() && pendingAttachmentsCount == 0 && !sending
+    val canSend = (draft.isNotBlank() || pendingAttachmentsCount > 0) && uploadingCount == 0
+    val canAddAttachment = (pendingAttachmentsCount + uploadingCount) < MAX_ATTACHMENTS
+    val showStopAction = running && draft.isBlank() && pendingAttachmentsCount == 0
     val glassSurface = colors.surface.copy(alpha = if (colors.isDark) 0.80f else 0.88f)
     val glassBorder = if (colors.isDark) Color.White.copy(alpha = 0.12f) else colors.hairline
     val innerButtonBg = colors.surfaceRaised.copy(alpha = if (colors.isDark) 0.82f else 0.90f)
@@ -439,7 +447,7 @@ fun ChatComposer(
             ) {
                 BasicTextField(
                     state = textFieldState,
-                    enabled = !sending,
+                    enabled = true,
                     textStyle = type.body.copy(color = colors.text),
                     keyboardOptions = KeyboardOptions(
                         capitalization = KeyboardCapitalization.Sentences,
@@ -467,10 +475,56 @@ fun ChatComposer(
                     },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .pcTextCursor(enabled = !sending)
+                        .pcTextCursor(enabled = true)
                         .focusRequester(focusRequester)
+                        .onFocusChanged { focusState ->
+                            if (focusState.isFocused) {
+                                onPrewarm()
+                            }
+                        }
                         .contentReceiver(receiveContentListener),
                 )
+            }
+
+            // 1-tap Fast effort toggle (low effort vs standard effort)
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .pcHoverHighlight()
+                    .clickable {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onToggleFastEffort()
+                    },
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (isFastEffort) colors.accent.copy(alpha = 0.18f) else innerButtonBg,
+                        )
+                        .then(
+                            if (isFastEffort) {
+                                Modifier.border(0.75.dp, colors.accent.copy(alpha = 0.55f), CircleShape)
+                            } else {
+                                Modifier
+                            },
+                        ),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Bolt,
+                        contentDescription = if (isFastEffort) {
+                            "Fast mode on (tap for standard effort)"
+                        } else {
+                            "Enable fast mode (low effort)"
+                        },
+                        tint = if (isFastEffort) colors.accent else colors.textFaint,
+                        modifier = Modifier.size(17.dp),
+                    )
+                }
             }
 
             // Icon-only official provider button directly left of Send/Stop (44dp touch target)
@@ -545,7 +599,7 @@ fun ChatComposer(
                                 .clip(CircleShape)
                                 .background(if (canSend) colors.accent else innerButtonBg),
                         ) {
-                            if (sending) {
+                            if (sending && !canSend) {
                                 CircularProgressIndicator(
                                     color = colors.accent,
                                     strokeWidth = 2.dp,

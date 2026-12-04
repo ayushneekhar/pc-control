@@ -68,12 +68,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -136,7 +140,7 @@ fun ChatMessageItem(
     canRetry: Boolean,
     isQueued: Boolean,
     canSteer: Boolean,
-    linkPreviews: Map<String, LinkPreview?>,
+    linkPreview: LinkPreview?,
     resolveAttachmentSource: (String) -> ChatAttachmentSource,
     onRequestLinkPreview: (String) -> Unit,
     onOpenUrl: (String) -> Unit,
@@ -175,14 +179,14 @@ fun ChatMessageItem(
     }
 
     val previewUrl = remember(msg.role, msg.status, msg.text) {
-        if (!msg.isSystem && !msg.isPending && !msg.isError) {
+        if (!msg.isSystem && !msg.isPending && !msg.isStreaming && !msg.isError) {
             ChatLogic.extractPreviewUrl(msg.text)
         } else {
             null
         }
     }
     val t3Links = remember(msg.role, msg.status, msg.text) {
-        if (!msg.isSystem && !msg.isPending && !msg.isError) {
+        if (!msg.isSystem && !msg.isPending && !msg.isStreaming && !msg.isError) {
             ChatLogic.extractT3ThreadLinks(msg.text)
         } else {
             emptyList()
@@ -198,8 +202,9 @@ fun ChatMessageItem(
     val replyRef = remember(msg.replyTo) { msg.replyRef() }
     val attachments = msg.attachments.orEmpty()
     val hasText = msg.text.isNotBlank()
-    val canOpenActions = !msg.isPending && (msg.isUser || msg.isError || hasText || attachments.isNotEmpty())
-    val canSwipeReply = remember(msg) { ChatLogic.isReplyableMessage(msg) }
+    val canOpenActions = !msg.isPending && !msg.isStreaming &&
+        (msg.isUser || msg.isError || hasText || attachments.isNotEmpty())
+    val canSwipeReply = remember(msg) { !msg.isStreaming && ChatLogic.isReplyableMessage(msg) }
 
     val triggerLongPress: (() -> Unit)? = if (canOpenActions) {
         { onLongPress(msg) }
@@ -296,7 +301,7 @@ fun ChatMessageItem(
                                     isActiveSearchMatch = isActiveSearchMatch,
                                 )
                                 if (previewUrl != null && !ChatLogic.isT3ThreadWebUrl(previewUrl)) {
-                                    linkPreviews[previewUrl]?.let { preview ->
+                                    linkPreview?.let { preview ->
                                         LinkPreviewCard(
                                             preview = preview,
                                             fallbackUrl = previewUrl,
@@ -377,7 +382,9 @@ fun ChatMessageItem(
                 },
             ),
     ) {
-        if (hasCompletedProgress && msg.progress != null) {
+        if (!msg.isStreaming && hasCompletedProgress && msg.progress != null) {
+            CompletedProgressBlock(messageId = msg.id, progress = msg.progress)
+        } else if (msg.isStreaming && msg.progress != null && msg.progress.steps.isNotEmpty()) {
             CompletedProgressBlock(messageId = msg.id, progress = msg.progress)
         }
 
@@ -504,8 +511,12 @@ fun ChatMessageItem(
                             }
                         }
 
+                        if (msg.isStreaming) {
+                            StreamingCursorIndicator()
+                        }
+
                         if (previewUrl != null && !ChatLogic.isT3ThreadWebUrl(previewUrl)) {
-                            linkPreviews[previewUrl]?.let { preview ->
+                            linkPreview?.let { preview ->
                                 LinkPreviewCard(
                                     preview = preview,
                                     fallbackUrl = previewUrl,
@@ -623,6 +634,37 @@ private fun SwipeableMessageRow(
 // ---------------------------------------------------------------- Live Activity Shimmer & Completed Progress
 
 @Composable
+private fun StreamingCursorIndicator(
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalPcColors.current
+    val accent = colors.accent
+    val transition = rememberInfiniteTransition(label = "streamingCursor")
+    val pulseState = transition.animateFloat(
+        initialValue = 0.25f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 650, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "streamingPulse",
+    )
+    Box(
+        modifier = modifier
+            .padding(top = 2.dp)
+            .size(width = 16.dp, height = 8.dp)
+            .drawBehind {
+                val alpha = pulseState.value
+                drawCircle(
+                    color = accent.copy(alpha = alpha),
+                    radius = 3.5.dp.toPx(),
+                    center = Offset(4.dp.toPx(), size.height / 2f),
+                )
+            },
+    )
+}
+
+@Composable
 fun LiveStreamingActivityCard(
     progress: ChatProgress?,
     modifier: Modifier = Modifier,
@@ -643,7 +685,8 @@ fun LiveStreamingActivityCard(
     }
 
     val transition = rememberInfiniteTransition(label = "activityShimmer")
-    val shimmerPhase by transition.animateFloat(
+    // Read shimmerPhaseState strictly in draw phase (drawBehind / drawWithContent) -> 0 recompositions/sec.
+    val shimmerPhaseState = transition.animateFloat(
         initialValue = -0.4f,
         targetValue = 1.4f,
         animationSpec = infiniteRepeatable(
@@ -652,16 +695,8 @@ fun LiveStreamingActivityCard(
         ),
         label = "shimmerPhase",
     )
-
-    val shimmerBrush = Brush.linearGradient(
-        colors = listOf(
-            colors.textDim,
-            colors.text,
-            colors.textDim,
-        ),
-        start = Offset(shimmerPhase * 420f - 140f, 0f),
-        end = Offset(shimmerPhase * 420f + 140f, 0f),
-    )
+    val accentColor = colors.accent
+    val shimmerHighlight = colors.text
 
     Column(
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -689,17 +724,20 @@ fun LiveStreamingActivityCard(
                 )
                 .padding(vertical = 4.dp),
         ) {
-            // Subtle pulsing status dot
+            // Subtle pulsing status dot (draw-phase only)
             Box(
                 modifier = Modifier
                     .size(7.dp)
-                    .clip(CircleShape)
-                    .background(colors.accent.copy(alpha = 0.65f + 0.35f * (1f - kotlin.math.abs(shimmerPhase - 0.5f).coerceIn(0f, 1f)))),
+                    .drawBehind {
+                        val phase = shimmerPhaseState.value
+                        val alpha = 0.65f + 0.35f * (1f - kotlin.math.abs(phase - 0.5f).coerceIn(0f, 1f))
+                        drawCircle(color = accentColor.copy(alpha = alpha))
+                    },
             )
             Text(
                 text = stepAnnotated,
+                color = colors.textDim,
                 style = TextStyle(
-                    brush = shimmerBrush,
                     fontFamily = type.body.fontFamily,
                     fontSize = 14.sp,
                     lineHeight = 20.sp,
@@ -707,7 +745,24 @@ fun LiveStreamingActivityCard(
                 ),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false),
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                    .drawWithContent {
+                        drawContent()
+                        val phase = shimmerPhaseState.value
+                        val w = size.width.coerceAtLeast(120f)
+                        val center = phase * w
+                        val half = (w * 0.32f).coerceAtLeast(64f)
+                        drawRect(
+                            brush = Brush.horizontalGradient(
+                                colors = listOf(Color.Transparent, shimmerHighlight, Color.Transparent),
+                                startX = center - half,
+                                endX = center + half,
+                            ),
+                            blendMode = BlendMode.SrcAtop,
+                        )
+                    },
             )
             if (steps.isNotEmpty()) {
                 Text(
@@ -1085,12 +1140,96 @@ private fun MarkdownTextBlock(
     val blocks = remember(text) { parseMarkdownBlocks(text) }
     val hlBg = if (isActiveSearchMatch) colors.accent else colors.accent.copy(alpha = 0.26f)
     val hlFg = if (isActiveSearchMatch) colors.onAccent else colors.text
+    // Memoize parsed & highlighted AnnotatedStrings across all blocks so recompositions never re-run regex/inline parsing.
+    val blockAnnotatedStrings = remember(
+        blocks,
+        textColor,
+        colors.textDim,
+        colors.accent,
+        inlineCodeBg,
+        searchQuery,
+        hlBg,
+        hlFg,
+        onOpenUrl,
+    ) {
+        blocks.map { block ->
+            when (block) {
+                is MdBlock.Heading -> applySearchHighlight(
+                    source = buildInlineAnnotatedString(
+                        raw = block.text,
+                        textColor = if (block.level == 6) colors.textDim else textColor,
+                        accentColor = colors.accent,
+                        codeBg = inlineCodeBg,
+                        onOpenUrl = onOpenUrl,
+                    ),
+                    query = searchQuery,
+                    highlightBg = hlBg,
+                    highlightFg = hlFg,
+                )
+
+                is MdBlock.HorizontalRule -> null
+
+                is MdBlock.Blockquote -> applySearchHighlight(
+                    source = buildInlineAnnotatedString(
+                        raw = block.lines.joinToString("\n"),
+                        textColor = colors.textDim,
+                        accentColor = colors.accent,
+                        codeBg = inlineCodeBg,
+                        onOpenUrl = onOpenUrl,
+                    ),
+                    query = searchQuery,
+                    highlightBg = hlBg,
+                    highlightFg = hlFg,
+                )
+
+                is MdBlock.BulletItem -> applySearchHighlight(
+                    source = buildInlineAnnotatedString(
+                        raw = block.text,
+                        textColor = textColor,
+                        accentColor = colors.accent,
+                        codeBg = inlineCodeBg,
+                        onOpenUrl = onOpenUrl,
+                    ),
+                    query = searchQuery,
+                    highlightBg = hlBg,
+                    highlightFg = hlFg,
+                )
+
+                is MdBlock.OrderedItem -> applySearchHighlight(
+                    source = buildInlineAnnotatedString(
+                        raw = block.text,
+                        textColor = textColor,
+                        accentColor = colors.accent,
+                        codeBg = inlineCodeBg,
+                        onOpenUrl = onOpenUrl,
+                    ),
+                    query = searchQuery,
+                    highlightBg = hlBg,
+                    highlightFg = hlFg,
+                )
+
+                is MdBlock.Paragraph -> applySearchHighlight(
+                    source = buildInlineAnnotatedString(
+                        raw = block.text,
+                        textColor = textColor,
+                        accentColor = colors.accent,
+                        codeBg = inlineCodeBg,
+                        onOpenUrl = onOpenUrl,
+                    ),
+                    query = searchQuery,
+                    highlightBg = hlBg,
+                    highlightFg = hlFg,
+                )
+            }
+        }
+    }
 
     Column(
         verticalArrangement = Arrangement.spacedBy(if (isUser) 5.dp else 7.dp),
         modifier = if (isUser) Modifier else Modifier.fillMaxWidth(),
     ) {
-        for (block in blocks) {
+        blocks.forEachIndexed { idx, block ->
+            val annotated = blockAnnotatedStrings[idx]
             when (block) {
                 is MdBlock.Heading -> {
                     val fontSize = when (block.level) {
@@ -1102,18 +1241,7 @@ private fun MarkdownTextBlock(
                     }
                     val weight = if (block.level <= 4) FontWeight.SemiBold else FontWeight.Medium
                     Text(
-                        text = applySearchHighlight(
-                            source = buildInlineAnnotatedString(
-                                raw = block.text,
-                                textColor = if (block.level == 6) colors.textDim else textColor,
-                                accentColor = colors.accent,
-                                codeBg = inlineCodeBg,
-                                onOpenUrl = onOpenUrl,
-                            ),
-                            query = searchQuery,
-                            highlightBg = hlBg,
-                            highlightFg = hlFg,
-                        ),
+                        text = annotated ?: AnnotatedString(block.text),
                         style = type.cardTitle.copy(
                             fontSize = fontSize,
                             lineHeight = (fontSize.value + 6f).sp,
@@ -1145,18 +1273,7 @@ private fun MarkdownTextBlock(
                                 .background(bulletColor),
                         )
                         Text(
-                            text = applySearchHighlight(
-                                source = buildInlineAnnotatedString(
-                                    raw = block.lines.joinToString("\n"),
-                                    textColor = colors.textDim,
-                                    accentColor = colors.accent,
-                                    codeBg = inlineCodeBg,
-                                    onOpenUrl = onOpenUrl,
-                                ),
-                                query = searchQuery,
-                                highlightBg = hlBg,
-                                highlightFg = hlFg,
-                            ),
+                            text = annotated ?: AnnotatedString(block.lines.joinToString("\n")),
                             style = type.body.copy(lineHeight = 21.5.sp),
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
                         )
@@ -1179,18 +1296,7 @@ private fun MarkdownTextBlock(
                                 .background(bulletColor),
                         )
                         Text(
-                            text = applySearchHighlight(
-                                source = buildInlineAnnotatedString(
-                                    raw = block.text,
-                                    textColor = textColor,
-                                    accentColor = colors.accent,
-                                    codeBg = inlineCodeBg,
-                                    onOpenUrl = onOpenUrl,
-                                ),
-                                query = searchQuery,
-                                highlightBg = hlBg,
-                                highlightFg = hlFg,
-                            ),
+                            text = annotated ?: AnnotatedString(block.text),
                             style = bodyStyle,
                             modifier = Modifier.weight(1f, fill = !isUser),
                         )
@@ -1216,18 +1322,7 @@ private fun MarkdownTextBlock(
                             modifier = Modifier.widthIn(min = 20.dp),
                         )
                         Text(
-                            text = applySearchHighlight(
-                                source = buildInlineAnnotatedString(
-                                    raw = block.text,
-                                    textColor = textColor,
-                                    accentColor = colors.accent,
-                                    codeBg = inlineCodeBg,
-                                    onOpenUrl = onOpenUrl,
-                                ),
-                                query = searchQuery,
-                                highlightBg = hlBg,
-                                highlightFg = hlFg,
-                            ),
+                            text = annotated ?: AnnotatedString(block.text),
                             style = bodyStyle,
                             modifier = Modifier.weight(1f, fill = !isUser),
                         )
@@ -1236,18 +1331,7 @@ private fun MarkdownTextBlock(
 
                 is MdBlock.Paragraph -> {
                     Text(
-                        text = applySearchHighlight(
-                            source = buildInlineAnnotatedString(
-                                raw = block.text,
-                                textColor = textColor,
-                                accentColor = colors.accent,
-                                codeBg = inlineCodeBg,
-                                onOpenUrl = onOpenUrl,
-                            ),
-                            query = searchQuery,
-                            highlightBg = hlBg,
-                            highlightFg = hlFg,
-                        ),
+                        text = annotated ?: AnnotatedString(block.text),
                         style = bodyStyle,
                     )
                 }

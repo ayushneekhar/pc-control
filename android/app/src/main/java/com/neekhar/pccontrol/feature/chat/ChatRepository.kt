@@ -21,6 +21,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -88,8 +89,17 @@ class ChatRepository(
 
     fun saveCachedChatState(messages: List<ChatMessage>, engine: String, hasMore: Boolean) {
         val cache = localCache ?: return
-        val clean = messages.filterNot { it.optimistic }.takeLast(MAX_CACHED_MESSAGES)
+        val clean = messages.filterNot { it.optimistic || it.isStreaming }.takeLast(MAX_CACHED_MESSAGES)
         cache.put(
+            CHAT_STATE_CACHE_KEY,
+            ChatCacheState(messages = clean, engine = engine, hasMore = hasMore),
+        )
+    }
+
+    suspend fun saveCachedChatStateAsync(messages: List<ChatMessage>, engine: String, hasMore: Boolean) {
+        val cache = localCache ?: return
+        val clean = messages.filterNot { it.optimistic || it.isStreaming }.takeLast(MAX_CACHED_MESSAGES)
+        cache.putAsync(
             CHAT_STATE_CACHE_KEY,
             ChatCacheState(messages = clean, engine = engine, hasMore = hasMore),
         )
@@ -98,8 +108,15 @@ class ChatRepository(
     fun loadCachedAgentSettings(): ChatAgentSettings? =
         localCache?.get<ChatAgentSettings>(AGENT_SETTINGS_CACHE_KEY)
 
+    fun getAgentSettingsCacheTimestamp(): Long? =
+        localCache?.getTimestamp(AGENT_SETTINGS_CACHE_KEY)
+
     fun saveCachedAgentSettings(settings: ChatAgentSettings) {
         localCache?.put(AGENT_SETTINGS_CACHE_KEY, settings)
+    }
+
+    suspend fun saveCachedAgentSettingsAsync(settings: ChatAgentSettings) {
+        localCache?.putAsync(AGENT_SETTINGS_CACHE_KEY, settings)
     }
 
     // ---------------------------------------------------------------- HTTP helpers
@@ -141,14 +158,22 @@ class ChatRepository(
         before: String? = null,
         limit: Int = 50,
         includeId: String? = null,
+        after: String? = null,
+        compact: Boolean = false,
     ): ChatMessagesResponse {
         val params = buildString {
             append("?limit=").append(limit)
             if (!before.isNullOrBlank()) {
                 append("&before=").append(URLEncoder.encode(before, StandardCharsets.UTF_8.name()))
             }
+            if (!after.isNullOrBlank()) {
+                append("&after=").append(URLEncoder.encode(after, StandardCharsets.UTF_8.name()))
+            }
             if (!includeId.isNullOrBlank()) {
                 append("&include_id=").append(URLEncoder.encode(includeId, StandardCharsets.UTF_8.name()))
+            }
+            if (compact) {
+                append("&compact=1")
             }
         }
         val text = executeRequest("GET", "/pc/api/chat/messages$params")
@@ -218,6 +243,37 @@ class ChatRepository(
         if (file.bytes.size > MAX_ATTACHMENT_BYTES) {
             throw ChatApiException(413, "Attachment exceeds 15 MB limit")
         }
+        val mime = file.mimeType.takeIf { it.isNotBlank() && !it.equals("application/json", ignoreCase = true) }
+            ?: "application/octet-stream"
+        val mediaType = mime.toMediaTypeOrNull() ?: "application/octet-stream".toMediaType()
+        val encodedName = URLEncoder.encode(file.name, StandardCharsets.UTF_8.name()).replace("+", "%20")
+        val binaryRes = apiClient.executeRaw(
+            method = "POST",
+            pathOrUrl = "/pc/api/chat/upload",
+            requestBody = file.bytes.toRequestBody(mediaType),
+            headers = mapOf(
+                "X-Filename" to encodedName,
+                "X-Mime-Type" to file.mimeType.ifBlank { "application/octet-stream" },
+            ),
+            timeoutMs = UPLOAD_TIMEOUT_MS,
+        )
+        when (binaryRes) {
+            is ApiResult.Success -> return json.decodeFromString(binaryRes.data)
+            is ApiResult.Error -> {
+                // Backward compatibility: if server expects legacy JSON base64 upload (HTTP 400), fall back cleanly.
+                if (binaryRes.statusCode != 400) {
+                    val serverMsg = runCatching {
+                        val raw = binaryRes.rawBody
+                        if (!raw.isNullOrBlank()) json.decodeFromString<ChatErrorPayload>(raw).error else null
+                    }.getOrNull()
+                    throw ChatApiException(
+                        statusCode = binaryRes.statusCode,
+                        message = serverMsg?.takeIf { it.isNotBlank() } ?: binaryRes.message,
+                        rawBody = binaryRes.rawBody?.takeIf { it.isNotBlank() },
+                    )
+                }
+            }
+        }
         val base64 = withContext(Dispatchers.Default) {
             Base64.encodeToString(file.bytes, Base64.NO_WRAP)
         }
@@ -235,19 +291,31 @@ class ChatRepository(
         return json.decodeFromString(raw)
     }
 
+    /** Best-effort lightweight pre-warm (wakes radio/HTTP2 and primes pc-api T3 keep-alive; zero LLM tokens). */
+    suspend fun prewarmChat() {
+        runCatching {
+            apiClient.executeRaw(
+                method = "POST",
+                pathOrUrl = "/pc/api/chat/prewarm",
+                requestBody = "{}".toRequestBody(jsonMediaType),
+                timeoutMs = PREWARM_TIMEOUT_MS,
+            )
+        }
+    }
+
     // ---------------------------------------------------------------- Agent settings & switching
 
     suspend fun getAgentSettings(): ChatAgentSettings {
         val raw = executeRequest("GET", "/pc/api/chat/agent")
         val parsed = json.decodeFromString<ChatAgentSettings>(raw)
-        saveCachedAgentSettings(parsed)
+        saveCachedAgentSettingsAsync(parsed)
         return parsed
     }
 
     suspend fun updateAgentSettings(patch: ChatAgentSettingsPatch): ChatAgentSettings {
         val raw = executeRequest("POST", "/pc/api/chat/agent", json.encodeToString(patch))
         val parsed = json.decodeFromString<ChatAgentSettings>(raw)
-        saveCachedAgentSettings(parsed)
+        saveCachedAgentSettingsAsync(parsed)
         return parsed
     }
 
@@ -320,6 +388,7 @@ class ChatRepository(
         val activeCallRef = AtomicReference<Call?>(null)
         val activeTransportRef = AtomicReference<ApiTransport?>(null)
         val transportSwitched = AtomicBoolean(false)
+        val lastEventIdRef = AtomicReference<String?>(null)
 
         val transportWatcher = launch(Dispatchers.IO) {
             apiClient.activeTransport.drop(1).collect { newTransport ->
@@ -342,12 +411,18 @@ class ChatRepository(
                     .header("Accept", "text/event-stream")
                     .header("Cache-Control", "no-cache")
                     .header("User-Agent", PcApiClient.USER_AGENT)
+                lastEventIdRef.get()?.takeIf { it.isNotBlank() }?.let { lastId ->
+                    reqBuilder.header("Last-Event-ID", lastId)
+                }
                 for ((k, v) in target.headers) {
                     reqBuilder.header(k, v)
                 }
 
                 val sseClient = baseHttpClient.newBuilder()
-                    .connectTimeout(15, TimeUnit.SECONDS)
+                    .connectTimeout(
+                        if (target.transport == ApiTransport.TAILSCALE) 2_500L else 12_000L,
+                        TimeUnit.MILLISECONDS,
+                    )
                     .readTimeout(SSE_READ_WATCHDOG_SEC, TimeUnit.SECONDS)
                     .writeTimeout(15, TimeUnit.SECONDS)
                     .callTimeout(0, TimeUnit.MILLISECONDS)
@@ -373,7 +448,11 @@ class ChatRepository(
                                 val parsed = ChatLogic.parseChatSseBlocks(buf.toString(), json)
                                 buf.clear()
                                 buf.append(parsed.rest)
+                                parsed.lastEventId?.let { lastEventIdRef.set(it) }
                                 for (ev in parsed.events) {
+                                    if (ev is ChatSseEvent.Snapshot && ev.lastEventId != null) {
+                                        lastEventIdRef.set(ev.lastEventId.toString())
+                                    }
                                     retryDelayMs = SSE_INITIAL_RETRY_MS
                                     if (!connectedEmitted) {
                                         connectedEmitted = true
@@ -424,13 +503,14 @@ class ChatRepository(
         private const val AGENT_SETTINGS_CACHE_KEY = "agent:settings"
         private const val MAX_CACHED_MESSAGES = 80
         private const val DEFAULT_TIMEOUT_MS = 15_000L
+        private const val PREWARM_TIMEOUT_MS = 3_000L
         private const val UPLOAD_TIMEOUT_MS = 60_000L
         private const val LINK_PREVIEW_TIMEOUT_MS = 8_000L
         private const val LINK_PREVIEW_MAX_ENTRIES = 128
         private const val LINK_PREVIEW_HIT_TTL_MS = 6L * 60L * 60L * 1000L
         private const val LINK_PREVIEW_MISS_TTL_MS = 10L * 60L * 1000L
-        private const val SSE_INITIAL_RETRY_MS = 1_500L
+        private const val SSE_INITIAL_RETRY_MS = 1_000L
         private const val SSE_MAX_RETRY_MS = 15_000L
-        private const val SSE_READ_WATCHDOG_SEC = 65L
+        private const val SSE_READ_WATCHDOG_SEC = 35L
     }
 }

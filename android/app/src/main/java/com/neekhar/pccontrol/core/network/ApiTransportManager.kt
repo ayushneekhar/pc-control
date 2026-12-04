@@ -62,7 +62,9 @@ class ApiTransportManager(
     private val connectivityManager: ConnectivityManager? =
         context?.applicationContext?.getSystemService(ConnectivityManager::class.java)
 
-    private val _activeTransport = MutableStateFlow(initialTransport(prefs.current.value))
+    private val _activeTransport = MutableStateFlow(
+        initialTransport(prefs.current.value, vpnActive = isVpnActive()),
+    )
     val activeTransport: StateFlow<ApiTransport> = _activeTransport.asStateFlow()
 
     private val probeLock = Any()
@@ -211,13 +213,15 @@ class ApiTransportManager(
             _activeTransport.value = ApiTransport.TAILSCALE
             return
         }
-        // Cloudflare-first: start immediately on Cloudflare without waiting on any probe.
-        _activeTransport.value = ApiTransport.CLOUDFLARE
         val vpn = isVpnActive()
         lastVpnActive = vpn
-        if (vpn) {
+        if (vpn && key.serverUrl.isNotBlank()) {
+            // Optimistic Tailscale-first when VPN is already active to avoid Cloudflare SSE churn.
+            // Any connection error immediately flips back to Cloudflare via reportTailscaleFailure().
+            _activeTransport.value = ApiTransport.TAILSCALE
             launchTailscaleProbe(key.serverUrl)
         } else {
+            _activeTransport.value = ApiTransport.CLOUDFLARE
             cancelProbe()
         }
     }
@@ -260,6 +264,8 @@ class ApiTransportManager(
                 val ok = probeTailscaleOnce(cleanServer)
                 if (ok && prefs.current.value.isPublicApiConfigured && isVpnActive()) {
                     _activeTransport.value = ApiTransport.TAILSCALE
+                } else if (!ok && prefs.current.value.isPublicApiConfigured) {
+                    _activeTransport.value = ApiTransport.CLOUDFLARE
                 }
             }
         }
@@ -304,11 +310,18 @@ class ApiTransportManager(
     )
 
     companion object {
-        const val TAILSCALE_PROBE_TIMEOUT_MS = 2_000L
+        const val TAILSCALE_PROBE_TIMEOUT_MS = 600L
         const val TAILSCALE_MAGIC_DNS = "100.100.100.100"
 
-        internal fun initialTransport(snapshot: AppPrefsSnapshot): ApiTransport =
-            if (snapshot.isPublicApiConfigured) ApiTransport.CLOUDFLARE else ApiTransport.TAILSCALE
+        internal fun initialTransport(
+            snapshot: AppPrefsSnapshot,
+            vpnActive: Boolean = false,
+        ): ApiTransport =
+            if (!snapshot.isPublicApiConfigured || (vpnActive && snapshot.serverUrl.isNotBlank())) {
+                ApiTransport.TAILSCALE
+            } else {
+                ApiTransport.CLOUDFLARE
+            }
 
         /**
          * Synchronously inspects active Android networks for Tailscale VPN presence

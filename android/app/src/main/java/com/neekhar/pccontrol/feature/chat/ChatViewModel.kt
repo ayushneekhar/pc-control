@@ -5,6 +5,9 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -33,6 +36,10 @@ class ChatViewModel(
     private val _uiState = MutableStateFlow(buildInitialState())
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
 
+    /** Isolated draft flow so keystrokes in ChatComposer never recompose LazyColumn. */
+    private val _draft = MutableStateFlow("")
+    val draft: StateFlow<String> = _draft.asStateFlow()
+
     private val _events = MutableSharedFlow<ChatUiEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<ChatUiEvent> = _events.asSharedFlow()
 
@@ -46,13 +53,26 @@ class ChatViewModel(
     private var isNearBottom: Boolean = true
 
     private var sseJob: Job? = null
+    private var pauseGraceJob: Job? = null
     private var pollJob: Job? = null
+    private var persistJob: Job? = null
+    private var deltaFlushJob: Job? = null
+    private var pendingDeltaEvent: ChatSseEvent.Delta? = null
+    private var lastDeltaEmitMs: Long = 0L
+    private var lastDeltaMessageId: String? = null
     private var searchJob: Job? = null
     private var searchJumpJob: Job? = null
     private var lastServerSearchQuery: String = ""
     private var lastServerSearchMatches: List<ChatSearchMatchItem> = emptyList()
+    private val sendMutex = Mutex()
     private val modelApplyMutex = Mutex()
     private var pendingModelApplies: Int = 0
+    private var lastAgentSettingsFetchMs: Long = repository.getAgentSettingsCacheTimestamp() ?: 0L
+    private var lastPrewarmMs: Long = 0L
+    private val lastNormalEffortByEngine = mutableMapOf(
+        ChatEngines.CLAUDE to "medium",
+        ChatEngines.GEMINI to "medium",
+    )
 
     private fun buildInitialState(): ChatUiState {
         val cached = repository.loadCachedChatState()
@@ -72,22 +92,43 @@ class ChatViewModel(
         if (isForeground == visible) return
         isForeground = visible
         if (visible) {
-            refreshMessages(silent = true)
-            refreshAgentSettings()
-            startSseStream()
+            pauseGraceJob?.cancel()
+            pauseGraceJob = null
+            triggerPrewarm()
+            val hasWarmMessages = _uiState.value.messages.any { !it.optimistic && !it.isStreaming }
+            refreshMessages(silent = true, preferDelta = hasWarmMessages)
+            refreshAgentSettings(force = false)
+            if (sseJob?.isActive != true) {
+                startSseStream()
+            }
             updatePollingLoop()
         } else {
-            sseJob?.cancel()
-            sseJob = null
             pollJob?.cancel()
             pollJob = null
-            _uiState.update { it.copy(sseConnected = false) }
+            pauseGraceJob?.cancel()
+            pauseGraceJob = viewModelScope.launch {
+                delay(PAUSE_SSE_GRACE_MS)
+                if (!isForeground) {
+                    sseJob?.cancel()
+                    sseJob = null
+                    _uiState.update { it.copy(sseConnected = false) }
+                }
+            }
+        }
+    }
+
+    fun triggerPrewarm() {
+        val now = System.currentTimeMillis()
+        if (now - lastPrewarmMs < PREWARM_THROTTLE_MS) return
+        lastPrewarmMs = now
+        viewModelScope.launch {
+            repository.prewarmChat()
         }
     }
 
     fun onPushReceived(pushId: String) {
         if (pushId.startsWith("ota-trigger-")) return
-        refreshMessages(silent = true)
+        refreshMessages(silent = true, preferDelta = true)
     }
 
     fun onNearBottomChanged(nearBottom: Boolean) {
@@ -111,28 +152,87 @@ class ChatViewModel(
                     is ChatEventStreamItem.ConnectionChanged -> {
                         _uiState.update { it.copy(sseConnected = item.connected) }
                         if (item.connected) {
-                            if (hasConnectedOnce) {
-                                refreshMessages(silent = true)
-                            }
                             hasConnectedOnce = true
                         }
                         updatePollingLoop()
                     }
 
                     is ChatEventStreamItem.Event -> {
-                        val steeredSnapshot = snapshotSteeredIds()
-                        val next = ChatReducer.onSseEvent(
-                            state = _uiState.value,
-                            event = item.event,
-                            optimisticSteeredIds = steeredSnapshot,
-                            isNearBottom = isNearBottom,
-                        )
-                        _uiState.value = next
-                        persistIfRelevant(item.event, next)
-                        updatePollingLoop()
+                        val ev = item.event
+                        if (ev is ChatSseEvent.Delta) {
+                            handleDeltaEvent(ev)
+                        } else {
+                            cancelPendingDeltaFlush()
+                            val steeredSnapshot = snapshotSteeredIds()
+                            val next = ChatReducer.onSseEvent(
+                                state = _uiState.value,
+                                event = ev,
+                                optimisticSteeredIds = steeredSnapshot,
+                                isNearBottom = isNearBottom,
+                            )
+                            _uiState.value = next
+                            persistIfRelevant(ev, next)
+                            if (ev is ChatSseEvent.Snapshot && hasConnectedOnce && ev.replayGap) {
+                                refreshMessages(silent = true, preferDelta = true)
+                            }
+                            updatePollingLoop()
+                        }
                     }
                 }
             }
+        }
+    }
+
+    private fun handleDeltaEvent(event: ChatSseEvent.Delta) {
+        val now = System.currentTimeMillis()
+        val isFirstForMessage = lastDeltaMessageId != event.id
+        if (isFirstForMessage || (now - lastDeltaEmitMs) >= DELTA_UI_BATCH_MS) {
+            deltaFlushJob?.cancel()
+            deltaFlushJob = null
+            pendingDeltaEvent = null
+            lastDeltaEmitMs = now
+            lastDeltaMessageId = event.id
+            applyDeltaNow(event)
+            return
+        }
+        pendingDeltaEvent = event
+        if (deltaFlushJob?.isActive != true) {
+            val waitMs = (DELTA_UI_BATCH_MS - (now - lastDeltaEmitMs)).coerceAtLeast(16L)
+            deltaFlushJob = viewModelScope.launch {
+                delay(waitMs)
+                val latest = pendingDeltaEvent
+                pendingDeltaEvent = null
+                deltaFlushJob = null
+                if (latest != null) {
+                    lastDeltaEmitMs = System.currentTimeMillis()
+                    lastDeltaMessageId = latest.id
+                    applyDeltaNow(latest)
+                }
+            }
+        }
+    }
+
+    private fun cancelPendingDeltaFlush() {
+        deltaFlushJob?.cancel()
+        deltaFlushJob = null
+        pendingDeltaEvent = null
+    }
+
+    private fun applyDeltaNow(event: ChatSseEvent.Delta) {
+        val next = ChatReducer.onSseEvent(
+            state = _uiState.value,
+            event = event,
+            optimisticSteeredIds = snapshotSteeredIds(),
+            isNearBottom = isNearBottom,
+        )
+        _uiState.value = next
+    }
+
+    private fun schedulePersistChatState(messages: List<ChatMessage>, engine: String, hasMore: Boolean) {
+        persistJob?.cancel()
+        persistJob = viewModelScope.launch {
+            delay(CACHE_PERSIST_DEBOUNCE_MS)
+            repository.saveCachedChatStateAsync(messages, engine, hasMore)
         }
     }
 
@@ -142,15 +242,22 @@ class ChatViewModel(
             is ChatSseEvent.Snapshot,
             is ChatSseEvent.MessageDeleted,
             is ChatSseEvent.State,
-            -> repository.saveCachedChatState(state.messages, state.engine, state.hasMore)
+            -> schedulePersistChatState(state.messages, state.engine, state.hasMore)
 
-            is ChatSseEvent.Progress -> Unit
+            is ChatSseEvent.Progress,
+            is ChatSseEvent.Delta,
+            -> Unit
         }
     }
 
     private fun updatePollingLoop() {
         val s = _uiState.value
-        val shouldPoll = ChatLogic.shouldPollChat(s.messages, s.running, isForeground)
+        val shouldPoll = ChatLogic.shouldPollChat(
+            messages = s.messages,
+            running = s.running,
+            isForeground = isForeground,
+            sseConnected = s.sseConnected,
+        )
         if (!shouldPoll) {
             pollJob?.cancel()
             pollJob = null
@@ -160,11 +267,12 @@ class ChatViewModel(
         pollJob = viewModelScope.launch {
             while (isActive) {
                 val cur = _uiState.value
-                if (!ChatLogic.shouldPollChat(cur.messages, cur.running, isForeground)) break
-                val intervalMs = if (cur.sseConnected) SSE_FALLBACK_POLL_MS else ACTIVE_POLL_MS
-                delay(intervalMs)
-                if (!isActive || !isForeground) break
-                refreshMessages(silent = true)
+                if (!ChatLogic.shouldPollChat(cur.messages, cur.running, isForeground, sseConnected = cur.sseConnected)) {
+                    break
+                }
+                delay(DISCONNECTED_POLL_MS)
+                if (!isActive || !isForeground || _uiState.value.sseConnected) break
+                refreshMessages(silent = true, preferDelta = true)
             }
         }
     }
@@ -175,20 +283,32 @@ class ChatViewModel(
 
     // ---------------------------------------------------------------- Messages loading & pagination
 
-    fun refreshMessages(silent: Boolean = false) {
+    fun refreshMessages(silent: Boolean = false, preferDelta: Boolean = false) {
         viewModelScope.launch {
             if (!silent) {
                 _uiState.update { it.copy(error = null) }
             }
             try {
-                val res = repository.fetchMessages(before = null, limit = 50)
+                val afterId = if (preferDelta) {
+                    _uiState.value.messages
+                        .lastOrNull { !it.optimistic && !it.isPending && !it.isStreaming && !it.queued }
+                        ?.id
+                } else {
+                    null
+                }
+                val res = repository.fetchMessages(
+                    before = null,
+                    limit = 50,
+                    after = afterId,
+                    compact = afterId == null,
+                )
                 val next = ChatReducer.onMessagesLoaded(
                     state = _uiState.value,
                     response = res,
                     optimisticSteeredIds = snapshotSteeredIds(),
                 )
                 _uiState.value = next
-                repository.saveCachedChatState(next.messages, next.engine, next.hasMore)
+                schedulePersistChatState(next.messages, next.engine, next.hasMore)
                 updatePollingLoop()
             } catch (e: CancellationException) {
                 throw e
@@ -232,7 +352,11 @@ class ChatViewModel(
     // ---------------------------------------------------------------- Composer state & sending
 
     fun onDraftChanged(nextDraft: String) {
-        _uiState.update { it.copy(draft = nextDraft) }
+        val wasEmpty = _draft.value.isEmpty()
+        _draft.value = nextDraft
+        if (wasEmpty && nextDraft.isNotBlank()) {
+            triggerPrewarm()
+        }
     }
 
     fun dismissError() {
@@ -262,39 +386,44 @@ class ChatViewModel(
             )
         }
         viewModelScope.launch {
-            for (file in batch) {
-                try {
-                    val uploaded = repository.uploadAttachment(file)
-                    _uiState.update { state ->
-                        val nextAtts = if (state.pendingAttachments.size < MAX_ATTACHMENTS) {
-                            state.pendingAttachments + uploaded
-                        } else {
-                            state.pendingAttachments
+            coroutineScope {
+                batch.map { file ->
+                    async {
+                        try {
+                            val uploaded = repository.uploadAttachment(file)
+                            _uiState.update { state ->
+                                val nextAtts = if (state.pendingAttachments.size < MAX_ATTACHMENTS) {
+                                    state.pendingAttachments + uploaded
+                                } else {
+                                    state.pendingAttachments
+                                }
+                                state.copy(
+                                    pendingAttachments = nextAtts,
+                                    uploadingCount = (state.uploadingCount - 1).coerceAtLeast(0),
+                                )
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            _uiState.update { state ->
+                                state.copy(
+                                    uploadingCount = (state.uploadingCount - 1).coerceAtLeast(0),
+                                    error = e.message ?: "Failed to upload ${file.name}",
+                                )
+                            }
                         }
-                        state.copy(
-                            pendingAttachments = nextAtts,
-                            uploadingCount = (state.uploadingCount - 1).coerceAtLeast(0),
-                        )
                     }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    _uiState.update { state ->
-                        state.copy(
-                            uploadingCount = (state.uploadingCount - 1).coerceAtLeast(0),
-                            error = e.message ?: "Failed to upload ${file.name}",
-                        )
-                    }
-                }
+                }.awaitAll()
             }
         }
     }
 
     fun sendCurrentDraft() {
         val state = _uiState.value
-        if (!state.canSend) return
+        val currentDraft = _draft.value
+        if ((currentDraft.isBlank() && state.pendingAttachments.isEmpty()) || state.uploadingCount > 0) return
         sendMessagePayload(
-            text = state.draft,
+            text = currentDraft,
             attachments = state.pendingAttachments,
             clearComposer = true,
             replyTo = state.replyTo,
@@ -304,7 +433,6 @@ class ChatViewModel(
     }
 
     fun resendMessage(msg: ChatMessage) {
-        if (_uiState.value.sending) return
         sendMessagePayload(
             text = msg.text,
             attachments = msg.attachments.orEmpty(),
@@ -316,7 +444,6 @@ class ChatViewModel(
 
     fun retryAssistantError(msg: ChatMessage) {
         val state = _uiState.value
-        if (state.sending) return
         val idx = state.messages.indexOfFirst { it.id == msg.id }
         if (idx < 0) return
         val userMsg = ChatLogic.findPrecedingUserMessage(state.messages, idx) ?: return
@@ -338,7 +465,7 @@ class ChatViewModel(
         replaceQueuedMessageId: String? = null,
     ) {
         val trimmed = text.trim()
-        if ((trimmed.isEmpty() && attachments.isEmpty()) || _uiState.value.sending) return
+        if (trimmed.isEmpty() && attachments.isEmpty()) return
 
         val clientId = ChatLogic.makeClientId()
         val currentState = _uiState.value
@@ -360,59 +487,68 @@ class ChatViewModel(
         )
 
         isNearBottom = true
+        if (clearComposer) {
+            _draft.value = ""
+        }
         _uiState.update { ChatReducer.onOptimisticSend(it, optUser, clearComposer) }
         _events.tryEmit(ChatUiEvent.ScrollToBottom(animated = true))
 
         viewModelScope.launch {
-            try {
-                if (!replaceQueuedMessageId.isNullOrBlank()) {
-                    try {
-                        val delRes = repository.deleteQueuedMessage(replaceQueuedMessageId)
-                        _uiState.update { cur ->
-                            ChatReducer.onMessageDeleted(
-                                state = cur,
-                                deletedId = replaceQueuedMessageId,
-                                serverQueuedIds = delRes.queuedIds,
-                                serverRunning = delRes.running,
-                            )
+            sendMutex.withLock {
+                try {
+                    if (!replaceQueuedMessageId.isNullOrBlank()) {
+                        try {
+                            val delRes = repository.deleteQueuedMessage(replaceQueuedMessageId)
+                            _uiState.update { cur ->
+                                ChatReducer.onMessageDeleted(
+                                    state = cur,
+                                    deletedId = replaceQueuedMessageId,
+                                    serverQueuedIds = delRes.queuedIds,
+                                    serverRunning = delRes.running,
+                                )
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            // Original may have already started running; continue sending the edited text.
                         }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        // Original may have already started running; continue sending the edited text.
                     }
-                }
-                val res = repository.sendMessage(
-                    text = trimmed,
-                    clientId = clientId,
-                    attachments = attachments,
-                    replyToId = replyTo?.id,
-                )
-                val next = ChatReducer.onSendSuccess(
-                    state = _uiState.value,
-                    optUserId = optUser.id,
-                    response = res,
-                    optimisticSteeredIds = snapshotSteeredIds(),
-                )
-                _uiState.value = next
-                repository.saveCachedChatState(next.messages, next.engine, next.hasMore)
-                updatePollingLoop()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                _uiState.update { cur ->
-                    ChatReducer.onSendFailure(
-                        state = cur,
-                        optUserId = optUser.id,
-                        wasRunning = wasRunning,
-                        restoreComposer = clearComposer,
-                        restoreDraft = trimmed,
-                        restoreAttachments = attachments,
-                        restoreEdit = restoreEditOnError,
-                        restoreReply = replyTo,
-                        error = e.message ?: "Failed to send message",
-                        restoreEditingQueuedId = replaceQueuedMessageId,
+                    val res = repository.sendMessage(
+                        text = trimmed,
+                        clientId = clientId,
+                        attachments = attachments,
+                        replyToId = replyTo?.id,
                     )
+                    val next = ChatReducer.onSendSuccess(
+                        state = _uiState.value,
+                        optUserId = optUser.id,
+                        response = res,
+                        optimisticSteeredIds = snapshotSteeredIds(),
+                    )
+                    _uiState.value = next
+                    schedulePersistChatState(next.messages, next.engine, next.hasMore)
+                    updatePollingLoop()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    val shouldRestoreDraft = clearComposer && _draft.value.isBlank()
+                    if (shouldRestoreDraft) {
+                        _draft.value = trimmed
+                    }
+                    _uiState.update { cur ->
+                        ChatReducer.onSendFailure(
+                            state = cur,
+                            optUserId = optUser.id,
+                            wasRunning = wasRunning,
+                            restoreComposer = shouldRestoreDraft,
+                            restoreDraft = trimmed,
+                            restoreAttachments = attachments,
+                            restoreEdit = restoreEditOnError,
+                            restoreReply = replyTo,
+                            error = e.message ?: "Failed to send message",
+                            restoreEditingQueuedId = replaceQueuedMessageId,
+                        )
+                    }
                 }
             }
         }
@@ -432,14 +568,14 @@ class ChatViewModel(
                     serverRunning = res.running,
                 )
                 _uiState.value = next
-                repository.saveCachedChatState(next.messages, next.engine, next.hasMore)
+                schedulePersistChatState(next.messages, next.engine, next.hasMore)
                 _events.tryEmit(ChatUiEvent.ShowToast("Deleted queued message"))
                 updatePollingLoop()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 _uiState.update { it.copy(error = e.message ?: "Could not delete queued message") }
-                refreshMessages(silent = true)
+                refreshMessages(silent = true, preferDelta = true)
             }
         }
     }
@@ -452,7 +588,7 @@ class ChatViewModel(
 
         val afterTap = ChatReducer.onOptimisticSteer(_uiState.value, msg.id)
         _uiState.value = afterTap
-        repository.saveCachedChatState(afterTap.messages, afterTap.engine, afterTap.hasMore)
+        schedulePersistChatState(afterTap.messages, afterTap.engine, afterTap.hasMore)
 
         viewModelScope.launch {
             try {
@@ -464,7 +600,7 @@ class ChatViewModel(
                     optimisticSteeredIds = snapshotSteeredIds(),
                 )
                 _uiState.value = next
-                repository.saveCachedChatState(next.messages, next.engine, next.hasMore)
+                schedulePersistChatState(next.messages, next.engine, next.hasMore)
                 updatePollingLoop()
             } catch (e: CancellationException) {
                 optimisticSteeredIds.remove(msg.id)
@@ -481,8 +617,8 @@ class ChatViewModel(
                     optimisticSteeredIds = snapshotSteeredIds(),
                 )
                 _uiState.value = next
-                repository.saveCachedChatState(next.messages, next.engine, next.hasMore)
-                refreshMessages(silent = true)
+                schedulePersistChatState(next.messages, next.engine, next.hasMore)
+                refreshMessages(silent = true, preferDelta = true)
             }
         }
     }
@@ -490,10 +626,13 @@ class ChatViewModel(
     // ---------------------------------------------------------------- Reply, Edit & Quote Jump
 
     fun startReply(msg: ChatMessage) {
+        val prevEdit = _uiState.value.editingState
+        if (prevEdit != null) {
+            _draft.value = prevEdit.previousDraft
+        }
         _uiState.update { state ->
             val edit = state.editingState
             state.copy(
-                draft = edit?.previousDraft ?: state.draft,
                 pendingAttachments = edit?.previousAttachments ?: state.pendingAttachments,
                 editingState = null,
                 editingQueuedMessageId = null,
@@ -508,6 +647,8 @@ class ChatViewModel(
     }
 
     fun startEditMessage(msg: ChatMessage) {
+        val currentDraft = _draft.value
+        _draft.value = msg.text
         _uiState.update { state ->
             val prevEdit = state.editingState
             val isQueued = msg.isUser && !msg.optimistic && (msg.queued || msg.id in state.queuedIds)
@@ -516,11 +657,10 @@ class ChatViewModel(
                 editingState = EditingMessageState(
                     messageId = msg.id,
                     previewText = ChatLogic.formatMessagePreview(msg),
-                    previousDraft = prevEdit?.previousDraft ?: state.draft,
+                    previousDraft = prevEdit?.previousDraft ?: currentDraft,
                     previousAttachments = prevEdit?.previousAttachments ?: state.pendingAttachments,
                 ),
                 editingQueuedMessageId = if (isQueued) msg.id else null,
-                draft = msg.text,
                 pendingAttachments = msg.attachments.orEmpty(),
             )
         }
@@ -528,10 +668,10 @@ class ChatViewModel(
     }
 
     fun cancelEdit() {
+        val edit = _uiState.value.editingState ?: return
+        _draft.value = edit.previousDraft
         _uiState.update { state ->
-            val edit = state.editingState ?: return@update state
             state.copy(
-                draft = edit.previousDraft,
                 pendingAttachments = edit.previousAttachments,
                 editingState = null,
                 editingQueuedMessageId = null,
@@ -750,7 +890,7 @@ class ChatViewModel(
                 val res = repository.startNewChat()
                 val next = ChatReducer.onNewChatSuccess(_uiState.value, res)
                 _uiState.value = next
-                repository.saveCachedChatState(next.messages, next.engine, next.hasMore)
+                schedulePersistChatState(next.messages, next.engine, next.hasMore)
                 isNearBottom = true
                 _events.tryEmit(ChatUiEvent.ScrollToBottom(animated = true))
             } catch (e: CancellationException) {
@@ -787,11 +927,19 @@ class ChatViewModel(
 
     // ---------------------------------------------------------------- Model & Effort picker
 
-    fun refreshAgentSettings() {
+    fun refreshAgentSettings(force: Boolean = true) {
+        val now = System.currentTimeMillis()
+        if (!force &&
+            _uiState.value.agentSettings != null &&
+            (now - lastAgentSettingsFetchMs) < AGENT_SETTINGS_TTL_MS
+        ) {
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(settingsLoading = true, settingsError = null) }
             try {
                 val settings = repository.getAgentSettings()
+                lastAgentSettingsFetchMs = System.currentTimeMillis()
                 _uiState.update { it.copy(agentSettings = settings, settingsLoading = false, settingsError = null) }
             } catch (e: CancellationException) {
                 throw e
@@ -804,6 +952,38 @@ class ChatViewModel(
                 }
             }
         }
+    }
+
+    /** 1-tap Fast effort toggle: switches active engine between "low" and prior normal effort ("medium" default). */
+    fun toggleFastEffort() {
+        val state = _uiState.value
+        val engine = state.engine
+        val settings = state.agentSettings
+        val currentEffort = if (engine == ChatEngines.CLAUDE) {
+            settings?.claude?.effort.orEmpty()
+        } else {
+            settings?.gemini?.thoughtLevel.orEmpty()
+        }
+        val isCurrentlyFast = currentEffort.equals("low", ignoreCase = true)
+        val targetEffort = if (isCurrentlyFast) {
+            lastNormalEffortByEngine[engine]?.takeIf { !it.equals("low", ignoreCase = true) } ?: "medium"
+        } else {
+            if (currentEffort.isNotBlank()) {
+                lastNormalEffortByEngine[engine] = currentEffort
+            }
+            "low"
+        }
+        val patch = if (engine == ChatEngines.CLAUDE) {
+            ChatAgentSettingsPatch(claude = ClaudeSettingsPatch(effort = targetEffort))
+        } else {
+            ChatAgentSettingsPatch(gemini = GeminiSettingsPatch(thoughtLevel = targetEffort))
+        }
+        applyModelSelection(AgentSelectionResult(engine = engine, patch = patch))
+        _events.tryEmit(
+            ChatUiEvent.ShowToast(
+                if (targetEffort == "low") "Fast mode (low effort)" else "Effort: $targetEffort",
+            ),
+        )
     }
 
     fun clearApplyModelError() {
@@ -854,7 +1034,7 @@ class ChatViewModel(
                     if (engineChanged) {
                         repository.switchAgent(selection.engine)
                         val cur = _uiState.value
-                        repository.saveCachedChatState(cur.messages, cur.engine, cur.hasMore)
+                        schedulePersistChatState(cur.messages, cur.engine, cur.hasMore)
                     }
                 }
                 _uiState.update { it.copy(applyModelError = null) }
@@ -907,16 +1087,23 @@ class ChatViewModel(
     }
 
     override fun onCleared() {
+        pauseGraceJob?.cancel()
         sseJob?.cancel()
         pollJob?.cancel()
+        persistJob?.cancel()
+        deltaFlushJob?.cancel()
         searchJob?.cancel()
         searchJumpJob?.cancel()
         super.onCleared()
     }
 
     companion object {
-        private const val ACTIVE_POLL_MS = 1_000L
-        private const val SSE_FALLBACK_POLL_MS = 3_000L
+        private const val DISCONNECTED_POLL_MS = 1_500L
+        private const val PAUSE_SSE_GRACE_MS = 30_000L
+        private const val AGENT_SETTINGS_TTL_MS = 5L * 60L * 1000L
+        private const val CACHE_PERSIST_DEBOUNCE_MS = 500L
+        private const val DELTA_UI_BATCH_MS = 65L
+        private const val PREWARM_THROTTLE_MS = 45_000L
         private const val SEARCH_DEBOUNCE_MS = 220L
         private const val MAX_SEARCH_LOAD_PAGES = 6
 

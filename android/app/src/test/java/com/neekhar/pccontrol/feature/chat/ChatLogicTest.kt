@@ -918,4 +918,120 @@ class ChatLogicTest {
         assertNull(ChatLogic.formatStepRelativeTime(95.0, 100.0))
         assertNull(ChatLogic.formatStepRelativeTime(105.0, 0.0))
     }
+
+    // ---------------------------------------------------------------- Streaming Deltas, SSE Replay & Delta Sync
+
+    @Test
+    fun parseChatSseBlocks_parsesEventIdAndStreamingDelta() {
+        val raw = buildString {
+            append("id: 42\n")
+            append("event: snapshot\n")
+            append("""data: {"engine":"gemini","running":true,"queued_ids":[],"last_event_id":42,"replay_gap":false,"ts":100}""")
+            append("\n\n")
+            append("id: 43\n")
+            append("event: delta\n")
+            append("""data: {"id":"a1","reply_to":"u1","engine":"gemini","text":"Hello wor","delta":"wor","created_at":101.0,"running":true,"ts":101}""")
+            append("\n\n")
+        }
+        val parsed = ChatLogic.parseChatSseBlocks(raw)
+        assertEquals("43", parsed.lastEventId)
+        assertEquals(2, parsed.events.size)
+
+        val snap = parsed.events[0] as ChatSseEvent.Snapshot
+        assertEquals(42L, snap.lastEventId)
+        assertFalse(snap.replayGap)
+
+        val delta = parsed.events[1] as ChatSseEvent.Delta
+        assertEquals("a1", delta.id)
+        assertEquals("Hello wor", delta.text)
+        assertEquals("wor", delta.delta)
+        assertTrue(delta.running)
+    }
+
+    @Test
+    fun reducer_streamingDeltaTransitionsSmoothlyToDoneAndSuppressesDuplicateShimmer() {
+        val s0 = ChatUiState(
+            messages = listOf(
+                ChatMessage(id = "u1", role = ChatRoles.USER, engine = ChatEngines.GEMINI, text = "hi", createdAt = 10.0),
+            ),
+            engine = ChatEngines.GEMINI,
+            running = true,
+            loadingInitial = false,
+        )
+        // Before first token, thinking indicator is appended.
+        assertEquals(listOf("u1", THINKING_INDICATOR_ID), s0.listItems.map { it.id })
+
+        // First delta replaces shimmer with live streaming bubble.
+        val s1 = ChatReducer.onSseEvent(
+            state = s0,
+            event = ChatSseEvent.Delta(
+                id = "a1",
+                replyTo = "u1",
+                engine = ChatEngines.GEMINI,
+                text = "Hello",
+                delta = "Hello",
+                createdAt = 11.0,
+                running = true,
+                ts = 11L,
+            ),
+        )
+        assertEquals(listOf("u1", "a1"), s1.listItems.map { it.id })
+        assertTrue(s1.messages.last().isStreaming)
+        assertEquals("Hello", s1.messages.last().text)
+
+        // Final done message with same id replaces streaming bubble cleanly in-place.
+        val s2 = ChatReducer.onSseEvent(
+            state = s1,
+            event = ChatSseEvent.Message(
+                message = ChatMessage(
+                    id = "a1",
+                    role = ChatRoles.ASSISTANT,
+                    engine = ChatEngines.GEMINI,
+                    text = "Hello world!",
+                    createdAt = 11.0,
+                    status = ChatStatuses.DONE,
+                ),
+                running = false,
+                engine = ChatEngines.GEMINI,
+                progress = null,
+                hasProgressField = true,
+                steered = null,
+                removedMessageId = null,
+                ts = 12L,
+            ),
+            isNearBottom = false,
+        )
+        assertEquals(listOf("u1", "a1"), s2.listItems.map { it.id })
+        assertFalse(s2.messages.last().isStreaming)
+        assertEquals("Hello world!", s2.messages.last().text)
+        assertEquals(1, s2.unreadCount)
+    }
+
+    @Test
+    fun shouldPollChat_stopsPollingWhileSseConnected_andDeltaSyncMergesIncrementally() {
+        val msgs = listOf(
+            ChatMessage(id = "m1", role = ChatRoles.USER, text = "first", createdAt = 1.0),
+            ChatMessage(id = "m2", role = ChatRoles.ASSISTANT, text = "reply 1", createdAt = 2.0),
+        )
+        assertFalse(ChatLogic.shouldPollChat(msgs, running = true, isForeground = true, sseConnected = true))
+        assertTrue(ChatLogic.shouldPollChat(msgs, running = true, isForeground = true, sseConnected = false))
+        assertFalse(ChatLogic.shouldPollChat(msgs, running = true, isForeground = false, sseConnected = false))
+
+        val deltaRes = ChatMessagesResponse(
+            messages = listOf(
+                ChatMessage(id = "m3", role = ChatRoles.USER, text = "second", createdAt = 3.0),
+            ),
+            engine = ChatEngines.GEMINI,
+            running = false,
+            delta = true,
+            afterFound = true,
+            hasMore = false,
+        )
+        val updated = ChatReducer.onMessagesLoaded(
+            state = ChatUiState(messages = msgs, hasMore = true, loadingInitial = false),
+            response = deltaRes,
+        )
+        assertEquals(listOf("m1", "m2", "m3"), updated.messages.map { it.id })
+        assertTrue(updated.hasMore)
+    }
 }

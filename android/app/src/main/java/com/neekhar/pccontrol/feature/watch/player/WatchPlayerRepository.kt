@@ -132,7 +132,7 @@ class WatchPlayerRepository(
             throw e
         } catch (t: Throwable) {
             // Best-effort prefetch; swallow network/serialization errors silently.
-            deferred.complete(ApiResult.Error(t.message ?: "Prefetch failed"))
+            deferred.complete(ApiResult.Error(statusCode = 0, message = t.message ?: "Prefetch failed", cause = t))
         } finally {
             inFlightPrefetches.remove(key, deferred)
         }

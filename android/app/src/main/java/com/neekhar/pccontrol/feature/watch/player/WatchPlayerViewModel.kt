@@ -656,7 +656,7 @@ class WatchPlayerViewModel(
                 delay(PERIODIC_SYNC_MS)
                 val st = _uiState.value
                 if (st.isPlaying && st.jellyfinItemId.isNotBlank() && canPersistPosition(st)) {
-                    sendOnlineProgressSnapshot(st, event = "progress", isPaused = false)
+                    sendOnlineProgressSnapshot(st, positionMs = latestPositionMs, event = "progress", isPaused = false)
                 }
             }
         }

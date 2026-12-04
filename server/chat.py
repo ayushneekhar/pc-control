@@ -15,13 +15,16 @@ from __future__ import annotations
 import base64
 import collections
 import dataclasses
+import http.client
 import inspect
+import io
 import json
 import mimetypes
 import os
 import queue
 import re
 import secrets
+import socket
 import subprocess
 import sys
 import threading
@@ -89,12 +92,17 @@ DEFAULT_MAX_BYTES = 2 * 1024 * 1024
 DEFAULT_KEEP_MESSAGES = 500
 DISPATCH_TIMEOUT = 900.0
 DEFAULT_T3_POLL_WAIT_MS = 2000
+DEFAULT_ACTIVITY_POLL_INTERVAL_S = 0.22
 T3_EVENTS_PROTOCOL_VERSION = "2026-07-28"
-DEFAULT_CONTINUATION_GRACE_S = 0.6
+DEFAULT_CONTINUATION_GRACE_S = 0.0
 _MAX_CONTINUATION_RUNS = 10
 _DELIVERED_MSG_ID_LIMIT = 500
 _DELIVERED_RUN_ID_LIMIT = 200
-PROGRESS_MIN_INTERVAL = 0.5
+PROGRESS_MIN_INTERVAL = 0.15
+DELTA_MIN_INTERVAL = 0.06
+SSE_EVENT_RING_SIZE = 128
+PREWARM_COOLDOWN_S = 30.0
+COMPACT_FULL_STEPS_TAIL = 10
 MAX_PROGRESS_STEPS = 40
 MAX_PROGRESS_STEP_LEN = 110
 DEFAULT_CLAUDE_MODEL = "claude-opus-5-5"
@@ -236,7 +244,7 @@ def _prepend_reply_context(target: dict[str, Any], user_text: str) -> str:
     return f"{tag}\n{user_text}" if user_text else tag
 
 
-def _public_message(msg: dict[str, Any]) -> dict[str, Any]:
+def _public_message(msg: dict[str, Any], *, strip_progress_steps: bool = False) -> dict[str, Any]:
     out = dict(msg)
     atts = out.get("attachments")
     if isinstance(atts, list):
@@ -245,21 +253,41 @@ def _public_message(msg: dict[str, Any]) -> dict[str, Any]:
             for a in atts
             if isinstance(a, dict)
         ]
+    if strip_progress_steps:
+        prog = out.get("progress")
+        if isinstance(prog, dict) and "steps" in prog:
+            out["progress"] = {k: v for k, v in prog.items() if k != "steps"}
     return out
 
 
 # ---------------------------------------------------------------- chat-only auth
+
+_CHAT_TOKEN_CACHE_LOCK = threading.Lock()
+_CHAT_TOKEN_CACHE: dict[str, tuple[tuple[int, int], str | None]] = {}
 
 
 def load_chat_token(token_file: str | None = None) -> str | None:
     """Read optional chat bearer token from ~/.config/pc-control/chat-token. Returns None if absent/empty."""
     path = token_file if token_file is not None else CHAT_TOKEN_FILE
     try:
+        st = os.stat(path)
+    except OSError:
+        with _CHAT_TOKEN_CACHE_LOCK:
+            _CHAT_TOKEN_CACHE.pop(path, None)
+        return None
+    sig = (st.st_mtime_ns, st.st_size)
+    with _CHAT_TOKEN_CACHE_LOCK:
+        cached = _CHAT_TOKEN_CACHE.get(path)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+    try:
         with open(path, encoding="utf-8") as f:
-            tok = f.read().strip()
-        return tok if tok else None
+            tok = f.read().strip() or None
     except OSError:
         return None
+    with _CHAT_TOKEN_CACHE_LOCK:
+        _CHAT_TOKEN_CACHE[path] = (sig, tok)
+    return tok
 
 
 def chat_token_authorized(headers: Any, token_file: str | None = None) -> bool:
@@ -383,7 +411,6 @@ class ChatHistoryStore:
         fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
             os.write(fd, line)
-            os.fsync(fd)
         finally:
             os.close(fd)
         self._line_count += 1
@@ -420,6 +447,22 @@ class ChatHistoryStore:
                 pass
             raise
         self._line_count = len(kept)
+
+    def append_memory(self, message: dict[str, Any]) -> dict[str, Any]:
+        """Append message to in-memory state immediately without blocking on disk I/O."""
+        rec = dict(message)
+        with self._lock:
+            self._messages.append(rec)
+            self._by_id[rec["id"]] = rec
+            cid = rec.get("client_id")
+            if isinstance(cid, str) and cid and rec.get("role") == "user":
+                self._by_client_id[cid] = rec["id"]
+            return dict(rec)
+
+    def persist_record(self, record: dict[str, Any]) -> None:
+        """Persist a previously appended record to JSONL on disk."""
+        with self._lock:
+            self._append_raw_locked(dict(record))
 
     def append(self, message: dict[str, Any]) -> dict[str, Any]:
         rec = dict(message)
@@ -538,6 +581,24 @@ class ChatHistoryStore:
             has_more = len(window) > lim
             chunk = window[-lim:]
             return [dict(m) for m in chunk], has_more
+
+    def get_messages_after(
+        self,
+        after_id: str,
+        *,
+        limit: int = DEFAULT_LIMIT,
+    ) -> tuple[list[dict[str, Any]], bool, bool]:
+        """Return (messages, has_more, after_found) for delta sync after `after_id`."""
+        lim = max(1, min(MAX_LIMIT, int(limit)))
+        with self._lock:
+            idx = next((i for i, m in enumerate(self._messages) if m.get("id") == after_id), None)
+            if idx is None:
+                has_more = len(self._messages) > lim
+                return [dict(m) for m in self._messages[-lim:]], has_more, False
+            tail = self._messages[idx + 1 :]
+            if len(tail) > lim:
+                return [dict(m) for m in tail[-lim:]], True, True
+            return [dict(m) for m in tail], idx > 0, True
 
     def search(
         self,
@@ -769,10 +830,9 @@ class T3DeliveryStateStore:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
+                json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
                 f.write("\n")
                 f.flush()
-                os.fsync(f.fileno())
             os.replace(tmp, self.path)
         except Exception:
             try:
@@ -1100,13 +1160,14 @@ class T3RunCoordinator:
 
 
 class T3Client:
-    """Minimal stdlib MCP-over-HTTP client for T3 Code (matches ~/agent/t3call.py)."""
+    """Minimal stdlib MCP-over-HTTP client for T3 Code with persistent keep-alive pooling."""
 
     def __init__(
         self,
         mcp_url: str = T3_MCP_URL,
         credentials_file: str = T3_CREDENTIALS_FILE,
         timeout: float = 60.0,
+        pool_size: int = 8,
     ) -> None:
         self.mcp_url = mcp_url.rstrip("/")
         self.credentials_file = credentials_file
@@ -1115,6 +1176,53 @@ class T3Client:
         self._session_id: str | None = None
         self._token: str = ""
         self._req_id = 1
+        parsed = urllib.parse.urlsplit(self.mcp_url)
+        self._scheme = (parsed.scheme or "http").lower()
+        self._host = parsed.hostname or "127.0.0.1"
+        self._port = parsed.port or (443 if self._scheme == "https" else 80)
+        path = parsed.path or "/"
+        self._rpc_path = f"{path}?{parsed.query}" if parsed.query else path
+        self._conn_pool: queue.LifoQueue[http.client.HTTPConnection] = queue.LifoQueue(
+            maxsize=max(2, int(pool_size))
+        )
+
+    def _acquire_conn(self) -> tuple[http.client.HTTPConnection, bool]:
+        try:
+            conn = self._conn_pool.get_nowait()
+            return conn, True
+        except queue.Empty:
+            if self._scheme == "https":
+                conn = http.client.HTTPSConnection(self._host, self._port, timeout=self.timeout)
+            else:
+                conn = http.client.HTTPConnection(self._host, self._port, timeout=self.timeout)
+            return conn, False
+
+    def _release_conn(self, conn: http.client.HTTPConnection) -> None:
+        try:
+            self._conn_pool.put_nowait(conn)
+        except queue.Full:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _close_conn(conn: http.client.HTTPConnection | None) -> None:
+        if conn is None:
+            return
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _configure_nodelay(conn: http.client.HTTPConnection) -> None:
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
 
     def _load_token(self) -> str:
         try:
@@ -1150,23 +1258,62 @@ class T3Client:
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
             "Authorization": f"Bearer {token}",
+            "Connection": "keep-alive",
         }
         if sid:
             headers["mcp-session-id"] = sid
-        req = urllib.request.Request(
-            self.mcp_url,
-            data=json.dumps(body).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
-                sid2 = resp.headers.get("mcp-session-id")
-        except urllib.error.HTTPError:
-            raise
-        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as exc:
-            raise RuntimeError(f"T3 Code unreachable: {exc}") from None
+        encoded_body = json.dumps(body, separators=(",", ":")).encode("utf-8")
+
+        raw = ""
+        sid2: str | None = None
+        for attempt in range(2):
+            conn, reused = self._acquire_conn()
+            keep_alive = False
+            try:
+                if conn.sock is None:
+                    conn.connect()
+                    self._configure_nodelay(conn)
+                conn.request("POST", self._rpc_path, body=encoded_body, headers=headers)
+                resp = conn.getresponse()
+                raw_bytes = resp.read()
+                status = resp.status
+                reason = resp.reason
+                sid2 = resp.getheader("mcp-session-id")
+                conn_hdr = (resp.getheader("Connection") or "").lower()
+                keep_alive = (not resp.will_close) and ("close" not in conn_hdr)
+                if status >= 400:
+                    fp = io.BytesIO(raw_bytes)
+                    if keep_alive:
+                        self._release_conn(conn)
+                    else:
+                        self._close_conn(conn)
+                    raise urllib.error.HTTPError(
+                        self.mcp_url, status, reason, resp.headers, fp
+                    )
+                raw = raw_bytes.decode("utf-8", errors="replace")
+                if keep_alive:
+                    self._release_conn(conn)
+                else:
+                    self._close_conn(conn)
+                break
+            except urllib.error.HTTPError:
+                raise
+            except (
+                http.client.RemoteDisconnected,
+                http.client.BadStatusLine,
+                http.client.CannotSendRequest,
+                http.client.ResponseNotReady,
+                ConnectionError,
+                BrokenPipeError,
+                OSError,
+            ) as exc:
+                self._close_conn(conn)
+                if reused and attempt == 0:
+                    continue
+                raise RuntimeError(f"T3 Code unreachable: {exc}") from None
+            except TimeoutError as exc:
+                self._close_conn(conn)
+                raise RuntimeError(f"T3 Code unreachable: {exc}") from None
 
         payload_txt = raw
         for line in raw.splitlines():
@@ -1176,6 +1323,17 @@ class T3Client:
             return None, sid2
         parsed = json.loads(payload_txt)
         return (parsed if isinstance(parsed, dict) else {"value": parsed}), sid2
+
+    def prewarm(self) -> bool:
+        """Warm the T3 MCP session and keep-alive HTTP socket without issuing any LLM turn."""
+        try:
+            with self._lock:
+                token = self._get_token_locked()
+                if not self._session_id:
+                    self._init_session_locked(token)
+            return True
+        except Exception:
+            return False
 
     def _init_session_locked(self, token: str) -> str:
         _, sid = self._post_rpc(
@@ -1717,6 +1875,7 @@ class T3ThreadAdapter:
         workdir: str = AGENT_WORKDIR,
         timeout: float = DISPATCH_TIMEOUT,
         poll_wait_ms: int = DEFAULT_T3_POLL_WAIT_MS,
+        activity_poll_interval_s: float = DEFAULT_ACTIVITY_POLL_INTERVAL_S,
         retry_delay: float | None = None,
         continuation_grace_s: float | None = None,
         thread_title: str | None = None,
@@ -1729,6 +1888,7 @@ class T3ThreadAdapter:
         self.workdir = workdir
         self.timeout = float(timeout)
         self.poll_wait_ms = max(50, int(poll_wait_ms))
+        self.activity_poll_interval_s = max(0.0, float(activity_poll_interval_s))
         self.retry_delay = self._WAIT_RETRY_DELAY if retry_delay is None else float(retry_delay)
         if continuation_grace_s is not None:
             self.continuation_grace_s = max(0.0, float(continuation_grace_s))
@@ -1742,6 +1902,7 @@ class T3ThreadAdapter:
             self.engine_label = engine_label
         if bootstrap_prompt is not None:
             self.bootstrap_prompt = bootstrap_prompt
+        self._last_known_run_id: dict[str, str] = {}
 
     def _read_thread_state(self) -> dict[str, Any]:
         try:
@@ -1786,6 +1947,90 @@ class T3ThreadAdapter:
             return True
         except Exception:
             return False
+
+    def rotate_thread(self, *, archive_old: bool = True) -> dict[str, Any]:
+        """Create a fresh idle T3 thread on /chat/new and best-effort archive the previous one."""
+        state = self._read_thread_state()
+        old_tid = state.get("thread_id")
+        old_tid_str = old_tid.strip() if isinstance(old_tid, str) and old_tid.strip() else None
+        project_id = (
+            state.get("project_id")
+            if isinstance(state.get("project_id"), str) and state.get("project_id")
+            else self._find_or_create_project()
+        )
+        model_sel = self._model_selection()
+        launched = self.client.call_tool(
+            "t3_thread_launch",
+            {
+                "projectId": project_id,
+                "title": self.thread_title,
+                "modelSelection": model_sel,
+                "runtimeMode": "full-access",
+                "interactionMode": "default",
+            },
+        )
+        thread_obj = launched.get("thread") if isinstance(launched.get("thread"), dict) else {}
+        new_tid = launched.get("threadId") or thread_obj.get("threadId")
+        if not isinstance(new_tid, str) or not new_tid.strip():
+            raise RuntimeError("t3_thread_launch returned no threadId")
+        new_tid_str = new_tid.strip()
+        new_state = dict(state)
+        new_state.update(
+            {
+                "thread_id": new_tid_str,
+                "project_id": project_id,
+                "title": self.thread_title,
+                "instance_id": model_sel.get("instanceId"),
+                "needs_bootstrap": bool(self.bootstrap_prompt),
+            }
+        )
+        self._write_thread_state(new_state)
+        self._last_known_run_id.pop(new_tid_str, None)
+        if old_tid_str and old_tid_str != new_tid_str:
+            self._last_known_run_id.pop(old_tid_str, None)
+            if archive_old:
+                def _archive() -> None:
+                    try:
+                        self.client.call_tool(
+                            "t3_thread_organize",
+                            {"threadId": old_tid_str, "action": "archive"},
+                        )
+                    except Exception:
+                        pass
+
+                t = threading.Thread(target=_archive, name="pcapi-t3-archive", daemon=True)
+                t.start()
+        return {"thread_id": new_tid_str, "previous_thread_id": old_tid_str, "project_id": project_id}
+
+    def prewarm(self, delivery_store: T3DeliveryStateStore | None = None) -> dict[str, Any]:
+        """Pre-warm T3 HTTP keep-alive session and cache thread position without any LLM turn."""
+        warmed_client = bool(getattr(self.client, "prewarm", lambda: False)())
+        tid = self.active_thread_id()
+        primed_pos = False
+        if tid and delivery_store is not None and delivery_store.last_position(tid) is None:
+            try:
+                head = self.client.call_tool(
+                    "t3_thread_read",
+                    {"threadId": tid, "view": "activity", "limit": 1},
+                )
+                head_thread = head.get("thread") if isinstance(head.get("thread"), dict) else {}
+                prev_rid = head_thread.get("latestRunId")
+                if isinstance(prev_rid, str) and prev_rid.strip():
+                    self._last_known_run_id[tid] = prev_rid.strip()
+                items = head.get("items") if isinstance(head.get("items"), list) else []
+                pos: int | None = None
+                if items and isinstance(items[0], dict) and isinstance(items[0].get("position"), int):
+                    pos = int(items[0]["position"])
+                elif isinstance(head.get("nextPosition"), int):
+                    pos = max(-1, int(head["nextPosition"]))
+                elif isinstance(head_thread.get("itemCount"), int):
+                    pos = int(head_thread["itemCount"]) - 1
+                if pos is not None:
+                    delivery_store.record_consumed(tid, max_position=pos)
+                    primed_pos = True
+            except Exception:
+                pass
+        return {"warmed_client": warmed_client, "thread_id": tid, "primed_pos": primed_pos}
 
     def _find_or_create_project(self) -> str:
         target_real = os.path.realpath(os.path.expanduser(self.workdir))
@@ -2067,11 +2312,13 @@ class T3ThreadAdapter:
         run_id: str | None,
         prev_latest_run_id: str | None,
         seen_items: dict[str, str],
-        on_step: Callable[..., None],
+        on_step: Callable[..., None] | None,
         accepts_kw: bool,
         accepts_pos3: bool,
+        on_delta: Callable[[str], None] | None = None,
+        stream_state: dict[str, Any] | None = None,
     ) -> int:
-        """Fetch incremental T3 activity items and forward new/updated steps to `on_step`.
+        """Fetch incremental T3 activity items and forward new/updated steps & assistant text deltas.
 
         Returns the updated `after_pos` cursor (advancing only past completed items so
         `in_progress` items are re-checked on the next poll and updated in place).
@@ -2086,7 +2333,7 @@ class T3ThreadAdapter:
                         "view": "activity",
                         "afterPosition": cur_after,
                         "limit": 50,
-                        "maxCharsPerItem": 2000,
+                        "maxCharsPerItem": 20000,
                     },
                 )
             except Exception:
@@ -2118,6 +2365,30 @@ class T3ThreadAdapter:
                 elif prev_latest_run_id and item_run_id == prev_latest_run_id:
                     continue
 
+                item_type = str(item.get("type") or "").strip().lower()
+                if item_type == "assistant_message" and on_delta is not None and stream_state is not None:
+                    raw_text = str(item.get("text") or "")
+                    if raw_text:
+                        raw_id = item.get("itemId")
+                        aid = (
+                            str(raw_id)
+                            if isinstance(raw_id, str) and raw_id
+                            else f"pos:{pos}" if isinstance(pos, int) else "assistant:0"
+                        )
+                        texts_map: dict[str, str] = stream_state.setdefault("texts", {})
+                        if texts_map.get(aid) != raw_text:
+                            texts_map[aid] = raw_text
+                            combined = "\n\n".join(v for v in texts_map.values() if v)
+                            if combined and combined != stream_state.get("last_emitted"):
+                                stream_state["last_emitted"] = combined
+                                try:
+                                    on_delta(combined)
+                                except Exception:
+                                    pass
+                    continue
+
+                if on_step is None:
+                    continue
                 formatted = format_t3_activity_item(item)
                 if formatted is None:
                     continue
@@ -2447,116 +2718,203 @@ class T3ThreadAdapter:
         session: _ActiveSendSession | None,
         on_unsolicited_runs: Callable[[str, list[dict[str, Any]]], None] | None,
         is_primary: bool,
+        on_delta: Callable[[str], None] | None = None,
+        stream_state: dict[str, Any] | None = None,
     ) -> tuple[str | None, str, dict[str, Any], int]:
-        """Block via `t3_thread_wait` + incremental activity polling until `run_id` settles."""
+        """Block via `t3_thread_wait` with decoupled 200-250ms activity/delta polling until `run_id` settles."""
         last_waited: dict[str, Any] = {}
-        while True:
-            if is_stopped is not None and is_stopped():
-                return run_id, "interrupted", last_waited, activity_pos
+        poll_lock = threading.Lock()
+        shared_state: dict[str, Any] = {
+            "activity_pos": activity_pos,
+            "run_id": run_id,
+            "prev_latest_run_id": prev_latest_run_id,
+            "allow_poll": True,
+        }
+        stop_poller = threading.Event()
+        poller_thread: threading.Thread | None = None
 
-            promoted_id = get_promoted_run_id() if (is_primary and get_promoted_run_id is not None) else None
-            if promoted_id and promoted_id != run_id:
-                run_id = promoted_id
-                queued_run_id = None
-                active_run_id = promoted_id
-                is_t3_queued = False
-                if prev_latest_run_id == run_id:
-                    prev_latest_run_id = None
-                if coordinator is not None and session is not None:
+        use_bg_poller = (
+            (on_step is not None or on_delta is not None)
+            and self.activity_poll_interval_s > 0.0
+            and self.poll_wait_ms >= 500
+        )
+
+        if use_bg_poller:
+            def _bg_poll_loop() -> None:
+                # Short initial wait lets fast mock/already-settled calls finish without an extra RPC.
+                first_delay = min(0.18, self.activity_poll_interval_s)
+                if stop_poller.wait(first_delay):
+                    return
+                while not stop_poller.is_set():
+                    if is_stopped is not None and is_stopped():
+                        return
+                    if time.monotonic() >= deadline:
+                        return
+                    with poll_lock:
+                        allow = bool(shared_state["allow_poll"])
+                        cur_pos = int(shared_state["activity_pos"])
+                        cur_rid = shared_state["run_id"]
+                        cur_prev = shared_state["prev_latest_run_id"]
+                    if allow:
+                        new_pos = self._poll_activity(
+                            thread_id,
+                            after_pos=cur_pos,
+                            run_id=cur_rid,
+                            prev_latest_run_id=cur_prev,
+                            seen_items=seen_activity_items,
+                            on_step=on_step,
+                            accepts_kw=accepts_kw,
+                            accepts_pos3=accepts_pos3,
+                            on_delta=on_delta,
+                            stream_state=stream_state,
+                        )
+                        with poll_lock:
+                            if new_pos > shared_state["activity_pos"]:
+                                shared_state["activity_pos"] = new_pos
+                    if stop_poller.wait(self.activity_poll_interval_s):
+                        return
+
+            poller_thread = threading.Thread(
+                target=_bg_poll_loop,
+                name="pcapi-t3-act-poll",
+                daemon=True,
+            )
+            poller_thread.start()
+
+        try:
+            while True:
+                if is_stopped is not None and is_stopped():
+                    with poll_lock:
+                        activity_pos = int(shared_state["activity_pos"])
+                    return run_id, "interrupted", last_waited, activity_pos
+
+                promoted_id = get_promoted_run_id() if (is_primary and get_promoted_run_id is not None) else None
+                if promoted_id and promoted_id != run_id:
+                    run_id = promoted_id
+                    queued_run_id = None
+                    active_run_id = promoted_id
+                    is_t3_queued = False
+                    if prev_latest_run_id == run_id:
+                        prev_latest_run_id = None
+                    with poll_lock:
+                        shared_state["run_id"] = run_id
+                        shared_state["prev_latest_run_id"] = prev_latest_run_id
+                    if coordinator is not None and session is not None:
+                        pre = coordinator.register_run(session, run_id, is_primary=is_primary)
+                        if pre and on_unsolicited_runs is not None:
+                            on_unsolicited_runs(thread_id, pre)
+                    notify_t3_state(run_id, queued_run_id, active_run_id, is_t3_queued)
+
+                remaining_ms = int((deadline - time.monotonic()) * 1000)
+                if remaining_ms <= 0:
+                    raise RuntimeError(f"Timed out waiting for {self.engine_label} reply")
+                effective_wait_ms = max(self.poll_wait_ms, 5000) if use_bg_poller else self.poll_wait_ms
+                wait_args: dict[str, Any] = {
+                    "threadId": thread_id,
+                    "timeoutMs": min(effective_wait_ms, remaining_ms),
+                }
+                if run_id:
+                    wait_args["runId"] = run_id
+                waited = self.client.call_tool("t3_thread_wait", wait_args)
+                last_waited = waited if isinstance(waited, dict) else {}
+
+                if is_stopped is not None and is_stopped():
+                    with poll_lock:
+                        activity_pos = int(shared_state["activity_pos"])
+                    return run_id, "interrupted", last_waited, activity_pos
+
+                # Check again in case promote_to_steer redirected us while t3_thread_wait was blocking.
+                promoted_after = get_promoted_run_id() if (is_primary and get_promoted_run_id is not None) else None
+                if promoted_after and promoted_after != run_id:
+                    run_id = promoted_after
+                    queued_run_id = None
+                    active_run_id = promoted_after
+                    is_t3_queued = False
+                    if prev_latest_run_id == run_id:
+                        prev_latest_run_id = None
+                    with poll_lock:
+                        shared_state["run_id"] = run_id
+                        shared_state["prev_latest_run_id"] = prev_latest_run_id
+                    if coordinator is not None and session is not None:
+                        pre = coordinator.register_run(session, run_id, is_primary=is_primary)
+                        if pre and on_unsolicited_runs is not None:
+                            on_unsolicited_runs(thread_id, pre)
+                    notify_t3_state(run_id, queued_run_id, active_run_id, is_t3_queued)
+                    continue
+
+                waited_thread = last_waited.get("thread") if isinstance(last_waited.get("thread"), dict) else {}
+                waited_run = last_waited.get("run") if isinstance(last_waited.get("run"), dict) else {}
+                waited_active_rid = waited_thread.get("activeRunId")
+                if isinstance(waited_active_rid, str) and waited_active_rid.strip():
+                    waited_active_str = waited_active_rid.strip()
+                    if waited_active_str != run_id:
+                        active_run_id = waited_active_str
+                    elif is_t3_queued:
+                        is_t3_queued = False
+                        queued_run_id = None
+                        active_run_id = run_id
+                        notify_t3_state(run_id, queued_run_id, active_run_id, is_t3_queued)
+
+                prev_run_id = run_id
+                run_id, status, timed_out, err_detail, is_stale = self._extract_wait_state(
+                    last_waited, run_id, prev_latest_run_id
+                )
+                with poll_lock:
+                    shared_state["run_id"] = run_id
+                    shared_state["allow_poll"] = not is_stale
+                if run_id and run_id != prev_run_id and coordinator is not None and session is not None:
                     pre = coordinator.register_run(session, run_id, is_primary=is_primary)
                     if pre and on_unsolicited_runs is not None:
                         on_unsolicited_runs(thread_id, pre)
-                notify_t3_state(run_id, queued_run_id, active_run_id, is_t3_queued)
-
-            remaining_ms = int((deadline - time.monotonic()) * 1000)
-            if remaining_ms <= 0:
-                raise RuntimeError(f"Timed out waiting for {self.engine_label} reply")
-            wait_args: dict[str, Any] = {
-                "threadId": thread_id,
-                "timeoutMs": min(self.poll_wait_ms, remaining_ms),
-            }
-            if run_id:
-                wait_args["runId"] = run_id
-            waited = self.client.call_tool("t3_thread_wait", wait_args)
-            last_waited = waited if isinstance(waited, dict) else {}
-
-            if is_stopped is not None and is_stopped():
-                return run_id, "interrupted", last_waited, activity_pos
-
-            # Check again in case promote_to_steer redirected us while t3_thread_wait was blocking.
-            promoted_after = get_promoted_run_id() if (is_primary and get_promoted_run_id is not None) else None
-            if promoted_after and promoted_after != run_id:
-                run_id = promoted_after
-                queued_run_id = None
-                active_run_id = promoted_after
-                is_t3_queued = False
-                if prev_latest_run_id == run_id:
-                    prev_latest_run_id = None
-                if coordinator is not None and session is not None:
-                    pre = coordinator.register_run(session, run_id, is_primary=is_primary)
-                    if pre and on_unsolicited_runs is not None:
-                        on_unsolicited_runs(thread_id, pre)
-                notify_t3_state(run_id, queued_run_id, active_run_id, is_t3_queued)
-                continue
-
-            waited_thread = last_waited.get("thread") if isinstance(last_waited.get("thread"), dict) else {}
-            waited_run = last_waited.get("run") if isinstance(last_waited.get("run"), dict) else {}
-            waited_active_rid = waited_thread.get("activeRunId")
-            if isinstance(waited_active_rid, str) and waited_active_rid.strip():
-                waited_active_str = waited_active_rid.strip()
-                if waited_active_str != run_id:
-                    active_run_id = waited_active_str
-                elif is_t3_queued:
+                waited_run_status = str(waited_run.get("status") or last_waited.get("status") or "").strip().lower()
+                if waited_run_status == "queued" and run_id:
+                    if not is_t3_queued or queued_run_id != run_id:
+                        is_t3_queued = True
+                        queued_run_id = run_id
+                        notify_t3_state(run_id, queued_run_id, active_run_id, is_t3_queued)
+                elif is_t3_queued and (
+                    waited_run_status in ("running", "starting", "in_progress")
+                    or status in _T3_TERMINAL_STATUSES
+                    or status == "idle"
+                ):
                     is_t3_queued = False
                     queued_run_id = None
                     active_run_id = run_id
                     notify_t3_state(run_id, queued_run_id, active_run_id, is_t3_queued)
 
-            prev_run_id = run_id
-            run_id, status, timed_out, err_detail, is_stale = self._extract_wait_state(
-                last_waited, run_id, prev_latest_run_id
-            )
-            if run_id and run_id != prev_run_id and coordinator is not None and session is not None:
-                pre = coordinator.register_run(session, run_id, is_primary=is_primary)
-                if pre and on_unsolicited_runs is not None:
-                    on_unsolicited_runs(thread_id, pre)
-            waited_run_status = str(waited_run.get("status") or last_waited.get("status") or "").strip().lower()
-            if waited_run_status == "queued" and run_id:
-                if not is_t3_queued or queued_run_id != run_id:
-                    is_t3_queued = True
-                    queued_run_id = run_id
-                    notify_t3_state(run_id, queued_run_id, active_run_id, is_t3_queued)
-            elif is_t3_queued and (
-                waited_run_status in ("running", "starting", "in_progress")
-                or status in _T3_TERMINAL_STATUSES
-                or status == "idle"
-            ):
-                is_t3_queued = False
-                queued_run_id = None
-                active_run_id = run_id
-                notify_t3_state(run_id, queued_run_id, active_run_id, is_t3_queued)
-
-            if on_step is not None and not is_stale:
-                activity_pos = self._poll_activity(
-                    thread_id,
-                    after_pos=activity_pos,
-                    run_id=run_id,
-                    prev_latest_run_id=prev_latest_run_id,
-                    seen_items=seen_activity_items,
-                    on_step=on_step,
-                    accepts_kw=accepts_kw,
-                    accepts_pos3=accepts_pos3,
-                )
-            if timed_out:
-                continue
-            if is_stale:
-                if self.retry_delay > 0:
-                    time.sleep(min(self.retry_delay, max(0.0, deadline - time.monotonic())))
-                continue
-            if status in ("failed", "cancelled", "interrupted", "rolled_back"):
-                raise RuntimeError(f"{self.engine_label} run {status}: {err_detail or status}")
-            if not status or status in _T3_TERMINAL_STATUSES or status == "idle":
-                return run_id, status, last_waited, activity_pos
+                if (on_step is not None or on_delta is not None) and not is_stale:
+                    with poll_lock:
+                        cur_pos = int(shared_state["activity_pos"])
+                        cur_pos = self._poll_activity(
+                            thread_id,
+                            after_pos=cur_pos,
+                            run_id=run_id,
+                            prev_latest_run_id=prev_latest_run_id,
+                            seen_items=seen_activity_items,
+                            on_step=on_step,
+                            accepts_kw=accepts_kw,
+                            accepts_pos3=accepts_pos3,
+                            on_delta=on_delta,
+                            stream_state=stream_state,
+                        )
+                        shared_state["activity_pos"] = cur_pos
+                        activity_pos = cur_pos
+                if timed_out:
+                    continue
+                if is_stale:
+                    if self.retry_delay > 0:
+                        time.sleep(min(self.retry_delay, max(0.0, deadline - time.monotonic())))
+                    continue
+                if status in ("failed", "cancelled", "interrupted", "rolled_back"):
+                    raise RuntimeError(f"{self.engine_label} run {status}: {err_detail or status}")
+                if not status or status in _T3_TERMINAL_STATUSES or status == "idle":
+                    with poll_lock:
+                        activity_pos = int(shared_state["activity_pos"])
+                    return run_id, status, last_waited, activity_pos
+        finally:
+            stop_poller.set()
+            if poller_thread is not None and poller_thread.is_alive():
+                poller_thread.join(timeout=1.0)
 
     def _probe_next_run(
         self,
@@ -2640,6 +2998,7 @@ class T3ThreadAdapter:
         fresh: bool = False,
         attachments: list[dict[str, Any]] | None = None,
         on_step: Callable[..., None] | None = None,
+        on_delta: Callable[[str], None] | None = None,
         on_t3_state: Callable[[dict[str, Any]], None] | None = None,
         get_promoted_run_id: Callable[[], str | None] | None = None,
         coordinator: T3RunCoordinator | None = None,
@@ -2648,6 +3007,7 @@ class T3ThreadAdapter:
     ) -> str:
         state = self._read_thread_state()
         thread_id = state.get("thread_id") if isinstance(state.get("thread_id"), str) else None
+        needs_bootstrap = bool(state.get("needs_bootstrap"))
         start_pos: int | None = None
         prev_latest_run_id: str | None = None
         run_id: str | None = None
@@ -2696,29 +3056,42 @@ class T3ThreadAdapter:
                 if coordinator is not None:
                     session = coordinator.begin_send(thread_id)
                 try:
-                    head = self.client.call_tool(
-                        "t3_thread_read",
-                        {"threadId": thread_id, "view": "activity", "limit": 1},
+                    cached_pos = (
+                        coordinator.delivery_store.last_position(thread_id)
+                        if coordinator is not None
+                        else None
                     )
-                    head_thread = head.get("thread") if isinstance(head.get("thread"), dict) else {}
-                    prev_rid = head_thread.get("latestRunId")
-                    prev_latest_run_id = (
-                        str(prev_rid).strip() if isinstance(prev_rid, str) and prev_rid.strip() else None
-                    )
-                    head_active = head_thread.get("activeRunId")
-                    head_active_run_id = (
-                        str(head_active).strip() if isinstance(head_active, str) and head_active.strip() else None
-                    )
-                    head_status = str(head_thread.get("status") or "").strip().lower()
-                    items = head.get("items") if isinstance(head.get("items"), list) else []
-                    if items and isinstance(items[0], dict) and isinstance(items[0].get("position"), int):
-                        start_pos = int(items[0]["position"])
-                    elif isinstance(head.get("nextPosition"), int):
-                        start_pos = max(-1, int(head["nextPosition"]))
-                    elif isinstance(head_thread.get("itemCount"), int):
-                        start_pos = int(head_thread["itemCount"]) - 1
+                    head_active_run_id: str | None = None
+                    head_status = ""
+                    if cached_pos is not None and not fresh:
+                        # Fast path: reuse cached thread position and last known runId to skip a blocking pre-send read.
+                        start_pos = int(cached_pos)
+                        prev_latest_run_id = self._last_known_run_id.get(thread_id)
+                    else:
+                        head = self.client.call_tool(
+                            "t3_thread_read",
+                            {"threadId": thread_id, "view": "activity", "limit": 1},
+                        )
+                        head_thread = head.get("thread") if isinstance(head.get("thread"), dict) else {}
+                        prev_rid = head_thread.get("latestRunId")
+                        prev_latest_run_id = (
+                            str(prev_rid).strip() if isinstance(prev_rid, str) and prev_rid.strip() else None
+                        )
+                        head_active = head_thread.get("activeRunId")
+                        head_active_run_id = (
+                            str(head_active).strip() if isinstance(head_active, str) and head_active.strip() else None
+                        )
+                        head_status = str(head_thread.get("status") or "").strip().lower()
+                        items = head.get("items") if isinstance(head.get("items"), list) else []
+                        if items and isinstance(items[0], dict) and isinstance(items[0].get("position"), int):
+                            start_pos = int(items[0]["position"])
+                        elif isinstance(head.get("nextPosition"), int):
+                            start_pos = max(-1, int(head["nextPosition"]))
+                        elif isinstance(head_thread.get("itemCount"), int):
+                            start_pos = int(head_thread["itemCount"]) - 1
 
-                    if t3_attachments and not fresh:
+                    apply_boot = fresh or needs_bootstrap
+                    if t3_attachments and not apply_boot:
                         att_args: dict[str, Any] = {
                             "threadId": thread_id,
                             "attachments": t3_attachments,
@@ -2739,10 +3112,10 @@ class T3ThreadAdapter:
                     else:
                         msg_text = (
                             _append_attachment_paths(text, all_paths)
-                            if (t3_attachments and fresh)
+                            if (t3_attachments and apply_boot)
                             else effective_text
                         )
-                        if fresh:
+                        if apply_boot:
                             msg_text = self._apply_bootstrap(msg_text)
                         send_args: dict[str, Any] = {
                             "threadId": thread_id,
@@ -2752,6 +3125,12 @@ class T3ThreadAdapter:
                         if fresh:
                             send_args["freshContext"] = True
                         sent = self.client.call_tool("t3_thread_send", send_args)
+                        if needs_bootstrap:
+                            state.pop("needs_bootstrap", None)
+                            try:
+                                self._write_thread_state(state)
+                            except OSError:
+                                pass
 
                     run_obj = sent.get("run") if isinstance(sent.get("run"), dict) else {}
                     raw_qrid = sent.get("queuedRunId")
@@ -2859,6 +3238,7 @@ class T3ThreadAdapter:
             accepts_kw, accepts_pos3 = _callback_accepts_step_id(on_step)
             activity_pos = start_pos if start_pos is not None else -1
             seen_activity_items: dict[str, str] = {}
+            stream_state: dict[str, Any] = {"texts": {}, "last_emitted": ""}
             deadline = time.monotonic() + self.timeout
 
             run_id, _status, last_waited, activity_pos = self._wait_for_run_settle(
@@ -2881,6 +3261,8 @@ class T3ThreadAdapter:
                 session=session,
                 on_unsolicited_runs=on_unsolicited_runs,
                 is_primary=True,
+                on_delta=on_delta,
+                stream_state=stream_state,
             )
             if is_stopped is not None and is_stopped():
                 return "(no response)"
@@ -2978,6 +3360,8 @@ class T3ThreadAdapter:
                                 session=session,
                                 on_unsolicited_runs=on_unsolicited_runs,
                                 is_primary=True,
+                                on_delta=on_delta,
+                                stream_state=stream_state,
                             )
                             if is_stopped is not None and is_stopped():
                                 break
@@ -3037,6 +3421,8 @@ class T3ThreadAdapter:
                         session=session,
                         on_unsolicited_runs=on_unsolicited_runs,
                         is_primary=False,
+                        on_delta=on_delta,
+                        stream_state=stream_state,
                     )
                     if is_stopped is not None and is_stopped():
                         break
@@ -3061,6 +3447,8 @@ class T3ThreadAdapter:
                 cur_run_id = next_run_id
                 cur_msgs = next_msgs
 
+            if cur_run_id and thread_id:
+                self._last_known_run_id[thread_id] = cur_run_id
             return "\n\n".join(chain_texts) or "(no response)"
         finally:
             if coordinator is not None and session is not None and thread_id:
@@ -3092,6 +3480,7 @@ class T3GeminiAdapter(T3ThreadAdapter):
         workdir: str = AGENT_WORKDIR,
         timeout: float = DISPATCH_TIMEOUT,
         poll_wait_ms: int = DEFAULT_T3_POLL_WAIT_MS,
+        activity_poll_interval_s: float = DEFAULT_ACTIVITY_POLL_INTERVAL_S,
         retry_delay: float | None = None,
         continuation_grace_s: float | None = None,
     ) -> None:
@@ -3102,6 +3491,7 @@ class T3GeminiAdapter(T3ThreadAdapter):
             workdir=workdir,
             timeout=timeout,
             poll_wait_ms=poll_wait_ms,
+            activity_poll_interval_s=activity_poll_interval_s,
             retry_delay=retry_delay,
             continuation_grace_s=continuation_grace_s,
         )
@@ -3127,6 +3517,7 @@ class T3ClaudeAdapter(T3ThreadAdapter):
         workdir: str = AGENT_WORKDIR,
         timeout: float = DISPATCH_TIMEOUT,
         poll_wait_ms: int = DEFAULT_T3_POLL_WAIT_MS,
+        activity_poll_interval_s: float = DEFAULT_ACTIVITY_POLL_INTERVAL_S,
         retry_delay: float | None = None,
         continuation_grace_s: float | None = None,
     ) -> None:
@@ -3137,6 +3528,7 @@ class T3ClaudeAdapter(T3ThreadAdapter):
             workdir=workdir,
             timeout=timeout,
             poll_wait_ms=poll_wait_ms,
+            activity_poll_interval_s=activity_poll_interval_s,
             retry_delay=retry_delay,
             continuation_grace_s=continuation_grace_s,
         )
@@ -3812,9 +4204,16 @@ class ChatManager:
         self._active_job: dict[str, Any] | None = None
         self._steering_ids: set[str] = set()
         self._active_progress: dict[str, Any] | None = None
+        self._active_stream: dict[str, Any] | None = None
         self._queue: collections.deque[dict[str, Any]] = collections.deque()
         self._stop = False
         self._subscribers: set[queue.Queue[tuple[str, dict[str, Any]] | None]] = set()
+        self._seq_subscribers: set[queue.Queue[tuple[int, str, dict[str, Any]] | None]] = set()
+        self._event_seq: int = 0
+        self._event_ring: collections.deque[tuple[int, str, dict[str, Any]]] = collections.deque(
+            maxlen=SSE_EVENT_RING_SIZE
+        )
+        self._last_prewarm: dict[str, float] = {}
         self._event_watcher: T3RunEventWatcher | None = None
         self._worker = threading.Thread(target=self._worker_loop, name="pcapi-chat-worker", daemon=True)
         self._worker.start()
@@ -4027,25 +4426,80 @@ class ChatManager:
             self._subscribers.add(q)
         return q
 
-    def unsubscribe(self, q: queue.Queue[tuple[str, dict[str, Any]] | None]) -> None:
+    def subscribe_with_replay(
+        self,
+        last_event_id: int | None = None,
+    ) -> tuple[
+        queue.Queue[tuple[int, str, dict[str, Any]] | None],
+        list[tuple[int, str, dict[str, Any]]],
+        bool,
+        int,
+    ]:
+        """Subscribe to sequenced SSE events and compute missed events since `last_event_id`."""
+        q: queue.Queue[tuple[int, str, dict[str, Any]] | None] = queue.Queue(maxsize=256)
+        replay: list[tuple[int, str, dict[str, Any]]] = []
+        replay_gap = False
+        with self._lock:
+            current_seq = self._event_seq
+            if last_event_id is not None and last_event_id >= 0:
+                if last_event_id > current_seq:
+                    # Server restarted with a lower sequence counter.
+                    replay_gap = True
+                elif last_event_id < current_seq:
+                    if not self._event_ring:
+                        replay_gap = True
+                    else:
+                        oldest_seq = self._event_ring[0][0]
+                        if last_event_id + 1 < oldest_seq:
+                            replay_gap = True
+                        else:
+                            replay = [item for item in self._event_ring if item[0] > last_event_id]
+            self._seq_subscribers.add(q)
+        return q, replay, replay_gap, current_seq
+
+    def unsubscribe(self, q: Any) -> None:
         with self._lock:
             self._subscribers.discard(q)
+            self._seq_subscribers.discard(q)
 
     def _emit(self, event: str, payload: dict[str, Any]) -> None:
         with self._lock:
+            self._event_seq += 1
+            seq = self._event_seq
+            if event != "delta":
+                self._event_ring.append((seq, event, payload))
             subs = list(self._subscribers)
-        if not subs:
+            seq_subs = list(self._seq_subscribers)
+        if not subs and not seq_subs:
             return
-        item = (event, payload)
-        for q in subs:
-            try:
-                q.put_nowait(item)
-            except queue.Full:
+        if subs:
+            item = (event, payload)
+            for q in subs:
                 try:
-                    q.get_nowait()
                     q.put_nowait(item)
-                except Exception:
-                    pass
+                except queue.Full:
+                    try:
+                        q.get_nowait()
+                        q.put_nowait(item)
+                    except Exception:
+                        pass
+        if seq_subs:
+            seq_item = (seq, event, payload)
+            for q in seq_subs:
+                try:
+                    q.put_nowait(seq_item)
+                except queue.Full:
+                    try:
+                        q.get_nowait()
+                        q.put_nowait(seq_item)
+                    except Exception:
+                        pass
+
+    def _snapshot_active_stream_locked(self) -> dict[str, Any] | None:
+        s = self._active_stream
+        if s is None:
+            return None
+        return dict(s)
 
     def _queued_message_ids_locked(self) -> list[str]:
         ids = [str(j["user_id"]) for j in self._queue if isinstance(j.get("user_id"), str)]
@@ -4073,10 +4527,12 @@ class ChatManager:
                 if p is not None
                 else None
             )
+            streaming = self._snapshot_active_stream_locked()
         return {
             "engine": self._current_engine(),
             "running": running,
             "progress": prog,
+            "streaming": streaming,
             "queued_ids": queued_ids,
             "ts": int(self.clock()),
         }
@@ -4097,7 +4553,6 @@ class ChatManager:
                     json.dump({"channel": "app", "ts": float(ts)}, f, separators=(",", ":"))
                     f.write("\n")
                     f.flush()
-                    os.fsync(f.fileno())
                 os.replace(tmp, target)
             except Exception:
                 try:
@@ -4150,17 +4605,20 @@ class ChatManager:
                     )
 
             msg_rec: dict[str, Any] | None = None
+            post_persist: tuple[dict[str, Any], str, str, bool] | None = None
             try:
                 msg_rec = self._execute_job(job)
+                post_persist = job.pop("_post_persist", None)
             finally:
                 with self._lock:
-                    if self._active_job is job:
-                        self._active_job = None
-                    if not job.get("in_flight_released"):
-                        job["in_flight_released"] = True
-                        self._in_flight = max(0, self._in_flight - 1)
-                    still_running = self._in_flight > 0 or bool(self._queue) or self.store.has_pending()
+                    next_in_flight = (
+                        self._in_flight
+                        if job.get("in_flight_released")
+                        else max(0, self._in_flight - 1)
+                    )
+                    still_running = next_in_flight > 0 or bool(self._queue) or self.store.has_pending()
                 if msg_rec is not None:
+                    # Emit SSE message immediately from memory before disk persistence / FCM push.
                     self._emit(
                         "message",
                         {
@@ -4171,6 +4629,19 @@ class ChatManager:
                             "ts": int(self.clock()),
                         },
                     )
+                if post_persist is not None:
+                    rec_to_save, push_title, push_body, push_err = post_persist
+                    try:
+                        self.store.persist_record(rec_to_save)
+                    except Exception as exc:
+                        print(f"chat store persist error: {exc}", file=sys.stderr, flush=True)
+                    self._push_reply(push_title, push_body, is_error=push_err)
+                with self._lock:
+                    if self._active_job is job:
+                        self._active_job = None
+                    if not job.get("in_flight_released"):
+                        job["in_flight_released"] = True
+                        self._in_flight = max(0, self._in_flight - 1)
 
     @staticmethod
     def _callable_accepts_param(fn: Any, param_name: str) -> bool:
@@ -4208,12 +4679,91 @@ class ChatManager:
         label = "Gemini" if engine == "gemini" else "Claude"
 
         started_ts = float(self.clock())
+        assistant_msg_id = self._new_id()
+        stream_created_at = 0.0
         raw_steps: list[dict[str, Any]] = []
         step_index_by_id: dict[str, int] = {}
         progress_lock = threading.Lock()
         last_publish = 0.0
         flush_timer: list[threading.Timer | None] = [None]
+        delta_lock = threading.Lock()
+        last_delta_publish = 0.0
+        last_delta_text = ""
+        pending_delta_text = ""
+        delta_timer: list[threading.Timer | None] = [None]
         job_finished = threading.Event()
+
+        def _publish_delta(text_val: str) -> None:
+            nonlocal stream_created_at, last_delta_text
+            if job_finished.is_set() or job.get("stopped") or not text_val:
+                return
+            if stream_created_at <= 0.0:
+                stream_created_at = self._monotonic_now()
+            prev = last_delta_text
+            delta_suffix = text_val[len(prev):] if prev and text_val.startswith(prev) else None
+            last_delta_text = text_val
+            stream_snap = {
+                "id": assistant_msg_id,
+                "role": "assistant",
+                "engine": engine,
+                "text": text_val,
+                "created_at": stream_created_at,
+                "status": "streaming",
+                "reply_to": user_id,
+            }
+            with self._lock:
+                if job_finished.is_set() or job.get("stopped"):
+                    return
+                self._active_stream = stream_snap
+            self._emit(
+                "delta",
+                {
+                    "id": assistant_msg_id,
+                    "reply_to": user_id,
+                    "engine": engine,
+                    "text": text_val,
+                    "delta": delta_suffix,
+                    "created_at": stream_created_at,
+                    "running": True,
+                    "ts": int(self.clock()),
+                },
+            )
+
+        def on_delta(full_text: str) -> None:
+            nonlocal last_delta_publish, pending_delta_text
+            if job_finished.is_set() or job.get("stopped") or not full_text:
+                return
+            now_mono = time.monotonic()
+            should_publish = False
+            with delta_lock:
+                if full_text == pending_delta_text:
+                    return
+                pending_delta_text = full_text
+                elapsed = now_mono - last_delta_publish
+                if last_delta_publish <= 0.0 or elapsed >= DELTA_MIN_INTERVAL:
+                    last_delta_publish = now_mono
+                    should_publish = True
+                    if delta_timer[0] is not None:
+                        delta_timer[0].cancel()
+                        delta_timer[0] = None
+                elif delta_timer[0] is None:
+                    delay_s = max(0.01, DELTA_MIN_INTERVAL - elapsed)
+
+                    def _deferred_delta() -> None:
+                        nonlocal last_delta_publish
+                        with delta_lock:
+                            delta_timer[0] = None
+                            txt = pending_delta_text
+                            last_delta_publish = time.monotonic()
+                        if txt:
+                            _publish_delta(txt)
+
+                    t = threading.Timer(delay_s, _deferred_delta)
+                    t.daemon = True
+                    delta_timer[0] = t
+                    t.start()
+            if should_publish:
+                _publish_delta(full_text)
 
         def _publish_progress() -> None:
             if job_finished.is_set() or job.get("stopped"):
@@ -4375,6 +4925,8 @@ class ChatManager:
                 send_kwargs["attachments"] = attachments
             if self._adapter_accepts_on_step(adapter):
                 send_kwargs["on_step"] = on_step
+            if self._callable_accepts_param(getattr(adapter, "send", None), "on_delta"):
+                send_kwargs["on_delta"] = on_delta
             if self._callable_accepts_param(getattr(adapter, "send", None), "on_t3_state"):
                 send_kwargs["on_t3_state"] = on_t3_state
             if self._callable_accepts_param(getattr(adapter, "send", None), "get_promoted_run_id"):
@@ -4394,19 +4946,19 @@ class ChatManager:
                 reply = str(raw_reply or "").strip() or "(no response)"
                 final_progress = _build_final_progress()
                 msg_rec = {
-                    "id": self._new_id(),
+                    "id": assistant_msg_id,
                     "role": "assistant",
                     "engine": engine,
                     "text": reply,
-                    "created_at": self._monotonic_now(),
+                    "created_at": stream_created_at if stream_created_at > 0.0 else self._monotonic_now(),
                     "status": "done",
                     "error": None,
                     "reply_to": user_id,
                 }
                 if final_progress is not None:
                     msg_rec["progress"] = final_progress
-                self.store.append(msg_rec)
-                self._push_reply(label, reply, is_error=False)
+                self.store.append_memory(msg_rec)
+                job["_post_persist"] = (msg_rec, label, reply, False)
         except Exception as exc:
             if job.get("stopped") or job.get("cancelled"):
                 msg_rec = None
@@ -4414,7 +4966,7 @@ class ChatManager:
                 err = _clip(str(exc) or type(exc).__name__, 300)
                 final_progress = _build_final_progress()
                 msg_rec = {
-                    "id": self._new_id(),
+                    "id": assistant_msg_id,
                     "role": "assistant",
                     "engine": engine,
                     "text": "",
@@ -4425,17 +4977,22 @@ class ChatManager:
                 }
                 if final_progress is not None:
                     msg_rec["progress"] = final_progress
-                self.store.append(msg_rec)
-                self._push_reply(f"{label} · Error", err, is_error=True)
+                self.store.append_memory(msg_rec)
+                job["_post_persist"] = (msg_rec, f"{label} · Error", err, True)
         finally:
             job_finished.set()
             with progress_lock:
                 if flush_timer[0] is not None:
                     flush_timer[0].cancel()
                     flush_timer[0] = None
+            with delta_lock:
+                if delta_timer[0] is not None:
+                    delta_timer[0].cancel()
+                    delta_timer[0] = None
             cleared_user: dict[str, Any] | None = None
             with self._lock:
                 self._active_progress = None
+                self._active_stream = None
                 job["t3_queued_run_id"] = None
                 cur_u = self.store.get_by_id(user_id)
                 if cur_u is not None and cur_u.get("queued"):
@@ -4507,25 +5064,19 @@ class ChatManager:
             return None
         return None
 
-    def handle_upload(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        raw_b64 = body.get("data_base64")
-        if not isinstance(raw_b64, str) or not raw_b64.strip():
-            return 400, {"error": "data_base64 is required"}
-        cleaned_b64 = "".join(raw_b64.split())
-        # Quick upper-bound check before allocating decoded bytes.
-        if len(cleaned_b64) > ((MAX_ATTACHMENT_BYTES + 2) // 3) * 4 + 4:
-            return 413, {"error": "attachment exceeds 15 MB limit"}
-        try:
-            data = base64.b64decode(cleaned_b64, validate=True)
-        except ValueError:
-            return 400, {"error": "data_base64 is not valid base64"}
+    def _save_uploaded_bytes(
+        self,
+        data: bytes,
+        *,
+        raw_name: Any,
+        raw_mime: Any,
+    ) -> tuple[int, dict[str, Any]]:
         if not data:
             return 400, {"error": "attachment is empty"}
         if len(data) > MAX_ATTACHMENT_BYTES:
             return 413, {"error": "attachment exceeds 15 MB limit"}
 
-        raw_mime = body.get("mime_type")
-        safe_name = _sanitize_filename(body.get("name"), str(raw_mime or ""))
+        safe_name = _sanitize_filename(raw_name, str(raw_mime or ""))
         mime_type = _sanitize_mime(raw_mime, safe_name)
         kind = _attachment_kind(mime_type, safe_name)
         att_id = self._new_id()
@@ -4552,6 +5103,33 @@ class ChatManager:
             "url": f"/pc/api/chat/file/{att_id}",
         }
 
+    def handle_upload_binary(
+        self,
+        data: bytes,
+        *,
+        name: str = "attachment",
+        mime_type: str = "",
+    ) -> tuple[int, dict[str, Any]]:
+        return self._save_uploaded_bytes(data, raw_name=name, raw_mime=mime_type)
+
+    def handle_upload(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        raw_b64 = body.get("data_base64")
+        if not isinstance(raw_b64, str) or not raw_b64.strip():
+            return 400, {"error": "data_base64 is required"}
+        cleaned_b64 = "".join(raw_b64.split())
+        # Quick upper-bound check before allocating decoded bytes.
+        if len(cleaned_b64) > ((MAX_ATTACHMENT_BYTES + 2) // 3) * 4 + 4:
+            return 413, {"error": "attachment exceeds 15 MB limit"}
+        try:
+            data = base64.b64decode(cleaned_b64, validate=True)
+        except ValueError:
+            return 400, {"error": "data_base64 is not valid base64"}
+        return self._save_uploaded_bytes(
+            data,
+            raw_name=body.get("name"),
+            raw_mime=body.get("mime_type"),
+        )
+
     def handle_get_file(self, att_id: str) -> tuple[bytes, str, str] | None:
         found = self._resolve_uploaded_file(att_id)
         if found is None:
@@ -4568,13 +5146,19 @@ class ChatManager:
 
     def handle_get_messages(self, qs: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
         before = (qs.get("before") or [""])[0].strip() or None
+        after = (qs.get("after") or [""])[0].strip() or None
         include_id = (qs.get("include_id") or [""])[0].strip() or None
+        compact = (qs.get("compact") or [""])[0].strip().lower() in ("1", "true", "yes")
         raw_limit = (qs.get("limit") or [str(DEFAULT_LIMIT)])[0]
         try:
             limit = int(raw_limit)
         except ValueError:
             return 400, {"error": "limit must be an integer"}
-        messages, has_more = self.store.get_messages(before=before, limit=limit, include_id=include_id)
+        after_found: bool | None = None
+        if after and not before and not include_id:
+            messages, has_more, after_found = self.store.get_messages_after(after, limit=limit)
+        else:
+            messages, has_more = self.store.get_messages(before=before, limit=limit, include_id=include_id)
         with self._lock:
             queued_ids = self._queued_message_ids_locked()
             running = self._in_flight > 0 or bool(self._queue) or self.store.has_pending()
@@ -4588,15 +5172,31 @@ class ChatManager:
                 if p is not None
                 else None
             )
-        return 200, {
-            "messages": [_public_message(m) for m in messages],
+            streaming = self._snapshot_active_stream_locked()
+            event_seq = self._event_seq
+        if compact and len(messages) > COMPACT_FULL_STEPS_TAIL:
+            cutoff = len(messages) - COMPACT_FULL_STEPS_TAIL
+            pub_messages = [
+                _public_message(m, strip_progress_steps=(idx < cutoff))
+                for idx, m in enumerate(messages)
+            ]
+        else:
+            pub_messages = [_public_message(m) for m in messages]
+        payload: dict[str, Any] = {
+            "messages": pub_messages,
             "engine": self._current_engine(),
             "running": running,
             "progress": prog,
+            "streaming": streaming,
             "queued_ids": queued_ids,
             "has_more": has_more,
+            "last_event_id": event_seq,
             "ts": int(self.clock()),
         }
+        if after_found is not None:
+            payload["delta"] = after_found
+            payload["after_found"] = after_found
+        return 200, payload
 
     def handle_search(self, qs: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
         query = (qs.get("q") or [""])[0].strip()
@@ -5257,9 +5857,21 @@ class ChatManager:
 
     def handle_new(self, _body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
         engine = self._current_engine()
+        adapter = self.gemini_adapter if engine == "gemini" else self.claude_adapter
+        rotated_tid: str | None = None
+        if hasattr(adapter, "rotate_thread"):
+            try:
+                rot = adapter.rotate_thread(archive_old=True)
+                if isinstance(rot, dict) and isinstance(rot.get("thread_id"), str) and rot["thread_id"]:
+                    rotated_tid = rot["thread_id"]
+                    self.delivery_store.record_consumed(rotated_tid, max_position=-1)
+                    if self._event_watcher is not None:
+                        self._event_watcher.refresh_threads()
+            except Exception as exc:
+                print(f"chat thread rotation failed ({engine}), falling back to freshContext: {exc}", file=sys.stderr, flush=True)
         now = self._monotonic_now()
         with self._lock:
-            self._fresh_next[engine] = True
+            self._fresh_next[engine] = rotated_tid is None
             boundary = self.store.append(
                 {
                     "id": self._new_id(),
@@ -5282,12 +5894,37 @@ class ChatManager:
                 "ts": int(now),
             },
         )
-        return 200, {
+        res: dict[str, Any] = {
             "ok": True,
             "engine": engine,
             "boundary_message": boundary,
             "running": running,
         }
+        if rotated_tid:
+            res["thread_id"] = rotated_tid
+        return 200, res
+
+    def handle_prewarm(self, _body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+        """Best-effort rate-limited pre-warm of T3 keep-alive socket & cached position (zero LLM tokens)."""
+        engine = self._current_engine()
+        now_mono = time.monotonic()
+        with self._lock:
+            last = self._last_prewarm.get(engine, 0.0)
+            if last > 0.0 and (now_mono - last) < PREWARM_COOLDOWN_S:
+                return 200, {"ok": True, "engine": engine, "warmed": False, "cached": True}
+            self._last_prewarm[engine] = now_mono
+        adapter = self.gemini_adapter if engine == "gemini" else self.claude_adapter
+        if hasattr(adapter, "prewarm"):
+            def _bg_prewarm() -> None:
+                try:
+                    adapter.prewarm(self.delivery_store)
+                except Exception:
+                    pass
+
+            t = threading.Thread(target=_bg_prewarm, name="pcapi-chat-prewarm", daemon=True)
+            t.start()
+            return 200, {"ok": True, "engine": engine, "warmed": True, "cached": False}
+        return 200, {"ok": True, "engine": engine, "warmed": False, "cached": False}
 
     def handle_stop(self, _body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
         """Interrupt the active T3 chat turn and settle any in-flight/queued chat job state."""
@@ -5348,6 +5985,7 @@ class ChatManager:
         cleared_updates: list[tuple[dict[str, Any], str | None]] = []
         with self._lock:
             self._active_progress = None
+            self._active_stream = None
             jobs_to_clear: list[dict[str, Any]] = []
             if active_job is not None:
                 jobs_to_clear.append(active_job)

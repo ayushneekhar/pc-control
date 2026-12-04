@@ -4070,5 +4070,345 @@ class ChatSteerOrderingSearchAndTraceTests(unittest.TestCase):
                 mgr.stop()
 
 
+class ChatLatencyOptimizationTests(unittest.TestCase):
+    """Covers Phases 1, 3 & 4 server optimizations: keep-alive, rotation, streaming deltas, replay, delta sync, binary upload & gzip."""
+
+    def test_delta_sync_after_and_compact_progress_steps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = chat_mod.ChatHistoryStore(os.path.join(tmp, "h.jsonl"))
+            for i in range(15):
+                store.append(
+                    {
+                        "id": f"m{i:02d}",
+                        "role": "assistant",
+                        "engine": "gemini",
+                        "text": f"reply {i}",
+                        "created_at": 1000.0 + i,
+                        "status": "done",
+                        "error": None,
+                        "progress": {
+                            "started": 1000.0 + i,
+                            "duration_s": 2,
+                            "step_count": 1,
+                            "tool_count": 1,
+                            "reasoning_count": 0,
+                            "steps": [{"t": 1000.0 + i, "text": f"step {i}", "kind": "tool"}],
+                        },
+                    }
+                )
+            mgr = chat_mod.ChatManager(
+                store=store,
+                engine_fn=lambda: "gemini",
+                last_channel_file=os.path.join(tmp, "lc.json"),
+            )
+            try:
+                # Delta sync: only messages strictly after m12.
+                code, delta = mgr.handle_get_messages({"after": ["m12"], "limit": ["50"]})
+                self.assertEqual(code, 200)
+                self.assertTrue(delta["delta"])
+                self.assertTrue(delta["after_found"])
+                self.assertEqual([m["id"] for m in delta["messages"]], ["m13", "m14"])
+
+                # Unknown after id falls back to latest window with after_found=False.
+                code_miss, miss = mgr.handle_get_messages({"after": ["does-not-exist"], "limit": ["5"]})
+                self.assertEqual(code_miss, 200)
+                self.assertFalse(miss["after_found"])
+                self.assertEqual([m["id"] for m in miss["messages"]], ["m10", "m11", "m12", "m13", "m14"])
+
+                # Compact mode omits progress.steps on older messages (> tail 10) while keeping counts.
+                code_c, compact = mgr.handle_get_messages({"limit": ["15"], "compact": ["1"]})
+                self.assertEqual(code_c, 200)
+                self.assertEqual(len(compact["messages"]), 15)
+                self.assertNotIn("steps", compact["messages"][0]["progress"])
+                self.assertEqual(compact["messages"][0]["progress"]["step_count"], 1)
+                self.assertIn("steps", compact["messages"][-1]["progress"])
+            finally:
+                mgr.stop()
+
+    def test_sse_ring_buffer_replay_and_gap_detection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = chat_mod.ChatHistoryStore(os.path.join(tmp, "h.jsonl"))
+            mgr = chat_mod.ChatManager(
+                store=store,
+                engine_fn=lambda: "claude",
+                last_channel_file=os.path.join(tmp, "lc.json"),
+            )
+            try:
+                mgr._emit("state", {"running": True, "ts": 1})
+                mgr._emit("delta", {"id": "a1", "text": "hel", "running": True, "ts": 2})
+                mgr._emit("state", {"running": False, "ts": 3})
+
+                q, replay, gap, seq = mgr.subscribe_with_replay(last_event_id=1)
+                try:
+                    self.assertFalse(gap)
+                    self.assertEqual(seq, 3)
+                    # Ephemeral delta is skipped from durable ring; seq 3 state is replayed.
+                    self.assertEqual([(e[0], e[1]) for e in replay], [(3, "state")])
+                finally:
+                    mgr.unsubscribe(q)
+
+                # Restarted server (client last_event_id > current seq) flags replay_gap.
+                q2, replay2, gap2, _ = mgr.subscribe_with_replay(last_event_id=999)
+                try:
+                    self.assertTrue(gap2)
+                    self.assertEqual(replay2, [])
+                finally:
+                    mgr.unsubscribe(q2)
+            finally:
+                mgr.stop()
+
+    def test_live_streaming_delta_and_final_message_share_same_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            class _FakeDeltaClient:
+                def __init__(self):
+                    self.wait_calls = 0
+                    self.read_calls = 0
+                    self.calls = []
+
+                def call_tool(self, name, args=None):
+                    args = args or {}
+                    self.calls.append((name, args))
+                    if name == "t3_thread_read":
+                        self.read_calls += 1
+                        if args.get("limit") == 1:
+                            return {"thread": {"status": "idle", "latestRunId": "run:1"}, "items": [{"position": 10}]}
+                        if args.get("view") == "activity":
+                            if self.wait_calls == 1:
+                                return {
+                                    "items": [
+                                        {
+                                            "position": 11,
+                                            "runId": "run:2",
+                                            "itemId": "asst-1",
+                                            "type": "assistant_message",
+                                            "status": "in_progress",
+                                            "text": "Hello ",
+                                        }
+                                    ],
+                                    "hasMore": False,
+                                }
+                            return {
+                                "items": [
+                                    {
+                                        "position": 11,
+                                        "runId": "run:2",
+                                        "itemId": "asst-1",
+                                        "type": "assistant_message",
+                                        "status": "completed",
+                                        "text": "Hello world!",
+                                    }
+                                ],
+                                "hasMore": False,
+                            }
+                        return {
+                            "thread": {"status": "idle", "latestRunId": "run:2"},
+                            "recentRuns": [{"runId": "run:2", "status": "completed"}],
+                            "items": [
+                                {"position": 10, "runId": "run:2", "type": "user_message", "text": "hi"},
+                                {
+                                    "position": 11,
+                                    "runId": "run:2",
+                                    "itemId": "asst-1",
+                                    "messageId": "msg-2",
+                                    "type": "assistant_message",
+                                    "status": "completed",
+                                    "text": "Hello world!",
+                                },
+                            ],
+                            "hasMore": False,
+                        }
+                    if name == "t3_thread_send":
+                        return {"runId": "run:2", "status": "running"}
+                    if name == "t3_thread_wait":
+                        self.wait_calls += 1
+                        if self.wait_calls == 1:
+                            return {"runId": "run:2", "timedOut": True, "status": "running"}
+                        return {"runId": "run:2", "status": "completed"}
+                    return {}
+
+            tfile = os.path.join(tmp, "t3-thread.json")
+            Path(tfile).write_text(json.dumps({"thread_id": "mcp:t-stream"}), encoding="utf-8")
+            client = _FakeDeltaClient()
+            adapter = chat_mod.T3GeminiAdapter(
+                client=client,
+                thread_file=tfile,
+                poll_wait_ms=100,
+                activity_poll_interval_s=0.0,
+                retry_delay=0.0,
+            )
+            store = chat_mod.ChatHistoryStore(os.path.join(tmp, "h.jsonl"))
+            mgr = chat_mod.ChatManager(
+                store=store,
+                engine_fn=lambda: "gemini",
+                gemini_adapter=adapter,
+                last_channel_file=os.path.join(tmp, "lc.json"),
+            )
+            sub = mgr.subscribe()
+            try:
+                code, _ = mgr.handle_send({"text": "hi", "client_id": "c-stream-1"})
+                self.assertEqual(code, 202)
+                self.assertTrue(mgr.wait_idle(timeout=3.0))
+
+                events = []
+                while True:
+                    try:
+                        events.append(sub.get_nowait())
+                    except queue.Empty:
+                        break
+                deltas = [p for ev, p in events if ev == "delta"]
+                final_msgs = [
+                    p["message"]
+                    for ev, p in events
+                    if ev == "message" and p.get("message", {}).get("role") == "assistant"
+                ]
+                self.assertGreaterEqual(len(deltas), 1)
+                self.assertEqual(deltas[0]["text"], "Hello ")
+                self.assertEqual(len(final_msgs), 1)
+                self.assertEqual(final_msgs[0]["id"], deltas[0]["id"])
+                self.assertEqual(final_msgs[0]["text"], "Hello world!")
+                self.assertEqual(final_msgs[0]["status"], "done")
+
+                # Second turn should skip the redundant pre-send t3_thread_read(limit=1) because last_position is cached!
+                pre_reads_before = sum(1 for n, a in client.calls if n == "t3_thread_read" and a.get("limit") == 1)
+                client.wait_calls = 1
+                code2, _ = mgr.handle_send({"text": "second", "client_id": "c-stream-2"})
+                self.assertEqual(code2, 202)
+                self.assertTrue(mgr.wait_idle(timeout=3.0))
+                pre_reads_after = sum(1 for n, a in client.calls if n == "t3_thread_read" and a.get("limit") == 1)
+                self.assertEqual(pre_reads_before, pre_reads_after)
+            finally:
+                mgr.unsubscribe(sub)
+                mgr.stop()
+
+    def test_handle_new_rotates_t3_thread_and_archives_old(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archived_event = threading.Event()
+            calls = []
+
+            class _FakeRotateClient:
+                def call_tool(self, name, args=None):
+                    args = args or {}
+                    calls.append((name, args))
+                    if name == "t3_thread_launch":
+                        return {"threadId": "mcp:new-fresh-thread"}
+                    if name == "t3_thread_organize":
+                        archived_event.set()
+                        return {"ok": True}
+                    return {}
+
+            tfile = os.path.join(tmp, "claude-thread.json")
+            Path(tfile).write_text(
+                json.dumps({"thread_id": "mcp:old-huge-thread", "project_id": "mcp:proj1"}),
+                encoding="utf-8",
+            )
+            adapter = chat_mod.T3ClaudeAdapter(client=_FakeRotateClient(), thread_file=tfile)
+            store = chat_mod.ChatHistoryStore(os.path.join(tmp, "h.jsonl"))
+            mgr = chat_mod.ChatManager(
+                store=store,
+                engine_fn=lambda: "claude",
+                claude_adapter=adapter,
+                last_channel_file=os.path.join(tmp, "lc.json"),
+            )
+            try:
+                code, res = mgr.handle_new({})
+                self.assertEqual(code, 200)
+                self.assertEqual(res.get("thread_id"), "mcp:new-fresh-thread")
+                saved = json.loads(Path(tfile).read_text(encoding="utf-8"))
+                self.assertEqual(saved["thread_id"], "mcp:new-fresh-thread")
+                self.assertTrue(saved.get("needs_bootstrap"))
+                self.assertTrue(archived_event.wait(timeout=2.0))
+                self.assertTrue(
+                    any(
+                        n == "t3_thread_organize" and a.get("threadId") == "mcp:old-huge-thread" and a.get("action") == "archive"
+                        for n, a in calls
+                    )
+                )
+            finally:
+                mgr.stop()
+
+    def test_binary_upload_gzip_json_and_prewarm_http(self):
+        import gzip as gzip_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_chat = pcapi.CHAT
+            orig_allowed = pcapi.ALLOWED_LOGINS
+            store = chat_mod.ChatHistoryStore(os.path.join(tmp, "h.jsonl"))
+            for i in range(25):
+                store.append(
+                    {
+                        "id": f"gz{i:02d}",
+                        "role": "assistant",
+                        "engine": "gemini",
+                        "text": "hello world " * 20,
+                        "created_at": 1000.0 + i,
+                        "status": "done",
+                        "error": None,
+                    }
+                )
+            mgr = chat_mod.ChatManager(
+                store=store,
+                engine_fn=lambda: "gemini",
+                uploads_dir=os.path.join(tmp, "uploads"),
+                last_channel_file=os.path.join(tmp, "lc.json"),
+            )
+            pcapi.CHAT = mgr
+            pcapi.ALLOWED_LOGINS = {"ayush@example.com"}
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), pcapi.H)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                # 1) gzip compression on GET /pc/api/chat/messages (>1 KB)
+                req_gz = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/pc/api/chat/messages?limit=25",
+                    headers={"Tailscale-User-Login": "ayush@example.com", "Accept-Encoding": "gzip"},
+                    method="GET",
+                )
+                with urllib.request.urlopen(req_gz, timeout=5) as resp:
+                    self.assertEqual(resp.headers.get("Content-Encoding"), "gzip")
+                    raw_body = gzip_mod.decompress(resp.read())
+                    parsed = json.loads(raw_body.decode("utf-8"))
+                    self.assertEqual(len(parsed["messages"]), 25)
+
+                # 2) Raw binary upload on POST /pc/api/chat/upload
+                png_stub = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+                req_bin = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/pc/api/chat/upload",
+                    data=png_stub,
+                    headers={
+                        "Tailscale-User-Login": "ayush@example.com",
+                        "Content-Type": "image/png",
+                        "X-Filename": "snap%201.png",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_bin, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    up = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(up["kind"], "image")
+                    self.assertEqual(up["size_bytes"], len(png_stub))
+                    self.assertTrue(up["name"].endswith(".png"))
+
+                # 3) Prewarm endpoint returns 200 and rate-limits repeat calls
+                req_pw1 = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/pc/api/chat/prewarm",
+                    data=b"{}",
+                    headers={"Tailscale-User-Login": "ayush@example.com", "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_pw1, timeout=5) as resp:
+                    pw1 = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(pw1["ok"])
+                with urllib.request.urlopen(req_pw1, timeout=5) as resp:
+                    pw2 = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(pw2["cached"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                mgr.stop()
+                pcapi.CHAT = orig_chat
+                pcapi.ALLOWED_LOGINS = orig_allowed
+
+
 if __name__ == "__main__":
     unittest.main()

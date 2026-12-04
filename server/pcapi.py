@@ -69,7 +69,7 @@ pc-api is NOT a security boundary for root: it runs as the agent's user, so it i
 by rootd. Only the phone's signature releases a command. The tailnet identity check below just keeps
 other tailnet nodes/users away from the service controls.
 """
-import base64, concurrent.futures, datetime, glob, hashlib, hmac, ipaddress, json, math, os, queue, secrets, re, signal, socket, sqlite3, stat, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, zlib
+import base64, concurrent.futures, datetime, glob, gzip, hashlib, hmac, ipaddress, json, math, os, queue, secrets, re, signal, socket, sqlite3, stat, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, zlib
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -188,18 +188,43 @@ PROXY_MAX_REQ_BODY = 2 * 1024 * 1024
 PROXY_MAX_RESP_BODY = 16 * 1024 * 1024
 
 
+_TOKEN_FILE_CACHE_LOCK = threading.Lock()
+_TOKEN_FILE_CACHE = {}  # path -> (mtime_ns, size, value)
+
+
+def _read_token_file_cached(path):
+    """Read a small token file with mtime/size-keyed in-memory caching."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        with _TOKEN_FILE_CACHE_LOCK:
+            _TOKEN_FILE_CACHE.pop(path, None)
+        return None
+    sig = (st.st_mtime_ns, st.st_size)
+    with _TOKEN_FILE_CACHE_LOCK:
+        cached = _TOKEN_FILE_CACHE.get(path)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+    try:
+        with open(path, encoding="utf-8") as f:
+            s = f.read().strip() or None
+    except OSError:
+        return None
+    with _TOKEN_FILE_CACHE_LOCK:
+        _TOKEN_FILE_CACHE[path] = (sig, s)
+    return s
+
+
 def local_token():
     """Shared bearer token for localhost requests without tailscale-serve headers, auto-created (0600)."""
-    try:
-        with open(LOCAL_TOKEN_FILE) as f:
-            s = f.read().strip()
-            if s: return s
-    except FileNotFoundError:
-        pass
+    cached = _read_token_file_cached(LOCAL_TOKEN_FILE)
+    if cached:
+        return cached
     os.makedirs(os.path.dirname(LOCAL_TOKEN_FILE), mode=0o700, exist_ok=True)
     s = secrets.token_urlsafe(32)
     fd = os.open(LOCAL_TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f: f.write(s + "\n")
+    _read_token_file_cached(LOCAL_TOKEN_FILE)
     return s
 
 
@@ -220,19 +245,9 @@ def load_api_token():
         if not raw:
             return None
         if os.path.sep in raw:
-            try:
-                with open(raw, encoding="utf-8") as f:
-                    s = f.read().strip()
-                    return s if s else None
-            except OSError:
-                return None
+            return _read_token_file_cached(raw)
         return raw
-    try:
-        with open(API_TOKEN_FILE, encoding="utf-8") as f:
-            s = f.read().strip()
-            return s if s else None
-    except OSError:
-        return None
+    return _read_token_file_cached(API_TOKEN_FILE)
 
 
 def api_token_authorized(headers):
@@ -7611,6 +7626,7 @@ def rootd_or_503(msg, timeout=15):
 class H(BaseHTTPRequestHandler):
     server_version = "pc-api/1"
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
 
     def log_message(self, fmt, *a):
         if os.environ.get("PCAPI_LOG"): super().log_message(fmt, *a)
@@ -7639,9 +7655,18 @@ class H(BaseHTTPRequestHandler):
         return local_token_authorized(self.headers)
 
     def send_json(self, code, obj):
-        body = json.dumps(obj, ensure_ascii=False).encode()
+        body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode()
+        use_gzip = (
+            len(body) > 1024
+            and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+        )
+        if use_gzip:
+            body = gzip.compress(body, compresslevel=5)
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -8159,6 +8184,10 @@ class H(BaseHTTPRequestHandler):
             if m: return self.hook(m.group(1))
             if path == "/api/apex/sync":
                 return self.apex_sync()
+            if path == "/api/chat/upload":
+                ct = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if ct and ct != "application/json":
+                    return self.chat_upload_binary(qs)
             limit = {
                 "/api/notify": 16 * 1024 * 1024,
                 "/api/crash": 2 * 1024 * 1024,
@@ -8267,6 +8296,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(*_chat_manager().handle_new(b))
             if path == "/api/chat/stop":
                 return self.send_json(*_chat_manager().handle_stop(b))
+            if path == "/api/chat/prewarm":
+                return self.send_json(*_chat_manager().handle_prewarm(b))
             if path == "/api/chat/agent":
                 return self.send_json(*AGENT_SETTINGS.update(b))
             if path == "/api/chat/agent/switch":
@@ -8445,9 +8476,56 @@ class H(BaseHTTPRequestHandler):
         finally:
             mgr.unsubscribe(q)
 
+    def chat_upload_binary(self, qs):
+        """Accept raw binary attachment upload without base64/JSON wrapping overhead."""
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is None:
+            return self.send_json(400, {"error": "missing Content-Length"})
+        try:
+            n = int(raw_cl)
+        except ValueError:
+            return self.send_json(400, {"error": "invalid Content-Length"})
+        if n <= 0:
+            return self.send_json(400, {"error": "attachment is empty"})
+        if n > chat_mod.MAX_ATTACHMENT_BYTES:
+            return self.send_json(413, {"error": "attachment exceeds 15 MB limit"})
+        data = self.rfile.read(n)
+        raw_name = (
+            self.headers.get("X-Filename")
+            or (qs.get("name") or [""])[0]
+            or "attachment"
+        )
+        try:
+            name = urllib.parse.unquote(raw_name)
+        except Exception:
+            name = raw_name
+        raw_mime = (
+            self.headers.get("X-Mime-Type")
+            or (qs.get("mime_type") or [""])[0]
+            or (self.headers.get("Content-Type") or "").split(";", 1)[0].strip()
+        )
+        return self.send_json(*_chat_manager().handle_upload_binary(data, name=name, mime_type=raw_mime))
+
     def sse_chat(self):
         mgr = _chat_manager()
-        q = mgr.subscribe()
+        u = urllib.parse.urlsplit(self.path)
+        qs = urllib.parse.parse_qs(u.query)
+        raw_last_id = (
+            self.headers.get("Last-Event-ID")
+            or (qs.get("last_event_id") or [""])[0]
+            or ""
+        ).strip()
+        last_event_id = None
+        if raw_last_id:
+            try:
+                last_event_id = int(raw_last_id)
+            except ValueError:
+                last_event_id = None
+        if hasattr(mgr, "subscribe_with_replay"):
+            q, replay, replay_gap, current_seq = mgr.subscribe_with_replay(last_event_id)
+        else:
+            q = mgr.subscribe()
+            replay, replay_gap, current_seq = [], False, None
         try:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -8456,9 +8534,14 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Connection", "keep-alive")
             self.end_headers()
             self.close_connection = True
-            self.write_event("snapshot", mgr.snapshot_state())
-            self.wfile.write(b"retry: 3000\n\n")
+            snap = mgr.snapshot_state()
+            snap["last_event_id"] = current_seq
+            snap["replay_gap"] = replay_gap
+            self.write_event("snapshot", snap, event_id=current_seq)
+            self.wfile.write(b"retry: 2000\n\n")
             self.wfile.flush()
+            for ev_id, ev_name, ev_data in replay:
+                self.write_event(ev_name, ev_data, event_id=ev_id)
             while True:
                 try:
                     msg = q.get(timeout=SSE_KEEPALIVE_SEC)
@@ -8468,7 +8551,11 @@ class H(BaseHTTPRequestHandler):
                     continue
                 if msg is None:
                     break
-                self.write_event(*msg)
+                if len(msg) == 3:
+                    ev_id, ev_name, ev_data = msg
+                    self.write_event(ev_name, ev_data, event_id=ev_id)
+                else:
+                    self.write_event(*msg)
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
         finally:
@@ -8516,8 +8603,9 @@ class H(BaseHTTPRequestHandler):
         finally:
             hub.unsubscribe(q)
 
-    def write_event(self, event, data):
-        self.wfile.write(f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode())
+    def write_event(self, event, data, event_id=None):
+        prefix = f"id: {event_id}\n" if event_id is not None else ""
+        self.wfile.write(f"{prefix}event: {event}\ndata: {json.dumps(data, ensure_ascii=False, separators=(',', ':'))}\n\n".encode())
         self.wfile.flush()
 
     def do_GET(self):

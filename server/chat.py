@@ -1182,29 +1182,34 @@ class T3Client:
         self._port = parsed.port or (443 if self._scheme == "https" else 80)
         path = parsed.path or "/"
         self._rpc_path = f"{path}?{parsed.query}" if parsed.query else path
-        self._conn_pool: queue.LifoQueue[http.client.HTTPConnection] = queue.LifoQueue(
+        self._conn_pool: queue.LifoQueue[tuple[http.client.HTTPConnection, float]] = queue.LifoQueue(
             maxsize=max(2, int(pool_size))
         )
+        self._conn_max_idle_s = 4.0
 
-    def _acquire_conn(self) -> tuple[http.client.HTTPConnection, bool]:
-        try:
-            conn = self._conn_pool.get_nowait()
-            return conn, True
-        except queue.Empty:
-            if self._scheme == "https":
-                conn = http.client.HTTPSConnection(self._host, self._port, timeout=self.timeout)
-            else:
-                conn = http.client.HTTPConnection(self._host, self._port, timeout=self.timeout)
-            return conn, False
+    def _new_conn(self) -> http.client.HTTPConnection:
+        if self._scheme == "https":
+            return http.client.HTTPSConnection(self._host, self._port, timeout=self.timeout)
+        return http.client.HTTPConnection(self._host, self._port, timeout=self.timeout)
+
+    def _acquire_conn(self, *, force_fresh: bool = False) -> tuple[http.client.HTTPConnection, bool]:
+        if not force_fresh:
+            now = time.monotonic()
+            while True:
+                try:
+                    conn, released_at = self._conn_pool.get_nowait()
+                except queue.Empty:
+                    break
+                if (now - released_at) <= self._conn_max_idle_s:
+                    return conn, True
+                self._close_conn(conn)
+        return self._new_conn(), False
 
     def _release_conn(self, conn: http.client.HTTPConnection) -> None:
         try:
-            self._conn_pool.put_nowait(conn)
+            self._conn_pool.put_nowait((conn, time.monotonic()))
         except queue.Full:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            self._close_conn(conn)
 
     @staticmethod
     def _close_conn(conn: http.client.HTTPConnection | None) -> None:
@@ -1267,7 +1272,7 @@ class T3Client:
         raw = ""
         sid2: str | None = None
         for attempt in range(2):
-            conn, reused = self._acquire_conn()
+            conn, reused = self._acquire_conn(force_fresh=(attempt > 0))
             keep_alive = False
             try:
                 if conn.sock is None:

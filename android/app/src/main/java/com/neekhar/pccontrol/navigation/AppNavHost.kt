@@ -314,6 +314,7 @@ fun PcAppShell(
                 autoLoad = false,
                 downloadManager = container.watchDownloadManager,
                 transportManager = container.transportManager,
+                prefs = container.prefs,
             )
         },
     )
@@ -483,6 +484,7 @@ fun PcAppShell(
                                         downloadManager = container.watchDownloadManager,
                                         transportManager = container.transportManager,
                                         watchPlayerRepository = container.watchPlayerRepository,
+                                        prefs = container.prefs,
                                     )
                                 },
                             )
@@ -523,6 +525,19 @@ fun PcAppShell(
                                 tvRemoteViewModel = tvRemoteViewModel,
                                 onOpenTvRemote = { nav.navigate(PcRoute.TvRemote) { launchSingleTop = true } },
                                 embeddedInPane = true,
+                                onPlayOnPhoneVersion = { jfId, tmdbId, mType, season, episode, preferOffline, mediaSourceId ->
+                                    nav.navigate(
+                                        PcRoute.WatchPlayer(
+                                            jellyfinItemId = jfId,
+                                            tmdbId = tmdbId,
+                                            mediaType = mType,
+                                            season = season,
+                                            episode = episode,
+                                            preferOffline = preferOffline,
+                                            mediaSourceId = mediaSourceId,
+                                        ),
+                                    )
+                                },
                             )
                         }
                     },
@@ -569,6 +584,7 @@ fun PcAppShell(
                             downloadManager = container.watchDownloadManager,
                             transportManager = container.transportManager,
                             watchPlayerRepository = container.watchPlayerRepository,
+                            prefs = container.prefs,
                         )
                     },
                 )
@@ -608,6 +624,19 @@ fun PcAppShell(
                     },
                     tvRemoteViewModel = tvRemoteViewModel,
                     onOpenTvRemote = { nav.navigate(PcRoute.TvRemote) { launchSingleTop = true } },
+                    onPlayOnPhoneVersion = { jfId, tmdbId, mediaType, season, episode, preferOffline, mediaSourceId ->
+                        nav.navigate(
+                            PcRoute.WatchPlayer(
+                                jellyfinItemId = jfId,
+                                tmdbId = tmdbId,
+                                mediaType = mediaType,
+                                season = season,
+                                episode = episode,
+                                preferOffline = preferOffline,
+                                mediaSourceId = mediaSourceId,
+                            ),
+                        )
+                    },
                 )
             },
             seerrPerson = { nav, route ->
@@ -703,7 +732,7 @@ fun PcAppShell(
                 )
             },
             watchPlayer = { nav, route ->
-                val playerKey = "watch_player_${route.jellyfinItemId.orEmpty()}_${route.tmdbId ?: 0}_${route.season ?: -1}_${route.episode ?: -1}_${route.preferOffline}_${route.syncPlayGroupId.orEmpty()}"
+                val playerKey = "watch_player_${route.jellyfinItemId.orEmpty()}_${route.tmdbId ?: 0}_${route.season ?: -1}_${route.episode ?: -1}_${route.preferOffline}_${route.syncPlayGroupId.orEmpty()}_${route.mediaSourceId.orEmpty()}"
                 val playerVm: WatchPlayerViewModel = viewModel(
                     key = playerKey,
                     factory = simpleViewModelFactory {
@@ -719,6 +748,7 @@ fun PcAppShell(
                             preferOffline = route.preferOffline,
                             prefs = container.prefs,
                             initialSyncPlayGroupId = route.syncPlayGroupId,
+                            initialMediaSourceId = route.mediaSourceId,
                         )
                     },
                 )

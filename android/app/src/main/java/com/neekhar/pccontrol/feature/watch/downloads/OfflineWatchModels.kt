@@ -13,6 +13,55 @@ enum class OfflineDownloadStatus {
     FAILED,
 }
 
+enum class WatchDownloadProfile(
+    val wire: String,
+    val label: String,
+    val subtitle: String,
+) {
+    P1080("1080p", "1080p Smaller", "NVENC · ~1.5–3 GB/hr"),
+    P720("720p", "720p Compact", "NVENC · ~0.7–1.4 GB/hr"),
+    ORIGINAL("original", "Original", "Full source quality");
+
+    companion object {
+        fun fromWire(raw: String?): WatchDownloadProfile = when (raw?.trim()?.lowercase(Locale.US)) {
+            "1080p" -> P1080
+            "720p" -> P720
+            else -> ORIGINAL
+        }
+    }
+}
+
+@Serializable
+data class WatchDownloadProfileOption(
+    val id: String = "original",
+    val label: String = "Original",
+    val estimatedBytes: Long? = null,
+    val available: Boolean = true,
+)
+
+@Serializable
+data class WatchTranscodeStartRequest(
+    val jellyfinItemId: String,
+    val profile: String,
+)
+
+@Serializable
+data class WatchTranscodeJobResponse(
+    val id: String = "",
+    val itemId: String = "",
+    val profile: String = "",
+    val status: String = "queued",
+    val progress: Float = 0f,
+    val speed: String? = null,
+    val etaSeconds: Int? = null,
+    val sizeBytes: Long = 0L,
+    val durationSeconds: Double = 0.0,
+    val fileName: String = "",
+    val encoder: String? = null,
+    val error: String? = null,
+    val downloadUrl: String = "",
+)
+
 @Serializable
 data class OfflineSubtitleTrack(
     val index: Int = 0,
@@ -55,12 +104,33 @@ data class OfflineWatchItem(
     val resumeDirty: Boolean = false,
     val addedAtMs: Long = 0L,
     val completedAtMs: Long? = null,
+    val downloadProfile: String = "original",
+    val transcodeJobId: String? = null,
+    val transcodeStatus: String? = null,
+    val transcodeProgress: Float = 0f,
+    val watchedAtMs: Long? = null,
 ) {
     val isCompleted: Boolean
         get() = status == OfflineDownloadStatus.COMPLETED && localVideoPath.isNotBlank()
 
     val isActive: Boolean
         get() = status == OfflineDownloadStatus.QUEUED || status == OfflineDownloadStatus.DOWNLOADING
+
+    val isTranscoding: Boolean
+        get() = !transcodeJobId.isNullOrBlank() &&
+            (transcodeStatus == "queued" || transcodeStatus == "transcoding") &&
+            status == OfflineDownloadStatus.DOWNLOADING
+
+    val isWatched: Boolean
+        get() = watchedAtMs != null ||
+            (runtimeTicks > 0L && resumePositionTicks >= (runtimeTicks * 9L) / 10L)
+
+    val profileBadgeLabel: String?
+        get() = when (downloadProfile.trim().lowercase(Locale.US)) {
+            "1080p" -> "1080p"
+            "720p" -> "720p"
+            else -> null
+        }
 
     val isInProgressOrPaused: Boolean
         get() = status == OfflineDownloadStatus.QUEUED ||
@@ -71,6 +141,7 @@ data class OfflineWatchItem(
     val progressFraction: Float
         get() = when {
             status == OfflineDownloadStatus.COMPLETED -> 1f
+            isTranscoding -> transcodeProgress.coerceIn(0f, 1f)
             totalBytes > 0L -> (downloadedBytes.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
             else -> 0f
         }
@@ -143,6 +214,8 @@ data class WatchDownloadInfoResponse(
     val posterUrl: String? = null,
     val stillUrl: String? = null,
     val subtitles: List<WatchDownloadSubtitleInfo> = emptyList(),
+    val transcodeAvailable: Boolean = false,
+    val downloadProfiles: List<WatchDownloadProfileOption> = emptyList(),
 )
 
 sealed interface WatchDownloadEnqueueResult {

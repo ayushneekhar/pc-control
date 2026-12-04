@@ -156,6 +156,7 @@ class AppContainer(
             context = appContext,
             api = apiClient,
             transportManager = transportManager,
+            prefs = prefs,
         )
     }
 

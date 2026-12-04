@@ -6,9 +6,11 @@ import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.feature.tvremote.PROJECTOR_WAKE_SESSION_ID
 import com.neekhar.pccontrol.core.network.ApiTransport
 import com.neekhar.pccontrol.core.network.ApiTransportManager
+import com.neekhar.pccontrol.core.storage.AppPrefs
 import com.neekhar.pccontrol.feature.watch.downloads.OfflineWatchItem
 import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadEnqueueResult
 import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadManager
+import com.neekhar.pccontrol.feature.watch.downloads.WatchOfflineHelpers
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
@@ -76,6 +78,11 @@ data class SeerrUiState(
     val error: String? = null,
     val busyMovieId: Int? = null,
     val collectionSheet: SeerrCollectionSheetState = SeerrCollectionSheetState(),
+    // Smart Downloads config
+    val smartDownloadsEnabled: Boolean = false,
+    val smartDownloadsKeepCount: Int = 2,
+    val smartDownloadsAutoDeleteDays: Int = 3,
+    val watchDownloadProfile: String = "1080p",
 ) {
     val visibleFilterTabs: List<SeerrRequestFilter>
         get() = SeerrHelpers.visibleRequestFilterTabs(counts)
@@ -99,6 +106,7 @@ class SeerrViewModel(
     autoLoad: Boolean = true,
     private val downloadManager: WatchDownloadManager? = null,
     private val transportManager: ApiTransportManager? = null,
+    private val prefs: AppPrefs? = null,
 ) : ViewModel() {
 
     companion object {
@@ -176,6 +184,62 @@ class SeerrViewModel(
 
     fun deleteAllOfflineDownloads() {
         downloadManager?.deleteAllDownloads()
+    }
+
+    fun freeUpWatchedDownloads() {
+        val mgr = downloadManager ?: return
+        val (count, bytes) = mgr.freeUpWatchedDownloads()
+        if (count > 0) {
+            noticeClearJob?.cancel()
+            val noun = if (count == 1) "title" else "titles"
+            _uiState.update {
+                it.copy(playOnTvNotice = "Freed ${WatchOfflineHelpers.formatBytes(bytes)} ($count watched $noun)")
+            }
+            noticeClearJob = viewModelScope.launch {
+                delay(3_500L)
+                _uiState.update { it.copy(playOnTvNotice = null) }
+            }
+        }
+    }
+
+    fun setSmartDownloadsEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(smartDownloadsEnabled = enabled) }
+        viewModelScope.launch {
+            prefs?.setSmartDownloadsConfig(enabled = enabled)
+            if (enabled) {
+                runCatching { downloadManager?.runSmartDownloadsMaintenance(repository, force = true) }
+            }
+        }
+    }
+
+    fun setSmartDownloadsKeepCount(count: Int) {
+        val clean = count.coerceIn(1, 5)
+        _uiState.update { it.copy(smartDownloadsKeepCount = clean) }
+        viewModelScope.launch {
+            prefs?.setSmartDownloadsConfig(keepCount = clean)
+            if (_uiState.value.smartDownloadsEnabled) {
+                runCatching { downloadManager?.runSmartDownloadsMaintenance(repository, force = true) }
+            }
+        }
+    }
+
+    fun setSmartDownloadsAutoDeleteDays(days: Int) {
+        val clean = days.coerceIn(0, 30)
+        _uiState.update { it.copy(smartDownloadsAutoDeleteDays = clean) }
+        viewModelScope.launch {
+            prefs?.setSmartDownloadsConfig(autoDeleteDays = clean)
+            if (_uiState.value.smartDownloadsEnabled) {
+                runCatching { downloadManager?.runSmartDownloadsMaintenance(repository, force = true) }
+            }
+        }
+    }
+
+    fun setSmartDownloadsProfile(profile: String) {
+        val clean = profile.trim().lowercase().takeIf { it in setOf("original", "1080p", "720p") } ?: "1080p"
+        _uiState.update { it.copy(watchDownloadProfile = clean) }
+        viewModelScope.launch {
+            prefs?.setSmartDownloadsConfig(profile = clean)
+        }
     }
 
     private val _uiState = MutableStateFlow(
@@ -266,9 +330,21 @@ class SeerrViewModel(
         if (_uiState.value.activeTab == WatchTab.MY_LIST && discoverJob?.isActive != true) {
             loadDiscover(page = 1, append = false)
         }
+        if (prefs != null) {
+            val snap = prefs.current.value
+            _uiState.update {
+                it.copy(
+                    smartDownloadsEnabled = snap.smartDownloadsEnabled,
+                    smartDownloadsKeepCount = snap.smartDownloadsKeepCount,
+                    smartDownloadsAutoDeleteDays = snap.smartDownloadsAutoDeleteDays,
+                    watchDownloadProfile = snap.watchDownloadProfile,
+                )
+            }
+        }
         if (downloadManager != null) {
             viewModelScope.launch {
                 runCatching { downloadManager.syncDirtyResumePositions() }
+                runCatching { downloadManager.runSmartDownloadsMaintenance(repository, force = false) }
             }
         }
     }
@@ -298,6 +374,11 @@ class SeerrViewModel(
             }
             WatchTab.DOWNLOADS -> {
                 // Offline downloads are observed reactively via offlineDownloads StateFlow
+                if (downloadManager != null) {
+                    viewModelScope.launch {
+                        runCatching { downloadManager.runSmartDownloadsMaintenance(repository, force = false) }
+                    }
+                }
             }
             WatchTab.REQUESTS -> {
                 loadRequests(_uiState.value.statusFilter, showSpinner = _uiState.value.requests == null)

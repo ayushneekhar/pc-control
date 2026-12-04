@@ -15,6 +15,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -152,7 +154,7 @@ private data class TrackPickerOption(
     val subtitle: String? = null,
 )
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun TvRemoteScreen(
     viewModel: TvRemoteViewModel,
@@ -443,16 +445,16 @@ fun TvRemoteScreen(
                                                     busy = state.projectorPowerBusy,
                                                 )
                                             }
-                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                                if (state.isProjectorOn) {
-                                                    PcButton(
-                                                        label = "Power off",
-                                                        onClick = { viewModel.powerOffProjector() },
-                                                        variant = PcButtonVariant.Subtle,
-                                                        icon = Icons.Rounded.PowerSettingsNew,
-                                                        busy = state.projectorPowerBusy,
-                                                    )
-                                                }
+                                            FlowRow(
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                PcButton(
+                                                    label = "Retry",
+                                                    onClick = { viewModel.refreshNow(userInitiated = true) },
+                                                    variant = PcButtonVariant.Subtle,
+                                                    icon = Icons.Rounded.Refresh,
+                                                )
                                                 PcButton(
                                                     label = "Switch TV",
                                                     onClick = {
@@ -461,12 +463,6 @@ fun TvRemoteScreen(
                                                     },
                                                     variant = PcButtonVariant.Subtle,
                                                     icon = Icons.Rounded.Tv,
-                                                )
-                                                PcButton(
-                                                    label = "Retry",
-                                                    onClick = { viewModel.refreshNow(userInitiated = true) },
-                                                    variant = PcButtonVariant.Subtle,
-                                                    icon = Icons.Rounded.Refresh,
                                                 )
                                             }
                                         }

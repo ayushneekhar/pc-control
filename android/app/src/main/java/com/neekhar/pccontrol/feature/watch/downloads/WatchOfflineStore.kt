@@ -96,11 +96,51 @@ class WatchOfflineStore(
     ): OfflineWatchItem? = update(jellyfinItemId, persist = persist) { cur ->
         val safePos = positionTicks.coerceAtLeast(0L)
         val effRuntime = (runtimeTicks ?: cur.runtimeTicks).coerceAtLeast(0L)
+        val nowWatched = effRuntime > 0L && safePos >= (effRuntime * 9L) / 10L
         cur.copy(
             resumePositionTicks = safePos,
             runtimeTicks = if (effRuntime > 0L) effRuntime else cur.runtimeTicks,
             resumeDirty = markDirty,
+            watchedAtMs = if (nowWatched) (cur.watchedAtMs ?: System.currentTimeMillis()) else cur.watchedAtMs,
         )
+    }
+
+    fun watchedCompletedItems(): List<OfflineWatchItem> = synchronized(lock) {
+        _items.value.filter { it.isCompleted && it.isWatched }
+    }
+
+    fun watchedStorageBytes(): Long = synchronized(lock) {
+        _items.value.filter { it.isCompleted && it.isWatched }.sumOf { it.downloadedBytes.coerceAtLeast(0L) }
+    }
+
+    fun removeAllWatched(): Pair<Int, Long> {
+        val targets = watchedCompletedItems()
+        if (targets.isEmpty()) return 0 to 0L
+        var removedCount = 0
+        var freedBytes = 0L
+        for (item in targets) {
+            val sz = item.downloadedBytes.coerceAtLeast(0L)
+            if (remove(item.jellyfinItemId)) {
+                removedCount++
+                freedBytes += sz
+            }
+        }
+        return removedCount to freedBytes
+    }
+
+    fun removeWatchedOlderThan(cutoffEpochMs: Long): Int {
+        val targets = synchronized(lock) {
+            _items.value.filter { item ->
+                if (!item.isCompleted || !item.isWatched) return@filter false
+                val refTs = item.watchedAtMs ?: item.completedAtMs ?: item.addedAtMs
+                refTs in 1L..cutoffEpochMs
+            }
+        }
+        var count = 0
+        for (item in targets) {
+            if (remove(item.jellyfinItemId)) count++
+        }
+        return count
     }
 
     fun persistSnapshot() {

@@ -8,6 +8,7 @@ import com.neekhar.pccontrol.feature.tvremote.PROJECTOR_WAKE_SESSION_ID
 import com.neekhar.pccontrol.core.network.ApiTransport
 import com.neekhar.pccontrol.core.network.ApiTransportManager
 import com.neekhar.pccontrol.core.storage.AppPrefs
+import com.neekhar.pccontrol.feature.seerr.WatchMediaSourceOption
 import com.neekhar.pccontrol.feature.watch.downloads.OfflineWatchItem
 import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadManager
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayClient
@@ -112,6 +113,16 @@ data class WatchPlayerUiState(
     val subtitleSearchError: String? = null,
     val subtitleSearchResults: List<WatchRemoteSubtitle> = emptyList(),
     val downloadingSubtitleId: String? = null,
+    // Multi-version MediaSources + Phone/DeX player polish
+    val mediaSources: List<WatchMediaSourceOption> = emptyList(),
+    val aspectMode: PlayerAspectMode = PlayerAspectMode.FIT,
+    val audioBoostDb: Int = 0,
+    val sleepTimerPreset: SleepTimerPreset = SleepTimerPreset.OFF,
+    val sleepTimerRemainingSec: Int? = null,
+    val subtitleOffsetSeconds: Double = 0.0,
+    val subtitleOffsetBusy: Boolean = false,
+    val subtitleFontSize: String = "medium",
+    val subtitleBgOpacity: Int = 170,
 ) {
     val isInOutroSegment: Boolean
         get() = activeSegment?.type?.equals("Outro", ignoreCase = true) == true
@@ -123,6 +134,7 @@ data class WatchPlayerUiState(
 
 sealed interface WatchPlayerEvent {
     data object HandedOffToTv : WatchPlayerEvent
+    data object SleepTimerPause : WatchPlayerEvent
 }
 
 class WatchPlayerViewModel(
@@ -137,6 +149,7 @@ class WatchPlayerViewModel(
     private val preferOffline: Boolean = false,
     private val prefs: AppPrefs? = null,
     private val initialSyncPlayGroupId: String? = null,
+    private val initialMediaSourceId: String? = null,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(WatchPlayerUiState())
@@ -178,7 +191,10 @@ class WatchPlayerViewModel(
     private var nextEpCountdownJob: Job? = null
     private var toastClearJob: Job? = null
     private var subtitleSearchJob: Job? = null
+    private var subtitleOffsetJob: Job? = null
+    private var sleepTimerJob: Job? = null
     private var offlineSubtitleSyncJob: Job? = null
+    private var lastNonNullSubtitleId: String? = null
     private var offlineSidecarTracks: List<PlayerSubtitleEntry> = emptyList()
     private var offlineEmbeddedTracks: List<ExoEmbeddedTextTrack> = emptyList()
     private var attachedOfflineSidecarIds: Set<String> = emptySet()
@@ -199,6 +215,15 @@ class WatchPlayerViewModel(
     }
 
     init {
+        prefs?.let { appPrefs ->
+            val snap = appPrefs.current.value
+            _uiState.update {
+                it.copy(
+                    subtitleFontSize = snap.subtitleFontSize,
+                    subtitleBgOpacity = snap.subtitleBgOpacity,
+                )
+            }
+        }
         viewModelScope.launch {
             syncPlayCommands.collect { cmd ->
                 if (cmd is SyncPlayPlayerCommand.SwitchItem) {
@@ -224,6 +249,7 @@ class WatchPlayerViewModel(
             episode = initialEpisode,
             preferOffline = preferOffline,
             autoPlayOnLoad = autoJoinGroup == null,
+            overrideMediaSourceId = initialMediaSourceId,
         )
         if (autoJoinGroup != null) {
             syncPlayManager.joinGroup(autoJoinGroup)
@@ -255,6 +281,7 @@ class WatchPlayerViewModel(
         forceRefresh: Boolean = false,
         overrideStartPositionMs: Long? = null,
         autoPlayOnLoad: Boolean = true,
+        overrideMediaSourceId: String? = null,
     ) {
         loadJob?.cancel()
         progressSyncJob?.cancel()
@@ -307,7 +334,8 @@ class WatchPlayerViewModel(
                 mediaType = mediaType,
                 season = season,
                 episode = episode,
-                useCache = !forceRefresh,
+                mediaSourceId = overrideMediaSourceId,
+                useCache = !forceRefresh && overrideMediaSourceId.isNullOrBlank(),
             )
             when (res) {
                 is ApiResult.Error -> {
@@ -614,6 +642,7 @@ class WatchPlayerViewModel(
                 isOffline = false,
                 jellyfinItemId = info.jellyfinItemId,
                 mediaSourceId = info.mediaSourceId,
+                mediaSources = info.mediaSources,
                 playSessionId = info.playSessionId,
                 mediaType = info.mediaType,
                 title = info.title,
@@ -633,6 +662,8 @@ class WatchPlayerViewModel(
                 selectedAudioIndex = defaultAudioIdx,
                 subtitleTracks = subEntries,
                 selectedSubtitleId = defaultSubId,
+                subtitleOffsetSeconds = info.subtitleOffsetSeconds,
+                subtitleOffsetBusy = false,
                 hlsAttachedSubtitleId = null,
                 chapters = resolvedChapters,
                 segments = info.segments,
@@ -798,11 +829,22 @@ class WatchPlayerViewModel(
             }
         }
 
-        // Trigger Next Episode countdown when ended
+        // Trigger Next Episode countdown (or Sleep Timer End-of-Episode pause) when ended
         if (isEnded && !prev.isEnded) {
             hasPlaybackStartedOrSeeked = true
             persistCurrentPosition(event = "stop", isPaused = false)
-            if (prev.nextEpisode != null && !prev.nextEpisodeDismissed) {
+            if (prev.sleepTimerPreset == SleepTimerPreset.END_OF_EPISODE) {
+                sleepTimerJob?.cancel()
+                _uiState.update {
+                    it.copy(
+                        sleepTimerPreset = SleepTimerPreset.OFF,
+                        sleepTimerRemainingSec = null,
+                        nextEpisodeDismissed = true,
+                    )
+                }
+                showToast("Sleep timer paused playback")
+                _events.tryEmit(WatchPlayerEvent.SleepTimerPause)
+            } else if (prev.nextEpisode != null && !prev.nextEpisodeDismissed) {
                 startNextEpisodeCountdown()
             }
         }
@@ -958,8 +1000,196 @@ class WatchPlayerViewModel(
         _uiState.update {
             it.copy(
                 playbackSpeed = speed.coerceIn(0.5f, 2.0f),
-                activeSheet = WatchPlayerSheet.NONE,
             )
+        }
+    }
+
+    fun setAspectMode(mode: PlayerAspectMode) {
+        _uiState.update { it.copy(aspectMode = mode) }
+    }
+
+    fun cycleAspectMode(): PlayerAspectMode {
+        val next = _uiState.value.aspectMode.next()
+        _uiState.update { it.copy(aspectMode = next) }
+        return next
+    }
+
+    fun setAudioBoostDb(db: Int) {
+        val clamped = db.coerceIn(0, 12)
+        _uiState.update { it.copy(audioBoostDb = clamped) }
+        showToast(if (clamped > 0) "Audio boost +$clamped dB" else "Audio boost off")
+    }
+
+    fun setSleepTimer(preset: SleepTimerPreset) {
+        sleepTimerJob?.cancel()
+        sleepTimerJob = null
+        when (preset) {
+            SleepTimerPreset.OFF -> {
+                _uiState.update { it.copy(sleepTimerPreset = SleepTimerPreset.OFF, sleepTimerRemainingSec = null) }
+                showToast("Sleep timer off")
+            }
+            SleepTimerPreset.END_OF_EPISODE -> {
+                _uiState.update {
+                    it.copy(
+                        sleepTimerPreset = SleepTimerPreset.END_OF_EPISODE,
+                        sleepTimerRemainingSec = null,
+                    )
+                }
+                showToast("Will pause at end of episode")
+            }
+            else -> {
+                val totalSec = (preset.durationMinutes ?: 15) * 60
+                _uiState.update {
+                    it.copy(
+                        sleepTimerPreset = preset,
+                        sleepTimerRemainingSec = totalSec,
+                    )
+                }
+                showToast("Sleep timer set for ${preset.label}")
+                sleepTimerJob = viewModelScope.launch {
+                    var rem = totalSec
+                    while (rem > 0) {
+                        delay(1_000L)
+                        rem--
+                        _uiState.update { it.copy(sleepTimerRemainingSec = rem) }
+                    }
+                    _uiState.update {
+                        it.copy(
+                            sleepTimerPreset = SleepTimerPreset.OFF,
+                            sleepTimerRemainingSec = null,
+                        )
+                    }
+                    showToast("Sleep timer paused playback")
+                    _events.tryEmit(WatchPlayerEvent.SleepTimerPause)
+                }
+            }
+        }
+    }
+
+    fun setSubtitleFontSize(preset: String) {
+        val clean = preset.trim().lowercase().takeIf { it in setOf("small", "medium", "large", "xl") } ?: "medium"
+        _uiState.update { it.copy(subtitleFontSize = clean) }
+        viewModelScope.launch {
+            prefs?.setSubtitleStyle(fontSize = clean)
+        }
+    }
+
+    fun setSubtitleBgOpacity(alpha: Int) {
+        val clean = alpha.coerceIn(0, 255)
+        _uiState.update { it.copy(subtitleBgOpacity = clean) }
+        viewModelScope.launch {
+            prefs?.setSubtitleStyle(bgOpacity = clean)
+        }
+    }
+
+    fun toggleCaptions() {
+        val st = _uiState.value
+        if (st.selectedSubtitleId != null) {
+            lastNonNullSubtitleId = st.selectedSubtitleId
+            selectSubtitleTrack(null)
+            showToast("Subtitles off")
+        } else {
+            val target = lastNonNullSubtitleId?.takeIf { id -> st.subtitleTracks.any { it.id == id } }
+                ?: st.subtitleTracks.firstOrNull { it.isDefault }?.id
+                ?: st.subtitleTracks.firstOrNull()?.id
+            if (target != null) {
+                selectSubtitleTrack(target)
+                val lbl = st.subtitleTracks.firstOrNull { it.id == target }?.label ?: "On"
+                showToast("Subtitles: $lbl")
+            } else {
+                showToast("No subtitle tracks available")
+            }
+        }
+    }
+
+    fun selectMediaSource(mediaSourceId: String) {
+        val st = _uiState.value
+        if (st.isOffline || mediaSourceId.isBlank() || mediaSourceId == st.mediaSourceId) {
+            _uiState.update { it.copy(activeSheet = WatchPlayerSheet.NONE) }
+            return
+        }
+        val resumeMs = latestPositionMs.coerceAtLeast(0L)
+        _uiState.update { it.copy(activeSheet = WatchPlayerSheet.NONE) }
+        loadItem(
+            jellyfinItemId = st.jellyfinItemId.takeIf { it.isNotBlank() } ?: initialJellyfinItemId,
+            tmdbId = initialTmdbId,
+            mediaType = st.mediaType,
+            season = initialSeason,
+            episode = initialEpisode,
+            preferOffline = false,
+            forceRefresh = true,
+            overrideStartPositionMs = resumeMs,
+            autoPlayOnLoad = st.isPlaying || st.autoPlayOnLoad,
+            overrideMediaSourceId = mediaSourceId,
+        )
+    }
+
+    fun adjustSubtitleOffset(deltaSeconds: Double) {
+        val cur = _uiState.value
+        val next = ((cur.subtitleOffsetSeconds + deltaSeconds) * 10.0).let { kotlin.math.round(it) / 10.0 }
+            .coerceIn(-60.0, 60.0)
+        applySubtitleOffsetValue(next)
+    }
+
+    fun resetSubtitleOffset() {
+        applySubtitleOffsetValue(0.0)
+    }
+
+    private fun applySubtitleOffsetValue(targetOffsetSec: Double) {
+        val st = _uiState.value
+        if (st.isOffline) {
+            showToast("Subtitle sync requires online playback")
+            return
+        }
+        val itemId = st.jellyfinItemId.trim()
+        if (itemId.isEmpty() || st.subtitleOffsetBusy) return
+        val activeIdx = st.selectedSubtitleId?.removePrefix("sub:")?.toIntOrNull()
+        subtitleOffsetJob?.cancel()
+        subtitleOffsetJob = viewModelScope.launch {
+            _uiState.update { it.copy(subtitleOffsetBusy = true) }
+            when (
+                val res = playerRepo.applySubtitleOffset(
+                    jellyfinItemId = itemId,
+                    subtitleStreamIndex = activeIdx,
+                    offsetSeconds = targetOffsetSec,
+                )
+            ) {
+                is ApiResult.Success -> {
+                    val data = res.data
+                    val newEntries = data.subtitleTracks.map { sub ->
+                        PlayerSubtitleEntry(
+                            id = "sub:${sub.index}",
+                            label = sub.displayTitle.ifBlank { sub.language.uppercase().ifBlank { "Subtitle ${sub.index}" } },
+                            language = sub.language,
+                            uri = playerRepo.resolveTailscaleUrl(sub.deliveryUrl),
+                            format = "vtt",
+                            isExternal = sub.isExternal,
+                            isDefault = sub.isDefault,
+                            isForced = sub.isForced,
+                        )
+                    }
+                    val chosenSubId = data.subtitleStreamIndex?.let { "sub:$it" }
+                        ?.takeIf { id -> newEntries.any { it.id == id } }
+                        ?: st.selectedSubtitleId?.takeIf { id -> newEntries.any { it.id == id } }
+                    val curPosMs = latestPositionMs.coerceAtLeast(0L)
+                    _uiState.update { cur ->
+                        cur.copy(
+                            subtitleTracks = if (newEntries.isNotEmpty()) newEntries else cur.subtitleTracks,
+                            selectedSubtitleId = chosenSubId,
+                            subtitleOffsetSeconds = data.offsetSeconds,
+                            subtitleOffsetBusy = false,
+                            startPositionMs = curPosMs,
+                            streamVersion = cur.streamVersion + 1,
+                            isBuffering = true,
+                        )
+                    }
+                    showToast("Subtitle sync: ${WatchPlayerHelpers.formatSubtitleOffset(data.offsetSeconds)}")
+                }
+                is ApiResult.Error -> {
+                    _uiState.update { it.copy(subtitleOffsetBusy = false) }
+                    showToast(res.message)
+                }
+            }
         }
     }
 
@@ -1225,11 +1455,22 @@ class WatchPlayerViewModel(
         )
     }
 
-    fun castToTv(sessionId: String? = null, deviceName: String? = null) {
+    fun castToTv(
+        sessionId: String? = null,
+        deviceName: String? = null,
+        startSyncPlay: Boolean = false,
+        syncPlayGroupId: String? = null,
+    ) {
         val st = _uiState.value
         if (st.castingToTv || st.jellyfinItemId.isBlank()) return
+        val effectiveGroupId = syncPlayGroupId?.takeIf { it.isNotBlank() }
+            ?: if (startSyncPlay) syncPlayState.value.groupId?.takeIf { it.isNotBlank() } else null
+        val targetLabel = deviceName?.takeIf { it.isNotBlank() } ?: "Lumio Arc 7"
         if (sessionId == PROJECTOR_WAKE_SESSION_ID) {
-            showToast("Waking ${deviceName?.takeIf { it.isNotBlank() } ?: "Lumio Arc 7"} & launching Jellyfin…")
+            showToast(
+                if (startSyncPlay) "Waking $targetLabel + SyncPlay…"
+                else "Waking $targetLabel & launching Jellyfin…",
+            )
         }
         viewModelScope.launch {
             _uiState.update { it.copy(castingToTv = true) }
@@ -1241,11 +1482,18 @@ class WatchPlayerViewModel(
                 positionTicks = posTicks,
                 sessionId = sessionId,
                 deviceName = deviceName,
+                startSyncPlay = startSyncPlay,
+                syncPlayGroupId = effectiveGroupId,
             )
             when (res) {
                 is ApiResult.Success -> {
                     val dev = res.data.device?.takeIf { it.isNotBlank() } ?: deviceName ?: "TV"
-                    showToast("Handed off to $dev")
+                    val msg = if (res.data.syncPlay?.dispatched == true) {
+                        "Handed off to $dev + SyncPlay"
+                    } else {
+                        "Handed off to $dev"
+                    }
+                    showToast(msg)
                     _uiState.update { it.copy(castingToTv = false) }
                     syncPlayManager.leaveGroup(disconnectSocket = true, showLeaveToast = false)
                     reportStopSync()

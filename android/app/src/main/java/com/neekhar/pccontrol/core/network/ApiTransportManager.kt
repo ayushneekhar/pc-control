@@ -23,6 +23,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Active API transport used for `/pc/api/...` requests.
@@ -30,7 +31,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * - [CLOUDFLARE]: Public API via `apiUrl` (`https://api.neekhar.dev`) with Cloudflare Access +
  *   API Bearer dual authentication. Always the immediate initial transport when configured.
  * - [TAILSCALE]: Direct Tailscale Serve origin (`serverUrl`), promoted opportunistically via a
- *   single 500 ms probe only when a Tailscale VPN is detected as active.
+ *   1,500 ms probe only when a Tailscale VPN is detected as active.
  */
 enum class ApiTransport(val label: String) {
     CLOUDFLARE("Cloudflare"),
@@ -43,12 +44,13 @@ enum class ApiTransport(val label: String) {
  * Uses [ConnectivityManager.registerDefaultNetworkCallback] (requires only `ACCESS_NETWORK_STATE`,
  * no Location permission) to detect VPN presence and network transitions:
  * - If public API is configured (`apiUrl` and `apiToken` non-blank):
- *   - Starts immediately on [ApiTransport.CLOUDFLARE] (zero mount delay).
+ *   - Starts on [ApiTransport.TAILSCALE] optimistically when VPN is active, otherwise [ApiTransport.CLOUDFLARE].
  *   - If Tailscale VPN is not active: stays on [ApiTransport.CLOUDFLARE] with zero probes.
- *   - If Tailscale VPN is active (at start or on network/VPN change): fires a single one-shot
- *     500 ms `GET <serverUrl>/pc/api/info` probe; promotes to [ApiTransport.TAILSCALE] on HTTP 200.
- *   - If VPN drops, or any Tailscale API request fails with a transport error (`statusCode == 0`),
- *     immediately flips back to [ApiTransport.CLOUDFLARE].
+ *   - If Tailscale VPN is active (at start or on network/VPN change): fires a one-shot
+ *     1,500 ms `GET <serverUrl>/pc/api/info` probe; promotes to [ApiTransport.TAILSCALE] on HTTP 200.
+ *   - If VPN drops: immediately flips back to [ApiTransport.CLOUDFLARE].
+ *   - While VPN is still active: requires 2 consecutive transport failures (`statusCode == 0`) before
+ *     demoting to [ApiTransport.CLOUDFLARE], and schedules a 10 s auto-reprobe back to Tailscale.
  * - If public API is not configured yet (`apiToken` blank):
  *   - Falls back to [ApiTransport.TAILSCALE] so existing installs keep working until configured.
  */
@@ -59,6 +61,7 @@ class ApiTransportManager(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val vpnDetector: (() -> Boolean)? = null,
     private val probeTimeoutMs: Long = TAILSCALE_PROBE_TIMEOUT_MS,
+    private val autoReprobeDelayMs: Long = TAILSCALE_AUTO_REPROBE_DELAY_MS,
 ) {
     private val connectivityManager: ConnectivityManager? =
         context?.applicationContext?.getSystemService(ConnectivityManager::class.java)
@@ -70,7 +73,9 @@ class ApiTransportManager(
 
     private val probeLock = Any()
     private var probeJob: Job? = null
+    private var autoReprobeJob: Job? = null
     private var networkEventDebounceJob: Job? = null
+    private val consecutiveTailscaleFailures = AtomicInteger(0)
 
     private val configuredProbeClient: OkHttpClient by lazy {
         probeClient.newBuilder()
@@ -170,19 +175,37 @@ class ApiTransportManager(
 
     /**
      * Called by [PcApiClient] whenever an API call over [ApiTransport.TAILSCALE] fails with a
-     * network/connection error (`statusCode == 0`). Immediately flips to [ApiTransport.CLOUDFLARE]
-     * if public API credentials are configured.
+     * network/connection error (`statusCode == 0`).
+     *
+     * - If the Tailscale VPN is no longer active, demotes immediately to [ApiTransport.CLOUDFLARE].
+     * - While the VPN is still active, tolerates a single transient socket/read error and demotes
+     *   only after [TAILSCALE_DEMOTE_FAILURE_THRESHOLD] (2) consecutive failures, then schedules
+     *   a one-shot [autoReprobeDelayMs] (10 s) reprobe back to Tailscale.
      */
     fun reportTailscaleFailure() {
         val snap = prefs.current.value
         if (!snap.isPublicApiConfigured) return
-        cancelProbe()
-        _activeTransport.value = ApiTransport.CLOUDFLARE
+        val vpn = isVpnActive()
+        lastVpnActive = vpn
+        if (!vpn) {
+            consecutiveTailscaleFailures.set(0)
+            cancelProbe()
+            _activeTransport.value = ApiTransport.CLOUDFLARE
+            return
+        }
+        val failures = consecutiveTailscaleFailures.incrementAndGet()
+        if (failures >= TAILSCALE_DEMOTE_FAILURE_THRESHOLD) {
+            consecutiveTailscaleFailures.set(0)
+            cancelProbe()
+            _activeTransport.value = ApiTransport.CLOUDFLARE
+            scheduleAutoReprobe(snap.serverUrl)
+        }
     }
 
     /** Triggers a single one-shot transport re-evaluation (e.g. after saving Settings). */
     fun reprobeNow() {
         val snap = prefs.current.value
+        consecutiveTailscaleFailures.set(0)
         if (!snap.isPublicApiConfigured) {
             cancelProbe()
             _activeTransport.value = ApiTransport.TAILSCALE
@@ -218,9 +241,11 @@ class ApiTransportManager(
 
     /**
      * Opportunistically promotes transport to [ApiTransport.TAILSCALE] after a direct
-     * Tailscale-only request succeeds (e.g., `/pc/api/watch/playback-info`).
+     * Tailscale request succeeds and clears any accumulated transient failure count.
      */
     fun markTailscaleReachable() {
+        consecutiveTailscaleFailures.set(0)
+        cancelAutoReprobe()
         val snap = prefs.current.value
         if (!snap.isPublicApiConfigured) return
         if (_activeTransport.value != ApiTransport.TAILSCALE) {
@@ -291,6 +316,7 @@ class ApiTransportManager(
 
         if (!vpn) {
             // VPN dropped -> immediately switch back to Cloudflare with zero delay.
+            consecutiveTailscaleFailures.set(0)
             cancelProbe()
             _activeTransport.value = ApiTransport.CLOUDFLARE
             return
@@ -300,23 +326,57 @@ class ApiTransportManager(
         val vpnJustActivated = prevVpn != true
         val networkSwitched = forceProbeIfVpn && networkHandle != null && networkHandle != prevHandle
         if (vpnJustActivated || (networkSwitched && _activeTransport.value == ApiTransport.CLOUDFLARE)) {
+            consecutiveTailscaleFailures.set(0)
             launchTailscaleProbe(snap.serverUrl)
         }
     }
 
-    private fun launchTailscaleProbe(serverUrl: String) {
+    private fun launchTailscaleProbe(serverUrl: String, allowAutoReprobeOnFail: Boolean = true) {
         val cleanServer = serverUrl.trim().trimEnd('/')
         if (cleanServer.isEmpty()) return
         synchronized(probeLock) {
             probeJob?.cancel()
+            autoReprobeJob?.cancel()
+            autoReprobeJob = null
             probeJob = scope.launch {
                 val ok = probeTailscaleOnce(cleanServer)
                 if (ok && prefs.current.value.isPublicApiConfigured && isVpnActive()) {
+                    consecutiveTailscaleFailures.set(0)
                     _activeTransport.value = ApiTransport.TAILSCALE
                 } else if (!ok && prefs.current.value.isPublicApiConfigured) {
                     _activeTransport.value = ApiTransport.CLOUDFLARE
+                    if (allowAutoReprobeOnFail && isVpnActive()) {
+                        scheduleAutoReprobe(cleanServer)
+                    }
                 }
             }
+        }
+    }
+
+    private fun scheduleAutoReprobe(serverUrl: String) {
+        val cleanServer = serverUrl.trim().trimEnd('/')
+        if (cleanServer.isEmpty() || autoReprobeDelayMs <= 0L) return
+        synchronized(probeLock) {
+            autoReprobeJob?.cancel()
+            autoReprobeJob = scope.launch {
+                delay(autoReprobeDelayMs)
+                val snap = prefs.current.value
+                if (!snap.isPublicApiConfigured) return@launch
+                if (_activeTransport.value == ApiTransport.TAILSCALE) return@launch
+                if (!isVpnActive()) return@launch
+                val ok = probeTailscaleOnce(cleanServer)
+                if (ok && prefs.current.value.isPublicApiConfigured && isVpnActive()) {
+                    consecutiveTailscaleFailures.set(0)
+                    _activeTransport.value = ApiTransport.TAILSCALE
+                }
+            }
+        }
+    }
+
+    private fun cancelAutoReprobe() {
+        synchronized(probeLock) {
+            autoReprobeJob?.cancel()
+            autoReprobeJob = null
         }
     }
 
@@ -324,6 +384,8 @@ class ApiTransportManager(
         synchronized(probeLock) {
             probeJob?.cancel()
             probeJob = null
+            autoReprobeJob?.cancel()
+            autoReprobeJob = null
             networkEventDebounceJob?.cancel()
             networkEventDebounceJob = null
         }
@@ -354,7 +416,9 @@ class ApiTransportManager(
     )
 
     companion object {
-        const val TAILSCALE_PROBE_TIMEOUT_MS = 500L
+        const val TAILSCALE_PROBE_TIMEOUT_MS = 1_500L
+        const val TAILSCALE_DEMOTE_FAILURE_THRESHOLD = 2
+        const val TAILSCALE_AUTO_REPROBE_DELAY_MS = 10_000L
         const val NETWORK_CALLBACK_DEBOUNCE_MS = 300L
         const val TAILSCALE_MAGIC_DNS = "100.100.100.100"
 

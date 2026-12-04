@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Tv
@@ -59,12 +60,22 @@ import kotlinx.coroutines.launch
  */
 class SmartCastController(
     private val launchCast: (forcePicker: Boolean, onTargetSelected: (TvDeviceInfo?) -> Unit) -> Unit,
+    private val launchCastWithSyncPlay: (forcePicker: Boolean, onTargetSelected: (TvDeviceInfo?, Boolean) -> Unit) -> Unit = { fp, cb ->
+        launchCast(fp) { dev -> cb(dev, false) }
+    },
 ) {
     fun cast(
         forcePicker: Boolean = false,
         onTargetSelected: (TvDeviceInfo?) -> Unit,
     ) {
         launchCast(forcePicker, onTargetSelected)
+    }
+
+    fun castWithSyncPlay(
+        forcePicker: Boolean = false,
+        onTargetSelected: (TvDeviceInfo?, Boolean) -> Unit,
+    ) {
+        launchCastWithSyncPlay(forcePicker, onTargetSelected)
     }
 }
 
@@ -92,7 +103,7 @@ fun rememberSmartCastController(
 ): SmartCastController {
     val scope = rememberCoroutineScope()
     var showPicker by remember { mutableStateOf(false) }
-    var pendingCastAction by remember { mutableStateOf<((TvDeviceInfo) -> Unit)?>(null) }
+    var pendingCastAction by remember { mutableStateOf<((TvDeviceInfo, Boolean) -> Unit)?>(null) }
 
     val tvState = tvRemoteViewModel?.uiState?.collectAsStateWithLifecycle()?.value
 
@@ -113,7 +124,16 @@ fun rememberSmartCastController(
                 }
                 val action = pendingCastAction
                 pendingCastAction = null
-                action?.invoke(device)
+                action?.invoke(device, false)
+            },
+            onSelectWithSyncPlay = { device ->
+                showPicker = false
+                if (!device.isStandbyProjector) {
+                    tvRemoteViewModel.selectDevice(device)
+                }
+                val action = pendingCastAction
+                pendingCastAction = null
+                action?.invoke(device, true)
             },
             onRefresh = { tvRemoteViewModel.refreshDevices() },
             onDismiss = {
@@ -130,43 +150,59 @@ fun rememberSmartCastController(
     }
 
     return remember(tvRemoteViewModel, onNoDevices) {
-        SmartCastController { forcePicker, onTargetSelected ->
+        val launchWithFlag: (Boolean, Boolean, (TvDeviceInfo?, Boolean) -> Unit) -> Unit = { forcePicker, autoSyncPlay, onTargetSelected ->
             if (tvRemoteViewModel == null) {
-                onTargetSelected(null)
-                return@SmartCastController
-            }
-            scope.launch {
-                val projectorName = tvRemoteViewModel.uiState.value.projectorName
-                when (val res = tvRemoteViewModel.fetchActiveDevices()) {
-                    is ApiResult.Error -> {
-                        onNoDevices(res.message)
-                    }
-                    is ApiResult.Success -> {
-                        val devices = res.data
-                        when {
-                            devices.isEmpty() -> {
-                                val standby = standbyProjectorDevice(projectorName)
-                                if (!forcePicker) {
-                                    onTargetSelected(standby)
-                                } else {
-                                    pendingCastAction = { picked -> onTargetSelected(picked) }
+                onTargetSelected(null, autoSyncPlay)
+            } else {
+                scope.launch {
+                    val projectorName = tvRemoteViewModel.uiState.value.projectorName
+                    when (val res = tvRemoteViewModel.fetchActiveDevices()) {
+                        is ApiResult.Error -> {
+                            onNoDevices(res.message)
+                        }
+                        is ApiResult.Success -> {
+                            val devices = res.data
+                            when {
+                                devices.isEmpty() -> {
+                                    val standby = standbyProjectorDevice(projectorName)
+                                    if (!forcePicker) {
+                                        onTargetSelected(standby, autoSyncPlay)
+                                    } else {
+                                        pendingCastAction = { picked, sp -> onTargetSelected(picked, sp || autoSyncPlay) }
+                                        showPicker = true
+                                    }
+                                }
+                                !forcePicker && (devices.size == 1 || autoSyncPlay) -> {
+                                    val chosen = if (autoSyncPlay) {
+                                        devices.firstOrNull { dev ->
+                                            dev.deviceName.contains(projectorName, ignoreCase = true) ||
+                                                dev.deviceName.contains("lumio", ignoreCase = true) ||
+                                                dev.deviceName.contains("projector", ignoreCase = true)
+                                        } ?: devices.first()
+                                    } else {
+                                        devices.first()
+                                    }
+                                    tvRemoteViewModel.selectDevice(chosen)
+                                    onTargetSelected(chosen, autoSyncPlay)
+                                }
+                                else -> {
+                                    pendingCastAction = { picked, sp -> onTargetSelected(picked, sp || autoSyncPlay) }
                                     showPicker = true
                                 }
-                            }
-                            !forcePicker && devices.size == 1 -> {
-                                val only = devices.first()
-                                tvRemoteViewModel.selectDevice(only)
-                                onTargetSelected(only)
-                            }
-                            else -> {
-                                pendingCastAction = { picked -> onTargetSelected(picked) }
-                                showPicker = true
                             }
                         }
                     }
                 }
             }
         }
+        SmartCastController(
+            launchCast = { forcePicker, onTargetSelected ->
+                launchWithFlag(forcePicker, false) { dev, _ -> onTargetSelected(dev) }
+            },
+            launchCastWithSyncPlay = { forcePicker, onTargetSelected ->
+                launchWithFlag(forcePicker, true, onTargetSelected)
+            },
+        )
     }
 }
 
@@ -185,6 +221,7 @@ fun TvDevicePickerSheet(
     projectorIsOn: Boolean = false,
     projectorPowerBusy: Boolean = false,
     onPowerOnProjector: (() -> Unit)? = null,
+    onSelectWithSyncPlay: ((TvDeviceInfo) -> Unit)? = null,
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
@@ -378,6 +415,22 @@ fun TvDevicePickerSheet(
                         )
                     }
                 }
+            }
+
+            if (onSelectWithSyncPlay != null) {
+                val projectorTarget = devices.firstOrNull { dev ->
+                    dev.deviceName.contains(projectorName, ignoreCase = true) ||
+                        dev.deviceName.contains("lumio", ignoreCase = true) ||
+                        dev.isStandbyProjector
+                } ?: devices.first()
+                Spacer(modifier = Modifier.height(PcDimens.Space3))
+                PcButton(
+                    label = "Play on ${projectorTarget.deviceName.ifBlank { projectorName }} + SyncPlay",
+                    onClick = { onSelectWithSyncPlay(projectorTarget) },
+                    variant = PcButtonVariant.Subtle,
+                    icon = Icons.Rounded.Group,
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         }
         Spacer(modifier = Modifier.height(PcDimens.Space2))

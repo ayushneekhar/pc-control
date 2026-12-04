@@ -147,9 +147,10 @@ class WatchPlayerRepository(
         episode: Int? = null,
         maxBitrate: Long? = null,
         audioStreamIndex: Int? = null,
+        mediaSourceId: String? = null,
         useCache: Boolean = true,
     ): ApiResult<WatchPlaybackInfoResponse> {
-        val hasExplicitOverride = maxBitrate != null || audioStreamIndex != null
+        val hasExplicitOverride = maxBitrate != null || audioStreamIndex != null || !mediaSourceId.isNullOrBlank()
         val key = if (!hasExplicitOverride) {
             cacheKey(jellyfinItemId, tmdbId, mediaType, season, episode)
         } else {
@@ -179,6 +180,7 @@ class WatchPlayerRepository(
             episode = episode,
             maxBitrate = maxBitrate,
             audioStreamIndex = audioStreamIndex,
+            mediaSourceId = mediaSourceId,
         )
         if (res is ApiResult.Success && !hasExplicitOverride) {
             storeCached(key, res.data)
@@ -194,6 +196,7 @@ class WatchPlayerRepository(
         episode: Int?,
         maxBitrate: Long?,
         audioStreamIndex: Int?,
+        mediaSourceId: String? = null,
     ): ApiResult<WatchPlaybackInfoResponse> {
         return api.postJson<WatchPlaybackInfoRequest, WatchPlaybackInfoResponse>(
             pathOrUrl = "/pc/api/watch/playback-info",
@@ -205,6 +208,7 @@ class WatchPlayerRepository(
                 episode = episode,
                 maxBitrate = maxBitrate,
                 audioStreamIndex = audioStreamIndex,
+                mediaSourceId = mediaSourceId?.takeIf { it.isNotBlank() },
             ),
             timeoutMs = 20_000L,
             forceTailscale = true,
@@ -245,6 +249,22 @@ class WatchPlayerRepository(
         )
     }
 
+    suspend fun applySubtitleOffset(
+        jellyfinItemId: String,
+        subtitleStreamIndex: Int?,
+        offsetSeconds: Double,
+    ): ApiResult<WatchSubtitleOffsetResponse> {
+        return api.postJson<WatchSubtitleOffsetRequest, WatchSubtitleOffsetResponse>(
+            pathOrUrl = "/pc/api/watch/subtitles/offset",
+            body = WatchSubtitleOffsetRequest(
+                jellyfinItemId = jellyfinItemId.trim(),
+                subtitleStreamIndex = subtitleStreamIndex,
+                offsetSeconds = offsetSeconds,
+            ),
+            timeoutMs = 25_000L,
+        )
+    }
+
     fun okHttpClient(): OkHttpClient = api.okHttpClient
 
     suspend fun bootstrapSyncPlaySession(
@@ -278,9 +298,13 @@ class WatchPlayerRepository(
         positionTicks: Long,
         sessionId: String? = null,
         deviceName: String? = null,
+        startSyncPlay: Boolean = false,
+        syncPlayGroupId: String? = null,
     ): ApiResult<PlayOnTvResponse> {
         val normType = if (mediaType.equals("episode", ignoreCase = true)) "episode" else "movie"
         val isProjectorWake = sessionId == PROJECTOR_WAKE_SESSION_ID
+        val cleanGroupId = syncPlayGroupId?.trim()?.takeIf { it.isNotEmpty() }
+        val wantsSyncPlay = startSyncPlay || cleanGroupId != null
         return api.postJson<PlayOnTvRequestBody, PlayOnTvResponse>(
             pathOrUrl = "/pc/api/jellyfin/play-on-tv",
             body = PlayOnTvRequestBody(
@@ -291,6 +315,8 @@ class WatchPlayerRepository(
                 sessionId = if (isProjectorWake) null else sessionId?.takeIf { it.isNotBlank() },
                 deviceName = deviceName?.takeIf { it.isNotBlank() },
                 autoWake = if (isProjectorWake) true else null,
+                startSyncPlay = if (wantsSyncPlay) true else null,
+                syncPlayGroupId = cleanGroupId,
             ),
             timeoutMs = if (isProjectorWake) 35_000L else 12_000L,
         )

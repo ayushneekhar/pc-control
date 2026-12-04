@@ -416,6 +416,53 @@ def extract_media_badges(media_source, include_size=True):
     }
 
 
+def summarize_media_sources(media_sources):
+    """Build a list of selectable version summaries for Jellyfin multi-version MediaSources."""
+    if not isinstance(media_sources, list):
+        return []
+    out = []
+    seen = set()
+    for idx, ms in enumerate(media_sources):
+        if not isinstance(ms, dict):
+            continue
+        ms_id = str(ms.get("Id") or "").strip()
+        if not ms_id or ms_id in seen:
+            continue
+        seen.add(ms_id)
+        badges = extract_media_badges(ms, include_size=True)
+        raw_name = str(ms.get("Name") or "").strip()
+        container = str(ms.get("Container") or "").strip().lower().split(",")[0] or None
+        size_bytes = max(0, _safe_int(ms.get("Size")) or 0)
+        size_label = _format_media_size(size_bytes) if size_bytes > 0 else None
+        bitrate = _safe_int(ms.get("Bitrate"))
+        parts = []
+        if badges:
+            for k in ("resolution", "hdr", "videoCodec", "audioCodec"):
+                if badges.get(k):
+                    parts.append(str(badges[k]))
+        if size_label:
+            parts.append(size_label)
+        label = " · ".join(parts) if parts else (raw_name or f"Version {idx + 1}")
+        out.append({
+            "id": ms_id,
+            "name": _clip(raw_name or label, 160),
+            "label": _clip(label, 140),
+            "container": container,
+            "sizeBytes": size_bytes if size_bytes > 0 else None,
+            "sizeLabel": size_label,
+            "bitrate": bitrate if (bitrate and bitrate > 0) else None,
+            "badges": badges,
+        })
+    return out
+
+
+def _estimate_transcode_size_bytes(runtime_ticks, bitrate_bps):
+    if not runtime_ticks or runtime_ticks <= 0 or not bitrate_bps or bitrate_bps <= 0:
+        return None
+    duration_sec = runtime_ticks / float(TICKS_PER_SEC)
+    return int(round((duration_sec * float(bitrate_bps)) / 8.0))
+
+
 def _parse_provider_tmdb(provider_ids):
     if not isinstance(provider_ids, dict):
         return None
@@ -648,6 +695,8 @@ class WatchService:
         watchlist_store=None,
         jellyfin_public_url_fn=None,
         syncplay_store_path=None,
+        transcoder_url_fn=None,
+        subtitle_offset_fn=None,
     ):
         self._seerr_client_fn = seerr_client_fn
         self._jellyfin_url_fn = jellyfin_url_fn
@@ -660,11 +709,16 @@ class WatchService:
         self._syncplay_store_path = syncplay_store_path or os.path.join(
             os.path.expanduser("~"), ".local", "share", "pc-control", "syncplay-sessions.json"
         )
+        self._transcoder_url_fn = transcoder_url_fn or (
+            lambda: os.environ.get("PCAPI_TRANSCODER_URL", "http://127.0.0.1:8925")
+        )
+        self._subtitle_offset_fn = subtitle_offset_fn or (lambda _item_id: 0.0)
 
         self._lock = threading.Lock()
         self._syncplay_lock = threading.Lock()
         self._user_id_cache = (0.0, None)
         self._user_name_cache = None
+        self._transcoder_health_cache = (0.0, False)
         self._home_cache = (0.0, None)
         self._home_inflight_event = None
         self._rails_cache = (0.0, None)  # (ts, raw_rails_list)
@@ -1809,7 +1863,7 @@ class WatchService:
                 run_ticks = max(0, _safe_int(it.get("RunTimeTicks")) or 0)
                 ms_list = it.get("MediaSources") if isinstance(it.get("MediaSources"), list) else []
                 ms = ms_list[0] if ms_list and isinstance(ms_list[0], dict) else None
-                return {
+                res_dict = {
                     "jellyfinItemId": jf_id,
                     "played": played,
                     "logoUrl": _logo_url_from_item(it, jf_id),
@@ -1821,6 +1875,10 @@ class WatchService:
                     "resumeSeasonNumber": None,
                     "resumeEpisodeNumber": None,
                 }
+                summarized_ms = summarize_media_sources(ms_list)
+                if len(summarized_ms) > 1:
+                    res_dict["mediaSources"] = summarized_ms
+                return res_dict
 
             # TV show: fetch series metadata (ClearLogo + watched) alongside Resume/NextUp episode
             def _fetch_series_meta():
@@ -3128,6 +3186,8 @@ class WatchService:
         raw_bitrate = _safe_int(body.get("maxBitrate"))
         requested_bitrate = raw_bitrate if (raw_bitrate is not None and raw_bitrate > 0) else 8_000_000
         req_audio_idx = _safe_int(body.get("audioStreamIndex"))
+        raw_req_ms_id = str(body.get("mediaSourceId") or "").strip()
+        req_ms_id = raw_req_ms_id if (raw_req_ms_id and JELLYFIN_MEDIA_SOURCE_ID_RE.match(raw_req_ms_id)) else None
 
         pb_payload = {
             "UserId": uid,
@@ -3136,6 +3196,8 @@ class WatchService:
         }
         if req_audio_idx is not None and req_audio_idx >= 0:
             pb_payload["AudioStreamIndex"] = req_audio_idx
+        if req_ms_id:
+            pb_payload["MediaSourceId"] = req_ms_id
 
         fields = "MediaSources,MediaStreams,Chapters,Overview,ProviderIds,ImageTags,ParentBackdropItemId,SeriesId,UserData,RunTimeTicks,Trickplay"
         segments = []
@@ -3170,7 +3232,19 @@ class WatchService:
         media_sources = pb.get("MediaSources") if isinstance(pb, dict) else None
         if not isinstance(media_sources, list) or not media_sources:
             media_sources = item.get("MediaSources") if isinstance(item.get("MediaSources"), list) else []
-        ms = media_sources[0] if media_sources and isinstance(media_sources[0], dict) else {}
+        all_item_sources = item.get("MediaSources") if isinstance(item.get("MediaSources"), list) else media_sources
+        summarized_sources = summarize_media_sources(all_item_sources or media_sources)
+        ms = {}
+        if req_ms_id:
+            ms = next(
+                (s for s in media_sources if isinstance(s, dict) and str(s.get("Id") or "").strip() == req_ms_id),
+                None,
+            ) or next(
+                (s for s in all_item_sources if isinstance(s, dict) and str(s.get("Id") or "").strip() == req_ms_id),
+                None,
+            ) or {}
+        if not ms and media_sources and isinstance(media_sources[0], dict):
+            ms = media_sources[0]
 
         play_session_id = str((pb.get("PlaySessionId") if isinstance(pb, dict) else None) or secrets.token_hex(16))
         ctx = self._extract_item_media_context(uid, item, ms)
@@ -3275,10 +3349,15 @@ class WatchService:
             )
 
         trickplay = parse_trickplay_info(item, item_id, media_source_id=ctx["mediaSourceId"])
+        try:
+            sub_offset_sec = float(self._subtitle_offset_fn(item_id) or 0.0)
+        except Exception:
+            sub_offset_sec = 0.0
 
         return 200, {
             "jellyfinItemId": item_id,
             "mediaSourceId": ctx["mediaSourceId"],
+            "mediaSources": summarized_sources,
             "playSessionId": play_session_id,
             "title": ctx["title"],
             "subtitle": ctx["subtitle"],
@@ -3297,6 +3376,7 @@ class WatchService:
             "qualityOptions": quality_options,
             "audioTracks": audio_tracks,
             "subtitleTracks": ctx["subtitleTracks"],
+            "subtitleOffsetSeconds": sub_offset_sec,
             "chapters": chapters,
             "nextEpisode": next_ep,
             "segments": segments,
@@ -3435,7 +3515,15 @@ class WatchService:
             "userdataPersisted": userdata_ok,
         }
 
-    def download_info(self, jellyfin_item_id_raw=None, tmdb_id_raw=None, media_type_raw=None, season_raw=None, episode_raw=None):
+    def download_info(
+        self,
+        jellyfin_item_id_raw=None,
+        tmdb_id_raw=None,
+        media_type_raw=None,
+        season_raw=None,
+        episode_raw=None,
+        media_source_id_raw=None,
+    ):
         """GET /pc/api/watch/download-info?jellyfinItemId=<id> (Tailscale-only)"""
         try:
             uid = self._jf_user_id(timeout=5)
@@ -3471,7 +3559,17 @@ class WatchService:
             return 404, {"error": "Jellyfin item not found"}
 
         media_sources = item.get("MediaSources") if isinstance(item.get("MediaSources"), list) else []
-        ms = media_sources[0] if media_sources and isinstance(media_sources[0], dict) else {}
+        req_ms_id = str(media_source_id_raw or "").strip()
+        if req_ms_id and not JELLYFIN_MEDIA_SOURCE_ID_RE.match(req_ms_id):
+            req_ms_id = ""
+        ms = {}
+        if req_ms_id:
+            ms = next(
+                (s for s in media_sources if isinstance(s, dict) and str(s.get("Id") or "").strip() == req_ms_id),
+                None,
+            ) or {}
+        if not ms and media_sources and isinstance(media_sources[0], dict):
+            ms = media_sources[0]
         ctx = self._extract_item_media_context(uid, item, ms)
 
         raw_path = str(ms.get("Path") or item.get("Path") or "").strip()
@@ -3514,10 +3612,34 @@ class WatchService:
             })
 
         runtime_ticks = max(0, _safe_int(ms.get("RunTimeTicks")) or _safe_int(item.get("RunTimeTicks")) or 0)
+        transcode_avail = self.is_transcoder_available()
+        est_1080 = _estimate_transcode_size_bytes(runtime_ticks, 4_200_000)
+        est_720 = _estimate_transcode_size_bytes(runtime_ticks, 2_100_000)
+        download_profiles = [
+            {
+                "id": "original",
+                "label": "Original",
+                "estimatedBytes": size_bytes if size_bytes > 0 else None,
+                "available": True,
+            },
+            {
+                "id": "1080p",
+                "label": "1080p Smaller",
+                "estimatedBytes": est_1080,
+                "available": transcode_avail,
+            },
+            {
+                "id": "720p",
+                "label": "720p Compact",
+                "estimatedBytes": est_720,
+                "available": transcode_avail,
+            },
+        ]
 
         return 200, {
             "jellyfinItemId": item_id,
             "mediaSourceId": ctx["mediaSourceId"],
+            "mediaSources": summarize_media_sources(media_sources),
             "title": ctx["title"],
             "subtitle": ctx["subtitle"],
             "mediaType": ctx["mediaType"],
@@ -3533,6 +3655,8 @@ class WatchService:
             "posterUrl": ctx["posterUrl"],
             "stillUrl": ctx["stillUrl"],
             "subtitles": subtitles,
+            "transcodeAvailable": transcode_avail,
+            "downloadProfiles": download_profiles,
         }
 
     # ------------------------------------------------------------------ SyncPlay Session & Group Discovery
@@ -3888,6 +4012,178 @@ class WatchService:
                     return None
                 url = f"{url}?{urllib.parse.urlencode({'mediaSourceId': ms_id})}"
         return url
+
+    # ------------------------------------------------------------------ NVENC Transcoder Proxy (shared 20 GiB LRU cache)
+
+    _TRANSCODE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+
+    def _transcoder_base_url(self):
+        return str(self._transcoder_url_fn() or "http://127.0.0.1:8925").strip().rstrip("/")
+
+    def get_user_access_token(self, force_refresh=False):
+        """Return a cached/minted Jellyfin user access token for local service calls (e.g. transcoder)."""
+        uid = self._jf_user_id(timeout=5)
+        with self._lock:
+            user_name = self._user_name_cache or str(self._preferred_user_fn() or "ayush")
+        rec = self._get_or_mint_syncplay_token(
+            uid=uid,
+            user_name=user_name,
+            device_id="pc-control-transcoder",
+            device_name="PC Control Server",
+            force_refresh=force_refresh,
+        )
+        return str(rec["accessToken"])
+
+    def is_transcoder_available(self, force_refresh=False):
+        now = time.monotonic()
+        with self._lock:
+            ts, cached = self._transcoder_health_cache
+            if not force_refresh and (now - ts) < 30.0:
+                return bool(cached)
+        base = self._transcoder_base_url()
+        ok = False
+        try:
+            data = _http_pool.request_json("GET", f"{base}/api/health", timeout=1.5)
+            ok = isinstance(data, dict) and bool(data.get("ok"))
+        except Exception:
+            ok = False
+        with self._lock:
+            self._transcoder_health_cache = (now, ok)
+        return ok
+
+    def transcoder_health(self):
+        """GET /pc/api/watch/transcode/health"""
+        base = self._transcoder_base_url()
+        try:
+            data = _http_pool.request_json("GET", f"{base}/api/health", timeout=3)
+            if isinstance(data, dict):
+                out = dict(data)
+                out.setdefault("available", bool(data.get("ok")))
+                with self._lock:
+                    self._transcoder_health_cache = (time.monotonic(), bool(data.get("ok")))
+                return 200, out
+            return 502, {"ok": False, "available": False, "error": "Invalid transcoder response"}
+        except Exception as e:
+            with self._lock:
+                self._transcoder_health_cache = (time.monotonic(), False)
+            return 503, {"ok": False, "available": False, "error": _clip(f"Transcoder unavailable: {e}", 200)}
+
+    def _transcoder_request(self, method, path, body=None, timeout=15):
+        base = self._transcoder_base_url()
+        url = f"{base}{path}"
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        for attempt in range(2):
+            token = self.get_user_access_token(force_refresh=(attempt > 0))
+            headers = {
+                "Accept": "application/json",
+                "X-Emby-Token": token,
+            }
+            if data is not None:
+                headers["Content-Type"] = "application/json"
+            try:
+                return 200, _http_pool.request_json(method, url, headers=headers, body=data, timeout=timeout)
+            except urllib.error.HTTPError as e:
+                if e.code == 401 and attempt == 0:
+                    continue
+                err_msg = f"Transcoder HTTP {e.code}"
+                try:
+                    raw = e.read(4096)
+                    parsed = json.loads(raw.decode("utf-8", "replace"))
+                    if isinstance(parsed, dict) and parsed.get("error"):
+                        err_msg = str(parsed["error"])
+                except Exception:
+                    pass
+                return e.code, {"error": _clip(err_msg, 240)}
+        return 401, {"error": "Transcoder authentication failed"}
+
+    @staticmethod
+    def _decorate_transcode_job(job):
+        if not isinstance(job, dict):
+            return job
+        out = dict(job)
+        jid = str(out.get("id") or "").strip()
+        if jid:
+            out["downloadUrl"] = f"/pc/api/watch/transcode/{jid}/file"
+        return out
+
+    def transcoder_start_job(self, body):
+        """POST /pc/api/watch/transcode (Tailscale-only)"""
+        if not isinstance(body, dict):
+            return 400, {"error": "JSON object required"}
+        profile = str(body.get("profile") or "").strip().lower()
+        if profile not in ("1080p", "720p"):
+            return 400, {"error": "profile must be '1080p' or '720p'"}
+        raw_item_id = body.get("jellyfinItemId") or body.get("itemId")
+        item_id = normalize_jf_id(raw_item_id)
+        if not item_id:
+            try:
+                uid = self._jf_user_id(timeout=5)
+                item_id = self._resolve_playable_item_id(
+                    uid,
+                    jellyfin_item_id=raw_item_id,
+                    tmdb_id=body.get("tmdbId"),
+                    media_type=body.get("mediaType"),
+                    season=body.get("season") if body.get("season") is not None else body.get("seasonNumber"),
+                    episode=body.get("episode") if body.get("episode") is not None else body.get("episodeNumber"),
+                )
+            except (OSError, ValueError) as e:
+                return 502, {"error": _clip(f"Jellyfin lookup failed: {e}", 240)}
+        if not item_id:
+            return 404, {"error": "Playable item not found in Jellyfin library"}
+        try:
+            code, res = self._transcoder_request(
+                "POST",
+                "/api/transcode",
+                body={"itemId": item_id, "profile": profile},
+                timeout=15,
+            )
+            if code == 200 and isinstance(res, dict):
+                return 200, self._decorate_transcode_job(res)
+            return code, res if isinstance(res, dict) else {"error": "Transcoder failed"}
+        except (OSError, ValueError) as e:
+            return 503, {"error": _clip(f"Transcoder unreachable: {e}", 240)}
+
+    def transcoder_list_jobs(self):
+        """GET /pc/api/watch/transcode (Tailscale-only)"""
+        try:
+            code, res = self._transcoder_request("GET", "/api/transcode", timeout=10)
+            if code == 200 and isinstance(res, dict):
+                out = dict(res)
+                if isinstance(out.get("jobs"), list):
+                    out["jobs"] = [self._decorate_transcode_job(j) for j in out["jobs"]]
+                return 200, out
+            return code, res if isinstance(res, dict) else {"error": "Transcoder failed"}
+        except (OSError, ValueError) as e:
+            return 503, {"error": _clip(f"Transcoder unreachable: {e}", 240)}
+
+    def transcoder_get_job(self, job_id):
+        """GET /pc/api/watch/transcode/<jobId> (Tailscale-only)"""
+        jid = str(job_id or "").strip()
+        if not self._TRANSCODE_JOB_ID_RE.match(jid):
+            return 400, {"error": "Invalid transcode job id"}
+        try:
+            code, res = self._transcoder_request("GET", f"/api/transcode/{jid}", timeout=10)
+            if code == 200 and isinstance(res, dict):
+                return 200, self._decorate_transcode_job(res)
+            return code, res if isinstance(res, dict) else {"error": "Transcoder failed"}
+        except (OSError, ValueError) as e:
+            return 503, {"error": _clip(f"Transcoder unreachable: {e}", 240)}
+
+    def transcoder_delete_job(self, job_id):
+        """DELETE /pc/api/watch/transcode/<jobId> (Tailscale-only)"""
+        jid = str(job_id or "").strip()
+        if not self._TRANSCODE_JOB_ID_RE.match(jid):
+            return 400, {"error": "Invalid transcode job id"}
+        try:
+            return self._transcoder_request("DELETE", f"/api/transcode/{jid}", timeout=10)
+        except (OSError, ValueError) as e:
+            return 503, {"error": _clip(f"Transcoder unreachable: {e}", 240)}
+
+    def build_transcode_file_upstream_url(self, job_id):
+        jid = str(job_id or "").strip()
+        if not self._TRANSCODE_JOB_ID_RE.match(jid):
+            return None
+        return f"{self._transcoder_base_url()}/api/transcode/{jid}/file"
 
 
 def parse_media_segments(raw):

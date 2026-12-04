@@ -2,6 +2,8 @@ package com.neekhar.pccontrol.feature.watch.downloads
 
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Environment
 import android.os.SystemClock
 import android.util.Log
@@ -10,6 +12,8 @@ import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.network.ApiTransport
 import com.neekhar.pccontrol.core.network.ApiTransportManager
 import com.neekhar.pccontrol.core.network.PcApiClient
+import com.neekhar.pccontrol.core.storage.AppPrefs
+import com.neekhar.pccontrol.feature.seerr.SeerrRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -60,6 +64,7 @@ class WatchDownloadManager(
     private val context: Context,
     private val api: PcApiClient,
     private val transportManager: ApiTransportManager,
+    private val prefs: AppPrefs? = null,
 ) {
     private val appContext: Context = context.applicationContext
 
@@ -126,13 +131,109 @@ class WatchDownloadManager(
 
     fun completedCount(): Int = store.completedCount()
 
+    fun watchedCompletedItems(): List<OfflineWatchItem> = store.watchedCompletedItems()
+
+    fun watchedStorageBytes(): Long = store.watchedStorageBytes()
+
+    fun freeUpWatchedDownloads(): Pair<Int, Long> = store.removeAllWatched()
+
+    fun isOnUnmeteredWifi(): Boolean {
+        val cm = appContext.getSystemService(ConnectivityManager::class.java) ?: return false
+        val active = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(active) ?: return false
+        val hasWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        val notMetered = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        return hasWifi && notMetered
+    }
+
+    @Volatile
+    private var lastSmartMaintenanceMs: Long = 0L
+
+    /**
+     * Runs Smart Downloads housekeeping:
+     * 1. Auto-deletes watched completed downloads older than `smartDownloadsAutoDeleteDays` (default 3 days).
+     * 2. On unmetered Wi-Fi + Tailscale, keeps the next `smartDownloadsKeepCount` (default 2)
+     *    unwatched available episodes downloaded for series already present in offline downloads.
+     */
+    suspend fun runSmartDownloadsMaintenance(
+        seerrRepository: SeerrRepository? = null,
+        force: Boolean = false,
+    ) {
+        initJob.join()
+        val snap = prefs?.awaitLoaded() ?: return
+        if (!snap.smartDownloadsEnabled) return
+
+        val now = System.currentTimeMillis()
+        if (!force && (now - lastSmartMaintenanceMs) < SMART_MAINTENANCE_COOLDOWN_MS) return
+        lastSmartMaintenanceMs = now
+
+        // 1. Auto-delete watched copies older than N days
+        val days = snap.smartDownloadsAutoDeleteDays
+        if (days > 0) {
+            val cutoff = now - (days.toLong() * 24L * 60L * 60L * 1000L)
+            store.removeWatchedOlderThan(cutoff)
+        }
+
+        // 2. Keep next N unwatched episodes downloaded when on unmetered Wi-Fi + Tailscale
+        if (seerrRepository == null || !isOnUnmeteredWifi() || !isTailscaleActive()) return
+        val keepCount = snap.smartDownloadsKeepCount.coerceIn(1, 5)
+        val profile = snap.watchDownloadProfile
+        val currentItems = store.items.value
+        val tvByShow = currentItems
+            .filter { it.tmdbId > 0 && it.mediaType.equals("episode", ignoreCase = true) && it.seasonNumber != null && it.episodeNumber != null }
+            .groupBy { it.tmdbId }
+
+        for ((tmdbId, eps) in tvByShow) {
+            val existingIds = currentItems.map { it.jellyfinItemId }.toSet()
+            val unwatchedLocalCount = eps.count { !it.isWatched && (it.isCompleted || it.isActive) }
+            val needed = (keepCount - unwatchedLocalCount).coerceAtLeast(0)
+            if (needed <= 0) continue
+
+            val anchor = eps.maxWithOrNull(compareBy<OfflineWatchItem>({ it.seasonNumber ?: 0 }, { it.episodeNumber ?: 0 }))
+                ?: continue
+            val anchorSeason = anchor.seasonNumber ?: continue
+            val anchorEpisode = anchor.episodeNumber ?: continue
+
+            val seasonRes = seerrRepository.getWatchEpisodes(tmdbId, anchorSeason)
+            val candidates = if (seasonRes is ApiResult.Success) {
+                seasonRes.data.episodes
+                    .filter { ep ->
+                        val jfId = ep.jellyfinItemId?.takeIf { it.isNotBlank() } ?: return@filter false
+                        ep.available &&
+                            !ep.played &&
+                            ep.episodeNumber > anchorEpisode &&
+                            jfId !in existingIds
+                    }
+                    .sortedBy { it.episodeNumber }
+                    .take(needed)
+            } else {
+                emptyList()
+            }
+
+            for (cand in candidates) {
+                val jfId = cand.jellyfinItemId ?: continue
+                enqueueDownload(
+                    jellyfinItemId = jfId,
+                    tmdbId = tmdbId,
+                    mediaType = "episode",
+                    season = cand.seasonNumber,
+                    episode = cand.episodeNumber,
+                    profile = profile,
+                )
+            }
+        }
+    }
+
     suspend fun enqueueDownload(
         jellyfinItemId: String? = null,
         tmdbId: Int? = null,
         mediaType: String? = null,
         season: Int? = null,
         episode: Int? = null,
+        profile: String = "original",
+        mediaSourceId: String? = null,
     ): WatchDownloadEnqueueResult {
+        val cleanProfile = profile.trim().lowercase().takeIf { it in setOf("original", "1080p", "720p") } ?: "original"
         val existing = jellyfinItemId?.let { store.get(it) }
             ?: if (tmdbId != null && tmdbId > 0 && !mediaType.isNullOrBlank()) {
                 store.findByTmdb(tmdbId, mediaType)
@@ -151,6 +252,9 @@ class WatchDownloadManager(
             if (!mediaType.isNullOrBlank()) add("mediaType=${URLEncoder.encode(mediaType, "UTF-8")}")
             if (season != null && season >= 0) add("season=$season")
             if (episode != null && episode >= 0) add("episode=$episode")
+            if (!mediaSourceId.isNullOrBlank()) {
+                add("mediaSourceId=${URLEncoder.encode(mediaSourceId.trim(), "UTF-8")}")
+            }
         }.joinToString("&")
 
         val res = api.getJson<WatchDownloadInfoResponse>(
@@ -177,10 +281,53 @@ class WatchDownloadManager(
                     return WatchDownloadEnqueueResult.AlreadyDownloaded(already)
                 }
 
+                // If user selected NVENC smaller profile (1080p / 720p), start/attach to server transcode job
+                var transcodeJob: WatchTranscodeJobResponse? = null
+                if (cleanProfile == "1080p" || cleanProfile == "720p") {
+                    val tRes = api.postJson<WatchTranscodeStartRequest, WatchTranscodeJobResponse>(
+                        pathOrUrl = "/pc/api/watch/transcode",
+                        body = WatchTranscodeStartRequest(
+                            jellyfinItemId = id,
+                            profile = cleanProfile,
+                        ),
+                        timeoutMs = 20_000L,
+                        forceTailscale = true,
+                    )
+                    when (tRes) {
+                        is ApiResult.Error -> {
+                            if (tRes.statusCode == 0 || (tRes.statusCode == 403 && tRes.rawBody?.contains("tailscaleRequired") == true)) {
+                                return WatchDownloadEnqueueResult.TailscaleRequired
+                            }
+                            return WatchDownloadEnqueueResult.Error(
+                                tRes.message.ifBlank { "NVENC transcoder unavailable — try Original quality." },
+                            )
+                        }
+                        is ApiResult.Success -> {
+                            if (tRes.data.id.isBlank()) {
+                                return WatchDownloadEnqueueResult.Error("Invalid transcode job returned by server.")
+                            }
+                            transcodeJob = tRes.data
+                        }
+                    }
+                }
+
                 val itemDir = store.itemDir(id).apply { mkdirs() }
-                val safeFile = WatchOfflineHelpers.sanitizeFileName(info.fileName, fallback = "$id.mp4")
+                val rawFileName = transcodeJob?.fileName?.takeIf { it.isNotBlank() } ?: info.fileName
+                val safeFile = WatchOfflineHelpers.sanitizeFileName(rawFileName, fallback = if (transcodeJob != null) "$id.mkv" else "$id.mp4")
                 val videoFile = File(itemDir, safeFile)
                 val existingBytes = if (videoFile.isFile) videoFile.length() else 0L
+
+                val effectiveDownloadUrl = if (transcodeJob != null) {
+                    transcodeJob.downloadUrl.ifBlank { "/pc/api/watch/transcode/${transcodeJob.id}/file" }
+                } else {
+                    info.downloadUrl
+                }
+                val effectiveMime = if (transcodeJob != null) "video/x-matroska" else info.mimeType.ifBlank { "video/mp4" }
+                val effectiveTotalBytes = if (transcodeJob != null) {
+                    transcodeJob.sizeBytes.coerceAtLeast(existingBytes)
+                } else {
+                    info.sizeBytes.coerceAtLeast(existingBytes)
+                }
 
                 subtitleQueueInfo[id] = info.subtitles
                 pausedFlags.remove(id)
@@ -197,9 +344,9 @@ class WatchDownloadManager(
                     seasonNumber = info.seasonNumber,
                     episodeNumber = info.episodeNumber,
                     fileName = safeFile,
-                    mimeType = info.mimeType.ifBlank { "video/mp4" },
-                    downloadUrl = info.downloadUrl,
-                    totalBytes = info.sizeBytes.coerceAtLeast(existingBytes),
+                    mimeType = effectiveMime,
+                    downloadUrl = effectiveDownloadUrl,
+                    totalBytes = effectiveTotalBytes,
                     downloadedBytes = existingBytes,
                     speedBytesPerSec = 0L,
                     status = OfflineDownloadStatus.QUEUED,
@@ -215,6 +362,10 @@ class WatchDownloadManager(
                     resumeDirty = already?.resumeDirty ?: false,
                     addedAtMs = already?.addedAtMs?.takeIf { it > 0L } ?: System.currentTimeMillis(),
                     completedAtMs = null,
+                    downloadProfile = cleanProfile,
+                    transcodeJobId = transcodeJob?.id,
+                    transcodeStatus = transcodeJob?.status,
+                    transcodeProgress = transcodeJob?.progress ?: 0f,
                 )
                 store.upsert(entry)
                 startDownloadService()
@@ -485,7 +636,15 @@ class WatchDownloadManager(
     ) {
         val id = initial.jellyfinItemId
         val itemDir = store.itemDir(id).apply { mkdirs() }
-        val videoFile = File(initial.localVideoPath.ifBlank { File(itemDir, initial.fileName).absolutePath })
+        var currentItem = initial
+
+        // If this download is backed by an NVENC transcoder job that is still encoding, poll until ready
+        if (!currentItem.transcodeJobId.isNullOrBlank() && currentItem.transcodeStatus != "ready") {
+            val readyItem = awaitTranscodeReadyBlocking(currentItem, itemDir, onProgress) ?: return
+            currentItem = readyItem
+        }
+
+        val videoFile = File(currentItem.localVideoPath.ifBlank { File(itemDir, currentItem.fileName).absolutePath })
         val startOffset = if (videoFile.isFile) videoFile.length() else 0L
 
         val activeItem = store.update(id) {
@@ -495,11 +654,11 @@ class WatchDownloadManager(
                 speedBytesPerSec = 0L,
                 errorMessage = null,
             )
-        } ?: initial
+        } ?: currentItem
         onProgress(activeItem)
 
         val base = api.tailscaleBaseUrl.trimEnd('/')
-        val fullUrl = resolveTailscaleUrl(base, initial.downloadUrl)
+        val fullUrl = resolveTailscaleUrl(base, currentItem.downloadUrl)
         if (fullUrl.isBlank()) {
             store.update(id) {
                 it.copy(
@@ -516,7 +675,7 @@ class WatchDownloadManager(
             url = fullUrl,
             userAgent = PcApiClient.USER_AGENT,
             videoFile = videoFile,
-            initialTotalBytes = initial.totalBytes,
+            initialTotalBytes = currentItem.totalBytes,
             isCancelled = { cancelledFlags[id]?.get() == true },
             isPaused = { pausedFlags[id]?.get() == true },
             onCallCreated = { call -> activeCalls[id] = call },
@@ -687,7 +846,147 @@ class WatchDownloadManager(
         return "$base$norm"
     }
 
+    private fun awaitTranscodeReadyBlocking(
+        initial: OfflineWatchItem,
+        itemDir: File,
+        onProgress: (OfflineWatchItem) -> Unit,
+    ): OfflineWatchItem? {
+        val id = initial.jellyfinItemId
+        val jobId = initial.transcodeJobId?.trim()?.takeIf { it.isNotEmpty() } ?: return initial
+        val base = api.tailscaleBaseUrl.trimEnd('/')
+        val statusUrl = resolveTailscaleUrl(base, "/pc/api/watch/transcode/$jobId")
+        var consecutivePollErrors = 0
+
+        val startSnap = store.update(id, persist = false) {
+            it.copy(
+                status = OfflineDownloadStatus.DOWNLOADING,
+                transcodeStatus = it.transcodeStatus ?: "transcoding",
+                errorMessage = null,
+            )
+        } ?: initial
+        onProgress(startSnap)
+
+        while (true) {
+            if (cancelledFlags[id]?.get() == true) {
+                store.remove(id)
+                return null
+            }
+            if (pausedFlags[id]?.get() == true) {
+                store.update(id) { it.copy(status = OfflineDownloadStatus.PAUSED, speedBytesPerSec = 0L) }
+                return null
+            }
+
+            try {
+                val req = Request.Builder()
+                    .url(statusUrl)
+                    .get()
+                    .header("Accept", "application/json")
+                    .header("User-Agent", PcApiClient.USER_AGENT)
+                    .build()
+                val call = downloadClient.newCall(req)
+                activeCalls[id] = call
+                val job = try {
+                    call.execute().use { resp ->
+                        if (resp.code == 403) {
+                            store.update(id) {
+                                it.copy(
+                                    status = OfflineDownloadStatus.PAUSED,
+                                    errorMessage = "Connect to Tailscale to download video",
+                                    speedBytesPerSec = 0L,
+                                )
+                            }
+                            return null
+                        }
+                        if (!resp.isSuccessful) {
+                            throw java.io.IOException("Transcoder HTTP ${resp.code}")
+                        }
+                        val bodyStr = resp.body?.string().orEmpty()
+                        api.json.decodeFromString(WatchTranscodeJobResponse.serializer(), bodyStr)
+                    }
+                } finally {
+                    activeCalls.remove(id, call)
+                }
+
+                consecutivePollErrors = 0
+                when (job.status.trim().lowercase()) {
+                    "ready" -> {
+                        val safeName = WatchOfflineHelpers.sanitizeFileName(
+                            job.fileName.ifBlank { initial.fileName },
+                            fallback = "$id.mkv",
+                        )
+                        val targetFile = File(itemDir, safeName)
+                        val dlUrl = job.downloadUrl.ifBlank { "/pc/api/watch/transcode/$jobId/file" }
+                        val updated = store.update(id, persist = true) {
+                            it.copy(
+                                status = OfflineDownloadStatus.DOWNLOADING,
+                                transcodeStatus = "ready",
+                                transcodeProgress = 1f,
+                                fileName = safeName,
+                                localVideoPath = targetFile.absolutePath,
+                                downloadUrl = dlUrl,
+                                totalBytes = maxOf(it.totalBytes, job.sizeBytes),
+                                errorMessage = null,
+                            )
+                        } ?: initial
+                        onProgress(updated)
+                        return updated
+                    }
+                    "error", "cancelled" -> {
+                        store.update(id, persist = true) {
+                            it.copy(
+                                status = OfflineDownloadStatus.FAILED,
+                                transcodeStatus = job.status,
+                                errorMessage = job.error?.takeIf { msg -> msg.isNotBlank() } ?: "Server transcode failed",
+                                speedBytesPerSec = 0L,
+                            )
+                        }
+                        return null
+                    }
+                    else -> {
+                        val snap = store.update(id, persist = false) {
+                            it.copy(
+                                status = OfflineDownloadStatus.DOWNLOADING,
+                                transcodeStatus = job.status,
+                                transcodeProgress = job.progress.coerceIn(0f, 1f),
+                                errorMessage = null,
+                            )
+                        }
+                        if (snap != null) onProgress(snap)
+                    }
+                }
+            } catch (e: Exception) {
+                if (cancelledFlags[id]?.get() == true) {
+                    store.remove(id)
+                    return null
+                }
+                if (pausedFlags[id]?.get() == true) {
+                    store.update(id) { it.copy(status = OfflineDownloadStatus.PAUSED, speedBytesPerSec = 0L) }
+                    return null
+                }
+                consecutivePollErrors++
+                if (consecutivePollErrors >= 5) {
+                    store.update(id, persist = true) {
+                        it.copy(
+                            status = OfflineDownloadStatus.FAILED,
+                            errorMessage = e.message ?: "Lost connection while transcoding",
+                            speedBytesPerSec = 0L,
+                        )
+                    }
+                    return null
+                }
+            }
+
+            try {
+                Thread.sleep(TRANSCODE_POLL_INTERVAL_MS)
+            } catch (_: InterruptedException) {
+                return null
+            }
+        }
+    }
+
     companion object {
         private const val TAG = "WatchDownloadMgr"
+        private const val TRANSCODE_POLL_INTERVAL_MS = 1_500L
+        private const val SMART_MAINTENANCE_COOLDOWN_MS = 15L * 60L * 1000L
     }
 }

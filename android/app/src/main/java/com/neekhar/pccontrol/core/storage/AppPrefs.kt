@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -52,6 +53,12 @@ data class AppPrefsSnapshot(
     val liveDismissedIds: Set<String> = emptySet(),
     val keyringCiphertext: String? = null,
     val keyringIv: String? = null,
+    val subtitleFontSize: String = "medium",
+    val subtitleBgOpacity: Int = 170,
+    val watchDownloadProfile: String = "1080p",
+    val smartDownloadsEnabled: Boolean = false,
+    val smartDownloadsKeepCount: Int = 2,
+    val smartDownloadsAutoDeleteDays: Int = 3,
 ) {
     /** True when the unified off-Tailscale Cloudflare Public API has both URL and Bearer token set. */
     val isPublicApiConfigured: Boolean
@@ -91,6 +98,12 @@ class AppPrefs internal constructor(
         val LIVE_DISMISSED_IDS = stringSetPreferencesKey("live_dismissed_ids")
         val KEYRING_CIPHERTEXT = stringPreferencesKey("keyring_ciphertext")
         val KEYRING_IV = stringPreferencesKey("keyring_iv")
+        val SUBTITLE_FONT_SIZE = stringPreferencesKey("subtitle_font_size")
+        val SUBTITLE_BG_OPACITY = intPreferencesKey("subtitle_bg_opacity")
+        val WATCH_DOWNLOAD_PROFILE = stringPreferencesKey("watch_download_profile")
+        val SMART_DOWNLOADS_ENABLED = booleanPreferencesKey("smart_downloads_enabled")
+        val SMART_DOWNLOADS_KEEP_COUNT = intPreferencesKey("smart_downloads_keep_count")
+        val SMART_DOWNLOADS_AUTO_DELETE_DAYS = intPreferencesKey("smart_downloads_auto_delete_days")
     }
 
     private val _current = MutableStateFlow(AppPrefsSnapshot())
@@ -299,6 +312,50 @@ class AppPrefs internal constructor(
         }
     }
 
+    suspend fun setSubtitleStyle(fontSize: String? = null, bgOpacity: Int? = null) {
+        val cleanSize = fontSize?.trim()?.lowercase()?.takeIf { it in setOf("small", "medium", "large", "xl") }
+        val cleanAlpha = bgOpacity?.coerceIn(0, 255)
+        _current.value = _current.value.copy(
+            subtitleFontSize = cleanSize ?: _current.value.subtitleFontSize,
+            subtitleBgOpacity = cleanAlpha ?: _current.value.subtitleBgOpacity,
+        )
+        dataStore.edit { prefs ->
+            if (cleanSize != null) prefs[Keys.SUBTITLE_FONT_SIZE] = cleanSize
+            if (cleanAlpha != null) prefs[Keys.SUBTITLE_BG_OPACITY] = cleanAlpha
+        }
+    }
+
+    suspend fun setWatchDownloadProfile(profile: String) {
+        val clean = profile.trim().lowercase().takeIf { it in setOf("original", "1080p", "720p") } ?: "1080p"
+        _current.value = _current.value.copy(watchDownloadProfile = clean)
+        dataStore.edit { prefs ->
+            prefs[Keys.WATCH_DOWNLOAD_PROFILE] = clean
+        }
+    }
+
+    suspend fun setSmartDownloadsConfig(
+        enabled: Boolean? = null,
+        keepCount: Int? = null,
+        autoDeleteDays: Int? = null,
+        profile: String? = null,
+    ) {
+        val cleanKeep = keepCount?.coerceIn(1, 5)
+        val cleanDays = autoDeleteDays?.coerceIn(0, 30)
+        val cleanProfile = profile?.trim()?.lowercase()?.takeIf { it in setOf("original", "1080p", "720p") }
+        _current.value = _current.value.copy(
+            smartDownloadsEnabled = enabled ?: _current.value.smartDownloadsEnabled,
+            smartDownloadsKeepCount = cleanKeep ?: _current.value.smartDownloadsKeepCount,
+            smartDownloadsAutoDeleteDays = cleanDays ?: _current.value.smartDownloadsAutoDeleteDays,
+            watchDownloadProfile = cleanProfile ?: _current.value.watchDownloadProfile,
+        )
+        dataStore.edit { prefs ->
+            if (enabled != null) prefs[Keys.SMART_DOWNLOADS_ENABLED] = enabled
+            if (cleanKeep != null) prefs[Keys.SMART_DOWNLOADS_KEEP_COUNT] = cleanKeep
+            if (cleanDays != null) prefs[Keys.SMART_DOWNLOADS_AUTO_DELETE_DAYS] = cleanDays
+            if (cleanProfile != null) prefs[Keys.WATCH_DOWNLOAD_PROFILE] = cleanProfile
+        }
+    }
+
     private fun Preferences.toSnapshot(): AppPrefsSnapshot = AppPrefsSnapshot(
         serverUrl = normalizeServerUrl(this[Keys.SERVER_URL] ?: DEFAULT_SERVER_URL),
         apiUrl = normalizeApiUrl(this[Keys.API_URL] ?: DEFAULT_API_URL),
@@ -322,6 +379,12 @@ class AppPrefs internal constructor(
         liveDismissedIds = this[Keys.LIVE_DISMISSED_IDS] ?: emptySet(),
         keyringCiphertext = this[Keys.KEYRING_CIPHERTEXT],
         keyringIv = this[Keys.KEYRING_IV],
+        subtitleFontSize = this[Keys.SUBTITLE_FONT_SIZE]?.takeIf { it in setOf("small", "medium", "large", "xl") } ?: "medium",
+        subtitleBgOpacity = (this[Keys.SUBTITLE_BG_OPACITY] ?: 170).coerceIn(0, 255),
+        watchDownloadProfile = this[Keys.WATCH_DOWNLOAD_PROFILE]?.takeIf { it in setOf("original", "1080p", "720p") } ?: "1080p",
+        smartDownloadsEnabled = this[Keys.SMART_DOWNLOADS_ENABLED] ?: false,
+        smartDownloadsKeepCount = (this[Keys.SMART_DOWNLOADS_KEEP_COUNT] ?: 2).coerceIn(1, 5),
+        smartDownloadsAutoDeleteDays = (this[Keys.SMART_DOWNLOADS_AUTO_DELETE_DAYS] ?: 3).coerceIn(0, 30),
     )
 
     companion object {

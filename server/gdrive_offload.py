@@ -512,6 +512,139 @@ class GDriveOffloadManager:
             "ts": int(time.time()),
         }
 
+    def find_archived_for_media(self, media_type, tmdb_id=None, title=None, year=None):
+        """Fast non-blocking lookup of GDrive-offloaded items & active restore jobs for a Watch title.
+
+        Uses the in-memory rclone items cache when available, supplemented by the local offload
+        metadata registry (sub-millisecond local JSON read), so Watch detail responses never block
+        on remote `rclone lsjson` calls.
+        """
+        want_kind = "season" if str(media_type or "").strip().lower() == "tv" else "movie"
+        try:
+            want_tmdb = int(tmdb_id) if tmdb_id is not None and not isinstance(tmdb_id, bool) else None
+            if want_tmdb is not None and want_tmdb <= 0:
+                want_tmdb = None
+        except (TypeError, ValueError):
+            want_tmdb = None
+
+        def _norm_title(s):
+            if not isinstance(s, str):
+                return ""
+            return re.sub(r"[^a-z0-9]+", " ", s.strip().lower()).strip()
+
+        want_title = _norm_title(title)
+        try:
+            want_year = int(year) if year is not None and not isinstance(year, bool) else None
+        except (TypeError, ValueError):
+            want_year = None
+
+        with self._lock:
+            cached_items = [dict(it) for it in self._items_cache] if self._items_cache is not None else None
+
+        candidates = []
+        seen_rels = set()
+        if cached_items:
+            for it in cached_items:
+                rp = it.get("rel_path")
+                if rp and rp not in seen_rels:
+                    seen_rels.add(rp)
+                    candidates.append(it)
+        else:
+            # Fall back to local metadata.json when live rclone cache has not been warmed yet.
+            meta = self._read_metadata()
+            for rel_path, entry in meta.items():
+                if not isinstance(entry, dict) or not rel_path or rel_path in seen_rels:
+                    continue
+                seen_rels.add(rel_path)
+                parts = rel_path.split("/")
+                kind = entry.get("kind") or ("movie" if rel_path.startswith("Movies/") else "season")
+                fallback_title, fallback_year = _parse_folder_title_year(parts[1] if len(parts) > 1 else rel_path)
+                sn = entry.get("season_number")
+                if sn is None and kind == "season" and len(parts) > 2:
+                    sn = _parse_season_number(parts[2])
+                candidates.append({
+                    "id": f"drive:{rel_path}",
+                    "kind": kind,
+                    "rel_path": rel_path,
+                    "title": str(entry.get("title") or fallback_title),
+                    "subtitle": entry.get("subtitle") or (
+                        f"Season {sn}" if isinstance(sn, int) and sn > 0 else ("Specials" if sn == 0 else None)
+                    ),
+                    "year": entry.get("year") if entry.get("year") is not None else fallback_year,
+                    "episode_count": entry.get("episode_count"),
+                    "size_bytes": int(entry.get("size_bytes") or 0),
+                    "season_number": sn,
+                    "tmdb_id": entry.get("tmdb_id"),
+                    "offloaded_at": entry.get("offloaded_at"),
+                })
+
+        def _matches(it):
+            if it.get("kind") != want_kind:
+                return False
+            it_tmdb = it.get("tmdb_id")
+            if want_tmdb is not None and it_tmdb is not None:
+                try:
+                    if int(it_tmdb) == want_tmdb:
+                        return True
+                    # Both have explicit TMDB IDs and they differ -> not a match
+                    return False
+                except (TypeError, ValueError):
+                    pass
+            if not want_title:
+                return False
+            it_title = _norm_title(it.get("title"))
+            if not it_title or it_title != want_title:
+                return False
+            it_year = it.get("year")
+            if want_year is not None and it_year is not None:
+                try:
+                    if abs(int(it_year) - want_year) > 1:
+                        return False
+                except (TypeError, ValueError):
+                    pass
+            return True
+
+        matched = [it for it in candidates if _matches(it)]
+        matched.sort(key=lambda x: (x.get("season_number") if isinstance(x.get("season_number"), int) else 9999, x.get("rel_path") or ""))
+        matched_rels = {it["rel_path"] for it in matched if it.get("rel_path")}
+
+        active_jobs = []
+        for job in self.snapshot_jobs():
+            if job.get("op") != "restore":
+                continue
+            if job.get("status") not in ("queued", "running"):
+                continue
+            j_rel = job.get("rel_path")
+            j_tmdb = job.get("tmdb_id")
+            j_kind = job.get("kind")
+            rel_hit = j_rel in matched_rels
+            tmdb_hit = want_tmdb is not None and j_tmdb is not None and j_kind == want_kind and str(j_tmdb) == str(want_tmdb)
+            if rel_hit or tmdb_hit:
+                active_jobs.append(job)
+
+        if not matched and not active_jobs:
+            return None
+
+        total_bytes = sum(max(0, int(it.get("size_bytes") or 0)) for it in matched)
+        return {
+            "archived": len(matched) > 0,
+            "totalSizeBytes": total_bytes,
+            "items": [
+                {
+                    "relPath": it.get("rel_path") or "",
+                    "kind": it.get("kind") or want_kind,
+                    "title": it.get("title") or "",
+                    "subtitle": it.get("subtitle"),
+                    "seasonNumber": it.get("season_number"),
+                    "episodeCount": it.get("episode_count"),
+                    "sizeBytes": max(0, int(it.get("size_bytes") or 0)),
+                    "offloadedAt": it.get("offloaded_at"),
+                }
+                for it in matched
+            ],
+            "activeJobs": active_jobs,
+        }
+
     # ---- VFS & Jellyfin / Arr refresh helpers ----
 
     def refresh_vfs(self, rel_dir=None):

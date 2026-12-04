@@ -377,6 +377,10 @@ class PcApiClient(
             timeoutMs = timeoutMs,
             isCloudflare = target.transport == ApiTransport.CLOUDFLARE,
         )
+        if (first is ApiResult.Success && target.transport == ApiTransport.TAILSCALE) {
+            transportManager.markTailscaleReachable()
+            return first
+        }
         if (first is ApiResult.Error &&
             first.statusCode == 0 &&
             target.transport == ApiTransport.TAILSCALE &&
@@ -524,6 +528,10 @@ class PcApiClient(
             connectTimeoutMs = firstConnectTimeoutMs,
         )
         // If Tailscale failed with a network/connection error, flip immediately to Cloudflare and retry.
+        if (first is ApiResult.Success && target.transport == ApiTransport.TAILSCALE) {
+            transportManager.markTailscaleReachable()
+            return first
+        }
         if (first is ApiResult.Error &&
             first.statusCode == 0 &&
             target.transport == ApiTransport.TAILSCALE &&
@@ -1011,15 +1019,25 @@ class PcApiClient(
         internal fun isWatchTailscaleOnlyPath(path: String): Boolean {
             val withoutQuery = path.substringBefore('?')
             val normalized = if (withoutQuery.startsWith("/")) withoutQuery else "/$withoutQuery"
+            if (normalized == "/pc/api/watch/subtitles/search" ||
+                normalized == "/pc/api/watch/subtitles/download" ||
+                normalized == "/pc/api/watch/subtitles/offset"
+            ) {
+                return false
+            }
             return normalized == "/pc/api/watch/playback-info" ||
                 normalized == "/pc/api/watch/download-info" ||
+                normalized == "/pc/api/watch/transcode" ||
+                normalized.startsWith("/pc/api/watch/transcode/") ||
                 normalized == "/pc/api/watch/stream" ||
                 normalized.startsWith("/pc/api/watch/stream/") ||
                 normalized == "/pc/api/watch/download" ||
                 normalized.startsWith("/pc/api/watch/download/") ||
                 normalized == "/pc/api/watch/syncplay/session" ||
                 normalized == "/pc/api/watch/subtitles" ||
-                normalized.startsWith("/pc/api/watch/subtitles/")
+                normalized.startsWith("/pc/api/watch/subtitles/") ||
+                normalized == "/pc/api/watch/trickplay" ||
+                normalized.startsWith("/pc/api/watch/trickplay/")
         }
 
         internal fun buildTargetUrl(pathOrUrl: String, origin: String): String {

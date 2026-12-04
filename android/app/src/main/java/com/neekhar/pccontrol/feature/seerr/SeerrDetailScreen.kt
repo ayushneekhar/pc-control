@@ -51,6 +51,7 @@ import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.Movie
@@ -58,6 +59,7 @@ import androidx.compose.material.icons.rounded.OfflinePin
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PlayCircleOutline
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Subtitles
@@ -118,11 +120,13 @@ import com.neekhar.pccontrol.core.ui.PcTone
 import com.neekhar.pccontrol.core.ui.onSecondaryClick
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
+import com.neekhar.pccontrol.feature.space.TransferJob
 import com.neekhar.pccontrol.feature.tvremote.TvRemoteUiState
 import com.neekhar.pccontrol.feature.tvremote.TvRemoteViewModel
 import com.neekhar.pccontrol.feature.tvremote.rememberSmartCastController
 import com.neekhar.pccontrol.feature.watch.downloads.OfflineDownloadStatus
 import com.neekhar.pccontrol.feature.watch.downloads.OfflineWatchItem
+import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadProfile
 import com.neekhar.pccontrol.feature.watch.downloads.WatchOfflineHelpers
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayGroupState
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayHelpers
@@ -141,6 +145,7 @@ fun SeerrDetailScreen(
     tvRemoteViewModel: TvRemoteViewModel? = null,
     onOpenTvRemote: () -> Unit = {},
     embeddedInPane: Boolean = false,
+    onPlayOnPhoneVersion: ((jellyfinItemId: String?, tmdbId: Int?, mediaType: String?, season: Int?, episode: Int?, preferOffline: Boolean, mediaSourceId: String?) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -157,6 +162,8 @@ fun SeerrDetailScreen(
     val item = state.item
     val hasBackdrop = !item?.backdrop.isNullOrBlank()
     var pendingDeleteOffline by remember { mutableStateOf<OfflineWatchItem?>(null) }
+    var pendingDownloadMovie by remember { mutableStateOf(false) }
+    var pendingDownloadEpisode by remember { mutableStateOf<WatchEpisode?>(null) }
     val navIcon = if (embeddedInPane) Icons.Rounded.Close else Icons.AutoMirrored.Rounded.ArrowBack
     val navDesc = if (embeddedInPane) "Close detail" else "Back"
     val adaptiveSideInset = if (embeddedInPane || windowInfo.isCompact) {
@@ -188,8 +195,15 @@ fun SeerrDetailScreen(
             } else {
                 null
             }
+        val pickedMsId = if (mType == "movie") state.selectedMediaSourceId else null
         if (local != null) {
-            onPlayOnPhone(local.jellyfinItemId, null, local.mediaType, null, null, true)
+            if (onPlayOnPhoneVersion != null) {
+                onPlayOnPhoneVersion(local.jellyfinItemId, null, local.mediaType, null, null, true, null)
+            } else {
+                onPlayOnPhone(local.jellyfinItemId, null, local.mediaType, null, null, true)
+            }
+        } else if (onPlayOnPhoneVersion != null) {
+            onPlayOnPhoneVersion(jfId, tid, mType, season, episode, false, pickedMsId)
         } else {
             onPlayOnPhone(jfId, tid, mType, season, episode, false)
         }
@@ -431,6 +445,18 @@ fun SeerrDetailScreen(
                             )
                             if (item != null) {
                                 SeerrStatusPill(status = item.status, showDot = true)
+                                val archive = item.gdriveArchive
+                                if (archive != null && archive.archived) {
+                                    val szLabel = if (archive.totalSizeBytes > 0L) {
+                                        " (${WatchOfflineHelpers.formatBytes(archive.totalSizeBytes)})"
+                                    } else {
+                                        ""
+                                    }
+                                    PcPill(
+                                        label = "Archived on Google Drive$szLabel",
+                                        tone = PcTone.Warn,
+                                    )
+                                }
                             }
                         }
                     }
@@ -491,6 +517,69 @@ fun SeerrDetailScreen(
                                 )
                             }
                         }
+                    }
+                }
+            }
+
+            // Multi-Version (MediaSources) Picker when Jellyfin has multiple files for this title
+            if (item != null && !state.isTv && item.mediaSources.size > 1) {
+                item(key = "media_versions") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Box(modifier = Modifier.padding(horizontal = 18.dp)) {
+                            PcSectionLabel(label = "Version")
+                        }
+                        LazyRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            contentPadding = PaddingValues(horizontal = 18.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            items(item.mediaSources, key = { "ms:${it.id}" }) { src ->
+                                val selected = src.id == (state.selectedMediaSourceId ?: item.mediaSources.first().id)
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(if (selected) colors.accentSoft else colors.surface)
+                                        .border(
+                                            width = 0.5.dp,
+                                            color = if (selected) colors.accent else colors.hairline,
+                                            shape = RoundedCornerShape(10.dp),
+                                        )
+                                        .clickable { viewModel.selectMediaSource(src.id) }
+                                        .padding(horizontal = 11.dp, vertical = 7.dp),
+                                ) {
+                                    Text(
+                                        text = src.label.ifBlank { src.name },
+                                        color = if (selected) colors.accent else colors.text,
+                                        style = TabularNumStyle.copy(
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        ),
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Google Drive Archive Restore card (1-tap restore to HDD with live progress)
+            val gdriveArchive = item?.gdriveArchive
+            if (gdriveArchive != null && (gdriveArchive.archived || state.gdriveRestoreJobs.isNotEmpty())) {
+                item(key = "gdrive_archive") {
+                    Box(modifier = Modifier.padding(horizontal = 18.dp, vertical = 6.dp)) {
+                        GDriveArchiveRestoreCard(
+                            archive = gdriveArchive,
+                            jobs = state.gdriveRestoreJobs,
+                            restoring = state.restoringFromGDrive,
+                            error = state.gdriveRestoreError,
+                            onRestoreAll = { viewModel.restoreFromGDrive() },
+                        )
                     }
                 }
             }
@@ -618,10 +707,13 @@ fun SeerrDetailScreen(
                                         .clip(RoundedCornerShape(12.dp))
                                         .background(colors.surfaceRaised)
                                         .clickable(enabled = !state.loading && !state.playingOnTv) {
-                                            smartCast.cast(forcePicker = true) { picked ->
+                                            smartCast.castWithSyncPlay(forcePicker = true) { picked, withSyncPlay ->
+                                                val matchingGroup = if (withSyncPlay) state.matchingSyncPlayGroups.firstOrNull()?.groupId else null
                                                 viewModel.playOnTv(
                                                     sessionId = picked?.sessionId,
                                                     deviceName = picked?.deviceName,
+                                                    startSyncPlay = withSyncPlay,
+                                                    syncPlayGroupId = matchingGroup,
                                                 )
                                             }
                                         },
@@ -635,6 +727,24 @@ fun SeerrDetailScreen(
                                     )
                                 }
                             }
+                            PcButton(
+                                label = "Play on ${tvState?.projectorName?.takeIf { it.isNotBlank() } ?: "Projector"} + SyncPlay",
+                                onClick = {
+                                    smartCast.castWithSyncPlay(forcePicker = false) { picked, _ ->
+                                        val matchingGroup = state.matchingSyncPlayGroups.firstOrNull()?.groupId
+                                        viewModel.playOnTv(
+                                            sessionId = picked?.sessionId,
+                                            deviceName = picked?.deviceName,
+                                            startSyncPlay = true,
+                                            syncPlayGroupId = matchingGroup,
+                                        )
+                                    }
+                                },
+                                variant = PcButtonVariant.Subtle,
+                                icon = Icons.Rounded.Group,
+                                enabled = !state.loading && !state.playingOnTv,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
                             if (state.playOnTvShowRemoteAction) {
                                 PcButton(
                                     label = "Open TV Remote",
@@ -692,7 +802,7 @@ fun SeerrDetailScreen(
                                         { pendingDeleteOffline = dl },
                                     )
                                     OfflineDownloadStatus.DOWNLOADING, OfflineDownloadStatus.QUEUED -> Triple(
-                                        "${dl.progressPercent}% · Pause",
+                                        if (dl.isTranscoding) "Encoding ${dl.progressPercent}%" else "${dl.progressPercent}% · Pause",
                                         Icons.Rounded.Pause,
                                         { viewModel.pauseOfflineDownload(dl.jellyfinItemId) },
                                     )
@@ -704,7 +814,7 @@ fun SeerrDetailScreen(
                                     null -> Triple(
                                         "Download",
                                         Icons.Rounded.Download,
-                                        { viewModel.downloadMovie() },
+                                        { pendingDownloadMovie = true },
                                     )
                                 }
                                 PcButton(
@@ -727,6 +837,18 @@ fun SeerrDetailScreen(
                                 enabled = !state.togglingWatchlist,
                                 modifier = Modifier.weight(1f),
                             )
+
+                            val primaryTrailerUrl = item.trailerUrl?.takeIf { it.isNotBlank() }
+                                ?: item.trailers.firstOrNull()?.url?.takeIf { it.isNotBlank() }
+                            if (primaryTrailerUrl != null) {
+                                PcButton(
+                                    label = "Trailer",
+                                    onClick = { openExternalUrl(primaryTrailerUrl) },
+                                    variant = PcButtonVariant.Subtle,
+                                    icon = Icons.Rounded.PlayCircleOutline,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
                         }
 
                         // Jellyfin utility row: Mark Watched / Unwatched + Online Subtitle Search (Movies)
@@ -1056,15 +1178,18 @@ fun SeerrDetailScreen(
                                                     viewModel.pauseOfflineDownload(epOffline.jellyfinItemId)
                                                 OfflineDownloadStatus.PAUSED, OfflineDownloadStatus.FAILED ->
                                                     viewModel.resumeOfflineDownload(epOffline.jellyfinItemId)
-                                                null -> viewModel.downloadEpisode(ep)
+                                                null -> pendingDownloadEpisode = ep
                                             }
                                         },
                                         onPlayOnTv = { forcePicker ->
-                                            smartCast.cast(forcePicker = forcePicker) { picked ->
+                                            smartCast.castWithSyncPlay(forcePicker = forcePicker) { picked, withSyncPlay ->
+                                                val matchingGroup = if (withSyncPlay) state.matchingSyncPlayGroups.firstOrNull()?.groupId else null
                                                 viewModel.playEpisodeOnTv(
                                                     episode = ep,
                                                     sessionId = picked?.sessionId,
                                                     deviceName = picked?.deviceName,
+                                                    startSyncPlay = withSyncPlay,
+                                                    syncPlayGroupId = matchingGroup,
                                                 )
                                             }
                                         },
@@ -1461,6 +1586,30 @@ fun SeerrDetailScreen(
                 pendingDeleteOffline = null
             },
             onDismiss = { pendingDeleteOffline = null },
+        )
+    }
+
+    if (pendingDownloadMovie || pendingDownloadEpisode != null) {
+        val dlTitle = pendingDownloadEpisode?.let { ep ->
+            "Download S${ep.seasonNumber} · E${ep.episodeNumber}"
+        } ?: "Download quality"
+        DownloadQualitySheet(
+            title = dlTitle,
+            preferredProfile = state.preferredDownloadProfile,
+            onSelect = { profile ->
+                val ep = pendingDownloadEpisode
+                pendingDownloadMovie = false
+                pendingDownloadEpisode = null
+                if (ep != null) {
+                    viewModel.downloadEpisode(ep, profile = profile.wire)
+                } else {
+                    viewModel.downloadMovie(profile = profile.wire)
+                }
+            },
+            onDismiss = {
+                pendingDownloadMovie = false
+                pendingDownloadEpisode = null
+            },
         )
     }
 }
@@ -2470,6 +2619,196 @@ private fun WatchTogetherJoinRow(
                 tint = colors.textFaint,
                 modifier = Modifier.size(18.dp),
             )
+        }
+    }
+}
+
+@Composable
+private fun GDriveArchiveRestoreCard(
+    archive: GDriveArchiveInfo,
+    jobs: List<TransferJob>,
+    restoring: Boolean,
+    error: String?,
+    onRestoreAll: () -> Unit,
+) {
+    val colors = LocalPcColors.current
+    val activeJob = jobs.firstOrNull { it.isActive }
+    val sizeStr = if (archive.totalSizeBytes > 0L) WatchOfflineHelpers.formatBytes(archive.totalSizeBytes) else ""
+    val subtitle = when {
+        activeJob != null -> buildList {
+            val pct = activeJob.pct.roundToInt().coerceIn(0, 100)
+            add(if (activeJob.status == "queued") "Queued" else "Restoring $pct%")
+            if (activeJob.speedBps > 0L) add(WatchOfflineHelpers.formatSpeed(activeJob.speedBps))
+            activeJob.etaS?.takeIf { it > 0L }?.let { sec ->
+                val mins = (sec + 59L) / 60L
+                add("${mins}m left")
+            }
+        }.joinToString(" · ")
+        archive.items.size > 1 -> buildList {
+            add("${archive.items.size} archived seasons")
+            if (sizeStr.isNotEmpty()) add(sizeStr)
+        }.joinToString(" · ")
+        else -> buildList {
+            archive.items.firstOrNull()?.subtitle?.takeIf { it.isNotBlank() }?.let { add(it) }
+            if (sizeStr.isNotEmpty()) add(sizeStr)
+            add("Google Drive")
+        }.joinToString(" · ")
+    }
+
+    PcCard(
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(14.dp),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.CloudDownload,
+                    contentDescription = null,
+                    tint = if (activeJob != null) colors.accent else colors.warn,
+                    modifier = Modifier.size(20.dp),
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = if (activeJob != null) "Restoring to HDD" else "Archived on Google Drive",
+                        color = colors.text,
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (subtitle.isNotBlank()) {
+                        Text(
+                            text = subtitle,
+                            color = colors.textDim,
+                            style = TabularNumStyle.copy(fontSize = 12.5.sp),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (activeJob == null && archive.archived) {
+                    PcButton(
+                        label = "Restore to HDD",
+                        onClick = onRestoreAll,
+                        variant = PcButtonVariant.Primary,
+                        busy = restoring,
+                        enabled = !restoring,
+                        compact = true,
+                    )
+                }
+            }
+            if (activeJob != null) {
+                val frac = (activeJob.pct / 100.0).toFloat().coerceIn(0f, 1f)
+                PcProgressBar(
+                    progress = frac,
+                    color = colors.accent,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            if (!error.isNullOrBlank()) {
+                Text(
+                    text = error,
+                    color = colors.bad,
+                    fontSize = 12.sp,
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DownloadQualitySheet(
+    title: String,
+    preferredProfile: String,
+    onSelect: (WatchDownloadProfile) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = LocalPcColors.current
+    val type = LocalPcType.current
+    PcBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = title,
+                    color = colors.text,
+                    style = type.collapsedTitle,
+                )
+                Text(
+                    text = "Smaller copies encode via PC NVENC cache",
+                    color = colors.textDim,
+                    fontSize = 12.5.sp,
+                )
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(colors.surfaceRaised),
+            ) {
+                WatchDownloadProfile.entries.forEachIndexed { idx, prof ->
+                    val isDefault = prof.wire.equals(preferredProfile, ignoreCase = true)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 56.dp)
+                            .clickable { onSelect(prof) }
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Download,
+                            contentDescription = null,
+                            tint = if (isDefault) colors.accent else colors.textDim,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = prof.label,
+                                color = colors.text,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = prof.subtitle,
+                                color = colors.textFaint,
+                                style = TabularNumStyle.copy(fontSize = 12.5.sp),
+                            )
+                        }
+                        if (isDefault) {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = "Default",
+                                tint = colors.accent,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                    if (idx < WatchDownloadProfile.entries.lastIndex) {
+                        HorizontalDivider(
+                            color = colors.hairline,
+                            thickness = 0.5.dp,
+                            modifier = Modifier.padding(start = 46.dp),
+                        )
+                    }
+                }
+            }
         }
     }
 }

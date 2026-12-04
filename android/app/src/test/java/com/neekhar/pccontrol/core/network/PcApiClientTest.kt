@@ -415,11 +415,83 @@ class PcApiClientTest {
     fun watchTailscaleOnlyPaths_detectedAccurately() {
         assertTrue(PcApiClient.isWatchTailscaleOnlyPath("/pc/api/watch/playback-info"))
         assertTrue(PcApiClient.isWatchTailscaleOnlyPath("/pc/api/watch/download-info?tmdbId=42"))
+        assertTrue(PcApiClient.isWatchTailscaleOnlyPath("/pc/api/watch/transcode"))
+        assertTrue(PcApiClient.isWatchTailscaleOnlyPath("/pc/api/watch/transcode/job123/file"))
         assertTrue(PcApiClient.isWatchTailscaleOnlyPath("/pc/api/watch/stream/abc/master.m3u8"))
         assertTrue(PcApiClient.isWatchTailscaleOnlyPath("/pc/api/watch/download/abc"))
         assertTrue(PcApiClient.isWatchTailscaleOnlyPath("/pc/api/watch/subtitles/abc/ms/1.vtt"))
+        assertFalse(PcApiClient.isWatchTailscaleOnlyPath("/pc/api/watch/subtitles/search"))
+        assertFalse(PcApiClient.isWatchTailscaleOnlyPath("/pc/api/watch/subtitles/download"))
+        assertFalse(PcApiClient.isWatchTailscaleOnlyPath("/pc/api/watch/subtitles/offset"))
         assertFalse(PcApiClient.isWatchTailscaleOnlyPath("/pc/api/watch/home"))
         assertFalse(PcApiClient.isWatchTailscaleOnlyPath("/pc/api/watch/progress"))
         assertFalse(PcApiClient.isWatchTailscaleOnlyPath("/pc/api/jellyfin/tv/devices"))
+    }
+
+    @Test
+    fun tailscaleTransportStability_requiresTwoFailuresWhileVpnActiveAndAutoReprobes() = runBlocking {
+        assertEquals(1_500L, ApiTransportManager.TAILSCALE_PROBE_TIMEOUT_MS)
+        assertEquals(10_000L, ApiTransportManager.TAILSCALE_AUTO_REPROBE_DELAY_MS)
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val prefs = AppPrefs(
+                dataStore = FakePreferencesDataStore(
+                    initial = preferencesOf(
+                        stringPreferencesKey("server_url") to "https://host.ts.net",
+                        stringPreferencesKey("api_url") to "https://api.neekhar.dev",
+                        stringPreferencesKey("api_token") to "my-api-tok",
+                    ),
+                ),
+                scope = scope,
+            )
+            prefs.awaitLoaded()
+
+            var vpnUp = true
+            var probeSucceeds = true
+            val okHttp = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    if (probeSucceeds) {
+                        jsonResponse(chain, 200, """{"ok":true}""")
+                    } else {
+                        throw IOException("cold handshake timeout")
+                    }
+                }
+                .build()
+
+            val transport = ApiTransportManager(
+                prefs = prefs,
+                probeClient = okHttp,
+                scope = scope,
+                vpnDetector = { vpnUp },
+                autoReprobeDelayMs = 40L,
+            )
+            transport.markTailscaleReachable()
+            assertEquals(ApiTransport.TAILSCALE, transport.activeTransport.value)
+
+            // Single transient failure while VPN is active does NOT demote
+            transport.reportTailscaleFailure()
+            assertEquals(ApiTransport.TAILSCALE, transport.activeTransport.value)
+
+            // Second consecutive failure while VPN is active DOES demote to Cloudflare
+            probeSucceeds = true
+            transport.reportTailscaleFailure()
+            assertEquals(ApiTransport.CLOUDFLARE, transport.activeTransport.value)
+
+            // Scheduled auto-reprobe promotes back to Tailscale while VPN stays active
+            withTimeout(2_000L) {
+                while (transport.activeTransport.value != ApiTransport.TAILSCALE) {
+                    kotlinx.coroutines.delay(15L)
+                }
+            }
+            assertEquals(ApiTransport.TAILSCALE, transport.activeTransport.value)
+
+            // VPN drop demotes immediately on the very first failure
+            vpnUp = false
+            transport.reportTailscaleFailure()
+            assertEquals(ApiTransport.CLOUDFLARE, transport.activeTransport.value)
+        } finally {
+            scope.cancel()
+        }
     }
 }

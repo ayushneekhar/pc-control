@@ -7,6 +7,8 @@ import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.feature.tvremote.PROJECTOR_WAKE_SESSION_ID
 import com.neekhar.pccontrol.core.network.ApiTransport
 import com.neekhar.pccontrol.core.network.ApiTransportManager
+import com.neekhar.pccontrol.core.storage.AppPrefs
+import com.neekhar.pccontrol.feature.space.TransferJob
 import com.neekhar.pccontrol.feature.watch.downloads.OfflineWatchItem
 import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadEnqueueResult
 import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadManager
@@ -65,6 +67,14 @@ data class SeerrDetailUiState(
     val subtitleSheet: WatchSubtitleSheetState = WatchSubtitleSheetState(),
     // Active Jellyfin SyncPlay groups (Watch together)
     val syncPlayGroups: List<SyncPlayOpenGroup> = emptyList(),
+    // Multi-version MediaSource selection (movies with >1 MediaSources)
+    val selectedMediaSourceId: String? = null,
+    // Preferred NVENC download profile ("1080p", "720p", "original")
+    val preferredDownloadProfile: String = "1080p",
+    // Google Drive Archive restore state
+    val restoringFromGDrive: Boolean = false,
+    val gdriveRestoreJobs: List<TransferJob> = emptyList(),
+    val gdriveRestoreError: String? = null,
 ) {
     val isTv: Boolean get() = mediaType == "tv"
 
@@ -110,6 +120,7 @@ class SeerrDetailViewModel(
     private val downloadManager: WatchDownloadManager? = null,
     private val transportManager: ApiTransportManager? = null,
     private val watchPlayerRepository: WatchPlayerRepository? = null,
+    private val prefs: AppPrefs? = null,
 ) : ViewModel() {
 
     private val normalizedType: String = if (mediaType == "tv") "tv" else "movie"
@@ -141,6 +152,11 @@ class SeerrDetailViewModel(
     private var tailscaleNoticeJob: Job? = null
     private var prefetchJob: Job? = null
     private var subtitleSearchJob: Job? = null
+    private var gdrivePollJob: Job? = null
+
+    fun selectMediaSource(mediaSourceId: String) {
+        _uiState.update { it.copy(selectedMediaSourceId = mediaSourceId) }
+    }
 
     fun isTailscaleActive(): Boolean =
         transportManager?.resolveTransport()?.let { it == ApiTransport.TAILSCALE } ?: true
@@ -158,14 +174,22 @@ class SeerrDetailViewModel(
         _uiState.update { it.copy(tailscaleNotice = null) }
     }
 
-    fun downloadMovie() {
+    fun downloadMovie(profile: String = _uiState.value.preferredDownloadProfile) {
         val mgr = downloadManager ?: return
         val id = _uiState.value.tmdbId
         if (id <= 0 || _uiState.value.enqueuingDownloadKey != null) return
         viewModelScope.launch {
-            _uiState.update { it.copy(enqueuingDownloadKey = "movie:$id", error = null) }
+            prefs?.setWatchDownloadProfile(profile)
+            _uiState.update { it.copy(enqueuingDownloadKey = "movie:$id", preferredDownloadProfile = profile, error = null) }
             try {
-                when (val res = mgr.enqueueDownload(tmdbId = id, mediaType = "movie")) {
+                when (
+                    val res = mgr.enqueueDownload(
+                        tmdbId = id,
+                        mediaType = "movie",
+                        profile = profile,
+                        mediaSourceId = _uiState.value.selectedMediaSourceId,
+                    )
+                ) {
                     is WatchDownloadEnqueueResult.TailscaleRequired -> showTailscaleRequiredNotice()
                     is WatchDownloadEnqueueResult.Error -> _uiState.update { it.copy(error = res.message) }
                     else -> {}
@@ -176,12 +200,13 @@ class SeerrDetailViewModel(
         }
     }
 
-    fun downloadEpisode(episode: WatchEpisode) {
+    fun downloadEpisode(episode: WatchEpisode, profile: String = _uiState.value.preferredDownloadProfile) {
         val mgr = downloadManager ?: return
         val jfId = episode.jellyfinItemId?.takeIf { it.isNotBlank() } ?: return
         if (_uiState.value.enqueuingDownloadKey != null) return
         viewModelScope.launch {
-            _uiState.update { it.copy(enqueuingDownloadKey = jfId, error = null) }
+            prefs?.setWatchDownloadProfile(profile)
+            _uiState.update { it.copy(enqueuingDownloadKey = jfId, preferredDownloadProfile = profile, error = null) }
             try {
                 when (
                     val res = mgr.enqueueDownload(
@@ -190,6 +215,7 @@ class SeerrDetailViewModel(
                         mediaType = "episode",
                         season = episode.seasonNumber,
                         episode = episode.episodeNumber,
+                        profile = profile,
                     )
                 ) {
                     is WatchDownloadEnqueueResult.TailscaleRequired -> showTailscaleRequiredNotice()
@@ -220,8 +246,64 @@ class SeerrDetailViewModel(
     }
 
     init {
+        prefs?.let { appPrefs ->
+            _uiState.update { it.copy(preferredDownloadProfile = appPrefs.current.value.watchDownloadProfile) }
+        }
         if (tmdbId > 0) {
             load()
+        }
+    }
+
+    fun restoreFromGDrive(relPaths: List<String>? = null) {
+        val archive = _uiState.value.item?.gdriveArchive ?: return
+        val targets = relPaths?.filter { it.isNotBlank() }?.takeIf { it.isNotEmpty() }
+            ?: archive.items.map { it.relPath }.filter { it.isNotBlank() }
+        if (targets.isEmpty() || _uiState.value.restoringFromGDrive) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(restoringFromGDrive = true, gdriveRestoreError = null) }
+            when (val res = repository.restoreFromGDrive(targets)) {
+                is ApiResult.Success -> {
+                    val jobs = res.data.jobs
+                    _uiState.update {
+                        it.copy(
+                            restoringFromGDrive = false,
+                            gdriveRestoreJobs = jobs,
+                            gdriveRestoreError = res.data.errors.firstOrNull()?.error,
+                        )
+                    }
+                    if (jobs.any { it.isActive }) {
+                        startPollingGDriveRestore(targets.toSet())
+                    }
+                }
+                is ApiResult.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            restoringFromGDrive = false,
+                            gdriveRestoreError = res.message,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startPollingGDriveRestore(relPaths: Set<String>) {
+        if (relPaths.isEmpty()) return
+        gdrivePollJob?.cancel()
+        gdrivePollJob = viewModelScope.launch {
+            while (true) {
+                delay(2_000L)
+                val res = repository.getSpaceJobs()
+                if (res is ApiResult.Success) {
+                    val matching = res.data.jobs.filter { it.isRestore && it.relPath in relPaths }
+                    _uiState.update { it.copy(gdriveRestoreJobs = matching) }
+                    if (matching.none { it.isActive }) {
+                        // Restore finished or failed -> refresh Watch detail so Play button activates
+                        refreshQuietly()
+                        break
+                    }
+                }
+            }
         }
     }
 
@@ -593,14 +675,24 @@ class SeerrDetailViewModel(
         }
     }
 
-    fun playOnTv(sessionId: String? = null, deviceName: String? = null) {
+    fun playOnTv(
+        sessionId: String? = null,
+        deviceName: String? = null,
+        startSyncPlay: Boolean = false,
+        syncPlayGroupId: String? = null,
+    ) {
         val current = _uiState.value.item ?: return
         if (_uiState.value.playingOnTv) return
         playOnTvClearJob?.cancel()
-        val wakingStatus = if (sessionId == PROJECTOR_WAKE_SESSION_ID) {
-            "Waking ${deviceName?.takeIf { it.isNotBlank() } ?: "Lumio Arc 7"} & launching Jellyfin…"
-        } else {
-            null
+        val targetLabel = deviceName?.takeIf { it.isNotBlank() } ?: "Lumio Arc 7"
+        val wakingStatus = when {
+            sessionId == PROJECTOR_WAKE_SESSION_ID && startSyncPlay ->
+                "Waking $targetLabel + SyncPlay…"
+            sessionId == PROJECTOR_WAKE_SESSION_ID ->
+                "Waking $targetLabel & launching Jellyfin…"
+            startSyncPlay ->
+                "Starting SyncPlay on $targetLabel…"
+            else -> null
         }
         viewModelScope.launch {
             _uiState.update {
@@ -622,6 +714,8 @@ class SeerrDetailViewModel(
                 },
                 sessionId = sessionId,
                 deviceName = deviceName,
+                startSyncPlay = startSyncPlay,
+                syncPlayGroupId = syncPlayGroupId,
             )
             handlePlayOnTvResponse(res)
         }
@@ -631,14 +725,21 @@ class SeerrDetailViewModel(
         episode: WatchEpisode,
         sessionId: String? = null,
         deviceName: String? = null,
+        startSyncPlay: Boolean = false,
+        syncPlayGroupId: String? = null,
     ) {
         val jfId = episode.jellyfinItemId?.takeIf { it.isNotBlank() } ?: return
         if (_uiState.value.playingEpisodeId != null || _uiState.value.playingOnTv) return
         playOnTvClearJob?.cancel()
-        val wakingStatus = if (sessionId == PROJECTOR_WAKE_SESSION_ID) {
-            "Waking ${deviceName?.takeIf { it.isNotBlank() } ?: "Lumio Arc 7"} & launching Jellyfin…"
-        } else {
-            null
+        val targetLabel = deviceName?.takeIf { it.isNotBlank() } ?: "Lumio Arc 7"
+        val wakingStatus = when {
+            sessionId == PROJECTOR_WAKE_SESSION_ID && startSyncPlay ->
+                "Waking $targetLabel + SyncPlay…"
+            sessionId == PROJECTOR_WAKE_SESSION_ID ->
+                "Waking $targetLabel & launching Jellyfin…"
+            startSyncPlay ->
+                "Starting SyncPlay on $targetLabel…"
+            else -> null
         }
         viewModelScope.launch {
             _uiState.update {
@@ -656,6 +757,8 @@ class SeerrDetailViewModel(
                 startPositionTicks = episode.positionTicks.takeIf { it > 0L && !episode.played },
                 sessionId = sessionId,
                 deviceName = deviceName,
+                startSyncPlay = startSyncPlay,
+                syncPlayGroupId = syncPlayGroupId,
             )
             _uiState.update { it.copy(playingEpisodeId = null) }
             handlePlayOnTvResponse(res)
@@ -667,10 +770,11 @@ class SeerrDetailViewModel(
             is ApiResult.Success -> {
                 val device = res.data.device?.takeIf { it.isNotBlank() } ?: "TV"
                 val isView = res.data.action == "view"
-                val statusMessage = if (isView) {
-                    "Opened on $device"
-                } else {
-                    "Sent to $device"
+                val sp = res.data.syncPlay
+                val statusMessage = when {
+                    sp?.requested == true && sp.dispatched -> "Sent to $device + SyncPlay"
+                    isView -> "Opened on $device"
+                    else -> "Sent to $device"
                 }
                 _uiState.update {
                     it.copy(
@@ -978,13 +1082,22 @@ class SeerrDetailViewModel(
                 } else {
                     emptySet()
                 }
-                _uiState.update {
-                    it.copy(
+                val activeRestore = detail.gdriveArchive?.activeJobs.orEmpty()
+                _uiState.update { st ->
+                    val keepSelectedMs = st.selectedMediaSourceId?.takeIf { sel ->
+                        detail.mediaSources.any { it.id == sel }
+                    } ?: detail.mediaSources.firstOrNull()?.id
+                    st.copy(
                         item = detail,
-                        inWatchlist = detail.inWatchlist ?: it.inWatchlist,
+                        inWatchlist = detail.inWatchlist ?: st.inWatchlist,
                         error = null,
                         selectedSeasons = defaultSelected,
+                        selectedMediaSourceId = keepSelectedMs,
+                        gdriveRestoreJobs = if (activeRestore.isNotEmpty()) activeRestore else st.gdriveRestoreJobs,
                     )
+                }
+                if (activeRestore.any { it.isActive }) {
+                    startPollingGDriveRestore(activeRestore.map { it.relPath }.toSet())
                 }
                 maybePrefetchPlaybackInfo(detail)
             }

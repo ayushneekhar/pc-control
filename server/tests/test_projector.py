@@ -388,6 +388,37 @@ class ProjectorUnitTests(unittest.TestCase):
             any("monkey -p com.neekhar.jellyfinprojectortv -c android.intent.category.LAUNCHER 1" in c for c in joined)
         )
 
+    def test_launch_jellyfin_falls_back_to_stock_androidtv_leanback(self):
+        adb_cmds = []
+
+        def fake_subproc(cmd, capture_output=True, text=True, timeout=None, env=None):
+            adb_cmds.append(list(cmd))
+            joined = " ".join(cmd)
+            if "connect" in cmd:
+                return mock.Mock(returncode=0, stdout="connected to 192.168.0.2:5555", stderr="")
+            if "com.neekhar.jellyfinprojectortv" in joined:
+                return mock.Mock(returncode=252, stdout="** No activities found to run, monkey aborted.", stderr="")
+            if "org.jellyfin.androidtv" in joined and "LEANBACK_LAUNCHER" in joined:
+                return mock.Mock(returncode=0, stdout="Events injected: 1", stderr="")
+            if "org.jellyfin.androidtv" in joined:
+                return mock.Mock(returncode=252, stdout="** No activities found to run, monkey aborted.", stderr="")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        ctrl = projector.ProjectorController(
+            config_fn=lambda: {},
+            subprocess_run=fake_subproc,
+            tcp_connect_fn=lambda addr, timeout=0.8: mock.MagicMock(),
+            sleep_fn=lambda _: None,
+        )
+        ok, pkg = ctrl.launch_jellyfin(ip="192.168.0.2")
+        self.assertTrue(ok)
+        self.assertEqual(pkg, "org.jellyfin.androidtv")
+        joined = [" ".join(c) for c in adb_cmds]
+        self.assertTrue(any("com.neekhar.jellyfinprojectortv" in c for c in joined))
+        self.assertTrue(
+            any("monkey -p org.jellyfin.androidtv -c android.intent.category.LEANBACK_LAUNCHER 1" in c for c in joined)
+        )
+
     def test_play_on_tv_auto_wake_launches_and_waits_for_session(self):
         movie_id = "0123456789abcdef0123456789abcdef"
         poll_count = {"n": 0}

@@ -25,6 +25,7 @@ DEFAULT_PROJECTOR_MAC = "42:26:1c:59:68:4c"
 DEFAULT_PROJECTOR_IP = "192.168.0.2"
 DEFAULT_PROJECTOR_ADB_PORT = 5555
 DEFAULT_PROJECTOR_JELLYFIN_PACKAGE = "com.neekhar.jellyfinprojectortv"
+FALLBACK_PROJECTOR_JELLYFIN_PACKAGE = "org.jellyfin.androidtv"
 DEFAULT_BROADCAST_ADDRS = ("192.168.0.255", "255.255.255.255")
 DEFAULT_ADB_BINARY = os.path.expanduser(
     "~/remote-pc/platform-tools-35/platform-tools/adb"
@@ -760,39 +761,65 @@ class ProjectorController:
             self._set_cache(payload)
             return 200, payload
 
+    def _try_launch_package(self, target, pkg, adb_path=""):
+        """Attempt to launch an Android TV package via LAUNCHER, LEANBACK_LAUNCHER, or MainActivity."""
+        launch_cmds = [
+            ["monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"],
+            ["monkey", "-p", pkg, "-c", "android.intent.category.LEANBACK_LAUNCHER", "1"],
+        ]
+        if pkg == DEFAULT_PROJECTOR_JELLYFIN_PACKAGE:
+            launch_cmds.append(["am", "start", "-n", f"{pkg}/.MainActivity"])
+
+        last_err = ""
+        for cmd in launch_cmds:
+            try:
+                res = self._adb_shell(
+                    target,
+                    cmd,
+                    adb_path=adb_path,
+                    timeout=max(self.adb_timeout, 5.0),
+                )
+            except Exception as exc:
+                last_err = f"ADB launch failed: {exc}"
+                continue
+
+            combined = f"{res.stdout or ''}\n{res.stderr or ''}".strip()
+            combined_low = combined.lower()
+            failed_output = (
+                "no activities found to run" in combined_low
+                or "monkey aborted" in combined_low
+                or "activity class" in combined_low and "does not exist" in combined_low
+                or "error type 3" in combined_low
+            )
+            if res.returncode == 0 and not failed_output:
+                return True, ""
+            last_err = combined or f"exit {res.returncode}"
+        return False, last_err
+
     def launch_jellyfin(self, ip=None):
-        """Launch the configured Jellyfin Android TV package on the projector via ADB."""
+        """Launch Jellyfin TV on the projector via ADB, falling back to stock Jellyfin TV if needed."""
         st = self._settings()
         target_ip = ip or self.resolve_ip(st, persist=True)
         target = f"{target_ip}:{st['adb_port']}"
         adb_path = st["adb_path"]
-        pkg = st["jellyfin_package"]
+        primary_pkg = st["jellyfin_package"]
 
         ok, msg = self._adb_connect(target, adb_path=adb_path)
         if not ok:
             return False, f"ADB connect failed: {msg}"
 
-        try:
-            res = self._adb_shell(
-                target,
-                [
-                    "monkey",
-                    "-p",
-                    pkg,
-                    "-c",
-                    "android.intent.category.LAUNCHER",
-                    "1",
-                ],
-                adb_path=adb_path,
-                timeout=max(self.adb_timeout, 5.0),
-            )
-        except Exception as exc:
-            return False, f"ADB launch failed: {exc}"
+        candidates = [primary_pkg]
+        if primary_pkg != FALLBACK_PROJECTOR_JELLYFIN_PACKAGE:
+            candidates.append(FALLBACK_PROJECTOR_JELLYFIN_PACKAGE)
 
-        if res.returncode != 0:
-            err_txt = (res.stderr or res.stdout or "").strip() or f"exit {res.returncode}"
-            return False, f"Failed to launch {pkg}: {err_txt}"
-        return True, pkg
+        last_err = ""
+        for pkg in candidates:
+            launched, err = self._try_launch_package(target, pkg, adb_path=adb_path)
+            if launched:
+                return True, pkg
+            last_err = f"{pkg}: {err}"
+
+        return False, f"Failed to launch Jellyfin ({last_err})"
 
     def wake_and_launch_jellyfin(self):
         """Wake projector (if sleeping/off) and launch Jellyfin TV app."""

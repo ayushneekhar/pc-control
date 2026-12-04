@@ -3,6 +3,9 @@ package com.neekhar.pccontrol.feature.seerr
 import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.network.PcApiClient
 import com.neekhar.pccontrol.core.storage.LocalCache
+import com.neekhar.pccontrol.feature.space.DriveRelPathItemsBody
+import com.neekhar.pccontrol.feature.space.DriveRelPathRequest
+import com.neekhar.pccontrol.feature.space.SpaceJobEnqueueResponse
 import com.neekhar.pccontrol.feature.tvremote.PROJECTOR_WAKE_SESSION_ID
 import com.neekhar.pccontrol.feature.watch.player.WatchSubtitleDownloadRequest
 import com.neekhar.pccontrol.feature.watch.player.WatchSubtitleDownloadResponse
@@ -319,6 +322,9 @@ class SeerrRepository(
         startPositionTicks: Long? = null,
         sessionId: String? = null,
         deviceName: String? = null,
+        startSyncPlay: Boolean = false,
+        syncPlayGroupId: String? = null,
+        syncPlayGroupName: String? = null,
     ): ApiResult<PlayOnTvResponse> {
         val type = when (mediaType.trim().lowercase()) {
             "episode" -> "episode"
@@ -326,6 +332,8 @@ class SeerrRepository(
             else -> "movie"
         }
         val isProjectorWake = sessionId == PROJECTOR_WAKE_SESSION_ID
+        val cleanGroupId = syncPlayGroupId?.trim()?.takeIf { it.isNotEmpty() }
+        val wantsSyncPlay = startSyncPlay || cleanGroupId != null
         return api.postJson<PlayOnTvRequestBody, PlayOnTvResponse>(
             pathOrUrl = "/pc/api/jellyfin/play-on-tv",
             body = PlayOnTvRequestBody(
@@ -338,8 +346,28 @@ class SeerrRepository(
                 sessionId = if (isProjectorWake) null else sessionId?.takeIf { it.isNotBlank() },
                 deviceName = deviceName?.takeIf { it.isNotBlank() },
                 autoWake = if (isProjectorWake) true else null,
+                startSyncPlay = if (wantsSyncPlay) true else null,
+                syncPlayGroupId = cleanGroupId,
+                syncPlayGroupName = syncPlayGroupName?.trim()?.takeIf { it.isNotEmpty() },
             ),
             timeoutMs = if (isProjectorWake) 35_000L else 12_000L,
+        )
+    }
+
+    suspend fun restoreFromGDrive(relPaths: List<String>): ApiResult<SpaceJobEnqueueResponse> {
+        val cleaned = relPaths.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (cleaned.isEmpty()) return ApiResult.Error(400, "No archived items selected to restore.")
+        return api.postJson<DriveRelPathItemsBody, SpaceJobEnqueueResponse>(
+            pathOrUrl = "/pc/api/space/restore",
+            body = DriveRelPathItemsBody(items = cleaned.map { DriveRelPathRequest(relPath = it) }),
+            timeoutMs = 20_000L,
+        )
+    }
+
+    suspend fun getSpaceJobs(): ApiResult<SpaceJobsSnapshotResponse> {
+        return api.getJson<SpaceJobsSnapshotResponse>(
+            pathOrUrl = "/pc/api/space/jobs",
+            timeoutMs = 10_000L,
         )
     }
 

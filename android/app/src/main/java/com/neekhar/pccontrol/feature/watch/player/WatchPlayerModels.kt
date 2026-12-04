@@ -1,5 +1,6 @@
 package com.neekhar.pccontrol.feature.watch.player
 
+import com.neekhar.pccontrol.feature.seerr.WatchMediaSourceOption
 import com.neekhar.pccontrol.feature.watch.downloads.WatchOfflineHelpers
 import kotlinx.serialization.Serializable
 import java.util.Locale
@@ -24,6 +25,7 @@ data class WatchPlaybackInfoRequest(
     val episode: Int? = null,
     val maxBitrate: Long? = null,
     val audioStreamIndex: Int? = null,
+    val mediaSourceId: String? = null,
 )
 
 @Serializable
@@ -102,6 +104,43 @@ data class WatchSubtitleDownloadResponse(
 )
 
 @Serializable
+data class WatchSubtitleOffsetRequest(
+    val jellyfinItemId: String,
+    val subtitleStreamIndex: Int? = null,
+    val offsetSeconds: Double,
+)
+
+@Serializable
+data class WatchSubtitleOffsetResponse(
+    val ok: Boolean = false,
+    val jellyfinItemId: String = "",
+    val offsetSeconds: Double = 0.0,
+    val subtitleStreamIndex: Int? = null,
+    val subtitleTracks: List<WatchSubtitleTrack> = emptyList(),
+    val error: String? = null,
+)
+
+enum class PlayerAspectMode(val label: String) {
+    FIT("Fit"),
+    FILL("Fill"),
+    RATIO_16_9("16:9");
+
+    fun next(): PlayerAspectMode = when (this) {
+        FIT -> FILL
+        FILL -> RATIO_16_9
+        RATIO_16_9 -> FIT
+    }
+}
+
+enum class SleepTimerPreset(val label: String, val durationMinutes: Int?) {
+    OFF("Off", null),
+    MIN_15("15 min", 15),
+    MIN_30("30 min", 30),
+    MIN_60("60 min", 60),
+    END_OF_EPISODE("End of episode", 0);
+}
+
+@Serializable
 data class WatchMediaSegment(
     val type: String = "",
     val startTicks: Long = 0L,
@@ -154,6 +193,7 @@ data class WatchNextEpisode(
 data class WatchPlaybackInfoResponse(
     val jellyfinItemId: String = "",
     val mediaSourceId: String = "",
+    val mediaSources: List<WatchMediaSourceOption> = emptyList(),
     val playSessionId: String = "",
     val title: String = "",
     val subtitle: String? = null,
@@ -172,6 +212,7 @@ data class WatchPlaybackInfoResponse(
     val qualityOptions: List<WatchQualityOption> = emptyList(),
     val audioTracks: List<WatchAudioTrack> = emptyList(),
     val subtitleTracks: List<WatchSubtitleTrack> = emptyList(),
+    val subtitleOffsetSeconds: Double = 0.0,
     val chapters: List<WatchChapter> = emptyList(),
     val nextEpisode: WatchNextEpisode? = null,
     val segments: List<WatchMediaSegment> = emptyList(),
@@ -202,6 +243,45 @@ object WatchPlayerHelpers {
     const val TICKS_PER_MS = 10_000L
     const val NEXT_EPISODE_THRESHOLD_MS = 15_000L
     val SPEED_OPTIONS: List<Float> = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+    val AUDIO_BOOST_DB_OPTIONS: List<Int> = listOf(0, 3, 6, 10)
+    val SUBTITLE_FONT_SIZE_PRESETS: List<Pair<String, String>> = listOf(
+        "small" to "S",
+        "medium" to "M",
+        "large" to "L",
+        "xl" to "XL",
+    )
+    val SUBTITLE_BG_OPACITY_PRESETS: List<Pair<Int, String>> = listOf(
+        0 to "Off",
+        100 to "Light",
+        170 to "Med",
+        230 to "Solid",
+    )
+
+    fun subtitleFractionalTextSize(preset: String): Float = when (preset.trim().lowercase(Locale.US)) {
+        "small" -> 0.045f
+        "large" -> 0.074f
+        "xl" -> 0.090f
+        else -> 0.058f
+    }
+
+    fun formatSleepTimerShort(preset: SleepTimerPreset, remainingSec: Int?): String? = when (preset) {
+        SleepTimerPreset.OFF -> null
+        SleepTimerPreset.END_OF_EPISODE -> "End"
+        else -> {
+            val sec = (remainingSec ?: ((preset.durationMinutes ?: 0) * 60)).coerceAtLeast(0)
+            val mins = (sec + 59) / 60
+            "${mins}m"
+        }
+    }
+
+    fun formatSubtitleOffset(offsetSec: Double): String {
+        val rounded = kotlin.math.round(offsetSec * 10.0) / 10.0
+        return when {
+            kotlin.math.abs(rounded) < 0.05 -> "0.0s"
+            rounded > 0.0 -> String.format(Locale.US, "+%.1fs", rounded)
+            else -> String.format(Locale.US, "%.1fs", rounded)
+        }
+    }
     val SUBTITLE_LANGUAGES: List<Pair<String, String>> = listOf(
         "eng" to "English",
         "hin" to "Hindi",

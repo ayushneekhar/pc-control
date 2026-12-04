@@ -125,6 +125,7 @@ def _watch_service():
             downloads_fn=lambda: DOWNLOADS,
             preferred_user_fn=lambda: str(CONFIG.get("jellyfin_user") or "ayush"),
             jellyfin_public_url_fn=lambda: str(CONFIG.get("jellyfin_public_url") or "").strip(),
+            subtitle_offset_fn=lambda item_id: _subtitle_offset_store().get_offset(item_id),
         )
     return WATCH
 
@@ -5838,6 +5839,194 @@ def jellyfin_tv_subtitle_offset(body):
     }
 
 
+def watch_player_subtitle_offset(body):
+    """POST /pc/api/watch/subtitles/offset — server-side `.offset.srt` shift for the phone/DeX player."""
+    if not isinstance(body, dict):
+        return 400, {"ok": False, "error": "JSON object required"}
+    item_id = watch_mod.normalize_jf_id(body.get("jellyfinItemId") or body.get("itemId"))
+    if not item_id:
+        return 400, {"ok": False, "error": "Valid jellyfinItemId is required"}
+
+    offset_sec = subtitle_offset_mod.clamp_offset_seconds(body.get("offsetSeconds"))
+    if offset_sec is None:
+        return 400, {"ok": False, "error": "offsetSeconds must be a finite number"}
+
+    req_sub_idx = _jellyfin_safe_int(body.get("subtitleStreamIndex"))
+    try:
+        key = _jellyfin_api_key()
+        ws = _watch_service()
+        uid = ws._jf_user_id(timeout=5)
+        item = ws._jf_get(
+            f"/Users/{uid}/Items/{item_id}?Fields=Path,MediaSources,MediaStreams,SeriesId,ParentBackdropItemId,ImageTags,ProviderIds",
+            timeout=8,
+        )
+    except (OSError, ValueError) as e:
+        return 502, {"ok": False, "error": clip(f"Failed to load item for subtitle offset: {e}", 240)}
+
+    if not isinstance(item, dict) or not item.get("Id"):
+        return 404, {"ok": False, "error": "Jellyfin item not found"}
+
+    media_sources = item.get("MediaSources") if isinstance(item.get("MediaSources"), list) else []
+    ms = media_sources[0] if media_sources and isinstance(media_sources[0], dict) else {}
+    media_source_id = str(ms.get("Id") or item_id).strip() or item_id
+    media_path = str(ms.get("Path") or item.get("Path") or "").strip()
+    raw_streams = ms.get("MediaStreams") if isinstance(ms.get("MediaStreams"), list) else (
+        item.get("MediaStreams") if isinstance(item.get("MediaStreams"), list) else []
+    )
+    sub_streams = [s for s in raw_streams if isinstance(s, dict) and str(s.get("Type") or "") == "Subtitle"]
+    store = _subtitle_offset_store()
+    existing_entry = store.get(item_id)
+
+    def _build_player_sub_tracks(refreshed_item):
+        ref_ms_list = refreshed_item.get("MediaSources") if isinstance(refreshed_item.get("MediaSources"), list) else []
+        ref_ms = ref_ms_list[0] if ref_ms_list and isinstance(ref_ms_list[0], dict) else {}
+        ctx = ws._extract_item_media_context(uid, refreshed_item, ref_ms)
+        return ctx.get("subtitleTracks") or []
+
+    # --- Reset to 0.0 s ---
+    if offset_sec == 0.0:
+        shifted_path = (existing_entry or {}).get("shiftedPath")
+        if not shifted_path:
+            for s in sub_streams:
+                p = str(s.get("Path") or "").strip()
+                if subtitle_offset_mod.is_offset_subtitle_path(p):
+                    shifted_path = p
+                    break
+        if shifted_path and subtitle_offset_mod.is_offset_subtitle_path(shifted_path):
+            subtitle_offset_mod.remove_offset_subtitle_file(shifted_path)
+        store.delete(item_id)
+        try:
+            refreshed = ws.refresh_item_and_wait(
+                item_id,
+                uid=uid,
+                predicate=lambda it: not any(
+                    subtitle_offset_mod.is_offset_subtitle_path(s.get("Path"))
+                    for s in (it.get("MediaStreams") or [])
+                    if isinstance(s, dict) and s.get("Type") == "Subtitle"
+                ),
+                timeout=6.0,
+                fields="MediaStreams,MediaSources,Path,SeriesId,ParentBackdropItemId,ImageTags,ProviderIds",
+            ) or item
+        except Exception:
+            refreshed = item
+        restored_idx = (existing_entry or {}).get("sourceIndex")
+        player_tracks = _build_player_sub_tracks(refreshed)
+        if restored_idx is None and player_tracks:
+            restored_idx = player_tracks[0].get("index")
+        return 200, {
+            "ok": True,
+            "jellyfinItemId": item_id,
+            "offsetSeconds": 0.0,
+            "subtitleStreamIndex": restored_idx,
+            "subtitleTracks": player_tracks,
+        }
+
+    # --- Non-zero offset ---
+    if not media_path:
+        return 422, {"ok": False, "error": "Media file path unavailable for subtitle offset"}
+
+    active_stream = None
+    if req_sub_idx is not None and req_sub_idx >= 0:
+        active_stream = next((s for s in sub_streams if _jellyfin_safe_int(s.get("Index")) == req_sub_idx), None)
+    if active_stream is None:
+        active_stream = next(
+            (s for s in sub_streams if s.get("IsDefault") and not subtitle_offset_mod.is_offset_subtitle_path(s.get("Path"))),
+            None,
+        ) or next((s for s in sub_streams if not subtitle_offset_mod.is_offset_subtitle_path(s.get("Path"))), None)
+
+    is_active_shifted = active_stream is not None and subtitle_offset_mod.is_offset_subtitle_path(active_stream.get("Path"))
+    source_stream = None
+    if is_active_shifted and existing_entry:
+        prev_src_path = existing_entry.get("sourcePath")
+        prev_src_idx = existing_entry.get("sourceIndex")
+        if prev_src_path:
+            source_stream = next(
+                (s for s in sub_streams if str(s.get("Path") or "").strip() == prev_src_path),
+                None,
+            )
+        if source_stream is None and prev_src_idx is not None:
+            source_stream = next(
+                (s for s in sub_streams if _jellyfin_safe_int(s.get("Index")) == prev_src_idx
+                 and not subtitle_offset_mod.is_offset_subtitle_path(s.get("Path"))),
+                None,
+            )
+    if source_stream is None and active_stream is not None and not is_active_shifted:
+        source_stream = active_stream
+    if source_stream is None:
+        return 400, {"ok": False, "error": "Select a subtitle track before adjusting subtitle delay."}
+
+    try:
+        raw_srt = _extract_subtitle_srt_text(key, item_id, media_source_id, media_path, source_stream)
+    except ValueError as e:
+        return 422, {"ok": False, "error": str(e)}
+    except Exception as e:
+        return 502, {"ok": False, "error": clip(f"Failed to read source subtitle: {e}", 240)}
+
+    shifted_srt = subtitle_offset_mod.shift_srt_content(raw_srt, offset_sec)
+    if not shifted_srt.strip():
+        return 422, {"ok": False, "error": "Shifted subtitle has no remaining cues at this offset."}
+
+    lang = subtitle_offset_mod.sanitize_language_code(source_stream.get("Language"))
+    target_path = subtitle_offset_mod.build_offset_subtitle_path(media_path, lang)
+    if not target_path:
+        return 422, {"ok": False, "error": "Could not determine target path for offset subtitle."}
+
+    prev_shifted_path = (existing_entry or {}).get("shiftedPath")
+    if prev_shifted_path and prev_shifted_path != target_path and subtitle_offset_mod.is_offset_subtitle_path(prev_shifted_path):
+        subtitle_offset_mod.remove_offset_subtitle_file(prev_shifted_path)
+    try:
+        subtitle_offset_mod.write_offset_subtitle_file(target_path, shifted_srt)
+    except PermissionError:
+        return 500, {"ok": False, "error": "Permission denied writing offset subtitle next to media file."}
+    except OSError as e:
+        return 500, {"ok": False, "error": clip(f"Failed to write offset subtitle: {e}", 240)}
+
+    def _has_shifted(it):
+        for s in (it.get("MediaStreams") or []):
+            if isinstance(s, dict) and s.get("Type") == "Subtitle" and str(s.get("Path") or "").strip() == target_path:
+                return True
+        return False
+
+    try:
+        refreshed = ws.refresh_item_and_wait(
+            item_id,
+            uid=uid,
+            predicate=_has_shifted,
+            timeout=6.0,
+            fields="MediaStreams,MediaSources,Path,SeriesId,ParentBackdropItemId,ImageTags,ProviderIds",
+        ) or item
+    except Exception:
+        refreshed = item
+
+    ref_streams = refreshed.get("MediaStreams") if isinstance(refreshed.get("MediaStreams"), list) else []
+    shifted_stream = next(
+        (s for s in ref_streams if isinstance(s, dict) and s.get("Type") == "Subtitle"
+         and str(s.get("Path") or "").strip() == target_path),
+        None,
+    )
+    shifted_idx = _jellyfin_safe_int(shifted_stream.get("Index")) if isinstance(shifted_stream, dict) else None
+    player_tracks = _build_player_sub_tracks(refreshed)
+
+    store.set(item_id, {
+        "offsetSeconds": offset_sec,
+        "language": lang,
+        "sourceIndex": _jellyfin_safe_int(source_stream.get("Index")),
+        "sourcePath": str(source_stream.get("Path") or "").strip() or None,
+        "sourceIsExternal": bool(source_stream.get("IsExternal")),
+        "shiftedPath": target_path,
+        "shiftedIndex": shifted_idx,
+    })
+
+    return 200, {
+        "ok": True,
+        "jellyfinItemId": item_id,
+        "offsetSeconds": offset_sec,
+        "subtitleStreamIndex": shifted_idx,
+        "shiftedPath": target_path,
+        "subtitleTracks": player_tracks,
+    }
+
+
 _WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
@@ -6520,11 +6709,61 @@ def _wait_for_projector_jellyfin_session(api_key, projector_name, timeout_sec=No
         time.sleep(step_s)
 
 
+def _jellyfin_send_syncplay_handoff_command(
+    key,
+    session_id,
+    item_id,
+    group_id=None,
+    group_name="Watch Together",
+    start_position_ticks=None,
+):
+    """Send a Jellyfin-valid GeneralCommand (`SendString`) instructing Projector TV to start/join SyncPlay."""
+    sid = urllib.parse.quote(session_id, safe="")
+    clean_gid = str(group_id or "").strip()
+    clean_name = str(group_name or "").strip()[:80] or "Watch Together"
+    if clean_gid:
+        sp_action = "join"
+        cmd_str = f"syncplay:join:{clean_gid}"
+    else:
+        sp_action = "create"
+        cmd_str = "syncplay:create"
+
+    args = {
+        "String": cmd_str,
+        "SyncPlayAction": sp_action,
+        "SyncPlayGroupId": clean_gid,
+        "SyncPlayGroupName": clean_name,
+        "ItemId": str(item_id or ""),
+        "StartPositionTicks": str(int(start_position_ticks) if isinstance(start_position_ticks, int) and start_position_ticks > 0 else 0),
+    }
+    payload = json.dumps({"Name": "SendString", "Arguments": args}).encode("utf-8")
+    req = urllib.request.Request(
+        f"{JELLYFIN_URL}/Sessions/{sid}/Command",
+        data=payload,
+        method="POST",
+        headers={
+            "Authorization": f'MediaBrowser Token="{key}"',
+            "Content-Type": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=10) as r:
+        r.read()
+    return {
+        "requested": True,
+        "action": sp_action,
+        "groupId": clean_gid or None,
+        "groupName": clean_name,
+        "dispatched": True,
+    }
+
+
 def jellyfin_play_on_tv(body):
     """Send an available movie, TV show, or specific episode to the configured Jellyfin Android TV session.
     Accepts optional `jellyfinItemId` (32-hex) to play a specific item/episode directly on TV.
     When `autoWake=True` (or `sessionId="projector:wake"`) and no session is active for the projector,
-    wakes the Lumio Arc 7 via WoL + ADB, launches Jellyfin TV, waits for its session, and dispatches playback."""
+    wakes the Lumio Arc 7 via WoL + ADB, launches Jellyfin TV, waits for its session, and dispatches playback.
+    When `startSyncPlay=True` or `syncPlayGroupId` is provided, also dispatches a SyncPlay create/join
+    handoff command to the target TV session."""
     raw_jf_item_id = body.get("jellyfinItemId")
     explicit_item_id = None
     if raw_jf_item_id is not None and str(raw_jf_item_id).strip():
@@ -6559,6 +6798,12 @@ def jellyfin_play_on_tv(body):
     if explicit_sid == _PROJECTOR_WAKE_SESSION_ID:
         explicit_sid = None
         auto_wake = True
+    raw_sp_gid = str(body.get("syncPlayGroupId") or "").strip()
+    if raw_sp_gid and not re.fullmatch(r"[0-9A-Za-z_-]{4,80}", raw_sp_gid):
+        return 400, {"ok": False, "error": "Invalid syncPlayGroupId."}
+    syncplay_group_id = raw_sp_gid or None
+    start_syncplay = bool(body.get("startSyncPlay")) or (syncplay_group_id is not None)
+    syncplay_group_name = str(body.get("syncPlayGroupName") or "").strip()[:80] or "Watch Together"
     target_device, explicit_device = _jellyfin_resolve_target_device(body.get("deviceName"))
 
     try:
@@ -6569,6 +6814,18 @@ def jellyfin_play_on_tv(body):
             item_id = _jellyfin_lookup_item_by_tmdb(key, tmdb_id, lookup_mt)
         if not item_id:
             return 404, {"ok": False, "error": "Item not found in Jellyfin library."}
+
+        # For 1-tap SyncPlay on a TV series, resolve the resume / next-up episode so the projector plays directly.
+        if start_syncplay and media_type == "tv" and not explicit_item_id:
+            try:
+                ws = _watch_service()
+                uid = ws._jf_user_id(timeout=4)
+                resolved_ep = ws._resolve_series_episode_id(uid, item_id)
+                if resolved_ep:
+                    item_id = resolved_ep
+                    media_type = "episode"
+            except Exception:
+                pass
 
         sessions = _jellyfin_get_sessions(key, timeout=10)
         session = _jellyfin_find_tv_session(
@@ -6608,10 +6865,34 @@ def jellyfin_play_on_tv(body):
         action = _jellyfin_send_remote_command(
             key, sid, item_id, media_type, title=title, start_position_ticks=start_pos_ticks
         )
+        syncplay_info = None
+        if start_syncplay:
+            try:
+                syncplay_info = _jellyfin_send_syncplay_handoff_command(
+                    key,
+                    sid,
+                    item_id,
+                    group_id=syncplay_group_id,
+                    group_name=syncplay_group_name,
+                    start_position_ticks=start_pos_ticks,
+                )
+            except (OSError, ValueError) as e:
+                syncplay_info = {
+                    "requested": True,
+                    "action": "join" if syncplay_group_id else "create",
+                    "groupId": syncplay_group_id,
+                    "groupName": syncplay_group_name,
+                    "dispatched": False,
+                    "error": clip(f"SyncPlay handoff failed: {e}", 200),
+                }
+        if _TV_SESSION_HUB is not None:
+            _TV_SESSION_HUB.notify_activity()
         device_label = str(session.get("DeviceName") or session.get("Client") or target_device)
         out = {"ok": True, "device": device_label, "sessionId": sid, "action": action, "itemId": item_id}
         if woke_projector:
             out["wokeProjector"] = True
+        if syncplay_info is not None:
+            out["syncPlay"] = syncplay_info
         return 200, out
     except (OSError, ValueError) as e:
         return 502, {"ok": False, "error": clip(f"Jellyfin play on TV failed: {e}", 240)}
@@ -7111,6 +7392,17 @@ class SeerrClient:
             except Exception:
                 return False
 
+        def _safe_gdrive_archive(title_val, year_val):
+            try:
+                return _gdrive_offload_manager().find_archived_for_media(
+                    media_type,
+                    tmdb_id=tid,
+                    title=title_val,
+                    year=year_val,
+                )
+            except Exception:
+                return None
+
         cache_key = (media_type, tid)
         cached_item = None
         if not force_refresh:
@@ -7133,6 +7425,11 @@ class SeerrClient:
                 if resume_info.get("jellyfinItemId") and item.get("status") in ("none", "deleted", "requested", "grabbing"):
                     item["status"] = "available"
             item["inWatchlist"] = _safe_in_watchlist()
+            gdrive_info = _safe_gdrive_archive(item.get("title"), item.get("year"))
+            if gdrive_info is not None:
+                item["gdriveArchive"] = gdrive_info
+            else:
+                item.pop("gdriveArchive", None)
             return 200, item
 
         pool = http_pool_mod.SHARED_EXECUTOR
@@ -7221,6 +7518,42 @@ class SeerrClient:
         item["crew"] = crew
         item["recommendations"] = recommendations
 
+        # Extract YouTube trailers/teasers from Seerr's relatedVideos
+        _vid_priority = {"trailer": 0, "teaser": 1, "clip": 2, "featurette": 3}
+        trailers = []
+        seen_keys = set()
+        for rv in d.get("relatedVideos") or []:
+            if not isinstance(rv, dict):
+                continue
+            site = str(rv.get("site") or "").strip()
+            if site.lower() != "youtube":
+                continue
+            key = str(rv.get("key") or "").strip()
+            if not key or not re.fullmatch(r"[A-Za-z0-9_-]{6,32}", key) or key in seen_keys:
+                continue
+            seen_keys.add(key)
+            vtype = str(rv.get("type") or "Trailer").strip() or "Trailer"
+            vname = clip(str(rv.get("name") or vtype), 120)
+            vurl = str(rv.get("url") or "").strip()
+            if not vurl.startswith(("https://", "http://")):
+                vurl = f"https://www.youtube.com/watch?v={key}"
+            trailers.append({
+                "key": key,
+                "name": vname,
+                "type": vtype,
+                "site": "YouTube",
+                "url": vurl,
+                "_prio": _vid_priority.get(vtype.lower(), 9),
+            })
+        trailers.sort(key=lambda t: (t["_prio"], 0 if "official" in t["name"].lower() else 1))
+        cleaned_trailers = [
+            {k: v for k, v in t.items() if k != "_prio"}
+            for t in trailers[:5]
+        ]
+        if cleaned_trailers:
+            item["trailers"] = cleaned_trailers
+            item["trailerUrl"] = cleaned_trailers[0]["url"]
+
         media_reqs = []
         for req in media_info.get("requests") or []:
             if not isinstance(req, dict):
@@ -7298,6 +7631,9 @@ class SeerrClient:
             if resume_info.get("jellyfinItemId") and item.get("status") in ("none", "deleted", "requested", "grabbing"):
                 item["status"] = "available"
         item["inWatchlist"] = _safe_in_watchlist()
+        gdrive_info = _safe_gdrive_archive(item.get("title"), item.get("year"))
+        if gdrive_info is not None:
+            item["gdriveArchive"] = gdrive_info
         return 200, item
 
     def person(self, person_id):
@@ -7854,7 +8190,15 @@ def route_round4_get(path, qs):
             media_type_raw=(qs.get("mediaType") or [None])[0],
             season_raw=(qs.get("season") or [None])[0],
             episode_raw=(qs.get("episode") or [None])[0],
+            media_source_id_raw=(qs.get("mediaSourceId") or [None])[0],
         )
+    if path == "/api/watch/transcode/health":
+        return _watch_service().transcoder_health()
+    if path == "/api/watch/transcode":
+        return _watch_service().transcoder_list_jobs()
+    m = re.fullmatch(r"/api/watch/transcode/([A-Za-z0-9_-]{1,80})", path)
+    if m:
+        return _watch_service().transcoder_get_job(m.group(1))
     if path == "/api/watch/surprise":
         return _watch_service().surprise_me()
     if path == "/api/watch/collections":
@@ -7925,6 +8269,10 @@ def route_round4_post(path, b):
         if code == 200 and _TV_SESSION_HUB is not None:
             _TV_SESSION_HUB.notify_activity()
         return code, res
+    if path == "/api/watch/subtitles/offset":
+        return watch_player_subtitle_offset(b)
+    if path == "/api/watch/transcode":
+        return _watch_service().transcoder_start_job(b)
     if path == "/api/watch/syncplay/session":
         return _watch_service().syncplay_session(b)
     return None
@@ -7937,12 +8285,18 @@ TAILSCALE_REQUIRED_ERROR = {
 
 
 def _is_watch_tailscale_only_path(path):
-    if path in ("/pc/api/watch/subtitles/search", "/pc/api/watch/subtitles/download"):
+    if path in (
+        "/pc/api/watch/subtitles/search",
+        "/pc/api/watch/subtitles/download",
+        "/pc/api/watch/subtitles/offset",
+    ):
         return False
     return (
         path == "/pc/api/watch/playback-info"
         or path == "/pc/api/watch/download-info"
         or path == "/pc/api/watch/syncplay/session"
+        or path == "/pc/api/watch/transcode"
+        or path.startswith("/pc/api/watch/transcode/")
         or path == "/pc/api/watch/stream"
         or path.startswith("/pc/api/watch/stream/")
         or path == "/pc/api/watch/download"
@@ -8224,6 +8578,102 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+    def _proxy_transcoder_file(self, upstream_url, head_only=False, timeout=120):
+        """Stream a completed NVENC-transcoded MKV file from watch-together-transcoder with Range support."""
+        resp = None
+        status = 502
+        resp_headers = {}
+        for attempt in range(2):
+            try:
+                token = _watch_service().get_user_access_token(force_refresh=(attempt > 0))
+            except (OSError, ValueError) as e:
+                return self.send_json(502, {"error": clip(f"Transcoder auth error: {e}", 240)})
+
+            fwd_headers = {"X-Emby-Token": token}
+            for hdr in ("Range", "If-Range", "Accept"):
+                val = self.headers.get(hdr)
+                if val:
+                    fwd_headers[hdr] = val
+
+            req = urllib.request.Request(
+                upstream_url,
+                headers=fwd_headers,
+                method="HEAD" if head_only else "GET",
+            )
+            try:
+                resp = urllib.request.urlopen(req, timeout=timeout)
+                status = getattr(resp, "status", 200)
+                resp_headers = resp.headers
+                break
+            except urllib.error.HTTPError as e:
+                if e.code == 401 and attempt == 0:
+                    try:
+                        e.close()
+                    except Exception:
+                        pass
+                    continue
+                resp = e
+                status = e.code
+                resp_headers = e.headers or {}
+                break
+            except urllib.error.URLError as e:
+                reason = getattr(e, "reason", e)
+                code = 503 if isinstance(reason, ConnectionRefusedError) else 502
+                return self.send_json(code, {"error": clip(f"Transcoder stream unreachable: {reason}", 240)})
+            except (TimeoutError, socket.timeout):
+                return self.send_json(504, {"error": "Transcoder stream timed out"})
+            except OSError as e:
+                return self.send_json(502, {"error": clip(f"Transcoder stream error: {e}", 240)})
+
+        if resp is None:
+            return self.send_json(502, {"error": "Transcoder stream failed"})
+
+        try:
+            ct = (resp_headers.get("Content-Type") if resp_headers else None) or "video/x-matroska"
+            clen = resp_headers.get("Content-Length") if resp_headers else None
+            crange = resp_headers.get("Content-Range") if resp_headers else None
+            aranges = resp_headers.get("Accept-Ranges") if resp_headers else None
+            etag = resp_headers.get("ETag") if resp_headers else None
+            cdisp = resp_headers.get("Content-Disposition") if resp_headers else None
+
+            self.send_response(status)
+            self.send_header("Content-Type", ct)
+            if clen is not None and str(clen).isdigit():
+                self.send_header("Content-Length", str(clen))
+            elif not head_only:
+                self.send_header("Connection", "close")
+                self.close_connection = True
+            if crange:
+                self.send_header("Content-Range", crange)
+            if aranges:
+                self.send_header("Accept-Ranges", aranges)
+            elif status in (200, 206):
+                self.send_header("Accept-Ranges", "bytes")
+            if etag:
+                self.send_header("ETag", etag)
+            if cdisp:
+                self.send_header("Content-Disposition", cdisp)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+
+            if head_only:
+                return
+
+            while True:
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
     def route(self, method):
         u = urllib.parse.urlsplit(self.path)
         raw_path = u.path
@@ -8338,6 +8788,16 @@ class H(BaseHTTPRequestHandler):
                     upstream,
                     head_only=head_only,
                     cache_control="no-store",
+                    timeout=120,
+                )
+            m = re.fullmatch(r"/api/watch/transcode/([A-Za-z0-9_-]{1,80})/file", path)
+            if m:
+                upstream = _watch_service().build_transcode_file_upstream_url(m.group(1))
+                if not upstream:
+                    return self.send_json(400, {"error": "invalid transcode job id"})
+                return self._proxy_transcoder_file(
+                    upstream,
+                    head_only=head_only,
                     timeout=120,
                 )
             m = re.fullmatch(r"/api/watch/subtitles/([^/]+)/([^/]+)/(\d+)\.(vtt|srt)", path, re.IGNORECASE)
@@ -8680,6 +9140,10 @@ class H(BaseHTTPRequestHandler):
             r4 = route_round4_post(path, b)
             if r4 is not None:
                 return self.send_json(*r4)
+        if method == "DELETE":
+            m = re.fullmatch(r"/api/watch/transcode/([A-Za-z0-9_-]{1,80})", path)
+            if m:
+                return self.send_json(*_watch_service().transcoder_delete_job(m.group(1)))
         return self.send_json(404, {"error": "not found"})
 
     def send_bytes(self, data, ctype, extra=(), cache_control="no-store"):
@@ -8993,6 +9457,10 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try: self.route("POST")
+        except Exception as e: self.fail(e)
+
+    def do_DELETE(self):
+        try: self.route("DELETE")
         except Exception as e: self.fail(e)
 
     def fail(self, e):

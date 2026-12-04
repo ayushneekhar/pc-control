@@ -1,5 +1,6 @@
 package com.neekhar.pccontrol.feature.seerr
 
+import com.neekhar.pccontrol.feature.space.TransferJob
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.descriptors.PrimitiveKind
@@ -196,6 +197,53 @@ data class WatchMediaBadges(
 )
 
 @Serializable
+data class WatchMediaSourceOption(
+    val id: String = "",
+    val name: String = "",
+    val label: String = "",
+    val container: String? = null,
+    val sizeBytes: Long? = null,
+    val sizeLabel: String? = null,
+    val bitrate: Long? = null,
+    val badges: WatchMediaBadges? = null,
+)
+
+@Serializable
+data class SeerrTrailer(
+    val key: String = "",
+    val name: String = "",
+    val type: String = "Trailer",
+    val site: String = "YouTube",
+    val url: String = "",
+)
+
+@Serializable
+data class GDriveArchiveItem(
+    val relPath: String = "",
+    val kind: String = "movie",
+    val title: String = "",
+    val subtitle: String? = null,
+    val seasonNumber: Int? = null,
+    val episodeCount: Int? = null,
+    val sizeBytes: Long = 0L,
+    val offloadedAt: Long? = null,
+)
+
+@Serializable
+data class GDriveArchiveInfo(
+    val archived: Boolean = false,
+    val totalSizeBytes: Long = 0L,
+    val items: List<GDriveArchiveItem> = emptyList(),
+    val activeJobs: List<TransferJob> = emptyList(),
+)
+
+@Serializable
+data class SpaceJobsSnapshotResponse(
+    val jobs: List<TransferJob> = emptyList(),
+    val ts: Long = 0L,
+)
+
+@Serializable
 data class SeerrItem(
     val id: Int,
     val mediaType: String = "movie",
@@ -243,6 +291,10 @@ data class SeerrItem(
     val resumeSeasonNumber: Int? = null,
     val resumeEpisodeNumber: Int? = null,
     val inWatchlist: Boolean? = null,
+    val trailers: List<SeerrTrailer> = emptyList(),
+    val trailerUrl: String? = null,
+    val gdriveArchive: GDriveArchiveInfo? = null,
+    val mediaSources: List<WatchMediaSourceOption> = emptyList(),
 ) {
     val isMovie: Boolean get() = mediaType == "movie"
     val isTv: Boolean get() = mediaType == "tv"
@@ -360,6 +412,19 @@ data class PlayOnTvRequestBody(
     val sessionId: String? = null,
     val deviceName: String? = null,
     val autoWake: Boolean? = null,
+    val startSyncPlay: Boolean? = null,
+    val syncPlayGroupId: String? = null,
+    val syncPlayGroupName: String? = null,
+)
+
+@Serializable
+data class PlayOnTvSyncPlayResult(
+    val requested: Boolean = false,
+    val action: String? = null,
+    val groupId: String? = null,
+    val groupName: String? = null,
+    val dispatched: Boolean = false,
+    val error: String? = null,
 )
 
 @Serializable
@@ -370,6 +435,7 @@ data class PlayOnTvResponse(
     val action: String? = null,
     val itemId: String? = null,
     val wokeProjector: Boolean = false,
+    val syncPlay: PlayOnTvSyncPlayResult? = null,
     val code: String? = null,
     val error: String? = null,
 )

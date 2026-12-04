@@ -47,7 +47,9 @@ import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CollectionsBookmark
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Movie
@@ -126,6 +128,7 @@ import com.neekhar.pccontrol.core.ui.PcIconButton
 import com.neekhar.pccontrol.core.ui.PcProgressBar
 import com.neekhar.pccontrol.core.ui.PcScaffold
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
+import com.neekhar.pccontrol.core.ui.PcSwitch
 import com.neekhar.pccontrol.core.ui.PcTone
 import com.neekhar.pccontrol.core.ui.onSecondaryClick
 import com.neekhar.pccontrol.core.ui.pcHorizontalWheelScroll
@@ -138,6 +141,7 @@ import com.neekhar.pccontrol.feature.tvremote.TvRemoteViewModel
 import com.neekhar.pccontrol.feature.tvremote.rememberSmartCastController
 import com.neekhar.pccontrol.feature.watch.downloads.OfflineDownloadStatus
 import com.neekhar.pccontrol.feature.watch.downloads.OfflineWatchItem
+import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadProfile
 import com.neekhar.pccontrol.feature.watch.downloads.WatchOfflineHelpers
 import java.io.File
 import kotlin.math.abs
@@ -858,6 +862,8 @@ fun SeerrScreen(
                         WatchTab.DOWNLOADS -> {
                             val activeList = offlineItems.filter { it.isInProgressOrPaused }
                             val completedList = offlineItems.filter { it.isCompleted }
+                            val watchedList = completedList.filter { it.isWatched }
+                            val watchedBytes = watchedList.sumOf { it.downloadedBytes.coerceAtLeast(0L) }
 
                             if (offlineItems.isNotEmpty()) {
                                 item(key = "offline_storage_header") {
@@ -871,41 +877,68 @@ fun SeerrScreen(
                                             modifier = Modifier.fillMaxWidth(),
                                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                                         ) {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.OfflinePin,
-                                                    contentDescription = null,
-                                                    tint = colors.accent,
-                                                    modifier = Modifier.size(20.dp),
-                                                )
-                                                Column(
-                                                    modifier = Modifier.weight(1f),
-                                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                                                 ) {
-                                                    Text(
-                                                        text = "Offline storage",
-                                                        color = colors.text,
-                                                        style = type.cardTitle,
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.OfflinePin,
+                                                        contentDescription = null,
+                                                        tint = colors.accent,
+                                                        modifier = Modifier.size(20.dp),
                                                     )
-                                                    Text(
-                                                        text = summaryText,
-                                                        color = colors.textDim,
-                                                        style = type.caption.tabular(),
+                                                    Column(
+                                                        modifier = Modifier.weight(1f),
+                                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                                    ) {
+                                                        Text(
+                                                            text = "Offline storage",
+                                                            color = colors.text,
+                                                            style = type.cardTitle,
+                                                        )
+                                                        Text(
+                                                            text = summaryText,
+                                                            color = colors.textDim,
+                                                            style = type.caption.tabular(),
+                                                        )
+                                                    }
+                                                    PcButton(
+                                                        label = "Delete all",
+                                                        onClick = { confirmDeleteAll = true },
+                                                        variant = PcButtonVariant.Danger,
+                                                        compact = true,
                                                     )
                                                 }
-                                                PcButton(
-                                                    label = "Delete all",
-                                                    onClick = { confirmDeleteAll = true },
-                                                    variant = PcButtonVariant.Danger,
-                                                    compact = true,
-                                                )
+                                                if (watchedList.isNotEmpty()) {
+                                                    PcButton(
+                                                        label = "Free up watched (${WatchOfflineHelpers.formatBytes(watchedBytes)})",
+                                                        onClick = viewModel::freeUpWatchedDownloads,
+                                                        variant = PcButtonVariant.Subtle,
+                                                        icon = Icons.Rounded.DeleteSweep,
+                                                        compact = true,
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                    )
+                                                }
                                             }
                                         }
                                     }
+                                }
+                            }
+
+                            item(key = "smart_downloads_card") {
+                                Box(modifier = Modifier.padding(horizontal = PcDimens.ScreenPad)) {
+                                    SmartDownloadsCard(
+                                        enabled = state.smartDownloadsEnabled,
+                                        keepCount = state.smartDownloadsKeepCount,
+                                        autoDeleteDays = state.smartDownloadsAutoDeleteDays,
+                                        profile = state.watchDownloadProfile,
+                                        onToggleEnabled = viewModel::setSmartDownloadsEnabled,
+                                        onSelectKeepCount = viewModel::setSmartDownloadsKeepCount,
+                                        onSelectAutoDeleteDays = viewModel::setSmartDownloadsAutoDeleteDays,
+                                        onSelectProfile = viewModel::setSmartDownloadsProfile,
+                                    )
                                 }
                             }
 
@@ -2106,23 +2139,33 @@ private fun WatchOfflineActiveCard(
     val isQueued = item.status == OfflineDownloadStatus.QUEUED
     val isFailed = item.status == OfflineDownloadStatus.FAILED
     val barColor = if (isFailed) colors.bad else colors.accent
-    val statusLine = buildList {
-        when (item.status) {
-            OfflineDownloadStatus.DOWNLOADING -> add("Downloading")
-            OfflineDownloadStatus.QUEUED -> add("Queued")
-            OfflineDownloadStatus.PAUSED -> add("Paused")
-            OfflineDownloadStatus.FAILED -> add(item.errorMessage ?: "Failed")
-            OfflineDownloadStatus.COMPLETED -> add("Downloaded")
-        }
-        if (item.totalBytes > 0L) {
-            add("${item.progressPercent}%")
-            add("${WatchOfflineHelpers.formatBytes(item.downloadedBytes)} / ${WatchOfflineHelpers.formatBytes(item.totalBytes)}")
-        } else if (item.downloadedBytes > 0L) {
-            add(WatchOfflineHelpers.formatBytes(item.downloadedBytes))
-        }
-        val spd = WatchOfflineHelpers.formatSpeed(item.speedBytesPerSec)
-        if (isDownloading && spd.isNotEmpty()) add(spd)
-    }.joinToString(" · ")
+    val statusLine = if (item.isTranscoding) {
+        val prof = item.profileBadgeLabel ?: "NVENC"
+        val pct = item.progressPercent
+        if (pct > 0) "Encoding $prof on PC · $pct%" else "Encoding $prof on PC…"
+    } else {
+        buildList {
+            when (item.status) {
+                OfflineDownloadStatus.DOWNLOADING -> add(
+                    item.profileBadgeLabel?.let { "Downloading $it" } ?: "Downloading",
+                )
+                OfflineDownloadStatus.QUEUED -> add(
+                    item.profileBadgeLabel?.let { "Queued ($it)" } ?: "Queued",
+                )
+                OfflineDownloadStatus.PAUSED -> add("Paused")
+                OfflineDownloadStatus.FAILED -> add(item.errorMessage ?: "Failed")
+                OfflineDownloadStatus.COMPLETED -> add("Downloaded")
+            }
+            if (item.totalBytes > 0L) {
+                add("${item.progressPercent}%")
+                add("${WatchOfflineHelpers.formatBytes(item.downloadedBytes)} / ${WatchOfflineHelpers.formatBytes(item.totalBytes)}")
+            } else if (item.downloadedBytes > 0L) {
+                add(WatchOfflineHelpers.formatBytes(item.downloadedBytes))
+            }
+            val spd = WatchOfflineHelpers.formatSpeed(item.speedBytesPerSec)
+            if (isDownloading && spd.isNotEmpty()) add(spd)
+        }.joinToString(" · ")
+    }
 
     PcCard(
         modifier = Modifier.fillMaxWidth(),
@@ -2218,7 +2261,9 @@ private fun WatchOfflineCompletedCard(
     val sizeText = WatchOfflineHelpers.formatBytes(item.downloadedBytes.coerceAtLeast(item.totalBytes))
     val metaLine = buildList {
         if (!item.subtitle.isNullOrBlank()) add(item.subtitle)
+        item.profileBadgeLabel?.let { add(it) }
         add(sizeText)
+        if (item.isWatched) add("Watched")
         if (item.subtitles.isNotEmpty()) {
             add("${item.subtitles.size} sub${if (item.subtitles.size == 1) "" else "s"}")
         }
@@ -3144,6 +3189,170 @@ private fun WatchBoxSetRailCard(
                     style = type.micro.tabular(),
                     maxLines = 1,
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SmartDownloadsCard(
+    enabled: Boolean,
+    keepCount: Int,
+    autoDeleteDays: Int,
+    profile: String,
+    onToggleEnabled: (Boolean) -> Unit,
+    onSelectKeepCount: (Int) -> Unit,
+    onSelectAutoDeleteDays: (Int) -> Unit,
+    onSelectProfile: (String) -> Unit,
+) {
+    val colors = LocalPcColors.current
+    val type = LocalPcType.current
+    val subtitle = if (autoDeleteDays > 0) {
+        "Keep next $keepCount unwatched on Wi-Fi · auto-delete watched after ${autoDeleteDays}d"
+    } else {
+        "Keep next $keepCount unwatched episodes downloaded on Wi-Fi"
+    }
+
+    PcCard(
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.AutoAwesome,
+                    contentDescription = null,
+                    tint = if (enabled) colors.accent else colors.textDim,
+                    modifier = Modifier.size(20.dp),
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = "Smart Downloads",
+                        color = colors.text,
+                        style = type.cardTitle,
+                    )
+                    Text(
+                        text = subtitle,
+                        color = colors.textDim,
+                        style = type.caption.tabular(),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                PcSwitch(
+                    checked = enabled,
+                    onCheckedChange = onToggleEnabled,
+                )
+            }
+
+            if (enabled) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "Next episodes",
+                            color = colors.textDim,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(1, 2, 3).forEach { n ->
+                                val sel = keepCount == n
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(if (sel) colors.accentSoft else colors.surfaceRaised)
+                                        .clickable { onSelectKeepCount(n) }
+                                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                                ) {
+                                    Text(
+                                        text = "$n",
+                                        color = if (sel) colors.accent else colors.textDim,
+                                        style = type.caption.tabular(),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "Auto-delete watched",
+                            color = colors.textDim,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(0 to "Off", 3 to "3d", 7 to "7d").forEach { (days, lbl) ->
+                                val sel = autoDeleteDays == days
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(if (sel) colors.accentSoft else colors.surfaceRaised)
+                                        .clickable { onSelectAutoDeleteDays(days) }
+                                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                                ) {
+                                    Text(
+                                        text = lbl,
+                                        color = if (sel) colors.accent else colors.textDim,
+                                        style = type.caption.tabular(),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "Quality",
+                            color = colors.textDim,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            WatchDownloadProfile.entries.forEach { prof ->
+                                val sel = profile.equals(prof.wire, ignoreCase = true)
+                                val shortLabel = when (prof) {
+                                    WatchDownloadProfile.P1080 -> "1080p"
+                                    WatchDownloadProfile.P720 -> "720p"
+                                    WatchDownloadProfile.ORIGINAL -> "Original"
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(if (sel) colors.accentSoft else colors.surfaceRaised)
+                                        .clickable { onSelectProfile(prof.wire) }
+                                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                                ) {
+                                    Text(
+                                        text = shortLabel,
+                                        color = if (sel) colors.accent else colors.textDim,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

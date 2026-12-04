@@ -8,6 +8,7 @@ import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.graphics.Rect as AndroidRect
 import android.media.AudioManager
+import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
 import android.util.Rational
 import android.view.WindowManager
@@ -24,6 +25,10 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -54,7 +59,9 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.Audiotrack
+import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
@@ -64,6 +71,7 @@ import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.Lock
@@ -74,11 +82,13 @@ import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Subtitles
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.CircularProgressIndicator
@@ -100,6 +110,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -107,6 +119,11 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerIcon
@@ -190,6 +207,7 @@ private enum class GestureOverlayKind {
     VOLUME,
     SEEK_BACK,
     SEEK_FORWARD,
+    ASPECT,
 }
 
 private data class GestureOverlayState(
@@ -216,6 +234,8 @@ fun WatchPlayerScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     val windowInfo = LocalPcWindowInfo.current
     val scope = rememberCoroutineScope()
+    val playerFocusRequester = remember { FocusRequester() }
+    var exoAudioSessionId by remember { mutableIntStateOf(C.AUDIO_SESSION_ID_UNSET) }
     val latestOnBack by rememberUpdatedState(onBack)
     val latestOnHandedOff by rememberUpdatedState(onHandedOffToTv)
     val latestInPip by rememberUpdatedState(isInPictureInPictureMode)
@@ -359,7 +379,12 @@ fun WatchPlayerScreen(
             override fun onPlayerError(error: PlaybackException) {
                 viewModel.onPlayerError(error.message ?: error.errorCodeName)
             }
+
+            override fun onAudioSessionIdChanged(audioSessionId: Int) {
+                exoAudioSessionId = audioSessionId
+            }
         }
+        exoAudioSessionId = exoPlayer.audioSessionId
         exoPlayer.addListener(listener)
         onDispose {
             scheduledUnpauseJob?.cancel()
@@ -521,13 +546,52 @@ fun WatchPlayerScreen(
         )
     }
 
-    // Handle TV handoff exit event
+    // Handle TV handoff exit & sleep timer pause events
     LaunchedEffect(viewModel) {
         viewModel.events.collect { ev ->
-            if (ev is WatchPlayerEvent.HandedOffToTv) {
-                exoPlayer.pause()
-                latestOnHandedOff()
+            when (ev) {
+                is WatchPlayerEvent.HandedOffToTv -> {
+                    exoPlayer.pause()
+                    latestOnHandedOff()
+                }
+                is WatchPlayerEvent.SleepTimerPause -> {
+                    scheduledUnpauseJob?.cancel()
+                    exoPlayer.pause()
+                }
             }
+        }
+    }
+
+    // Audio Boost via Android LoudnessEnhancer (attached to ExoPlayer's audio session)
+    DisposableEffect(exoAudioSessionId, state.audioBoostDb) {
+        val sessionId = exoAudioSessionId
+        val boostDb = state.audioBoostDb
+        val enhancer: LoudnessEnhancer? = if (
+            boostDb > 0 &&
+            sessionId != C.AUDIO_SESSION_ID_UNSET &&
+            sessionId != 0
+        ) {
+            runCatching {
+                LoudnessEnhancer(sessionId).apply {
+                    setTargetGain(boostDb * 100) // millibels (100 mB = 1 dB)
+                    enabled = true
+                }
+            }.getOrNull()
+        } else {
+            null
+        }
+        onDispose {
+            runCatching {
+                enhancer?.enabled = false
+                enhancer?.release()
+            }
+        }
+    }
+
+    // Keep keyboard focus on player canvas for DeX keyboard shortcuts
+    LaunchedEffect(state.activeSheet, state.loading) {
+        if (!state.loading && state.activeSheet == WatchPlayerSheet.NONE) {
+            runCatching { playerFocusRequester.requestFocus() }
         }
     }
 
@@ -722,6 +786,122 @@ fun WatchPlayerScreen(
         modifier = modifier
             .fillMaxSize()
             .background(Color.Black)
+            .focusRequester(playerFocusRequester)
+            .focusable()
+            .onPreviewKeyEvent { keyEvent ->
+                if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                if (isInPictureInPictureMode || latestState.loading || latestState.error != null) {
+                    return@onPreviewKeyEvent false
+                }
+                if (keyEvent.key == Key.Escape) {
+                    when {
+                        latestState.activeSheet != WatchPlayerSheet.NONE -> {
+                            viewModel.closeSheet()
+                            true
+                        }
+                        isImmersiveFullscreen -> {
+                            isImmersiveFullscreen = false
+                            bumpHud()
+                            true
+                        }
+                        else -> false
+                    }
+                } else if (latestState.isLocked || latestState.activeSheet != WatchPlayerSheet.NONE) {
+                    false
+                } else {
+                    when (keyEvent.key) {
+                        Key.Spacebar, Key.K, Key.MediaPlayPause -> {
+                            togglePlayPause()
+                            viewModel.setControlsVisible(true)
+                            bumpHud()
+                            true
+                        }
+                        Key.DirectionLeft -> {
+                            seekByMs(-10_000L)
+                            true
+                        }
+                        Key.DirectionRight -> {
+                            seekByMs(10_000L)
+                            true
+                        }
+                        Key.DirectionUp -> {
+                            val maxVol = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 15
+                            val curVol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 7
+                            val nextVol = (curVol + 1).coerceAtMost(maxVol)
+                            audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, nextVol, 0)
+                            val frac = if (maxVol > 0) nextVol.toFloat() / maxVol.toFloat() else 0f
+                            gestureOverlay = GestureOverlayState(
+                                kind = GestureOverlayKind.VOLUME,
+                                label = "${(frac * 100f).roundToInt()}%",
+                                fraction = frac,
+                            )
+                            gestureOverlayTick++
+                            true
+                        }
+                        Key.DirectionDown -> {
+                            val maxVol = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 15
+                            val curVol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 7
+                            val nextVol = (curVol - 1).coerceAtLeast(0)
+                            audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, nextVol, 0)
+                            val frac = if (maxVol > 0) nextVol.toFloat() / maxVol.toFloat() else 0f
+                            gestureOverlay = GestureOverlayState(
+                                kind = GestureOverlayKind.VOLUME,
+                                label = "${(frac * 100f).roundToInt()}%",
+                                fraction = frac,
+                            )
+                            gestureOverlayTick++
+                            true
+                        }
+                        Key.F -> {
+                            isImmersiveFullscreen = !isImmersiveFullscreen
+                            viewModel.setControlsVisible(true)
+                            bumpHud()
+                            true
+                        }
+                        Key.S -> {
+                            val seg = latestState.activeSegment
+                            if (seg != null) {
+                                val dur = latestState.durationMs.takeIf { it > 0L } ?: latestState.runtimeMs
+                                val target = if (dur > 0L) seg.endMs.coerceIn(0L, dur) else seg.endMs.coerceAtLeast(0L)
+                                if (latestSyncPlayState.joined) {
+                                    viewModel.requestSyncPlaySeek(target)
+                                } else {
+                                    exoPlayer.seekTo(target)
+                                    viewModel.onUserSeek(target)
+                                }
+                                bumpHud()
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        Key.C -> {
+                            viewModel.toggleCaptions()
+                            bumpHud()
+                            true
+                        }
+                        Key.M -> {
+                            audioManager?.adjustStreamVolume(
+                                AudioManager.STREAM_MUSIC,
+                                AudioManager.ADJUST_TOGGLE_MUTE,
+                                0,
+                            )
+                            val maxVol = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 15
+                            val curVol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 0
+                            val muted = audioManager?.isStreamMute(AudioManager.STREAM_MUSIC) == true || curVol == 0
+                            val frac = if (muted || maxVol <= 0) 0f else curVol.toFloat() / maxVol.toFloat()
+                            gestureOverlay = GestureOverlayState(
+                                kind = GestureOverlayKind.VOLUME,
+                                label = if (muted) "Muted" else "${(frac * 100f).roundToInt()}%",
+                                fraction = frac,
+                            )
+                            gestureOverlayTick++
+                            true
+                        }
+                        else -> false
+                    }
+                }
+            }
             .onSizeChanged { containerSize = it }
             .pointerHoverIcon(if (hideCursor) HiddenPointerIcon else PointerIcon.Default)
             // Global mouse hover/scroll observer (Initial pass: shows HUD on hover, wheel adjusts volume,
@@ -781,9 +961,22 @@ fun WatchPlayerScreen(
             },
     ) {
         // 1. Native Media3 Video Surface + Native WebVTT/SRT Subtitle Renderer
+        val videoSurfaceModifier = when (state.aspectMode) {
+            PlayerAspectMode.RATIO_16_9 -> Modifier
+                .align(Alignment.Center)
+                .fillMaxHeight()
+                .aspectRatio(16f / 9f, matchHeightConstraintsFirst = true)
+            else -> Modifier.fillMaxSize()
+        }
+        val targetResizeMode = when (state.aspectMode) {
+            PlayerAspectMode.FIT -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+            PlayerAspectMode.FILL -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+            PlayerAspectMode.RATIO_16_9 -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+        }
+        val subTextSize = WatchPlayerHelpers.subtitleFractionalTextSize(state.subtitleFontSize)
+        val subBgAlpha = state.subtitleBgOpacity.coerceIn(0, 255)
         AndroidView(
-            modifier = Modifier
-                .fillMaxSize()
+            modifier = videoSurfaceModifier
                 .onGloballyPositioned { coords ->
                     val b = coords.boundsInWindow()
                     if (b.width > 0f && b.height > 0f) {
@@ -798,13 +991,13 @@ fun WatchPlayerScreen(
             factory = { ctx ->
                 PlayerView(ctx).apply {
                     useController = false
-                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                    resizeMode = targetResizeMode
                     setShutterBackgroundColor(AndroidColor.BLACK)
                     subtitleView?.apply {
                         setStyle(
                             CaptionStyleCompat(
                                 AndroidColor.WHITE,
-                                AndroidColor.argb(170, 0, 0, 0),
+                                AndroidColor.argb(subBgAlpha, 0, 0, 0),
                                 AndroidColor.TRANSPARENT,
                                 CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
                                 AndroidColor.BLACK,
@@ -813,7 +1006,7 @@ fun WatchPlayerScreen(
                         )
                         setApplyEmbeddedStyles(false)
                         setApplyEmbeddedFontSizes(false)
-                        setFractionalTextSize(0.058f)
+                        setFractionalTextSize(subTextSize)
                     }
                     player = exoPlayer
                 }
@@ -821,6 +1014,22 @@ fun WatchPlayerScreen(
             update = { view ->
                 if (view.player !== exoPlayer) {
                     view.player = exoPlayer
+                }
+                if (view.resizeMode != targetResizeMode) {
+                    view.resizeMode = targetResizeMode
+                }
+                view.subtitleView?.apply {
+                    setStyle(
+                        CaptionStyleCompat(
+                            AndroidColor.WHITE,
+                            AndroidColor.argb(subBgAlpha, 0, 0, 0),
+                            AndroidColor.TRANSPARENT,
+                            CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
+                            AndroidColor.BLACK,
+                            null,
+                        ),
+                    )
+                    setFractionalTextSize(subTextSize)
                 }
             },
             onRelease = { view ->
@@ -955,6 +1164,42 @@ fun WatchPlayerScreen(
                                 }
                             },
                         )
+                    }
+                    .pointerInput(state.isLocked) {
+                        // Two-finger pinch-to-zoom toggles Fill <-> Fit cleanly without conflicting with 1-finger gestures
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            var cumulativeZoom = 1f
+                            var handledPinch = false
+                            do {
+                                val event = awaitPointerEvent()
+                                val pressedCount = event.changes.count { it.pressed }
+                                if (pressedCount >= 2 && !latestState.isLocked && latestState.activeSheet == WatchPlayerSheet.NONE) {
+                                    val zoomChange = event.calculateZoom()
+                                    if (zoomChange != 1f && zoomChange.isFinite()) {
+                                        cumulativeZoom *= zoomChange
+                                        if (!handledPinch && cumulativeZoom >= 1.15f) {
+                                            handledPinch = true
+                                            viewModel.setAspectMode(PlayerAspectMode.FILL)
+                                            gestureOverlay = GestureOverlayState(
+                                                kind = GestureOverlayKind.ASPECT,
+                                                label = "Fill",
+                                            )
+                                            gestureOverlayTick++
+                                        } else if (!handledPinch && cumulativeZoom <= 0.85f) {
+                                            handledPinch = true
+                                            viewModel.setAspectMode(PlayerAspectMode.FIT)
+                                            gestureOverlay = GestureOverlayState(
+                                                kind = GestureOverlayKind.ASPECT,
+                                                label = "Fit",
+                                            )
+                                            gestureOverlayTick++
+                                        }
+                                        event.changes.forEach { it.consume() }
+                                    }
+                                }
+                            } while (event.changes.any { it.pressed })
+                        }
                     },
             )
         }
@@ -1171,6 +1416,21 @@ fun WatchPlayerScreen(
                             }
                         }
 
+                        val sleepShort = WatchPlayerHelpers.formatSleepTimerShort(
+                            state.sleepTimerPreset,
+                            state.sleepTimerRemainingSec,
+                        )
+                        if (sleepShort != null) {
+                            PlayerTopPill(
+                                icon = Icons.Rounded.Bedtime,
+                                label = sleepShort,
+                                onClick = {
+                                    viewModel.openSheet(WatchPlayerSheet.SPEED)
+                                    bumpHud()
+                                },
+                            )
+                        }
+
                         if (!state.isOffline && state.qualityOptions.isNotEmpty()) {
                             PlayerTopPill(
                                 icon = Icons.Rounded.HighQuality,
@@ -1188,10 +1448,11 @@ fun WatchPlayerScreen(
                                 contentDescription = "Cast to TV",
                                 busy = state.castingToTv,
                                 onClick = {
-                                    smartCast.cast(forcePicker = false) { picked ->
+                                    smartCast.castWithSyncPlay(forcePicker = false) { picked, withSyncPlay ->
                                         viewModel.castToTv(
                                             sessionId = picked?.sessionId,
                                             deviceName = picked?.deviceName,
+                                            startSyncPlay = withSyncPlay,
                                         )
                                     }
                                     bumpHud()
@@ -1376,12 +1637,36 @@ fun WatchPlayerScreen(
                                         },
                                     )
                                 }
+                                val hasActiveControl = state.playbackSpeed != 1.0f ||
+                                    state.aspectMode != PlayerAspectMode.FIT ||
+                                    state.audioBoostDb > 0 ||
+                                    state.sleepTimerPreset != SleepTimerPreset.OFF
+                                val controlsLabel = when {
+                                    state.playbackSpeed != 1.0f -> "Controls (${WatchPlayerHelpers.formatSpeed(state.playbackSpeed)})"
+                                    state.audioBoostDb > 0 -> "Controls (+${state.audioBoostDb}dB)"
+                                    state.aspectMode != PlayerAspectMode.FIT -> "Controls (${state.aspectMode.label})"
+                                    else -> "Controls"
+                                }
                                 PlayerBottomAction(
-                                    icon = Icons.Rounded.Speed,
-                                    label = "Speed (${WatchPlayerHelpers.formatSpeed(state.playbackSpeed)})",
-                                    highlighted = state.playbackSpeed != 1.0f,
+                                    icon = Icons.Rounded.Tune,
+                                    label = controlsLabel,
+                                    highlighted = hasActiveControl,
                                     onClick = {
                                         viewModel.openSheet(WatchPlayerSheet.SPEED)
+                                        bumpHud()
+                                    },
+                                )
+                                PlayerBottomAction(
+                                    icon = Icons.Rounded.AspectRatio,
+                                    label = state.aspectMode.label,
+                                    highlighted = state.aspectMode != PlayerAspectMode.FIT,
+                                    onClick = {
+                                        val next = viewModel.cycleAspectMode()
+                                        gestureOverlay = GestureOverlayState(
+                                            kind = GestureOverlayKind.ASPECT,
+                                            label = next.label,
+                                        )
+                                        gestureOverlayTick++
                                         bumpHud()
                                     },
                                 )
@@ -1550,7 +1835,7 @@ fun WatchPlayerScreen(
             }
         }
 
-        // 10. Landscape-friendly Bottom/Overlay Sheets (Quality / Audio & Subtitles / Chapters / Speed / SyncPlay)
+        // 10. Landscape-friendly Bottom/Overlay Sheets (Quality / Audio & Subtitles / Chapters / Controls / SyncPlay)
         if (!isInPictureInPictureMode && state.activeSheet != WatchPlayerSheet.NONE) {
             PlayerSelectionOverlay(
                 sheet = state.activeSheet,
@@ -1558,8 +1843,13 @@ fun WatchPlayerScreen(
                 playbackTickFlow = viewModel.playbackTick,
                 syncPlayState = syncPlayState,
                 onSelectQuality = viewModel::selectQuality,
+                onSelectMediaSource = viewModel::selectMediaSource,
                 onSelectAudio = viewModel::selectAudioTrack,
                 onSelectSubtitle = viewModel::selectSubtitleTrack,
+                onAdjustSubtitleOffset = viewModel::adjustSubtitleOffset,
+                onResetSubtitleOffset = viewModel::resetSubtitleOffset,
+                onSelectSubtitleFontSize = viewModel::setSubtitleFontSize,
+                onSelectSubtitleBgOpacity = viewModel::setSubtitleBgOpacity,
                 onSelectChapter = { startMs ->
                     val dur = state.durationMs.takeIf { it > 0L } ?: state.runtimeMs
                     val target = if (dur > 0L) startMs.coerceIn(0L, dur) else startMs.coerceAtLeast(0L)
@@ -1576,6 +1866,9 @@ fun WatchPlayerScreen(
                 onCloseSubtitleSearch = viewModel::closeSubtitleSearch,
                 onDownloadRemoteSubtitle = viewModel::downloadRemoteSubtitle,
                 onSelectSpeed = viewModel::selectPlaybackSpeed,
+                onSelectAspectMode = viewModel::setAspectMode,
+                onSelectAudioBoostDb = viewModel::setAudioBoostDb,
+                onSelectSleepTimer = viewModel::setSleepTimer,
                 onRefreshSyncPlayGroups = viewModel::refreshSyncPlayGroups,
                 onCreateSyncPlayGroup = viewModel::createSyncPlayGroup,
                 onJoinSyncPlayGroup = viewModel::joinSyncPlayGroup,
@@ -2302,6 +2595,7 @@ private fun PlayerGesturePill(
         GestureOverlayKind.VOLUME -> Icons.AutoMirrored.Rounded.VolumeUp
         GestureOverlayKind.SEEK_BACK -> Icons.Rounded.Replay10
         GestureOverlayKind.SEEK_FORWARD -> Icons.Rounded.Forward10
+        GestureOverlayKind.ASPECT -> Icons.Rounded.AspectRatio
     }
     Column(
         modifier = Modifier
@@ -2516,13 +2810,21 @@ private fun PlayerSelectionOverlay(
     playbackTickFlow: StateFlow<PlaybackTick>,
     syncPlayState: SyncPlayUiState,
     onSelectQuality: (String) -> Unit,
+    onSelectMediaSource: (String) -> Unit,
     onSelectAudio: (Int) -> Unit,
     onSelectSubtitle: (String?) -> Unit,
+    onAdjustSubtitleOffset: (Double) -> Unit,
+    onResetSubtitleOffset: () -> Unit,
+    onSelectSubtitleFontSize: (String) -> Unit,
+    onSelectSubtitleBgOpacity: (Int) -> Unit,
     onSelectChapter: (Long) -> Unit,
     onOpenSubtitleSearch: (String) -> Unit,
     onCloseSubtitleSearch: () -> Unit,
     onDownloadRemoteSubtitle: (WatchRemoteSubtitle) -> Unit,
     onSelectSpeed: (Float) -> Unit,
+    onSelectAspectMode: (PlayerAspectMode) -> Unit,
+    onSelectAudioBoostDb: (Int) -> Unit,
+    onSelectSleepTimer: (SleepTimerPreset) -> Unit,
     onRefreshSyncPlayGroups: () -> Unit,
     onCreateSyncPlayGroup: () -> Unit,
     onJoinSyncPlayGroup: (String) -> Unit,
@@ -2574,10 +2876,10 @@ private fun PlayerSelectionOverlay(
                         }
                     }
                     val sheetTitle = when (sheet) {
-                        WatchPlayerSheet.QUALITY -> "Video quality"
+                        WatchPlayerSheet.QUALITY -> if (state.mediaSources.size > 1) "Version & Quality" else "Video quality"
                         WatchPlayerSheet.TRACKS -> if (state.subtitleSearchOpen) "Online subtitles" else "Audio & Subtitles"
                         WatchPlayerSheet.CHAPTERS -> "Chapters"
-                        WatchPlayerSheet.SPEED -> "Playback speed"
+                        WatchPlayerSheet.SPEED -> "Playback controls"
                         WatchPlayerSheet.SYNCPLAY -> "Watch together"
                         WatchPlayerSheet.NONE -> ""
                     }
@@ -2641,6 +2943,33 @@ private fun PlayerSelectionOverlay(
                         modifier = Modifier.weight(1f),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
+                        if (state.mediaSources.size > 1) {
+                            item(key = "hdr_versions") {
+                                Text(
+                                    text = "Version",
+                                    color = DarkPcColors.textDim,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(top = 2.dp, bottom = 2.dp),
+                                )
+                            }
+                            items(state.mediaSources, key = { "ms:${it.id}" }) { src ->
+                                PlayerSheetOptionRow(
+                                    label = src.label.ifBlank { src.name },
+                                    selected = src.id == state.mediaSourceId,
+                                    onClick = { onSelectMediaSource(src.id) },
+                                )
+                            }
+                            item(key = "hdr_quality") {
+                                Text(
+                                    text = "Stream quality",
+                                    color = DarkPcColors.textDim,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(top = 8.dp, bottom = 2.dp),
+                                )
+                            }
+                        }
                         items(state.qualityOptions, key = { it.id }) { opt ->
                             PlayerSheetOptionRow(
                                 label = opt.label,
@@ -2654,15 +2983,132 @@ private fun PlayerSelectionOverlay(
                 WatchPlayerSheet.SPEED -> {
                     LazyColumn(
                         modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        items(WatchPlayerHelpers.SPEED_OPTIONS, key = { it.toString() }) { spd ->
-                            val lbl = if (spd == 1.0f) "1x (Normal)" else WatchPlayerHelpers.formatSpeed(spd)
-                            PlayerSheetOptionRow(
-                                label = lbl,
-                                selected = state.playbackSpeed == spd,
-                                onClick = { onSelectSpeed(spd) },
-                            )
+                        item(key = "ctrl_speed") {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Speed,
+                                        contentDescription = null,
+                                        tint = DarkPcColors.textDim,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                    Text(
+                                        text = "Playback speed",
+                                        color = DarkPcColors.textDim,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    items(WatchPlayerHelpers.SPEED_OPTIONS, key = { "spd:$it" }) { spd ->
+                                        val sel = state.playbackSpeed == spd
+                                        PlayerControlChip(
+                                            label = WatchPlayerHelpers.formatSpeed(spd),
+                                            selected = sel,
+                                            onClick = { onSelectSpeed(spd) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        item(key = "ctrl_aspect") {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.AspectRatio,
+                                        contentDescription = null,
+                                        tint = DarkPcColors.textDim,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                    Text(
+                                        text = "Aspect ratio",
+                                        color = DarkPcColors.textDim,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    items(PlayerAspectMode.entries, key = { "asp:${it.name}" }) { mode ->
+                                        PlayerControlChip(
+                                            label = mode.label,
+                                            selected = state.aspectMode == mode,
+                                            onClick = { onSelectAspectMode(mode) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        item(key = "ctrl_boost") {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.GraphicEq,
+                                        contentDescription = null,
+                                        tint = DarkPcColors.textDim,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                    Text(
+                                        text = "Audio boost",
+                                        color = DarkPcColors.textDim,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    items(WatchPlayerHelpers.AUDIO_BOOST_DB_OPTIONS, key = { "bst:$it" }) { db ->
+                                        PlayerControlChip(
+                                            label = if (db == 0) "Off" else "+$db dB",
+                                            selected = state.audioBoostDb == db,
+                                            onClick = { onSelectAudioBoostDb(db) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        item(key = "ctrl_sleep") {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Bedtime,
+                                        contentDescription = null,
+                                        tint = DarkPcColors.textDim,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                    val sleepRem = WatchPlayerHelpers.formatSleepTimerShort(
+                                        state.sleepTimerPreset,
+                                        state.sleepTimerRemainingSec,
+                                    )
+                                    Text(
+                                        text = if (sleepRem != null) "Sleep timer ($sleepRem left)" else "Sleep timer",
+                                        color = DarkPcColors.textDim,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    items(SleepTimerPreset.entries, key = { "slp:${it.name}" }) { preset ->
+                                        PlayerControlChip(
+                                            label = preset.label,
+                                            selected = state.sleepTimerPreset == preset,
+                                            onClick = { onSelectSleepTimer(preset) },
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -3037,6 +3483,101 @@ private fun PlayerSelectionOverlay(
                                                 )
                                             }
                                         }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Compact Subtitle Sync & Style bar (online offset via subtitle_offset.py + size/opacity prefs)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(DarkPcColors.surfaceRaised)
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (!state.isOffline && state.selectedSubtitleId != null) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = "Sync ${WatchPlayerHelpers.formatSubtitleOffset(state.subtitleOffsetSeconds)}",
+                                        color = if (kotlin.math.abs(state.subtitleOffsetSeconds) >= 0.05) {
+                                            DarkPcColors.accent
+                                        } else {
+                                            DarkPcColors.textDim
+                                        },
+                                        style = TabularNumStyle.copy(
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        ),
+                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        if (state.subtitleOffsetBusy) {
+                                            CircularProgressIndicator(
+                                                color = DarkPcColors.accent,
+                                                strokeWidth = 2.dp,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        } else {
+                                            PlayerMiniStepChip("-0.5s") { onAdjustSubtitleOffset(-0.5) }
+                                            PlayerMiniStepChip("-0.1s") { onAdjustSubtitleOffset(-0.1) }
+                                            if (kotlin.math.abs(state.subtitleOffsetSeconds) >= 0.05) {
+                                                PlayerMiniStepChip("Reset") { onResetSubtitleOffset() }
+                                            }
+                                            PlayerMiniStepChip("+0.1s") { onAdjustSubtitleOffset(0.1) }
+                                            PlayerMiniStepChip("+0.5s") { onAdjustSubtitleOffset(0.5) }
+                                        }
+                                    }
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Text(
+                                        text = "Size",
+                                        color = DarkPcColors.textFaint,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    WatchPlayerHelpers.SUBTITLE_FONT_SIZE_PRESETS.forEach { (key, lbl) ->
+                                        PlayerControlChip(
+                                            label = lbl,
+                                            selected = state.subtitleFontSize.equals(key, ignoreCase = true),
+                                            compact = true,
+                                            onClick = { onSelectSubtitleFontSize(key) },
+                                        )
+                                    }
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Text(
+                                        text = "Bg",
+                                        color = DarkPcColors.textFaint,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    WatchPlayerHelpers.SUBTITLE_BG_OPACITY_PRESETS.forEach { (alpha, lbl) ->
+                                        PlayerControlChip(
+                                            label = lbl,
+                                            selected = state.subtitleBgOpacity == alpha,
+                                            compact = true,
+                                            onClick = { onSelectSubtitleBgOpacity(alpha) },
+                                        )
                                     }
                                 }
                             }
@@ -3429,5 +3970,66 @@ private fun PlayerSheetOptionRow(
                 modifier = Modifier.size(18.dp),
             )
         }
+    }
+}
+
+@Composable
+private fun PlayerControlChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    compact: Boolean = false,
+) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(if (compact) 8.dp else 10.dp))
+            .background(if (selected) DarkPcColors.accentSoft else DarkPcColors.surfaceRaised)
+            .border(
+                width = 0.5.dp,
+                color = if (selected) DarkPcColors.accent.copy(alpha = 0.55f) else DarkPcColors.hairline,
+                shape = RoundedCornerShape(if (compact) 8.dp else 10.dp),
+            )
+            .clickable(onClick = onClick)
+            .padding(
+                horizontal = if (compact) 8.dp else 12.dp,
+                vertical = if (compact) 5.dp else 8.dp,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = if (selected) DarkPcColors.accent else DarkPcColors.text,
+            style = TabularNumStyle.copy(
+                fontSize = if (compact) 11.5.sp else 12.5.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            ),
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun PlayerMiniStepChip(
+    label: String,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(DarkPcColors.surface)
+            .border(0.5.dp, DarkPcColors.hairline, RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 5.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = DarkPcColors.text,
+            style = TabularNumStyle.copy(
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+            ),
+            maxLines = 1,
+        )
     }
 }

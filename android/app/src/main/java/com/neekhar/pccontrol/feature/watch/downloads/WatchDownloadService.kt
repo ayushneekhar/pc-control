@@ -172,18 +172,23 @@ class WatchDownloadService : Service() {
         } ?: "Preparing offline download…"
 
         val pct = item?.progressPercent ?: 0
-        val indeterminate = item == null || item.totalBytes <= 0L
+        val indeterminate = item == null || (!item.isTranscoding && item.totalBytes <= 0L)
         val detail = if (item != null) {
-            buildList {
-                if (item.totalBytes > 0L) {
-                    add("$pct%")
-                    add("${WatchOfflineHelpers.formatBytes(item.downloadedBytes)} / ${WatchOfflineHelpers.formatBytes(item.totalBytes)}")
-                } else if (item.downloadedBytes > 0L) {
-                    add(WatchOfflineHelpers.formatBytes(item.downloadedBytes))
-                }
-                val spd = WatchOfflineHelpers.formatSpeed(item.speedBytesPerSec)
-                if (spd.isNotEmpty()) add(spd)
-            }.joinToString(" · ").ifEmpty { "Starting download…" }
+            if (item.isTranscoding) {
+                val prof = item.profileBadgeLabel ?: "NVENC"
+                if (pct > 0) "Encoding $prof · $pct%" else "Encoding $prof on PC…"
+            } else {
+                buildList {
+                    if (item.totalBytes > 0L) {
+                        add("$pct%")
+                        add("${WatchOfflineHelpers.formatBytes(item.downloadedBytes)} / ${WatchOfflineHelpers.formatBytes(item.totalBytes)}")
+                    } else if (item.downloadedBytes > 0L) {
+                        add(WatchOfflineHelpers.formatBytes(item.downloadedBytes))
+                    }
+                    val spd = WatchOfflineHelpers.formatSpeed(item.speedBytesPerSec)
+                    if (spd.isNotEmpty()) add(spd)
+                }.joinToString(" · ").ifEmpty { "Starting download…" }
+            }
         } else {
             "Connecting over Tailscale…"
         }

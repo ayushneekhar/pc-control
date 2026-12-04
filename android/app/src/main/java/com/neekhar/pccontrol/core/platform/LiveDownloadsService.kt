@@ -299,7 +299,7 @@ object LiveDownloadsController {
     client: OkHttpClient,
   ): List<ActiveDownload> {
     val activeStatuses = setOf("queued", "copying", "verifying", "cleaning")
-    val req = PlatformHttp.apiRequestBuilder(ctx, "/pc/api/space/drive")
+    val req = PlatformHttp.apiRequestBuilder(ctx, "/pc/api/space/jobs")
       .get()
       .header("Accept", "application/json")
       .build()

@@ -69,7 +69,7 @@ pc-api is NOT a security boundary for root: it runs as the agent's user, so it i
 by rootd. Only the phone's signature releases a command. The tailnet identity check below just keeps
 other tailnet nodes/users away from the service controls.
 """
-import base64, concurrent.futures, datetime, glob, gzip, hashlib, hmac, ipaddress, json, math, os, queue, secrets, re, signal, socket, sqlite3, stat, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, zlib
+import base64, collections, concurrent.futures, datetime, glob, gzip, hashlib, hmac, ipaddress, json, math, os, queue, secrets, re, signal, socket, sqlite3, stat, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, zlib
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -114,6 +114,98 @@ def _watch_service():
             jellyfin_public_url_fn=lambda: str(CONFIG.get("jellyfin_public_url") or "").strip(),
         )
     return WATCH
+
+_FILE_KEY_CACHE_LOCK = threading.Lock()
+_FILE_KEY_CACHE = {}  # (kind, path) -> (mtime_ns, value)
+
+
+def _read_cached_text_key(path):
+    """Read a single-line secret key file, cached in memory by (path, mtime_ns)."""
+    try:
+        mtime_ns = os.stat(path).st_mtime_ns
+    except OSError:
+        with _FILE_KEY_CACHE_LOCK:
+            _FILE_KEY_CACHE.pop(("text", path), None)
+        raise
+    cache_key = ("text", path)
+    with _FILE_KEY_CACHE_LOCK:
+        cached = _FILE_KEY_CACHE.get(cache_key)
+        if cached and cached[0] == mtime_ns:
+            return cached[1]
+    with open(path) as f:
+        key = f.read().strip()
+    if not key:
+        raise ValueError(f"empty key file: {path}")
+    with _FILE_KEY_CACHE_LOCK:
+        _FILE_KEY_CACHE[cache_key] = (mtime_ns, key)
+    return key
+
+
+def _read_arr_api_key(conf):
+    """Read Radarr/Sonarr XML <ApiKey>, cached in memory by (path, mtime_ns)."""
+    try:
+        mtime_ns = os.stat(conf).st_mtime_ns
+    except OSError:
+        with _FILE_KEY_CACHE_LOCK:
+            _FILE_KEY_CACHE.pop(("arr", conf), None)
+        raise
+    cache_key = ("arr", conf)
+    with _FILE_KEY_CACHE_LOCK:
+        cached = _FILE_KEY_CACHE.get(cache_key)
+        if cached and cached[0] == mtime_ns:
+            return cached[1]
+    with open(conf) as f:
+        m = re.search(r"<ApiKey>(\w+)</ApiKey>", f.read())
+    if not m:
+        raise ValueError(f"ApiKey missing in {conf}")
+    key = m.group(1)
+    with _FILE_KEY_CACHE_LOCK:
+        _FILE_KEY_CACHE[cache_key] = (mtime_ns, key)
+    return key
+
+
+def _read_seerr_api_key(settings_file):
+    """Read Seerr main.apiKey from settings.json, cached in memory by (path, mtime_ns)."""
+    try:
+        mtime_ns = os.stat(settings_file).st_mtime_ns
+    except OSError:
+        with _FILE_KEY_CACHE_LOCK:
+            _FILE_KEY_CACHE.pop(("seerr", settings_file), None)
+        raise
+    cache_key = ("seerr", settings_file)
+    with _FILE_KEY_CACHE_LOCK:
+        cached = _FILE_KEY_CACHE.get(cache_key)
+        if cached and cached[0] == mtime_ns:
+            return cached[1]
+    with open(settings_file) as f:
+        key = (json.load(f).get("main") or {}).get("apiKey") or ""
+    if not key:
+        raise ValueError("Seerr API key missing")
+    with _FILE_KEY_CACHE_LOCK:
+        _FILE_KEY_CACHE[cache_key] = (mtime_ns, key)
+    return key
+
+
+def _accepts_gzip(header_val):
+    if not header_val:
+        return False
+    for part in header_val.lower().split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        name, _, params = tok.partition(";")
+        if name.strip() == "gzip":
+            if "q=0" in params.replace(" ", ""):
+                # Respect explicit q=0 / q=0.0 rejection while allowing q=0.5 etc.
+                q_val = params.replace(" ", "").split("q=", 1)[1].split(";", 1)[0]
+                try:
+                    if float(q_val) <= 0.0:
+                        return False
+                except ValueError:
+                    pass
+            return True
+    return False
+
 
 HOME = os.path.expanduser("~")
 PORT = int(os.environ.get("PCAPI_PORT", "1990"))
@@ -1200,7 +1292,7 @@ class Downloads:
         """Radarr/Sonarr queue -> {HASH: title}. Errors (app down, no key) just mean no titles."""
         app, base, conf = self.arr[cat]
         try:
-            with open(conf) as f: key = re.search(r"<ApiKey>(\w+)</ApiKey>", f.read())[1]
+            key = _read_arr_api_key(conf)
             q = "includeMovie=true" if app == "radarr" else "includeSeries=true&includeEpisode=true"
             req = urllib.request.Request(f"{base}/api/v3/queue?pageSize=200&{q}", headers={"X-Api-Key": key})
             with urllib.request.urlopen(req, timeout=timeout) as r: recs = json.load(r).get("records") or []
@@ -3703,7 +3795,7 @@ def _arr_reason(x):
 def arr_queue(cat, timeout=HEALTH_TIMEOUT):
     """Radarr/Sonarr queue summary. The API key is read from their local config.xml and never returned/logged."""
     app, base, conf = ARR[cat]
-    with open(conf) as f: key = re.search(r"<ApiKey>(\w+)</ApiKey>", f.read())[1]
+    key = _read_arr_api_key(conf)
     q = "includeMovie=true" if app == "radarr" else "includeSeries=true&includeEpisode=true"
     req = urllib.request.Request(f"{base}/api/v3/queue?pageSize=200&{q}", headers={"X-Api-Key": key})
     with urllib.request.urlopen(req, timeout=timeout) as r: recs = json.load(r).get("records") or []
@@ -3717,8 +3809,7 @@ def arr_queue(cat, timeout=HEALTH_TIMEOUT):
 
 def jellyfin_streams(timeout=HEALTH_TIMEOUT):
     """Now-playing sessions from Jellyfin's local API. Key from ~/tools/localagent/.jellyfin-key (never logged)."""
-    with open(JELLYFIN_KEY_FILE) as f: key = f.read().strip()
-    if not key: raise ValueError("no Jellyfin API key")
+    key = _jellyfin_api_key()
     req = urllib.request.Request(f"{JELLYFIN_URL}/Sessions",
                                  headers={"Authorization": f'MediaBrowser Token="{key}"'})
     with urllib.request.urlopen(req, timeout=timeout) as r: sessions = json.load(r)
@@ -3812,7 +3903,57 @@ def _health_section(raw, key):
     return {"available": True, **(value or {})}
 
 
+_HEALTH_CACHE_TTL = 3.0
+_HEALTH_CACHE_LOCK = threading.Lock()
+_HEALTH_CACHE_TS = 0.0
+_HEALTH_CACHE_VALUE = None
+_HEALTH_INFLIGHT_EVENT = None
+
+
+def invalidate_health_cache():
+    global _HEALTH_CACHE_TS, _HEALTH_CACHE_VALUE
+    with _HEALTH_CACHE_LOCK:
+        _HEALTH_CACHE_TS = 0.0
+        _HEALTH_CACHE_VALUE = None
+
+
 def health_report(sources=None, timeout=HEALTH_TIMEOUT):
+    if sources is not None or timeout != HEALTH_TIMEOUT:
+        return _health_report_uncached(sources=sources, timeout=timeout)
+
+    global _HEALTH_CACHE_TS, _HEALTH_CACHE_VALUE, _HEALTH_INFLIGHT_EVENT
+    now = time.monotonic()
+    wait_event = None
+    with _HEALTH_CACHE_LOCK:
+        if _HEALTH_CACHE_VALUE is not None and (now - _HEALTH_CACHE_TS) < _HEALTH_CACHE_TTL:
+            return _HEALTH_CACHE_VALUE
+        if _HEALTH_INFLIGHT_EVENT is not None:
+            wait_event = _HEALTH_INFLIGHT_EVENT
+        else:
+            _HEALTH_INFLIGHT_EVENT = threading.Event()
+            my_event = _HEALTH_INFLIGHT_EVENT
+
+    if wait_event is not None:
+        wait_event.wait(timeout=max(0.5, float(timeout) + 1.0))
+        with _HEALTH_CACHE_LOCK:
+            if _HEALTH_CACHE_VALUE is not None:
+                return _HEALTH_CACHE_VALUE
+        return _health_report_uncached(sources=None, timeout=timeout)
+
+    try:
+        report = _health_report_uncached(sources=None, timeout=timeout)
+        with _HEALTH_CACHE_LOCK:
+            _HEALTH_CACHE_VALUE = report
+            _HEALTH_CACHE_TS = time.monotonic()
+        return report
+    finally:
+        with _HEALTH_CACHE_LOCK:
+            if _HEALTH_INFLIGHT_EVENT is my_event:
+                _HEALTH_INFLIGHT_EVENT = None
+            my_event.set()
+
+
+def _health_report_uncached(sources=None, timeout=HEALTH_TIMEOUT):
     raw = _health_gather(sources if sources is not None else health_sources(timeout), timeout)
     services = _health_section(raw, "services")
     downloads = _health_section(raw, "downloads")
@@ -4415,6 +4556,7 @@ def service_action(unit, action):
                        timeout=15)
     if p.returncode:
         return 500, {"error": p.stderr.strip() or f"{action} failed"}
+    invalidate_health_cache()
     return 200, {"ok": True}
 
 
@@ -4660,8 +4802,7 @@ def arr_retry_import(body):
         return 400, {"error": "app must be radarr or sonarr"}
     _, base, conf = ARR[cat]
     try:
-        with open(conf) as f:
-            key = re.search(r"<ApiKey>(\w+)</ApiKey>", f.read())[1]
+        key = _read_arr_api_key(conf)
         data = json.dumps({"name": "RefreshMonitoredDownloads"}).encode()
         req = urllib.request.Request(
             f"{base}/api/v3/command", data=data, method="POST",
@@ -4675,11 +4816,10 @@ def arr_retry_import(body):
 
 
 def _jellyfin_api_key():
-    with open(JELLYFIN_KEY_FILE) as f:
-        key = f.read().strip()
-    if not key:
+    try:
+        return _read_cached_text_key(JELLYFIN_KEY_FILE)
+    except ValueError:
         raise ValueError("no Jellyfin API key")
-    return key
 
 
 def jellyfin_refresh_library():
@@ -6366,11 +6506,7 @@ class SeerrClient:
         self._meta_cache = {}  # (media_type, tmdb_id) -> {title, year, poster, collection}
 
     def _api_key(self):
-        with open(self.settings_file) as f:
-            key = (json.load(f).get("main") or {}).get("apiKey") or ""
-        if not key:
-            raise ValueError("Seerr API key missing")
-        return key
+        return _read_seerr_api_key(self.settings_file)
 
     def _req(self, method, path, body=None, timeout=10):
         key = self._api_key()
@@ -7326,8 +7462,7 @@ class SeerrClient:
         # Try Radarr (movies) first, then Sonarr (TV) using local Arr APIs.
         try:
             _, base, conf = ARR["radarr"]
-            with open(conf) as f:
-                key = re.search(r"<ApiKey>(\w+)</ApiKey>", f.read())[1]
+            key = _read_arr_api_key(conf)
             req = urllib.request.Request(f"{base}/api/v3/movie/lookup/imdb?imdbId={imdb_id}", headers={"X-Api-Key": key})
             with urllib.request.urlopen(req, timeout=8) as r:
                 m = json.load(r)
@@ -7337,8 +7472,7 @@ class SeerrClient:
             pass
         try:
             _, base, conf = ARR["tv-sonarr"]
-            with open(conf) as f:
-                key = re.search(r"<ApiKey>(\w+)</ApiKey>", f.read())[1]
+            key = _read_arr_api_key(conf)
             req = urllib.request.Request(f"{base}/api/v3/series/lookup?term=imdb:{imdb_id}", headers={"X-Api-Key": key})
             with urllib.request.urlopen(req, timeout=8) as r:
                 s = json.load(r)
@@ -7431,6 +7565,8 @@ def route_round4_get(path, qs):
     if path == "/api/space/drive":
         refresh = (qs.get("refresh") or [""])[0] in ("1", "true", "yes")
         return _gdrive_offload_manager().drive_status(force_refresh=refresh)
+    if path == "/api/space/jobs":
+        return 200, {"jobs": _gdrive_offload_manager().snapshot_jobs(), "ts": int(time.time())}
     if path == "/api/downloads/all":
         return 200, downloads_all()
     if path == "/api/kbd-lock":
@@ -7656,12 +7792,9 @@ class H(BaseHTTPRequestHandler):
 
     def send_json(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode()
-        use_gzip = (
-            len(body) > 1024
-            and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
-        )
+        use_gzip = len(body) >= 1024 and _accepts_gzip(self.headers.get("Accept-Encoding") or "")
         if use_gzip:
-            body = gzip.compress(body, compresslevel=5)
+            body = gzip.compress(body, compresslevel=4)
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         if use_gzip:
@@ -8260,7 +8393,9 @@ class H(BaseHTTPRequestHandler):
                 if not isinstance(b.get("enabled"), bool):
                     return self.send_json(400, {"error": "enabled must be true or false"})
                 try:
-                    return self.send_json(200, VPN.set_enabled(b["enabled"]))
+                    res = VPN.set_enabled(b["enabled"])
+                    invalidate_health_cache()
+                    return self.send_json(200, res)
                 except Exception as e:
                     return self.send_json(502, {"error": clip(f"qBittorrent did not take the change: {e}", 240)})
             if path == "/api/agent":

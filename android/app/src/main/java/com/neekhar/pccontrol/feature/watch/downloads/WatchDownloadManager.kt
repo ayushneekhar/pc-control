@@ -272,7 +272,11 @@ class WatchDownloadManager(
             positionTicks = positionTicks,
             runtimeTicks = runtimeTicks,
             markDirty = true,
+            persist = false,
         )
+        syncScope.launch {
+            store.persistSnapshot()
+        }
     }
 
     suspend fun syncDirtyResumePositions() {

@@ -769,21 +769,45 @@ class TvRemoteViewModel(
             }
         }
 
-        if (tickJob?.isActive != true) {
-            tickJob = viewModelScope.launch {
-                while (isActive) {
-                    delay(LOCAL_TICK_MS)
-                    val nowEpoch = System.currentTimeMillis()
-                    _uiState.update { st ->
-                        if (!st.isPlaying || st.isPaused || st.isScrubbing) {
-                            st.copy(clockEpochMs = nowEpoch)
+        reconcileTickJob()
+    }
+
+    private fun reconcileTickJob() {
+        val st = _uiState.value
+        val active = fullScreenActive || miniBarOwners.isNotEmpty()
+        val needsTick = active && (fullScreenActive || (st.isPlaying && !st.isPaused))
+        if (!needsTick) {
+            tickJob?.cancel()
+            tickJob = null
+            return
+        }
+        if (tickJob?.isActive == true) return
+        tickJob = viewModelScope.launch {
+            while (isActive) {
+                delay(LOCAL_TICK_MS)
+                val cur = _uiState.value
+                val playingUnpaused = cur.isPlaying && !cur.isPaused
+                if (!fullScreenActive && !playingUnpaused) {
+                    tickJob = null
+                    return@launch
+                }
+                val nowEpoch = System.currentTimeMillis()
+                if (!playingUnpaused || cur.isScrubbing) {
+                    // Only refresh Ends-at clock on TvRemoteScreen when the 15s display bucket advances
+                    if (fullScreenActive && (nowEpoch / 15_000L) != (cur.clockEpochMs / 15_000L)) {
+                        _uiState.update { it.copy(clockEpochMs = nowEpoch) }
+                    }
+                } else {
+                    _uiState.update { s ->
+                        if (!s.isPlaying || s.isPaused || s.isScrubbing) {
+                            s
                         } else {
-                            val dur = st.durationSeconds
-                            val step = st.effectivePlaybackRate.toDouble()
-                            val next = (st.interpolatedPositionSeconds + step).let { v ->
+                            val dur = s.durationSeconds
+                            val step = s.effectivePlaybackRate.toDouble()
+                            val next = (s.interpolatedPositionSeconds + step).let { v ->
                                 if (dur > 0.0) v.coerceAtMost(dur) else v
                             }
-                            st.copy(
+                            s.copy(
                                 interpolatedPositionSeconds = next,
                                 clockEpochMs = nowEpoch,
                             )
@@ -864,6 +888,7 @@ class TvRemoteViewModel(
                 subtitleOffsetError = if (itemChanged) null else cur.subtitleOffsetError,
             )
         }
+        reconcileTickJob()
     }
 
     private suspend fun fetchSessionInternal() {

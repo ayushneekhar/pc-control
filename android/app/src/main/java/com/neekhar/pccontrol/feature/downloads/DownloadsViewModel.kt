@@ -287,9 +287,9 @@ class DownloadsViewModel(
 
     private suspend fun fetchDriveJobs() {
         val seqBefore = driveSeq.get()
-        val res = api.getJson<DriveStatusResponse>("/pc/api/space/drive", timeoutMs = 15_000L)
+        val res = api.getJson<SpaceJobsSsePayload>("/pc/api/space/jobs", timeoutMs = 8_000L)
         if (res is ApiResult.Success) {
-            cache.putAsync(CACHE_SPACE_DRIVE, res.data)
+            cache.putAsync(CACHE_DRIVE_JOBS, res.data.jobs)
             if (driveSeq.compareAndSet(seqBefore, seqBefore + 1L)) {
                 _uiState.update { it.copy(driveJobs = res.data.jobs) }
             }

@@ -80,9 +80,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -1588,10 +1591,19 @@ private fun WatchHeroCarousel(
                         if (active) {
                             Box(
                                 modifier = Modifier
-                                    .fillMaxHeight()
-                                    .fillMaxWidth(progress.value.coerceIn(0f, 1f))
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(Color(0xFF3DDC97)),
+                                    .fillMaxSize()
+                                    .drawBehind {
+                                        val frac = progress.value.coerceIn(0f, 1f)
+                                        val w = size.width * frac
+                                        if (w > 0f) {
+                                            val radius = size.height / 2f
+                                            drawRoundRect(
+                                                color = Color(0xFF3DDC97),
+                                                size = Size(w, size.height),
+                                                cornerRadius = CornerRadius(radius, radius),
+                                            )
+                                        }
+                                    },
                             )
                         }
                     }

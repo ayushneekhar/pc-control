@@ -726,10 +726,10 @@ class WatchPlayerViewModel(
             persistCurrentPosition(event = "progress", isPaused = true)
         }
 
-        // Periodically save offline resume ticks locally
+        // Periodically save offline resume ticks locally (persisted off-main on Dispatchers.IO)
         if (updated.isOffline && canPersistPosition(updated)) {
             val now = System.currentTimeMillis()
-            if (now - lastLocalSaveMs >= 5_000L) {
+            if (now - lastLocalSaveMs >= 15_000L) {
                 lastLocalSaveMs = now
                 downloadManager.updateOfflineResume(
                     jellyfinItemId = updated.jellyfinItemId,

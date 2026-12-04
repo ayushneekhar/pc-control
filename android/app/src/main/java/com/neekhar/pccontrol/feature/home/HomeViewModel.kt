@@ -175,7 +175,6 @@ class HomeViewModel(
         val downloadsDef = async { api.getJson<DownloadsReply>("/pc/api/downloads").getOrNull() }
         val catCamDef = async { api.getJson<CatCamState>("/pc/api/catcam").getOrNull() }
         val keyringDef = async { api.getJson<KeyringStatus>("/pc/api/keyring").getOrNull() }
-        val driveDef = async { api.getJson<DriveStatusResponse>("/pc/api/space/drive", timeoutMs = 15_000L).getOrNull() }
         val detDef = async {
             if (wasCamEnabled) api.getJson<DetectState>("/pc/api/detect/state").getOrNull() else null
         }
@@ -187,7 +186,6 @@ class HomeViewModel(
         val downloads = downloadsDef.await()
         val catCam = catCamDef.await()
         val keyring = keyringDef.await()
-        val drive = driveDef.await()
         val det = detDef.await()
 
         val visibleRoutes = routesResp?.routes?.filter { !it.hidden }
@@ -199,9 +197,6 @@ class HomeViewModel(
         if (det != null) cache.putAsync(CACHE_DET, det)
         if (downloads != null) cache.putAsync(CACHE_DOWNLOADS, downloads)
         if (catCam != null) cache.putAsync(CACHE_CATCAM, catCam)
-        if (drive != null) {
-            cache.putAsync(CACHE_DRIVE_JOBS, drive.jobs)
-        }
 
         val offline = info == null && vitals == null && routesResp == null
 
@@ -214,7 +209,6 @@ class HomeViewModel(
                 routes = visibleRoutes ?: cur.routes,
                 detectState = det ?: cur.detectState,
                 downloads = downloads ?: cur.downloads,
-                driveJobs = drive?.jobs ?: cur.driveJobs,
                 catCam = if (cur.catCamBusy) cur.catCam else (catCam ?: cur.catCam),
                 keyring = keyring ?: cur.keyring,
                 loaded = true,

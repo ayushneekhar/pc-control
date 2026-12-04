@@ -1338,16 +1338,38 @@ class WatchService:
                 out.append(norm)
         return out
 
+    _ARR_KEY_CACHE_LOCK = threading.Lock()
+    _ARR_KEY_CACHE = {}  # path -> (mtime_ns, key)
+
+    @classmethod
+    def _read_arr_api_key(cls, conf):
+        try:
+            mtime_ns = os.stat(conf).st_mtime_ns
+        except OSError:
+            with cls._ARR_KEY_CACHE_LOCK:
+                cls._ARR_KEY_CACHE.pop(conf, None)
+            raise
+        with cls._ARR_KEY_CACHE_LOCK:
+            cached = cls._ARR_KEY_CACHE.get(conf)
+            if cached and cached[0] == mtime_ns:
+                return cached[1]
+        with open(conf, "r", encoding="utf-8") as f:
+            m = re.search(r"<ApiKey>(\w+)</ApiKey>", f.read())
+        if not m:
+            return None
+        key = m.group(1)
+        with cls._ARR_KEY_CACHE_LOCK:
+            cls._ARR_KEY_CACHE[conf] = (mtime_ns, key)
+        return key
+
     def _fetch_arr_queue_raw(self, cat, timeout=4):
         arr = self._arr_config_fn()
         if cat not in arr:
             return []
         app, base, conf = arr[cat]
-        with open(conf, "r", encoding="utf-8") as f:
-            m = re.search(r"<ApiKey>(\w+)</ApiKey>", f.read())
-        if not m:
+        key = self._read_arr_api_key(conf)
+        if not key:
             return []
-        key = m.group(1)
         q = "includeMovie=true" if app == "radarr" else "includeSeries=true&includeEpisode=true"
         req = urllib.request.Request(
             f"{base}/api/v3/queue?pageSize=200&{q}",

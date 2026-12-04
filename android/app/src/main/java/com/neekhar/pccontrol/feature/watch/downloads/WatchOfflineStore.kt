@@ -23,6 +23,7 @@ class WatchOfflineStore(
     private val json: Json = DefaultStoreJson,
 ) {
     private val lock = Any()
+    private val persistLock = Any()
     private val _items = MutableStateFlow<List<OfflineWatchItem>>(emptyList())
     val items: StateFlow<List<OfflineWatchItem>> = _items.asStateFlow()
 
@@ -88,7 +89,8 @@ class WatchOfflineStore(
         positionTicks: Long,
         runtimeTicks: Long? = null,
         markDirty: Boolean = true,
-    ): OfflineWatchItem? = update(jellyfinItemId, persist = true) { cur ->
+        persist: Boolean = true,
+    ): OfflineWatchItem? = update(jellyfinItemId, persist = persist) { cur ->
         val safePos = positionTicks.coerceAtLeast(0L)
         val effRuntime = (runtimeTicks ?: cur.runtimeTicks).coerceAtLeast(0L)
         cur.copy(
@@ -96,6 +98,13 @@ class WatchOfflineStore(
             runtimeTicks = if (effRuntime > 0L) effRuntime else cur.runtimeTicks,
             resumeDirty = markDirty,
         )
+    }
+
+    fun persistSnapshot() {
+        val snapshot = synchronized(lock) { _items.value }
+        synchronized(persistLock) {
+            persistLocked(snapshot)
+        }
     }
 
     fun markResumeSynced(jellyfinItemId: String) {
@@ -132,11 +141,7 @@ class WatchOfflineStore(
     }
 
     fun totalStorageBytes(): Long = synchronized(lock) {
-        _items.value.sumOf { item ->
-            val dir = itemDir(item.jellyfinItemId)
-            val diskSize = computeDirBytes(dir)
-            if (diskSize > 0L) diskSize else item.downloadedBytes.coerceAtLeast(0L)
-        }
+        _items.value.sumOf { it.downloadedBytes.coerceAtLeast(0L) }
     }
 
     fun completedCount(): Int = synchronized(lock) {
@@ -193,17 +198,19 @@ class WatchOfflineStore(
     }
 
     private fun persistLocked(items: List<OfflineWatchItem>) {
-        runCatching {
-            indexFile.parentFile?.mkdirs()
-            val payload = json.encodeToString(
-                WatchOfflineIndexPayload.serializer(),
-                WatchOfflineIndexPayload(version = 1, items = items),
-            )
-            val tmp = File(indexFile.parentFile, "${indexFile.name}.tmp")
-            tmp.writeText(payload, Charsets.UTF_8)
-            if (!tmp.renameTo(indexFile)) {
-                tmp.copyTo(indexFile, overwrite = true)
-                tmp.delete()
+        synchronized(persistLock) {
+            runCatching {
+                indexFile.parentFile?.mkdirs()
+                val payload = json.encodeToString(
+                    WatchOfflineIndexPayload.serializer(),
+                    WatchOfflineIndexPayload(version = 1, items = items),
+                )
+                val tmp = File(indexFile.parentFile, "${indexFile.name}.tmp")
+                tmp.writeText(payload, Charsets.UTF_8)
+                if (!tmp.renameTo(indexFile)) {
+                    tmp.copyTo(indexFile, overwrite = true)
+                    tmp.delete()
+                }
             }
         }
     }

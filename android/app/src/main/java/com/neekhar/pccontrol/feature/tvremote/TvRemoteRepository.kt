@@ -25,6 +25,10 @@ private data class TvStreamErrorPayload(
 class TvRemoteRepository(
     private val api: PcApiClient,
 ) {
+    fun evictIdleConnections() {
+        api.evictIdleConnections()
+    }
+
     suspend fun getDevices(): ApiResult<TvDevicesResponse> {
         return api.getJson<TvDevicesResponse>(
             pathOrUrl = "/pc/api/jellyfin/tv/devices",
@@ -35,11 +39,15 @@ class TvRemoteRepository(
     suspend fun getSession(
         sessionId: String? = null,
         deviceName: String? = null,
+        fastTailscaleFailover: Boolean = false,
+        timeoutMs: Long = 8_000L,
     ): ApiResult<TvSessionResponse> {
         val suffix = buildSessionQuerySuffix(sessionId, deviceName)
         return api.getJson<TvSessionResponse>(
             pathOrUrl = "/pc/api/jellyfin/tv/session$suffix",
-            timeoutMs = 8_000L,
+            timeoutMs = timeoutMs,
+            firstTailscaleTimeoutMs = if (fastTailscaleFailover) FAST_TAILSCALE_TIMEOUT_MS else null,
+            retryOnTransportError = true,
         )
     }
 
@@ -80,11 +88,18 @@ class TvRemoteRepository(
         }
     }
 
-    suspend fun sendCommand(request: TvCommandRequest): ApiResult<TvCommandResponse> {
+    suspend fun sendCommand(
+        request: TvCommandRequest,
+        fastTailscaleFailover: Boolean = false,
+        retryOnTransportError: Boolean = true,
+        timeoutMs: Long = 10_000L,
+    ): ApiResult<TvCommandResponse> {
         return api.postJson<TvCommandRequest, TvCommandResponse>(
             pathOrUrl = "/pc/api/jellyfin/tv/command",
             body = request,
-            timeoutMs = 10_000L,
+            timeoutMs = timeoutMs,
+            firstTailscaleTimeoutMs = if (fastTailscaleFailover) FAST_TAILSCALE_TIMEOUT_MS else null,
+            retryOnTransportError = retryOnTransportError,
         )
     }
 
@@ -174,5 +189,9 @@ class TvRemoteRepository(
             }
         }
         return if (params.isNotEmpty()) "?${params.joinToString("&")}" else ""
+    }
+
+    companion object {
+        const val FAST_TAILSCALE_TIMEOUT_MS: Long = 2_500L
     }
 }

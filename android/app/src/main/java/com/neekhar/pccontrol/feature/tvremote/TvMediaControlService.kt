@@ -41,6 +41,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -329,25 +330,60 @@ class TvMediaControlService : Service() {
     private var cachedArtKey: String? = null
     private var cachedArtBitmap: Bitmap? = null
     private var lastPostedNotificationKey: String? = null
+    private var lastBuiltNotification: Notification? = null
+    private var lastScreenOffElapsedMs: Long = 0L
     private var screenReceiverRegistered: Boolean = false
     private var isForegrounded: Boolean = false
     private var stopped: Boolean = false
     private var lastStartId: Int = 0
+    private var pollInFlight: Boolean = false
+    private var pollPending: Boolean = false
+    private var pollPendingWakeLock: Boolean = false
 
     private var vmCollectJob: Job? = null
     private var pollJob: Job? = null
     private var resyncJob: Job? = null
     private var artLoadJob: Job? = null
     private var segmentRefreshJob: Job? = null
-    private var commandJob: Job? = null
+    private var commandChannel: Channel<PendingMediaCommand>? = null
+    private var commandWorkerJob: Job? = null
+
+    private data class OptimisticRollbackSnapshot(
+        val session: TvSessionResponse,
+        val positionBaseMs: Long,
+        val positionBaseElapsedMs: Long,
+        val seekLockUntilMs: Long,
+    )
+
+    private data class PendingMediaCommand(
+        val request: TvCommandRequest,
+        val resyncDelayMs: Long,
+        val rollbackSnapshot: OptimisticRollbackSnapshot?,
+        val onSuccess: ((TvCommandResponse) -> Unit)? = null,
+    )
 
     private val repository: TvRemoteRepository?
         get() = (application as? PcControlApp)?.container?.tvRemoteRepository
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action == Intent.ACTION_SCREEN_ON && !stopped) {
-                triggerImmediatePoll()
+            if (stopped) return
+            when (intent.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    lastScreenOffElapsedMs = SystemClock.elapsedRealtime()
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    val nowElapsed = SystemClock.elapsedRealtime()
+                    if (TvMediaControlHelpers.shouldEvictIdleConnectionsOnScreenOn(
+                            lastScreenOffElapsedMs = lastScreenOffElapsedMs,
+                            nowElapsedMs = nowElapsed,
+                        )
+                    ) {
+                        repository?.evictIdleConnections()
+                    }
+                    lastScreenOffElapsedMs = 0L
+                    triggerImmediatePoll(acquireWakeLock = true)
+                }
             }
         }
     }
@@ -411,10 +447,14 @@ class TvMediaControlService : Service() {
         ensureMediaSession()
 
         runCatching {
+            val screenFilter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_SCREEN_OFF)
+            }
             ContextCompat.registerReceiver(
                 this,
                 screenReceiver,
-                IntentFilter(Intent.ACTION_SCREEN_ON),
+                screenFilter,
                 ContextCompat.RECEIVER_NOT_EXPORTED,
             )
             screenReceiverRegistered = true
@@ -432,7 +472,8 @@ class TvMediaControlService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         lastStartId = startId
 
-        when (intent?.action) {
+        val action = intent?.action
+        when (action) {
             TvMediaControlController.ACTION_STOP_SERVICE -> {
                 tearDownAndStop()
                 return START_NOT_STICKY
@@ -442,42 +483,55 @@ class TvMediaControlService : Service() {
                 tearDownAndStop()
                 return START_NOT_STICKY
             }
-            TvMediaControlController.ACTION_PLAY_PAUSE -> {
-                if (isForegrounded && !stopped) {
-                    val paused = currentSession?.isPaused == true
-                    dispatchPlayPause(wantPaused = !paused)
+            TvMediaControlController.ACTION_PLAY_PAUSE,
+            TvMediaControlController.ACTION_REWIND_10,
+            TvMediaControlController.ACTION_FORWARD_10,
+            TvMediaControlController.ACTION_SKIP_SEGMENT,
+            TvMediaControlController.ACTION_STOP_PLAYBACK,
+            -> {
+                stopped = false
+                ensureMediaSession()
+                // PendingIntent.getForegroundService requires ensuring foreground state on every start.
+                val fgNotification = lastBuiltNotification ?: syncSessionAndBuildInitialNotification()
+                if (!promoteToForeground(fgNotification)) {
+                    if (action == TvMediaControlController.ACTION_STOP_PLAYBACK) {
+                        dispatchStopPlayback()
+                    } else {
+                        tearDownAndStop()
+                    }
+                    return START_NOT_STICKY
                 }
-                return START_NOT_STICKY
-            }
-            TvMediaControlController.ACTION_REWIND_10 -> {
-                if (isForegrounded && !stopped) {
-                    dispatchSeekRelative(
-                        deltaSeconds = TvMediaControlHelpers.REWIND_STEP_SECONDS,
-                        deltaMs = TvMediaControlHelpers.REWIND_STEP_MS,
+                TvMediaControlController.running = true
+                if (vmCollectJob?.isActive != true) {
+                    startCollectingViewModelPushes(
+                        initialSkipSeq = TvMediaControlController.viewModelPushes.value?.seq ?: -1L,
                     )
                 }
-                return START_NOT_STICKY
-            }
-            TvMediaControlController.ACTION_FORWARD_10 -> {
-                if (isForegrounded && !stopped) {
-                    dispatchSeekRelative(
-                        deltaSeconds = TvMediaControlHelpers.FORWARD_STEP_SECONDS,
-                        deltaMs = TvMediaControlHelpers.FORWARD_STEP_MS,
-                    )
-                }
-                return START_NOT_STICKY
-            }
-            TvMediaControlController.ACTION_SKIP_SEGMENT -> {
-                if (isForegrounded && !stopped) {
-                    dispatchSkipActiveSegment()
-                }
-                return START_NOT_STICKY
-            }
-            TvMediaControlController.ACTION_STOP_PLAYBACK -> {
-                if (isForegrounded && !stopped) {
-                    dispatchStopPlayback()
-                } else {
-                    tearDownAndStop()
+                ensurePollLoopRunning()
+
+                when (action) {
+                    TvMediaControlController.ACTION_PLAY_PAUSE -> {
+                        val wantPaused = currentSession?.let { !it.isPaused }
+                        dispatchPlayPause(wantPaused = wantPaused)
+                    }
+                    TvMediaControlController.ACTION_REWIND_10 -> {
+                        dispatchSeekRelative(
+                            deltaSeconds = TvMediaControlHelpers.REWIND_STEP_SECONDS,
+                            deltaMs = TvMediaControlHelpers.REWIND_STEP_MS,
+                        )
+                    }
+                    TvMediaControlController.ACTION_FORWARD_10 -> {
+                        dispatchSeekRelative(
+                            deltaSeconds = TvMediaControlHelpers.FORWARD_STEP_SECONDS,
+                            deltaMs = TvMediaControlHelpers.FORWARD_STEP_MS,
+                        )
+                    }
+                    TvMediaControlController.ACTION_SKIP_SEGMENT -> {
+                        dispatchSkipActiveSegment()
+                    }
+                    TvMediaControlController.ACTION_STOP_PLAYBACK -> {
+                        dispatchStopPlayback()
+                    }
                 }
                 return START_NOT_STICKY
             }
@@ -552,11 +606,15 @@ class TvMediaControlService : Service() {
         resyncJob?.cancel()
         artLoadJob?.cancel()
         segmentRefreshJob?.cancel()
-        commandJob?.cancel()
+        commandWorkerJob?.cancel()
+        commandChannel?.close()
+        commandChannel = null
+        commandWorkerJob = null
         serviceScope.cancel()
         releaseMediaSession()
         cachedArtBitmap = null
         cachedArtKey = null
+        lastBuiltNotification = null
         super.onDestroy()
     }
 
@@ -637,17 +695,18 @@ class TvMediaControlService : Service() {
                 if (!awaiting && TvMediaControlController.isViewModelStreamFresh(checkElapsed)) {
                     continue
                 }
-                pollSessionOnce()
+                if (!pollInFlight) {
+                    runPollDrain(initialWakeLock = !interactive)
+                }
             }
         }
     }
 
-    private fun triggerImmediatePoll() {
+    private fun triggerImmediatePoll(acquireWakeLock: Boolean = false) {
         if (stopped) return
         resyncJob?.cancel()
-        resyncJob = serviceScope.launch {
-            pollSessionOnce()
-        }
+        resyncJob = null
+        requestPoll(acquireWakeLock = acquireWakeLock)
     }
 
     private fun schedulePostCommandResync(delayMs: Long = TvMediaControlHelpers.POST_COMMAND_RESYNC_MS) {
@@ -656,28 +715,77 @@ class TvMediaControlService : Service() {
         resyncJob = serviceScope.launch {
             delay(delayMs)
             if (!stopped) {
-                pollSessionOnce()
+                requestPoll(acquireWakeLock = true)
             }
         }
     }
 
-    private suspend fun pollSessionOnce() {
+    private fun requestPoll(acquireWakeLock: Boolean) {
         if (stopped) return
-        if (TvMediaControlController.localWatchActive) {
-            tearDownAndStop()
+        if (pollInFlight) {
+            pollPending = true
+            if (acquireWakeLock) pollPendingWakeLock = true
             return
         }
-        val repo = repository ?: return
+        serviceScope.launch {
+            runPollDrain(initialWakeLock = acquireWakeLock)
+        }
+    }
+
+    private suspend fun runPollDrain(initialWakeLock: Boolean) {
+        if (pollInFlight || stopped) return
+        pollInFlight = true
+        var useWakeLock = initialWakeLock
+        try {
+            while (!stopped) {
+                pollPending = false
+                pollPendingWakeLock = false
+                pollSessionOnce(acquireWakeLock = useWakeLock)
+                if (!pollPending || stopped) break
+                useWakeLock = pollPendingWakeLock
+            }
+        } finally {
+            pollInFlight = false
+        }
+    }
+
+    private suspend fun pollSessionOnce(acquireWakeLock: Boolean = false): Boolean {
+        if (stopped) return false
+        if (TvMediaControlController.localWatchActive) {
+            tearDownAndStop()
+            return false
+        }
+        val repo = repository ?: return false
         val sid = targetSessionId?.takeIf { it.isNotBlank() }
         val dev = targetDeviceName?.takeIf { it.isNotBlank() }
+        val interactive = getSystemService(PowerManager::class.java)?.isInteractive ?: true
+        val needWakeLock = acquireWakeLock || !interactive
 
-        val result = withContext(Dispatchers.IO) {
-            repo.getSession(sessionId = sid, deviceName = dev)
+        val result = if (needWakeLock) {
+            withPartialWakeLock(applicationContext, "Poll") {
+                withContext(Dispatchers.IO) {
+                    repo.getSession(
+                        sessionId = sid,
+                        deviceName = dev,
+                        fastTailscaleFailover = true,
+                        timeoutMs = TvMediaControlHelpers.BACKGROUND_POLL_TIMEOUT_MS,
+                    )
+                }
+            }
+        } else {
+            withContext(Dispatchers.IO) {
+                repo.getSession(
+                    sessionId = sid,
+                    deviceName = dev,
+                    fastTailscaleFailover = true,
+                    timeoutMs = TvMediaControlHelpers.BACKGROUND_POLL_TIMEOUT_MS,
+                )
+            }
         }
-        if (stopped) return
+        if (stopped) return false
 
         val nowElapsed = SystemClock.elapsedRealtime()
-        when (result) {
+        return when (result) {
             is ApiResult.Success -> {
                 consecutiveErrors = 0
                 lastOkElapsedMs = nowElapsed
@@ -691,12 +799,14 @@ class TvMediaControlService : Service() {
                     TvMediaControlController.clearDismissed()
                     tearDownAndStop()
                 }
+                true
             }
             is ApiResult.Error -> {
                 consecutiveErrors++
                 if (nowElapsed - lastOkElapsedMs > TvMediaControlHelpers.UNREACHABLE_TIMEOUT_MS) {
                     tearDownAndStop()
                 }
+                false
             }
         }
     }
@@ -753,104 +863,151 @@ class TvMediaControlService : Service() {
         )
     }
 
-    private fun dispatchPlayPause(wantPaused: Boolean) {
-        val cur = currentSession ?: return
-        val nowElapsed = SystemClock.elapsedRealtime()
-        val currentPosMs = currentInterpolatedPositionMs(nowElapsed)
-        val optimistic = cur.copy(
-            isPaused = wantPaused,
-            positionSeconds = currentPosMs / 1_000.0,
-            positionTicks = WatchPlayerHelpers.msToTicks(currentPosMs),
-        )
-        currentSession = optimistic
-        positionBaseMs = currentPosMs
-        positionBaseElapsedMs = nowElapsed
-        refreshMediaSessionAndNotification()
-        scheduleNextSegmentBoundaryRefresh()
-        TvMediaControlController.emitServiceSession(optimistic)
+    private fun dispatchPlayPause(wantPaused: Boolean?) {
+        val cur = currentSession
+        if (!TvMediaControlHelpers.canDispatchCommand(cur, targetSessionId, targetDeviceName)) return
 
-        val command = if (wantPaused) "Pause" else "Unpause"
+        val command = TvMediaControlHelpers.resolvePlayPauseCommand(cur, wantPaused)
+        val rollback = cur?.let {
+            OptimisticRollbackSnapshot(
+                session = it,
+                positionBaseMs = positionBaseMs,
+                positionBaseElapsedMs = positionBaseElapsedMs,
+                seekLockUntilMs = seekLockUntilMs,
+            )
+        }
+
+        if (cur != null) {
+            val nextPaused = when (command) {
+                "Pause" -> true
+                "Unpause" -> false
+                else -> !cur.isPaused
+            }
+            val nowElapsed = SystemClock.elapsedRealtime()
+            val currentPosMs = currentInterpolatedPositionMs(nowElapsed)
+            val optimistic = cur.copy(
+                isPaused = nextPaused,
+                positionSeconds = currentPosMs / 1_000.0,
+                positionTicks = WatchPlayerHelpers.msToTicks(currentPosMs),
+            )
+            currentSession = optimistic
+            positionBaseMs = currentPosMs
+            positionBaseElapsedMs = nowElapsed
+            refreshMediaSessionAndNotification()
+            scheduleNextSegmentBoundaryRefresh()
+            TvMediaControlController.emitServiceSession(optimistic)
+        }
+
         sendRemoteCommand(
             request = TvCommandRequest(
-                sessionId = cur.sessionId ?: targetSessionId,
-                deviceName = targetDeviceName,
+                sessionId = cur?.sessionId ?: targetSessionId,
+                deviceName = cur?.deviceName?.takeIf { it.isNotBlank() } ?: targetDeviceName,
                 command = command,
             ),
             resyncDelayMs = TvMediaControlHelpers.POST_COMMAND_RESYNC_MS,
+            rollbackSnapshot = rollback,
         )
     }
 
     private fun dispatchSeekTo(targetPositionMs: Long) {
-        val cur = currentSession ?: return
-        val durationMs = TvMediaControlHelpers.resolveDurationMs(cur)
+        val cur = currentSession
+        if (!TvMediaControlHelpers.canDispatchCommand(cur, targetSessionId, targetDeviceName)) return
+
+        val durationMs = cur?.let { TvMediaControlHelpers.resolveDurationMs(it) } ?: -1L
         val clampedMs = TvMediaControlHelpers.clampSeekTargetMs(targetPositionMs, durationMs)
         val targetSec = clampedMs / 1_000.0
-        val nowElapsed = SystemClock.elapsedRealtime()
+        val rollback = cur?.let {
+            OptimisticRollbackSnapshot(
+                session = it,
+                positionBaseMs = positionBaseMs,
+                positionBaseElapsedMs = positionBaseElapsedMs,
+                seekLockUntilMs = seekLockUntilMs,
+            )
+        }
 
-        seekLockUntilMs = nowElapsed + TvMediaControlHelpers.SEEK_LOCK_MS
-        val optimistic = cur.copy(
-            positionSeconds = targetSec,
-            positionTicks = WatchPlayerHelpers.msToTicks(clampedMs),
-        )
-        currentSession = optimistic
-        positionBaseMs = clampedMs
-        positionBaseElapsedMs = nowElapsed
-        refreshMediaSessionAndNotification()
-        scheduleNextSegmentBoundaryRefresh()
-        TvMediaControlController.emitServiceSession(optimistic)
+        if (cur != null) {
+            val nowElapsed = SystemClock.elapsedRealtime()
+            seekLockUntilMs = nowElapsed + TvMediaControlHelpers.SEEK_LOCK_MS
+            val optimistic = cur.copy(
+                positionSeconds = targetSec,
+                positionTicks = WatchPlayerHelpers.msToTicks(clampedMs),
+            )
+            currentSession = optimistic
+            positionBaseMs = clampedMs
+            positionBaseElapsedMs = nowElapsed
+            refreshMediaSessionAndNotification()
+            scheduleNextSegmentBoundaryRefresh()
+            TvMediaControlController.emitServiceSession(optimistic)
+        }
 
         sendRemoteCommand(
             request = TvCommandRequest(
-                sessionId = cur.sessionId ?: targetSessionId,
-                deviceName = targetDeviceName,
+                sessionId = cur?.sessionId ?: targetSessionId,
+                deviceName = cur?.deviceName?.takeIf { it.isNotBlank() } ?: targetDeviceName,
                 command = "Seek",
                 positionSeconds = targetSec,
             ),
             resyncDelayMs = 600L,
+            rollbackSnapshot = rollback,
         )
     }
 
     private fun dispatchSeekRelative(deltaSeconds: Double, deltaMs: Long) {
-        val cur = currentSession ?: return
-        val nowElapsed = SystemClock.elapsedRealtime()
-        val currentPosMs = currentInterpolatedPositionMs(nowElapsed)
-        val durationMs = TvMediaControlHelpers.resolveDurationMs(cur)
-        val targetMs = TvMediaControlHelpers.computeRelativeSeekTargetMs(
-            currentPositionMs = currentPosMs,
-            deltaMs = deltaMs,
-            durationMs = durationMs,
-        )
+        val cur = currentSession
+        if (!TvMediaControlHelpers.canDispatchCommand(cur, targetSessionId, targetDeviceName)) return
 
-        seekLockUntilMs = nowElapsed + TvMediaControlHelpers.SEEK_LOCK_MS
-        val optimistic = cur.copy(
-            positionSeconds = targetMs / 1_000.0,
-            positionTicks = WatchPlayerHelpers.msToTicks(targetMs),
-        )
-        currentSession = optimistic
-        positionBaseMs = targetMs
-        positionBaseElapsedMs = nowElapsed
-        refreshMediaSessionAndNotification()
-        scheduleNextSegmentBoundaryRefresh()
-        TvMediaControlController.emitServiceSession(optimistic)
+        val rollback = cur?.let {
+            OptimisticRollbackSnapshot(
+                session = it,
+                positionBaseMs = positionBaseMs,
+                positionBaseElapsedMs = positionBaseElapsedMs,
+                seekLockUntilMs = seekLockUntilMs,
+            )
+        }
+
+        if (cur != null) {
+            val nowElapsed = SystemClock.elapsedRealtime()
+            val currentPosMs = currentInterpolatedPositionMs(nowElapsed)
+            val durationMs = TvMediaControlHelpers.resolveDurationMs(cur)
+            val targetMs = TvMediaControlHelpers.computeRelativeSeekTargetMs(
+                currentPositionMs = currentPosMs,
+                deltaMs = deltaMs,
+                durationMs = durationMs,
+            )
+
+            seekLockUntilMs = nowElapsed + TvMediaControlHelpers.SEEK_LOCK_MS
+            val optimistic = cur.copy(
+                positionSeconds = targetMs / 1_000.0,
+                positionTicks = WatchPlayerHelpers.msToTicks(targetMs),
+            )
+            currentSession = optimistic
+            positionBaseMs = targetMs
+            positionBaseElapsedMs = nowElapsed
+            refreshMediaSessionAndNotification()
+            scheduleNextSegmentBoundaryRefresh()
+            TvMediaControlController.emitServiceSession(optimistic)
+        }
 
         sendRemoteCommand(
             request = TvCommandRequest(
-                sessionId = cur.sessionId ?: targetSessionId,
-                deviceName = targetDeviceName,
+                sessionId = cur?.sessionId ?: targetSessionId,
+                deviceName = cur?.deviceName?.takeIf { it.isNotBlank() } ?: targetDeviceName,
                 command = "SeekRelative",
                 deltaSeconds = deltaSeconds,
             ),
             resyncDelayMs = 600L,
+            rollbackSnapshot = rollback,
             onSuccess = { resp ->
                 val serverSec = resp.positionSeconds ?: return@sendRemoteCommand
+                val active = currentSession ?: cur ?: return@sendRemoteCommand
                 val serverMs = TvMediaControlHelpers.clampSeekTargetMs(
                     (serverSec * 1_000.0).toLong(),
-                    TvMediaControlHelpers.resolveDurationMs(currentSession ?: cur),
+                    TvMediaControlHelpers.resolveDurationMs(active),
                 )
                 val updatedElapsed = SystemClock.elapsedRealtime()
                 positionBaseMs = serverMs
                 positionBaseElapsedMs = updatedElapsed
-                currentSession = currentSession?.copy(
+                currentSession = active.copy(
                     positionSeconds = serverSec,
                     positionTicks = WatchPlayerHelpers.msToTicks(serverMs),
                 )
@@ -861,7 +1018,13 @@ class TvMediaControlService : Service() {
     }
 
     private fun dispatchSkipActiveSegment() {
-        val cur = currentSession ?: return
+        val cur = currentSession
+        if (cur == null) {
+            if (TvMediaControlHelpers.canDispatchCommand(null, targetSessionId, targetDeviceName)) {
+                triggerImmediatePoll(acquireWakeLock = true)
+            }
+            return
+        }
         val activeSeg = TvMediaControlHelpers.resolveActiveSegment(cur, currentInterpolatedPositionMs()) ?: return
         dispatchSeekTo(activeSeg.endMs)
     }
@@ -869,8 +1032,9 @@ class TvMediaControlService : Service() {
     private fun dispatchStopPlayback() {
         val cur = currentSession
         val sid = cur?.sessionId ?: targetSessionId
-        val dev = targetDeviceName
+        val dev = cur?.deviceName?.takeIf { it.isNotBlank() } ?: targetDeviceName
         val repo = repository
+        val appCtx = applicationContext
         val appScope = (application as? PcControlApp)?.container?.appScope
 
         if (cur != null) {
@@ -886,37 +1050,125 @@ class TvMediaControlService : Service() {
         }
         TvMediaControlController.clearDismissed()
 
-        // Send Stop on application scope so tearing down this service never cancels the HTTP call
-        if (repo != null && appScope != null) {
+        // Send Stop on application scope with a short partial wake lock and evict+retry
+        // so tearing down this service or screen-off Doze never aborts the HTTP call.
+        if (repo != null && appScope != null && TvMediaControlHelpers.canDispatchCommand(cur, sid, dev)) {
+            val stopReq = TvCommandRequest(
+                sessionId = sid,
+                deviceName = dev,
+                command = "Stop",
+            )
             appScope.launch(Dispatchers.IO) {
-                repo.sendCommand(
-                    TvCommandRequest(
-                        sessionId = sid,
-                        deviceName = dev,
-                        command = "Stop",
-                    ),
-                )
+                withPartialWakeLock(appCtx, "Stop") {
+                    TvMediaControlHelpers.executeCommandWithRetry(
+                        evictConnections = { repo.evictIdleConnections() },
+                    ) { attemptIdx ->
+                        repo.sendCommand(
+                            request = stopReq,
+                            fastTailscaleFailover = attemptIdx == 0,
+                            retryOnTransportError = false,
+                            timeoutMs = TvMediaControlHelpers.BACKGROUND_COMMAND_TIMEOUT_MS,
+                        )
+                    }
+                }
             }
         }
         tearDownAndStop()
     }
 
+    private fun ensureCommandWorkerRunning(): Channel<PendingMediaCommand> {
+        val existing = commandChannel
+        if (existing != null && commandWorkerJob?.isActive == true) {
+            return existing
+        }
+        val ch = Channel<PendingMediaCommand>(Channel.UNLIMITED)
+        commandChannel = ch
+        commandWorkerJob = serviceScope.launch {
+            for (cmd in ch) {
+                if (stopped) break
+                executePendingCommand(cmd)
+            }
+        }
+        return ch
+    }
+
     private fun sendRemoteCommand(
         request: TvCommandRequest,
         resyncDelayMs: Long,
+        rollbackSnapshot: OptimisticRollbackSnapshot? = null,
         onSuccess: ((TvCommandResponse) -> Unit)? = null,
     ) {
+        if (stopped || repository == null) return
+        // Enqueue sequentially instead of cancelling any in-flight command so OkHttp/Tailscale
+        // never sees mid-flight `context canceled` / BrokenPipeError races.
+        ensureCommandWorkerRunning().trySend(
+            PendingMediaCommand(
+                request = request,
+                resyncDelayMs = resyncDelayMs,
+                rollbackSnapshot = rollbackSnapshot,
+                onSuccess = onSuccess,
+            ),
+        )
+    }
+
+    private suspend fun executePendingCommand(cmd: PendingMediaCommand) {
         val repo = repository ?: return
-        commandJob?.cancel()
-        commandJob = serviceScope.launch {
-            val res = withContext(Dispatchers.IO) {
-                repo.sendCommand(request)
+        val res = withPartialWakeLock(applicationContext, "Cmd") {
+            withContext(Dispatchers.IO) {
+                TvMediaControlHelpers.executeCommandWithRetry(
+                    evictConnections = { repo.evictIdleConnections() },
+                ) { attemptIdx ->
+                    repo.sendCommand(
+                        request = cmd.request,
+                        fastTailscaleFailover = attemptIdx == 0,
+                        retryOnTransportError = false,
+                        timeoutMs = TvMediaControlHelpers.BACKGROUND_COMMAND_TIMEOUT_MS,
+                    )
+                }
             }
-            if (stopped) return@launch
-            if (res is ApiResult.Success) {
-                onSuccess?.invoke(res.data)
+        }
+        if (stopped) return
+
+        when (res) {
+            is ApiResult.Success -> {
+                consecutiveErrors = 0
+                lastOkElapsedMs = SystemClock.elapsedRealtime()
+                cmd.onSuccess?.invoke(res.data)
+                schedulePostCommandResync(cmd.resyncDelayMs)
             }
-            schedulePostCommandResync(resyncDelayMs)
+            is ApiResult.Error -> {
+                Log.w(TAG, "Command ${cmd.request.command} failed (${res.statusCode}): ${res.message}")
+                // Clear seek lock and re-poll immediately so optimistic UI state reconciles cleanly.
+                seekLockUntilMs = 0L
+                val synced = if (!pollInFlight) {
+                    pollInFlight = true
+                    try {
+                        pollSessionOnce(acquireWakeLock = true)
+                    } finally {
+                        pollInFlight = false
+                        if (pollPending && !stopped) {
+                            val pendingWl = pollPendingWakeLock
+                            pollPending = false
+                            pollPendingWakeLock = false
+                            requestPoll(acquireWakeLock = pendingWl)
+                        }
+                    }
+                } else {
+                    pollPending = true
+                    pollPendingWakeLock = true
+                    false
+                }
+                if (!synced && !stopped && cmd.rollbackSnapshot != null) {
+                    val snap = cmd.rollbackSnapshot
+                    currentSession = snap.session
+                    positionBaseMs = snap.positionBaseMs
+                    positionBaseElapsedMs = snap.positionBaseElapsedMs
+                    seekLockUntilMs = snap.seekLockUntilMs
+                    refreshMediaSessionAndNotification()
+                    scheduleNextSegmentBoundaryRefresh()
+                    TvMediaControlController.emitServiceSession(snap.session)
+                }
+            }
         }
     }
 
@@ -1143,7 +1395,7 @@ class TvMediaControlService : Service() {
             .setContentText(display.subtitle)
             .setSubText(display.deviceName)
             .setContentIntent(openTvRemoteIntent())
-            .setDeleteIntent(selfIntent(TvMediaControlController.ACTION_DISMISSED, REQ_DISMISSED))
+            .setDeleteIntent(selfIntent(TvMediaControlController.ACTION_DISMISSED, REQ_DISMISSED, foreground = false))
             .setOngoing(!display.isPaused)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
@@ -1233,7 +1485,7 @@ class TvMediaControlService : Service() {
             mediaStyle.setMediaSession(token)
         }
         builder.setStyle(mediaStyle)
-        return builder.build()
+        return builder.build().also { lastBuiltNotification = it }
     }
 
     private fun buildAction(
@@ -1245,7 +1497,7 @@ class TvMediaControlService : Service() {
         return Notification.Action.Builder(
             Icon.createWithResource(this, iconRes),
             title,
-            selfIntent(action, requestCode),
+            selfIntent(action, requestCode, foreground = true),
         ).build()
     }
 
@@ -1261,25 +1513,35 @@ class TvMediaControlService : Service() {
         )
     }
 
-    private fun selfIntent(action: String, requestCode: Int): PendingIntent {
+    private fun selfIntent(
+        action: String,
+        requestCode: Int,
+        foreground: Boolean = true,
+    ): PendingIntent {
         val intent = Intent(this, TvMediaControlService::class.java).setAction(action)
-        return PendingIntent.getService(
-            this,
-            requestCode,
-            intent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
+        val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        return if (foreground && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            PendingIntent.getForegroundService(this, requestCode, intent, flags)
+        } else {
+            PendingIntent.getService(this, requestCode, intent, flags)
+        }
     }
 
     private fun tearDownAndStop() {
         if (stopped) return
         stopped = true
+        pollInFlight = false
+        pollPending = false
+        pollPendingWakeLock = false
         vmCollectJob?.cancel()
         pollJob?.cancel()
         resyncJob?.cancel()
         artLoadJob?.cancel()
         segmentRefreshJob?.cancel()
-        commandJob?.cancel()
+        commandWorkerJob?.cancel()
+        commandChannel?.close()
+        commandChannel = null
+        commandWorkerJob = null
 
         releaseMediaSession()
         runCatching {
@@ -1287,6 +1549,7 @@ class TvMediaControlService : Service() {
             NotificationManagerCompat.from(this).cancel(TvMediaControlController.ID_TV_MEDIA)
         }
         isForegrounded = false
+        lastBuiltNotification = null
         TvMediaControlController.running = false
         stopSelf(lastStartId)
     }
@@ -1322,5 +1585,30 @@ class TvMediaControlService : Service() {
         private const val REQ_STOP_PLAYBACK = 64
         private const val REQ_SKIP_SEGMENT = 65
         private const val REQ_DISMISSED = 66
+
+        private suspend fun <T> withPartialWakeLock(
+            context: Context,
+            tagSuffix: String,
+            timeoutMs: Long = TvMediaControlHelpers.WAKELOCK_TIMEOUT_MS,
+            block: suspend () -> T,
+        ): T {
+            val wl = runCatching {
+                context.getSystemService(PowerManager::class.java)
+                    ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PcControl:TvMedia_$tagSuffix")
+                    ?.apply {
+                        setReferenceCounted(false)
+                        acquire(timeoutMs)
+                    }
+            }.getOrNull()
+            return try {
+                block()
+            } finally {
+                if (wl != null) {
+                    runCatching {
+                        if (wl.isHeld) wl.release()
+                    }
+                }
+            }
+        }
     }
 }

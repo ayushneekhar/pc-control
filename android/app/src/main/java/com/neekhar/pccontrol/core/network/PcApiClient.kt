@@ -116,6 +116,14 @@ class PcApiClient(
         transportManager.reportTailscaleFailure()
     }
 
+    /**
+     * Evicts idle pooled HTTP/1.1 & HTTP/2 connections so the next request opens a fresh socket
+     * (e.g. after Doze / lock-screen wake or stale Tailscale Serve `GOAWAY` / socket errors).
+     */
+    fun evictIdleConnections() {
+        runCatching { okHttpClient.connectionPool.evictAll() }
+    }
+
     /** Explicit Tailscale Serve origin (no trailing slash) for WebRTC cams, HLS replay & port links. */
     val tailscaleBaseUrl: String
         get() = prefs.current.value.serverUrl
@@ -231,6 +239,8 @@ class PcApiClient(
         timeoutMs: Long = DEFAULT_TIMEOUT_MS,
         useChatTarget: Boolean = false,
         forceTailscale: Boolean = false,
+        firstTailscaleTimeoutMs: Long? = null,
+        retryOnTransportError: Boolean = false,
     ): ApiResult<T> = executeJson(
         method = "GET",
         pathOrUrl = pathOrUrl,
@@ -239,6 +249,8 @@ class PcApiClient(
         timeoutMs = timeoutMs,
         useChatTarget = useChatTarget,
         forceTailscale = forceTailscale,
+        firstTailscaleTimeoutMs = firstTailscaleTimeoutMs,
+        retryOnTransportError = retryOnTransportError,
     )
 
     suspend inline fun <reified Req, reified Res> postJson(
@@ -248,6 +260,8 @@ class PcApiClient(
         timeoutMs: Long = DEFAULT_POST_TIMEOUT_MS,
         useChatTarget: Boolean = false,
         forceTailscale: Boolean = false,
+        firstTailscaleTimeoutMs: Long? = null,
+        retryOnTransportError: Boolean = false,
     ): ApiResult<Res> {
         val bodyStr = json.encodeToString(body)
         return executeJson(
@@ -258,6 +272,8 @@ class PcApiClient(
             timeoutMs = timeoutMs,
             useChatTarget = useChatTarget,
             forceTailscale = forceTailscale,
+            firstTailscaleTimeoutMs = firstTailscaleTimeoutMs,
+            retryOnTransportError = retryOnTransportError,
         )
     }
 
@@ -268,6 +284,8 @@ class PcApiClient(
         timeoutMs: Long = DEFAULT_POST_TIMEOUT_MS,
         useChatTarget: Boolean = false,
         forceTailscale: Boolean = false,
+        firstTailscaleTimeoutMs: Long? = null,
+        retryOnTransportError: Boolean = false,
     ): ApiResult<Res> = executeJson(
         method = "POST",
         pathOrUrl = pathOrUrl,
@@ -276,6 +294,8 @@ class PcApiClient(
         timeoutMs = timeoutMs,
         useChatTarget = useChatTarget,
         forceTailscale = forceTailscale,
+        firstTailscaleTimeoutMs = firstTailscaleTimeoutMs,
+        retryOnTransportError = retryOnTransportError,
     )
 
     suspend inline fun <reified Req, reified Res> putJson(
@@ -358,6 +378,7 @@ class PcApiClient(
             }
             val first = executeBytesOnce(url, merged, timeoutMs, isCloudflare = scopedHeaders.isNotEmpty())
             if (isRetryableGetError("GET", first)) {
+                if (isTransportError(first)) evictIdleConnections()
                 delay(getRetryBackoffMs)
                 return executeBytesOnce(url, merged, timeoutMs, isCloudflare = scopedHeaders.isNotEmpty())
             }
@@ -386,6 +407,7 @@ class PcApiClient(
             target.transport == ApiTransport.TAILSCALE &&
             snap.isPublicApiConfigured
         ) {
+            evictIdleConnections()
             transportManager.reportTailscaleFailure()
             val cfUrl = buildTargetUrl(trimmed, snap.apiUrl)
             val cfHeaders = buildMap {
@@ -395,12 +417,14 @@ class PcApiClient(
             }
             val cfFirst = executeBytesOnce(cfUrl, cfHeaders, timeoutMs, isCloudflare = true)
             if (isRetryableGetError("GET", cfFirst)) {
+                if (isTransportError(cfFirst)) evictIdleConnections()
                 delay(getRetryBackoffMs)
                 return executeBytesOnce(cfUrl, cfHeaders, timeoutMs, isCloudflare = true)
             }
             return cfFirst
         }
         if (isRetryableGetError("GET", first)) {
+            if (isTransportError(first)) evictIdleConnections()
             delay(getRetryBackoffMs)
             return executeBytesOnce(
                 url = url,
@@ -421,8 +445,22 @@ class PcApiClient(
         timeoutMs: Long,
         useChatTarget: Boolean,
         forceTailscale: Boolean = false,
+        firstTailscaleTimeoutMs: Long? = null,
+        retryOnTransportError: Boolean = false,
     ): ApiResult<T> {
-        return when (val raw = executeRaw(method, pathOrUrl, requestBody, headers, timeoutMs, useChatTarget, forceTailscale)) {
+        return when (
+            val raw = executeRaw(
+                method = method,
+                pathOrUrl = pathOrUrl,
+                requestBody = requestBody,
+                headers = headers,
+                timeoutMs = timeoutMs,
+                useChatTarget = useChatTarget,
+                forceTailscale = forceTailscale,
+                firstTailscaleTimeoutMs = firstTailscaleTimeoutMs,
+                retryOnTransportError = retryOnTransportError,
+            )
+        ) {
             is ApiResult.Error -> raw
             is ApiResult.Success -> {
                 if (T::class == Unit::class) {
@@ -458,6 +496,8 @@ class PcApiClient(
         timeoutMs: Long = DEFAULT_POST_TIMEOUT_MS,
         useChatTarget: Boolean = false,
         forceTailscale: Boolean = false,
+        firstTailscaleTimeoutMs: Long? = null,
+        retryOnTransportError: Boolean = false,
     ): ApiResult<String> {
         val snap = prefs.awaitLoaded()
         val trimmed = pathOrUrl.trim()
@@ -485,7 +525,10 @@ class PcApiClient(
                 timeoutMs = timeoutMs,
                 isCloudflare = scopedHeaders.isNotEmpty(),
             )
-            val result = if (isRetryableGetError(method, first)) {
+            val shouldRetry = isRetryableGetError(method, first) ||
+                (retryOnTransportError && isTransportError(first))
+            val result = if (shouldRetry) {
+                if (isTransportError(first)) evictIdleConnections()
                 delay(getRetryBackoffMs)
                 executeStringOnce(
                     method = method,
@@ -511,10 +554,20 @@ class PcApiClient(
             putAll(target.headers)
             putAll(headers)
         }
-        val firstConnectTimeoutMs = if (
-            target.transport == ApiTransport.TAILSCALE && snap.isPublicApiConfigured
+        val firstAttemptTimeoutMs = if (
+            target.transport == ApiTransport.TAILSCALE &&
+            firstTailscaleTimeoutMs != null &&
+            firstTailscaleTimeoutMs > 0L
         ) {
-            minOf(timeoutMs, OPTIMISTIC_TAILSCALE_CONNECT_TIMEOUT_MS)
+            minOf(timeoutMs, firstTailscaleTimeoutMs)
+        } else {
+            timeoutMs
+        }
+        val firstConnectTimeoutMs = if (
+            target.transport == ApiTransport.TAILSCALE &&
+            (snap.isPublicApiConfigured || (firstTailscaleTimeoutMs != null && firstTailscaleTimeoutMs > 0L))
+        ) {
+            minOf(firstAttemptTimeoutMs, OPTIMISTIC_TAILSCALE_CONNECT_TIMEOUT_MS)
         } else {
             null
         }
@@ -523,20 +576,21 @@ class PcApiClient(
             url = url,
             requestBody = requestBody,
             headers = mergedHeaders,
-            timeoutMs = timeoutMs,
+            timeoutMs = firstAttemptTimeoutMs,
             isCloudflare = target.transport == ApiTransport.CLOUDFLARE,
             connectTimeoutMs = firstConnectTimeoutMs,
         )
-        // If Tailscale failed with a network/connection error, flip immediately to Cloudflare and retry.
+        // If Tailscale failed with a network/connection error, evict stale pooled sockets,
+        // report the failure, and immediately fail over to Cloudflare.
         if (first is ApiResult.Success && target.transport == ApiTransport.TAILSCALE) {
             transportManager.markTailscaleReachable()
             return first
         }
-        if (first is ApiResult.Error &&
-            first.statusCode == 0 &&
+        if (isTransportError(first) &&
             target.transport == ApiTransport.TAILSCALE &&
             snap.isPublicApiConfigured
         ) {
+            evictIdleConnections()
             transportManager.reportTailscaleFailure()
             val cfUrl = buildTargetUrl(trimmed, snap.apiUrl)
             val cfHeaders = buildMap {
@@ -552,7 +606,10 @@ class PcApiClient(
                 timeoutMs = timeoutMs,
                 isCloudflare = true,
             )
-            if (isRetryableGetError(method, cfFirst)) {
+            val shouldRetryCf = isRetryableGetError(method, cfFirst) ||
+                (retryOnTransportError && isTransportError(cfFirst))
+            if (shouldRetryCf) {
+                if (isTransportError(cfFirst)) evictIdleConnections()
                 delay(getRetryBackoffMs)
                 return executeStringOnce(
                     method = method,
@@ -565,9 +622,12 @@ class PcApiClient(
             }
             return cfFirst
         }
-        if (isRetryableGetError(method, first)) {
+        val shouldRetrySame = isRetryableGetError(method, first) ||
+            (retryOnTransportError && isTransportError(first))
+        if (shouldRetrySame) {
+            if (isTransportError(first)) evictIdleConnections()
             delay(getRetryBackoffMs)
-            return executeStringOnce(
+            val retried = executeStringOnce(
                 method = method,
                 url = url,
                 requestBody = requestBody,
@@ -575,6 +635,10 @@ class PcApiClient(
                 timeoutMs = timeoutMs,
                 isCloudflare = target.transport == ApiTransport.CLOUDFLARE,
             )
+            if (retried is ApiResult.Success && target.transport == ApiTransport.TAILSCALE) {
+                transportManager.markTailscaleReachable()
+            }
+            return retried
         }
         return first
     }
@@ -732,6 +796,7 @@ class PcApiClient(
                             target?.transport == ApiTransport.TAILSCALE &&
                             snap.isPublicApiConfigured
                         ) {
+                            evictIdleConnections()
                             transportManager.reportTailscaleFailure()
                             streamEnded.complete(SseEndReason.TransportSwitched)
                             return
@@ -997,6 +1062,9 @@ class PcApiClient(
         }
 
         private const val HTTP_CACHE_MAX_BYTES = 15L * 1024L * 1024L
+
+        internal fun isTransportError(result: ApiResult<*>): Boolean =
+            result is ApiResult.Error && result.statusCode == 0
 
         internal fun isRetryableGetError(method: String, result: ApiResult<*>): Boolean {
             if (!method.equals("GET", ignoreCase = true)) return false

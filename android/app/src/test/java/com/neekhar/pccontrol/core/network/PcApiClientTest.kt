@@ -504,4 +504,150 @@ class PcApiClientTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun postJson_withRetryOnTransportError_retriesOnceOnIoExceptionAndNotOnHttpError() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val prefs = AppPrefs(
+                dataStore = FakePreferencesDataStore(
+                    initial = preferencesOf(stringPreferencesKey("server_url") to "https://host.ts.net"),
+                ),
+                scope = scope,
+            )
+
+            val attempts = AtomicInteger(0)
+            val seenTimeouts = mutableListOf<Int>()
+            val okHttp = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    seenTimeouts += chain.readTimeoutMillis()
+                    if (attempts.incrementAndGet() == 1) {
+                        throw IOException("http2: received GOAWAY")
+                    }
+                    jsonResponse(chain, 200, """{"ok":true}""")
+                }
+                .build()
+            val client = PcApiClient(prefs = prefs, okHttpClient = okHttp, getRetryBackoffMs = 0L)
+            client.evictIdleConnections()
+
+            val res = withTimeout(5_000L) {
+                client.postJson<Map<String, Boolean>>(
+                    pathOrUrl = "/pc/api/jellyfin/tv/command",
+                    bodyJson = """{"command":"Pause"}""",
+                    timeoutMs = 10_000L,
+                    firstTailscaleTimeoutMs = 2_500L,
+                    retryOnTransportError = true,
+                )
+            }
+            assertTrue(res is ApiResult.Success)
+            assertEquals(true, (res as ApiResult.Success).data["ok"])
+            assertEquals(2, attempts.get())
+            // First Tailscale attempt uses tight timeout; retry uses full timeout
+            assertEquals(listOf(2_500, 10_000), seenTimeouts)
+
+            // Client HTTP 404 is never retried even when retryOnTransportError = true
+            val httpErrAttempts = AtomicInteger(0)
+            val errClient = PcApiClient(
+                prefs = prefs,
+                okHttpClient = OkHttpClient.Builder()
+                    .addInterceptor { chain ->
+                        httpErrAttempts.incrementAndGet()
+                        jsonResponse(chain, 404, """{"error":"no active session"}""")
+                    }
+                    .build(),
+                getRetryBackoffMs = 0L,
+            )
+            val errRes = withTimeout(5_000L) {
+                errClient.postJson<Unit>(
+                    pathOrUrl = "/pc/api/jellyfin/tv/command",
+                    bodyJson = """{"command":"Pause"}""",
+                    retryOnTransportError = true,
+                )
+            }
+            assertTrue(errRes is ApiResult.Error)
+            assertEquals(404, (errRes as ApiResult.Error).statusCode)
+            assertEquals(1, httpErrAttempts.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun postJson_tailscaleTransportFailure_fallsBackToCloudflareWithFastFirstTimeout() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val prefs = AppPrefs(
+                dataStore = FakePreferencesDataStore(
+                    initial = preferencesOf(
+                        stringPreferencesKey("server_url") to "https://host.ts.net",
+                        stringPreferencesKey("api_url") to "https://api.neekhar.dev",
+                        stringPreferencesKey("api_token") to "my-api-tok",
+                        stringPreferencesKey("cf_access_client_id") to "cf-id",
+                        stringPreferencesKey("cf_access_client_secret") to "cf-sec",
+                    ),
+                ),
+                scope = scope,
+            )
+            prefs.awaitLoaded()
+
+            val probeDone = CompletableDeferred<Unit>()
+            val seenCalls = mutableListOf<Triple<String, Int, String?>>()
+            val okHttp = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    val url = req.url.toString()
+                    if (url.endsWith("/pc/api/info")) {
+                        probeDone.complete(Unit)
+                        return@addInterceptor jsonResponse(chain, 200, """{"ok":true}""")
+                    }
+                    seenCalls += Triple(url, chain.readTimeoutMillis(), req.header("Authorization"))
+                    if (url.startsWith("https://host.ts.net")) {
+                        throw IOException("http2: received GOAWAY")
+                    }
+                    jsonResponse(chain, 200, """{"ok":true}""")
+                }
+                .build()
+            val transport = ApiTransportManager(
+                prefs = prefs,
+                probeClient = okHttp,
+                scope = scope,
+                vpnDetector = { true },
+            )
+            withTimeout(2_000L) { probeDone.await() }
+            delay(30L)
+            transport.markTailscaleReachable()
+            assertEquals(ApiTransport.TAILSCALE, transport.activeTransport.value)
+
+            val client = PcApiClient(
+                prefs = prefs,
+                okHttpClient = okHttp,
+                getRetryBackoffMs = 0L,
+                transportManager = transport,
+            )
+
+            val res = withTimeout(5_000L) {
+                client.postJson<Map<String, Boolean>>(
+                    pathOrUrl = "/pc/api/jellyfin/tv/command",
+                    bodyJson = """{"command":"Pause"}""",
+                    timeoutMs = 6_000L,
+                    firstTailscaleTimeoutMs = 2_500L,
+                    retryOnTransportError = true,
+                )
+            }
+            assertTrue(res is ApiResult.Success)
+            assertEquals(2, seenCalls.size)
+            // First attempt hit Tailscale with tight 2500ms timeout and no Cloudflare auth
+            assertEquals(
+                Triple("https://host.ts.net/pc/api/jellyfin/tv/command", 2_500, null),
+                seenCalls[0],
+            )
+            // Immediate failover hit Cloudflare with full 6000ms timeout and scoped auth
+            assertEquals(
+                Triple("https://api.neekhar.dev/pc/api/jellyfin/tv/command", 6_000, "Bearer my-api-tok"),
+                seenCalls[1],
+            )
+        } finally {
+            scope.cancel()
+        }
+    }
 }

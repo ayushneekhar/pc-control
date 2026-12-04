@@ -1,7 +1,9 @@
 package com.neekhar.pccontrol.feature.tvremote
 
+import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.feature.watch.player.WatchMediaSegment
 import com.neekhar.pccontrol.feature.watch.player.WatchPlayerHelpers
+import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.roundToLong
 
@@ -47,6 +49,11 @@ object TvMediaControlHelpers {
     const val SEEK_LOCK_MS: Long = 1_500L
     const val POST_COMMAND_RESYNC_MS: Long = 500L
     const val VIEWMODEL_SSE_FRESH_MS: Long = 20_000L
+    const val COMMAND_RETRY_BACKOFF_MS: Long = 250L
+    const val WAKELOCK_TIMEOUT_MS: Long = 12_000L
+    const val BACKGROUND_COMMAND_TIMEOUT_MS: Long = 4_500L
+    const val BACKGROUND_POLL_TIMEOUT_MS: Long = 6_000L
+    const val SCREEN_OFF_EVICT_THRESHOLD_MS: Long = 15_000L
 
     private val SKIPPABLE_TYPES = setOf("intro", "recap", "outro", "preview", "commercial")
 
@@ -260,5 +267,82 @@ object TvMediaControlHelpers {
         if (consecutiveErrors <= 0) return base
         val backoff = (base * (1L shl consecutiveErrors.coerceAtMost(2)))
         return backoff.coerceAtMost(POLL_ERROR_MAX_MS)
+    }
+
+    /**
+     * Returns true when a lock-screen or notification command can be dispatched — either because
+     * an active [session] is cached or because a target [targetSessionId] / [targetDeviceName]
+     * is already known from startup / earlier syncs.
+     */
+    fun canDispatchCommand(
+        session: TvSessionResponse?,
+        targetSessionId: String?,
+        targetDeviceName: String?,
+    ): Boolean {
+        return session != null ||
+            !targetSessionId.isNullOrBlank() ||
+            !targetDeviceName.isNullOrBlank()
+    }
+
+    /**
+     * Resolves the Jellyfin transport command name for Play/Pause actions, supporting both
+     * explicit `MediaSession.Callback` (`onPlay` / `onPause`) and notification toggle intents
+     * even when [currentSession] has not yet been populated.
+     */
+    fun resolvePlayPauseCommand(
+        currentSession: TvSessionResponse?,
+        wantPaused: Boolean?,
+    ): String = when {
+        wantPaused == true -> "Pause"
+        wantPaused == false -> "Unpause"
+        currentSession != null -> if (currentSession.isPaused) "Unpause" else "Pause"
+        else -> "PlayPause"
+    }
+
+    /**
+     * Returns true when a command failed with a transport/timeout/proxy error where evicting
+     * stale pooled HTTP/2 sockets and retrying once on a fresh connection can recover cleanly.
+     */
+    fun isRetryableCommandError(result: ApiResult<*>): Boolean {
+        return result is ApiResult.Error && (
+            result.statusCode == 0 ||
+                result.statusCode == 502 ||
+                result.statusCode == 503 ||
+                result.statusCode == 504
+            )
+    }
+
+    /**
+     * Executes a lock-screen TV remote command with a single evict-and-retry on transport or
+     * gateway errors (`statusCode == 0`, `502`, `503`, `504`). Client errors (`4xx`) are
+     * returned immediately without retrying.
+     */
+    suspend fun <T> executeCommandWithRetry(
+        backoffMs: Long = COMMAND_RETRY_BACKOFF_MS,
+        evictConnections: () -> Unit,
+        delayFn: suspend (Long) -> Unit = { delay(it) },
+        attempt: suspend (attemptIndex: Int) -> ApiResult<T>,
+    ): ApiResult<T> {
+        val first = attempt(0)
+        if (!isRetryableCommandError(first)) {
+            return first
+        }
+        evictConnections()
+        if (backoffMs > 0L) {
+            delayFn(backoffMs)
+        }
+        return attempt(1)
+    }
+
+    /**
+     * Returns true when the screen has been off long enough that idle pooled HTTP/2 sockets
+     * (e.g. Tailscale Serve) are likely half-open / stale and should be evicted on wake.
+     */
+    fun shouldEvictIdleConnectionsOnScreenOn(
+        lastScreenOffElapsedMs: Long,
+        nowElapsedMs: Long,
+    ): Boolean {
+        return lastScreenOffElapsedMs > 0L &&
+            (nowElapsedMs - lastScreenOffElapsedMs) >= SCREEN_OFF_EVICT_THRESHOLD_MS
     }
 }

@@ -1,7 +1,9 @@
 package com.neekhar.pccontrol.feature.tvremote
 
+import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.feature.watch.player.WatchMediaSegment
 import com.neekhar.pccontrol.feature.watch.player.WatchPlayerHelpers
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -269,5 +271,102 @@ class TvMediaControlHelpersTest {
         )
         assertEquals("item-abc", TvMediaControlHelpers.sessionDismissalKey(playing))
         assertNull(TvMediaControlHelpers.sessionDismissalKey(playing.copy(isPlaying = false)))
+    }
+
+    @Test
+    fun allowsCommandDispatchWithKnownTargetWhenSessionIsNull() {
+        val playing = TvSessionResponse(connected = true, isPlaying = true, isPaused = false)
+        val paused = playing.copy(isPaused = true)
+
+        assertTrue(TvMediaControlHelpers.canDispatchCommand(playing, null, null))
+        assertTrue(TvMediaControlHelpers.canDispatchCommand(null, "sid-1", null))
+        assertTrue(TvMediaControlHelpers.canDispatchCommand(null, null, "Lumio Arc 7"))
+        assertFalse(TvMediaControlHelpers.canDispatchCommand(null, null, null))
+        assertFalse(TvMediaControlHelpers.canDispatchCommand(null, "  ", ""))
+
+        assertEquals("Pause", TvMediaControlHelpers.resolvePlayPauseCommand(null, wantPaused = true))
+        assertEquals("Unpause", TvMediaControlHelpers.resolvePlayPauseCommand(null, wantPaused = false))
+        assertEquals("PlayPause", TvMediaControlHelpers.resolvePlayPauseCommand(null, wantPaused = null))
+        assertEquals("Pause", TvMediaControlHelpers.resolvePlayPauseCommand(playing, wantPaused = null))
+        assertEquals("Unpause", TvMediaControlHelpers.resolvePlayPauseCommand(paused, wantPaused = null))
+    }
+
+    @Test
+    fun retriesCommandOnceAfterEvictOnTransportAndGatewayErrors() = runBlocking {
+        // 1. Transport error (statusCode == 0) triggers evict + backoff + single retry -> succeeds
+        var evictCount = 0
+        val delays = mutableListOf<Long>()
+        val attemptIndices = mutableListOf<Int>()
+        val recovered = TvMediaControlHelpers.executeCommandWithRetry(
+            backoffMs = TvMediaControlHelpers.COMMAND_RETRY_BACKOFF_MS,
+            evictConnections = { evictCount++ },
+            delayFn = { delays += it },
+        ) { idx ->
+            attemptIndices += idx
+            if (idx == 0) {
+                ApiResult.Error(statusCode = 0, message = "http2: received GOAWAY")
+            } else {
+                ApiResult.Success(TvCommandResponse(ok = true, command = "Pause"))
+            }
+        }
+        assertTrue(recovered is ApiResult.Success)
+        assertEquals(1, evictCount)
+        assertEquals(listOf(TvMediaControlHelpers.COMMAND_RETRY_BACKOFF_MS), delays)
+        assertEquals(listOf(0, 1), attemptIndices)
+
+        // 2. Proxy 502 error also retries once after evict
+        var gwEvicts = 0
+        var gwAttempts = 0
+        val gwResult = TvMediaControlHelpers.executeCommandWithRetry(
+            backoffMs = 250L,
+            evictConnections = { gwEvicts++ },
+            delayFn = {},
+        ) {
+            gwAttempts++
+            ApiResult.Error(statusCode = 502, message = "Bad Gateway")
+        }
+        assertTrue(gwResult is ApiResult.Error)
+        assertEquals(502, (gwResult as ApiResult.Error).statusCode)
+        assertEquals(1, gwEvicts)
+        assertEquals(2, gwAttempts)
+
+        // 3. Client 404 error does NOT evict or retry
+        var clientEvicts = 0
+        var clientAttempts = 0
+        val clientErr = TvMediaControlHelpers.executeCommandWithRetry(
+            backoffMs = 250L,
+            evictConnections = { clientEvicts++ },
+            delayFn = {},
+        ) {
+            clientAttempts++
+            ApiResult.Error(statusCode = 404, message = "Session ended")
+        }
+        assertTrue(clientErr is ApiResult.Error)
+        assertEquals(404, (clientErr as ApiResult.Error).statusCode)
+        assertEquals(0, clientEvicts)
+        assertEquals(1, clientAttempts)
+    }
+
+    @Test
+    fun detectsScreenOffEvictionThresholdAndFastVolumeResync() {
+        assertFalse(
+            TvMediaControlHelpers.shouldEvictIdleConnectionsOnScreenOn(
+                lastScreenOffElapsedMs = 0L,
+                nowElapsedMs = 60_000L,
+            ),
+        )
+        assertFalse(
+            TvMediaControlHelpers.shouldEvictIdleConnectionsOnScreenOn(
+                lastScreenOffElapsedMs = 10_000L,
+                nowElapsedMs = 10_000L + TvMediaControlHelpers.SCREEN_OFF_EVICT_THRESHOLD_MS - 1L,
+            ),
+        )
+        assertTrue(
+            TvMediaControlHelpers.shouldEvictIdleConnectionsOnScreenOn(
+                lastScreenOffElapsedMs = 10_000L,
+                nowElapsedMs = 10_000L + TvMediaControlHelpers.SCREEN_OFF_EVICT_THRESHOLD_MS,
+            ),
+        )
+        assertEquals(250L, TvRemoteViewModel.VOLUME_RESYNC_DELAY_MS)
     }
 }

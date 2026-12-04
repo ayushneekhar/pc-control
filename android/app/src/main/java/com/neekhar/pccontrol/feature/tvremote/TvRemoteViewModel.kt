@@ -612,7 +612,7 @@ class TvRemoteViewModel(
         val sid = _uiState.value.session?.sessionId
         sendCommand(
             request = TvCommandRequest(sessionId = sid, command = "VolumeUp"),
-            resyncDelayMs = 450L,
+            resyncDelayMs = VOLUME_RESYNC_DELAY_MS,
         )
     }
 
@@ -620,7 +620,7 @@ class TvRemoteViewModel(
         val sid = _uiState.value.session?.sessionId
         sendCommand(
             request = TvCommandRequest(sessionId = sid, command = "VolumeDown"),
-            resyncDelayMs = 450L,
+            resyncDelayMs = VOLUME_RESYNC_DELAY_MS,
         )
     }
 
@@ -631,7 +631,7 @@ class TvRemoteViewModel(
         }
         sendCommand(
             request = TvCommandRequest(sessionId = cur?.sessionId, command = "ToggleMute"),
-            resyncDelayMs = 450L,
+            resyncDelayMs = VOLUME_RESYNC_DELAY_MS,
         )
     }
 
@@ -1145,5 +1145,6 @@ class TvRemoteViewModel(
         private const val LOCAL_TICK_MS = 1_000L
         private const val SEEK_LOCK_MS = 1_500L
         private const val SUBTITLE_OFFSET_DEBOUNCE_MS = 650L
+        internal const val VOLUME_RESYNC_DELAY_MS = 250L
     }
 }

@@ -54,6 +54,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Group
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.OfflinePin
 import androidx.compose.material.icons.rounded.Pause
@@ -61,6 +62,7 @@ import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PlayCircleOutline
 import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.Tv
@@ -81,6 +83,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -90,6 +93,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -584,7 +588,7 @@ fun SeerrDetailScreen(
                 }
             }
 
-            // Primary Actions: Play on Phone (primary), Play on TV, Offline Download, Request, My List
+            // Actions: Single Smart Primary Row + Flat Secondary Icon Strip
             if (item != null) {
                 item(key = "actions") {
                     Column(
@@ -596,6 +600,28 @@ fun SeerrDetailScreen(
                         val isAvailable = item.status == SeerrStatus.AVAILABLE || item.status == SeerrStatus.PARTIAL
                         val hasCompletedOffline = movieOfflineItem?.isCompleted == true
                         val canPlayOnPhone = isAvailable || hasCompletedOffline
+                        val projectorPrimary = isAvailable && state.isTailscaleActive && tvRemoteViewModel != null
+
+                        val playOnPhoneAction: () -> Unit = {
+                            val targetJfId = when {
+                                hasCompletedOffline && !state.isTv -> movieOfflineItem?.jellyfinItemId
+                                !item.resumeJellyfinItemId.isNullOrBlank() -> item.resumeJellyfinItemId
+                                hasCompletedOffline -> movieOfflineItem?.jellyfinItemId
+                                else -> null
+                            }
+                            val targetMediaType = if (state.isTv && !item.resumeJellyfinItemId.isNullOrBlank()) {
+                                "episode"
+                            } else {
+                                state.mediaType
+                            }
+                            launchPhonePlayer(
+                                targetJfId,
+                                item.id,
+                                targetMediaType,
+                                if (state.isTv) item.resumeSeasonNumber else null,
+                                if (state.isTv) item.resumeEpisodeNumber else null,
+                            )
+                        }
 
                         if (!state.tailscaleNotice.isNullOrBlank()) {
                             PcErrorBanner(
@@ -608,42 +634,91 @@ fun SeerrDetailScreen(
                         }
 
                         if (canPlayOnPhone) {
-                            val effectiveResumeTicks = maxOf(
-                                item.resumePositionTicks,
-                                movieOfflineItem?.resumePositionTicks ?: 0L,
-                            )
-                            val primaryPlayLabel = SeerrHelpers.formatPlayButtonLabel(
-                                resumePositionTicks = effectiveResumeTicks,
-                                isOffline = hasCompletedOffline,
-                                episodeLabel = if (state.isTv) item.resumeEpisodeLabel else null,
-                            )
-                            PcButton(
-                                label = primaryPlayLabel,
-                                onClick = {
-                                    val targetJfId = when {
-                                        hasCompletedOffline && !state.isTv -> movieOfflineItem?.jellyfinItemId
-                                        !item.resumeJellyfinItemId.isNullOrBlank() -> item.resumeJellyfinItemId
-                                        hasCompletedOffline -> movieOfflineItem?.jellyfinItemId
-                                        else -> null
+                            if (projectorPrimary) {
+                                val activeTvName = tvState?.connectedDeviceName?.takeIf { it.isNotBlank() }
+                                    ?: tvState?.selectedDeviceName?.takeIf { sel ->
+                                        sel.isNotBlank() && tvState.availableDevices.any {
+                                            it.deviceName.equals(sel, ignoreCase = true)
+                                        }
                                     }
-                                    val targetMediaType = if (state.isTv && !item.resumeJellyfinItemId.isNullOrBlank()) {
-                                        "episode"
-                                    } else {
-                                        state.mediaType
-                                    }
-                                    launchPhonePlayer(
-                                        targetJfId,
-                                        item.id,
-                                        targetMediaType,
-                                        if (state.isTv) item.resumeSeasonNumber else null,
-                                        if (state.isTv) item.resumeEpisodeNumber else null,
+                                    ?: tvState?.availableDevices?.firstOrNull()?.deviceName?.takeIf { it.isNotBlank() }
+                                    ?: tvState?.projectorName?.takeIf { it.isNotBlank() }
+                                    ?: "Lumio Arc 7"
+                                val tvResumable = item.resumePositionTicks > SeerrHelpers.RESUME_THRESHOLD_TICKS
+                                val tvPrimaryLabel = state.playOnTvStatus
+                                    ?: if (tvResumable) "Resume on $activeTvName" else "Play on $activeTvName"
+                                val hasMultipleTvs = (tvState?.availableDevices?.size ?: 0) > 1
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    DetailPrimaryTvPlayButton(
+                                        label = tvPrimaryLabel,
+                                        sentStatus = state.playOnTvStatus != null,
+                                        busy = state.playingOnTv,
+                                        enabled = !state.loading,
+                                        showSwitcher = hasMultipleTvs,
+                                        onClick = {
+                                            smartCast.cast(forcePicker = false) { picked ->
+                                                viewModel.playOnTv(
+                                                    sessionId = picked?.sessionId,
+                                                    deviceName = picked?.deviceName,
+                                                )
+                                            }
+                                        },
+                                        onOpenPicker = {
+                                            smartCast.cast(forcePicker = true) { picked ->
+                                                viewModel.playOnTv(
+                                                    sessionId = picked?.sessionId,
+                                                    deviceName = picked?.deviceName,
+                                                )
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f),
                                     )
-                                },
-                                variant = PcButtonVariant.Primary,
-                                icon = Icons.Rounded.PlayArrow,
-                                enabled = !state.loading,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(colors.surface)
+                                            .border(0.5.dp, colors.hairline, RoundedCornerShape(12.dp))
+                                            .pcHoverHighlight(enabled = !state.loading)
+                                            .clickable(
+                                                enabled = !state.loading,
+                                                role = Role.Button,
+                                                onClick = playOnPhoneAction,
+                                            ),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Smartphone,
+                                            contentDescription = "Play on phone",
+                                            tint = colors.text,
+                                            modifier = Modifier.size(21.dp),
+                                        )
+                                    }
+                                }
+                            } else {
+                                val effectiveResumeTicks = maxOf(
+                                    item.resumePositionTicks,
+                                    movieOfflineItem?.resumePositionTicks ?: 0L,
+                                )
+                                val primaryPlayLabel = SeerrHelpers.formatPlayButtonLabel(
+                                    resumePositionTicks = effectiveResumeTicks,
+                                    isOffline = hasCompletedOffline,
+                                    episodeLabel = if (state.isTv) item.resumeEpisodeLabel else null,
+                                )
+                                PcButton(
+                                    label = primaryPlayLabel,
+                                    onClick = playOnPhoneAction,
+                                    variant = PcButtonVariant.Primary,
+                                    icon = Icons.Rounded.PlayArrow,
+                                    enabled = !state.loading,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
 
                             val activeSyncGroups = state.matchingSyncPlayGroups
                             if (activeSyncGroups.isNotEmpty()) {
@@ -669,82 +744,7 @@ fun SeerrDetailScreen(
                                     )
                                 }
                             }
-                        }
 
-                        if (isAvailable) {
-                            val connectedDevice = tvState?.connectedDeviceName
-                            val playLabel = state.playOnTvStatus
-                                ?: connectedDevice?.let { "Play on $it" }
-                                ?: "Play on TV"
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                PcButton(
-                                    label = playLabel,
-                                    onClick = {
-                                        smartCast.cast(forcePicker = false) { picked ->
-                                            viewModel.playOnTv(
-                                                sessionId = picked?.sessionId,
-                                                deviceName = picked?.deviceName,
-                                            )
-                                        }
-                                    },
-                                    variant = PcButtonVariant.Subtle,
-                                    icon = if (state.playOnTvStatus != null) {
-                                        Icons.Rounded.Check
-                                    } else {
-                                        Icons.Rounded.Tv
-                                    },
-                                    busy = state.playingOnTv,
-                                    enabled = !state.loading && !state.playingOnTv,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .size(44.dp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(colors.surfaceRaised)
-                                        .clickable(enabled = !state.loading && !state.playingOnTv) {
-                                            smartCast.castWithSyncPlay(forcePicker = true) { picked, withSyncPlay ->
-                                                val matchingGroup = if (withSyncPlay) state.matchingSyncPlayGroups.firstOrNull()?.groupId else null
-                                                viewModel.playOnTv(
-                                                    sessionId = picked?.sessionId,
-                                                    deviceName = picked?.deviceName,
-                                                    startSyncPlay = withSyncPlay,
-                                                    syncPlayGroupId = matchingGroup,
-                                                )
-                                            }
-                                        },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Tv,
-                                        contentDescription = "Choose TV",
-                                        tint = colors.textDim,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                }
-                            }
-                            PcButton(
-                                label = "Play on ${tvState?.projectorName?.takeIf { it.isNotBlank() } ?: "Projector"} + SyncPlay",
-                                onClick = {
-                                    smartCast.castWithSyncPlay(forcePicker = false) { picked, _ ->
-                                        val matchingGroup = state.matchingSyncPlayGroups.firstOrNull()?.groupId
-                                        viewModel.playOnTv(
-                                            sessionId = picked?.sessionId,
-                                            deviceName = picked?.deviceName,
-                                            startSyncPlay = true,
-                                            syncPlayGroupId = matchingGroup,
-                                        )
-                                    }
-                                },
-                                variant = PcButtonVariant.Subtle,
-                                icon = Icons.Rounded.Group,
-                                enabled = !state.loading && !state.playingOnTv,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
                             if (state.playOnTvShowRemoteAction) {
                                 PcButton(
                                     label = "Open TV Remote",
@@ -787,141 +787,102 @@ fun SeerrDetailScreen(
                             )
                         }
 
-                        // Secondary utility row: Offline Download (for available Movies) + My List toggle
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            if (!state.isTv && (isAvailable || movieOfflineItem != null)) {
-                                val dl = movieOfflineItem
-                                val dlBusy = state.enqueuingDownloadKey == "movie:${state.tmdbId}"
-                                val (dlLabel, dlIcon, dlClick) = when (dl?.status) {
-                                    OfflineDownloadStatus.COMPLETED -> Triple(
-                                        "Downloaded",
-                                        Icons.Rounded.OfflinePin,
-                                        { pendingDeleteOffline = dl },
-                                    )
-                                    OfflineDownloadStatus.DOWNLOADING, OfflineDownloadStatus.QUEUED -> Triple(
-                                        if (dl.isTranscoding) "Encoding ${dl.progressPercent}%" else "${dl.progressPercent}% · Pause",
-                                        Icons.Rounded.Pause,
-                                        { viewModel.pauseOfflineDownload(dl.jellyfinItemId) },
-                                    )
-                                    OfflineDownloadStatus.PAUSED, OfflineDownloadStatus.FAILED -> Triple(
-                                        "Resume (${dl.progressPercent}%)",
-                                        Icons.Rounded.Download,
-                                        { viewModel.resumeOfflineDownload(dl.jellyfinItemId) },
-                                    )
-                                    null -> Triple(
-                                        "Download",
-                                        Icons.Rounded.Download,
-                                        { pendingDownloadMovie = true },
-                                    )
-                                }
-                                PcButton(
-                                    label = dlLabel,
-                                    onClick = dlClick,
-                                    variant = PcButtonVariant.Subtle,
-                                    icon = dlIcon,
-                                    busy = dlBusy,
-                                    enabled = !dlBusy,
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-
-                            PcButton(
-                                label = if (state.inWatchlist) "In My List" else "My List",
-                                onClick = viewModel::toggleWatchlist,
-                                variant = PcButtonVariant.Subtle,
-                                icon = if (state.inWatchlist) Icons.Rounded.Check else Icons.Rounded.Add,
-                                busy = state.togglingWatchlist,
-                                enabled = !state.togglingWatchlist,
-                                modifier = Modifier.weight(1f),
-                            )
-
-                            val primaryTrailerUrl = item.trailerUrl?.takeIf { it.isNotBlank() }
-                                ?: item.trailers.firstOrNull()?.url?.takeIf { it.isNotBlank() }
-                            if (primaryTrailerUrl != null) {
-                                PcButton(
-                                    label = "Trailer",
-                                    onClick = { openExternalUrl(primaryTrailerUrl) },
-                                    variant = PcButtonVariant.Subtle,
-                                    icon = Icons.Rounded.PlayCircleOutline,
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-                        }
-
-                        // Jellyfin utility row: Mark Watched / Unwatched + Online Subtitle Search (Movies)
+                        // Flat Netflix-style secondary icon+label strip (no pill boxes)
+                        val showDownload = !state.isTv && (isAvailable || movieOfflineItem != null)
+                        val primaryTrailerUrl = item.trailerUrl?.takeIf { it.isNotBlank() }
+                            ?: item.trailers.firstOrNull()?.url?.takeIf { it.isNotBlank() }
                         val watchedJfId = item.jellyfinItemId?.takeIf { it.isNotBlank() }
                             ?: item.resumeJellyfinItemId?.takeIf { it.isNotBlank() && !state.isTv }
                         val canToggleWatched = watchedJfId != null
                         val canSearchSubtitles = !state.isTv && watchedJfId != null
-                        if (canToggleWatched) {
+
+                        if (showDownload || primaryTrailerUrl != null || canToggleWatched || canSearchSubtitles) {
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 2.dp),
+                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Row(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(40.dp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(if (item.played) colors.accentSoft else colors.surfaceRaised)
-                                        .clickable(enabled = !state.togglingWatched, onClick = viewModel::toggleWatched)
-                                        .padding(horizontal = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterHorizontally),
-                                ) {
-                                    if (state.togglingWatched) {
-                                        CircularProgressIndicator(
-                                            color = colors.accent,
-                                            strokeWidth = 2.dp,
-                                            modifier = Modifier.size(15.dp),
-                                        )
-                                    } else {
-                                        Icon(
-                                            imageVector = Icons.Rounded.CheckCircle,
-                                            contentDescription = null,
-                                            tint = if (item.played) colors.accent else colors.textDim,
-                                            modifier = Modifier.size(17.dp),
-                                        )
+                                if (showDownload) {
+                                    val dl = movieOfflineItem
+                                    val dlBusy = state.enqueuingDownloadKey == "movie:${state.tmdbId}"
+                                    val dlLabel = when (dl?.status) {
+                                        OfflineDownloadStatus.COMPLETED -> "Downloaded"
+                                        OfflineDownloadStatus.DOWNLOADING ->
+                                            if (dl.isTranscoding) "Encoding" else "${dl.progressPercent}%"
+                                        OfflineDownloadStatus.QUEUED ->
+                                            if (dl.isTranscoding) "Encoding" else "Queued"
+                                        OfflineDownloadStatus.PAUSED, OfflineDownloadStatus.FAILED -> "Resume"
+                                        null -> "Download"
                                     }
-                                    Text(
-                                        text = if (item.played) "Watched" else "Mark watched",
-                                        color = if (item.played) colors.accent else colors.text,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
+                                    val dlIcon = when (dl?.status) {
+                                        OfflineDownloadStatus.COMPLETED -> Icons.Rounded.OfflinePin
+                                        OfflineDownloadStatus.DOWNLOADING, OfflineDownloadStatus.QUEUED -> Icons.Rounded.Pause
+                                        OfflineDownloadStatus.PAUSED, OfflineDownloadStatus.FAILED, null -> Icons.Rounded.Download
+                                    }
+                                    val dlActive = dl?.status == OfflineDownloadStatus.COMPLETED ||
+                                        dl?.status == OfflineDownloadStatus.DOWNLOADING ||
+                                        dl?.status == OfflineDownloadStatus.QUEUED
+                                    val dlProgress = if (dl?.status == OfflineDownloadStatus.DOWNLOADING) {
+                                        dl.progressFraction
+                                    } else {
+                                        null
+                                    }
+                                    val dlClick: () -> Unit = when (dl?.status) {
+                                        OfflineDownloadStatus.COMPLETED -> {
+                                            { pendingDeleteOffline = dl }
+                                        }
+                                        OfflineDownloadStatus.DOWNLOADING, OfflineDownloadStatus.QUEUED -> {
+                                            { viewModel.pauseOfflineDownload(dl.jellyfinItemId) }
+                                        }
+                                        OfflineDownloadStatus.PAUSED, OfflineDownloadStatus.FAILED -> {
+                                            { viewModel.resumeOfflineDownload(dl.jellyfinItemId) }
+                                        }
+                                        null -> {
+                                            { pendingDownloadMovie = true }
+                                        }
+                                    }
+                                    DetailActionStripItem(
+                                        label = dlLabel,
+                                        icon = dlIcon,
+                                        active = dlActive,
+                                        busy = dlBusy,
+                                        progressFraction = dlProgress,
+                                        enabled = !dlBusy,
+                                        onClick = dlClick,
+                                        modifier = Modifier.weight(1f),
                                     )
                                 }
+
+                                if (primaryTrailerUrl != null) {
+                                    DetailActionStripItem(
+                                        label = "Trailer",
+                                        icon = Icons.Rounded.PlayCircleOutline,
+                                        onClick = { openExternalUrl(primaryTrailerUrl) },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+
+                                if (canToggleWatched) {
+                                    DetailActionStripItem(
+                                        label = "Watched",
+                                        icon = if (item.played) Icons.Rounded.CheckCircle else Icons.Rounded.Check,
+                                        active = item.played,
+                                        busy = state.togglingWatched,
+                                        enabled = !state.togglingWatched,
+                                        onClick = viewModel::toggleWatched,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+
                                 if (canSearchSubtitles) {
-                                    Row(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .height(40.dp)
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .background(colors.surfaceRaised)
-                                            .clickable { viewModel.openSubtitleSearch(watchedJfId) }
-                                            .padding(horizontal = 12.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterHorizontally),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Subtitles,
-                                            contentDescription = null,
-                                            tint = colors.textDim,
-                                            modifier = Modifier.size(17.dp),
-                                        )
-                                        Text(
-                                            text = "Subtitles",
-                                            color = colors.text,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
+                                    DetailActionStripItem(
+                                        label = "Subtitles",
+                                        icon = Icons.Rounded.Subtitles,
+                                        onClick = { viewModel.openSubtitleSearch(watchedJfId) },
+                                        modifier = Modifier.weight(1f),
+                                    )
                                 }
                             }
                         }
@@ -2810,5 +2771,186 @@ private fun DownloadQualitySheet(
                 }
             }
         }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun DetailPrimaryTvPlayButton(
+    label: String,
+    sentStatus: Boolean,
+    busy: Boolean,
+    enabled: Boolean,
+    showSwitcher: Boolean,
+    onClick: () -> Unit,
+    onOpenPicker: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalPcColors.current
+    val isClickable = enabled && !busy
+    val bg = if (enabled) colors.accent else colors.surfaceRaised
+    val fg = if (enabled) colors.onAccent else colors.textFaint
+    val shape = RoundedCornerShape(12.dp)
+
+    Row(
+        modifier = modifier
+            .height(48.dp)
+            .clip(shape)
+            .background(bg)
+            .alpha(if (enabled && busy) 0.85f else 1f),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .pcHoverHighlight(enabled = isClickable)
+                .onSecondaryClick(enabled = isClickable) { onOpenPicker() }
+                .combinedClickable(
+                    enabled = isClickable,
+                    role = Role.Button,
+                    onClick = onClick,
+                    onLongClick = onOpenPicker,
+                )
+                .padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+        ) {
+            if (busy) {
+                CircularProgressIndicator(
+                    color = fg,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(18.dp),
+                )
+            } else {
+                Icon(
+                    imageVector = if (sentStatus) Icons.Rounded.Check else Icons.Rounded.Tv,
+                    contentDescription = null,
+                    tint = fg,
+                    modifier = Modifier.size(19.dp),
+                )
+            }
+            Text(
+                text = label,
+                color = fg,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (showSwitcher) {
+            Box(
+                modifier = Modifier
+                    .width(1.dp)
+                    .height(22.dp)
+                    .background(fg.copy(alpha = 0.22f)),
+            )
+            Box(
+                modifier = Modifier
+                    .width(42.dp)
+                    .fillMaxHeight()
+                    .pcHoverHighlight(enabled = isClickable)
+                    .clickable(
+                        enabled = isClickable,
+                        role = Role.Button,
+                        onClick = onOpenPicker,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = "Choose TV",
+                    tint = fg,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailActionStripItem(
+    label: String,
+    icon: ImageVector,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    active: Boolean = false,
+    busy: Boolean = false,
+    progressFraction: Float? = null,
+    enabled: Boolean = true,
+) {
+    val colors = LocalPcColors.current
+    val iconTint = when {
+        !enabled -> colors.textFaint
+        active -> colors.accent
+        else -> colors.text
+    }
+    val labelColor = when {
+        !enabled -> colors.textFaint
+        active -> colors.accent
+        else -> colors.textDim
+    }
+
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .pcHoverHighlight(enabled = enabled && !busy)
+            .clickable(
+                enabled = enabled && !busy,
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .padding(vertical = 8.dp, horizontal = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Box(
+            modifier = Modifier.size(24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            when {
+                busy -> {
+                    CircularProgressIndicator(
+                        color = colors.accent,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                progressFraction != null -> {
+                    CircularProgressIndicator(
+                        progress = { progressFraction.coerceIn(0.05f, 1f) },
+                        color = colors.accent,
+                        trackColor = colors.meterTrack,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(22.dp),
+                    )
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = colors.accent,
+                        modifier = Modifier.size(12.dp),
+                    )
+                }
+                else -> {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = iconTint,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+            }
+        }
+        Text(
+            text = label,
+            color = labelColor,
+            style = TabularNumStyle.copy(
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+            ),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }

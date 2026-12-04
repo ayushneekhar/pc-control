@@ -60,6 +60,7 @@ data class SeerrDetailUiState(
     // Offline downloads & Tailscale-only notice
     val enqueuingDownloadKey: String? = null,
     val tailscaleNotice: String? = null,
+    val isTailscaleActive: Boolean = true,
     // TV Request season picker
     val selectedSeasons: Set<Int> = emptySet(),
     val showSeasonSheet: Boolean = false,
@@ -137,6 +138,7 @@ class SeerrDetailViewModel(
             item = seed,
             loading = tmdbId > 0,
             inWatchlist = watchlistKey in repository.getCachedWatchlistIds(),
+            isTailscaleActive = isTailscaleActive(),
             error = if (tmdbId > 0) null else "Missing media ID",
         ),
     )
@@ -248,6 +250,13 @@ class SeerrDetailViewModel(
     init {
         prefs?.let { appPrefs ->
             _uiState.update { it.copy(preferredDownloadProfile = appPrefs.current.value.watchDownloadProfile) }
+        }
+        transportManager?.let { tm ->
+            viewModelScope.launch {
+                tm.activeTransport.collect {
+                    _uiState.update { st -> st.copy(isTailscaleActive = isTailscaleActive()) }
+                }
+            }
         }
         if (tmdbId > 0) {
             load()

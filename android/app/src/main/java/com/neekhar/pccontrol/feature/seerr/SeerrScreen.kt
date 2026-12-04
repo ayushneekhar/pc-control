@@ -529,18 +529,17 @@ fun SeerrScreen(
                         }
                     }
                 } else {
-                    // Top filter pill strip: All · In Library · Downloads · Movies · TV · My List · Requests
+                    // Top filter pill strip: All · In Library · Downloads · Movies · TV · Requests
                     item(key = "watch_tabs") {
                         LazyRow(
                             modifier = Modifier.fillMaxWidth(),
                             contentPadding = PaddingValues(horizontal = PcDimens.ScreenPad),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            items(WatchTab.entries, key = { it.id }) { tab ->
+                            items(WatchTab.entries.filter { it != WatchTab.MY_LIST }, key = { it.id }) { tab ->
                                 val badgeCount = when (tab) {
                                     WatchTab.DOWNLOADS -> offlineItems.size.takeIf { it > 0 }
                                     WatchTab.REQUESTS -> state.pendingRequestsBadge.takeIf { it > 0 }
-                                    WatchTab.MY_LIST -> state.watchlistIds.size.takeIf { it > 0 }
                                     WatchTab.LIBRARY -> state.watchHome?.libraryCount?.takeIf { it > 0 }
                                     else -> null
                                 }
@@ -577,8 +576,6 @@ fun SeerrScreen(
                                     item(key = "hero_carousel") {
                                         WatchHeroCarousel(
                                             items = heroItems,
-                                            watchlistIds = state.watchlistIds,
-                                            busyWatchlistKey = state.busyWatchlistKey,
                                             playingOnTvKey = state.playingOnTvKey,
                                             busyMovieId = state.busyMovieId,
                                             resolveImageUrl = viewModel::resolveImageUrl,
@@ -616,7 +613,6 @@ fun SeerrScreen(
                                                     openWatchItem(hero)
                                                 }
                                             },
-                                            onToggleWatchlist = { hero -> viewModel.toggleWatchlist(hero) },
                                             onOpenDetail = { hero -> openWatchItem(hero) },
                                         )
                                     }
@@ -720,7 +716,6 @@ fun SeerrScreen(
                                                     WatchPosterRailCard(
                                                         item = item,
                                                         resolveImageUrl = viewModel::resolveImageUrl,
-                                                        inWatchlist = "${item.mediaType}:${item.id}" in state.watchlistIds,
                                                         onClick = { openWatchItem(item) },
                                                         onPlay = if (item.status == SeerrStatus.AVAILABLE || !item.jellyfinItemId.isNullOrBlank()) {
                                                             {
@@ -732,11 +727,6 @@ fun SeerrScreen(
                                                                     null,
                                                                 )
                                                             }
-                                                        } else {
-                                                            null
-                                                        },
-                                                        onToggleWatchlist = if (item.id > 0) {
-                                                            { viewModel.toggleWatchlist(item) }
                                                         } else {
                                                             null
                                                         },
@@ -783,7 +773,10 @@ fun SeerrScreen(
 
                                 // 5. Discovery Carousels (Trending, Popular Movies, Popular TV, Upcoming, Genres, Networks)
                                 home.rails.forEach { rail ->
-                                    if (rail.items.isNotEmpty()) {
+                                    val isMyListRail = rail.id == "watchlist" ||
+                                        rail.id == "my_list" ||
+                                        rail.title.equals("My List", ignoreCase = true)
+                                    if (rail.items.isNotEmpty() && !isMyListRail) {
                                         item(key = "rail_header:${rail.id}") {
                                             Box(modifier = Modifier.padding(horizontal = PcDimens.ScreenPad)) {
                                                 PcSectionLabel(
@@ -817,7 +810,6 @@ fun SeerrScreen(
                                                         WatchPosterRailCard(
                                                             item = item,
                                                             resolveImageUrl = viewModel::resolveImageUrl,
-                                                            inWatchlist = "${item.mediaType}:${item.id}" in state.watchlistIds,
                                                             onClick = { openWatchItem(item) },
                                                             onPlay = if (item.status == SeerrStatus.AVAILABLE || !item.jellyfinItemId.isNullOrBlank()) {
                                                                 {
@@ -829,11 +821,6 @@ fun SeerrScreen(
                                                                         null,
                                                                     )
                                                                 }
-                                                            } else {
-                                                                null
-                                                            },
-                                                            onToggleWatchlist = if (item.id > 0) {
-                                                                { viewModel.toggleWatchlist(item) }
                                                             } else {
                                                                 null
                                                             },
@@ -1156,7 +1143,6 @@ fun SeerrScreen(
                                                 WatchPosterGridCard(
                                                     item = item,
                                                     resolveImageUrl = viewModel::resolveImageUrl,
-                                                    inWatchlist = "${item.mediaType}:${item.id}" in state.watchlistIds,
                                                     onClick = { openWatchItem(item) },
                                                     onPlay = if (item.status == SeerrStatus.AVAILABLE || !item.jellyfinItemId.isNullOrBlank()) {
                                                         {
@@ -1168,11 +1154,6 @@ fun SeerrScreen(
                                                                 null,
                                                             )
                                                         }
-                                                    } else {
-                                                        null
-                                                    },
-                                                    onToggleWatchlist = if (item.id > 0) {
-                                                        { viewModel.toggleWatchlist(item) }
                                                     } else {
                                                         null
                                                     },
@@ -1424,8 +1405,6 @@ fun SeerrScreen(
 @Composable
 private fun WatchHeroCarousel(
     items: List<WatchItem>,
-    watchlistIds: Set<String>,
-    busyWatchlistKey: String?,
     playingOnTvKey: String?,
     busyMovieId: Int?,
     resolveImageUrl: (String?) -> String?,
@@ -1433,7 +1412,6 @@ private fun WatchHeroCarousel(
     onPlayOnPhone: (WatchItem, OfflineWatchItem?) -> Unit,
     onPlayOnTv: (WatchItem, forcePicker: Boolean) -> Unit,
     onRequest: (WatchItem) -> Unit,
-    onToggleWatchlist: (WatchItem) -> Unit,
     onOpenDetail: (WatchItem) -> Unit,
 ) {
     if (items.isEmpty()) return
@@ -1602,22 +1580,17 @@ private fun WatchHeroCarousel(
             label = "hero_foreground",
             modifier = Modifier.fillMaxSize(),
         ) { slideItem ->
-            val heroKey = SeerrHelpers.watchlistKey(slideItem.mediaType, slideItem.id)
-            val inWatchlist = heroKey in watchlistIds
             val heroOffline = findCompletedOffline(slideItem.jellyfinItemId, slideItem.id, slideItem.mediaType)
             WatchHeroSlideForeground(
                 item = slideItem,
                 resolvedLogoUrl = resolveImageUrl(slideItem.logoUrl),
                 offlineItem = heroOffline,
-                inWatchlist = inWatchlist,
-                busyWatchlist = busyWatchlistKey == heroKey,
                 busyPlayOnTv = playingOnTvKey == "hero:${slideItem.mediaType}:${slideItem.id}",
                 busyRequest = busyMovieId == slideItem.id,
                 hasMultipleSlides = items.size > 1,
                 onPlayOnPhone = { onPlayOnPhone(slideItem, heroOffline) },
                 onPlayOnTv = { forcePicker -> onPlayOnTv(slideItem, forcePicker) },
                 onRequest = { onRequest(slideItem) },
-                onToggleWatchlist = { onToggleWatchlist(slideItem) },
                 onOpenDetail = { onOpenDetail(slideItem) },
             )
         }
@@ -1679,15 +1652,12 @@ private fun WatchHeroSlideForeground(
     item: WatchItem,
     resolvedLogoUrl: String?,
     offlineItem: OfflineWatchItem?,
-    inWatchlist: Boolean,
-    busyWatchlist: Boolean,
     busyPlayOnTv: Boolean,
     busyRequest: Boolean,
     hasMultipleSlides: Boolean,
     onPlayOnPhone: () -> Unit,
     onPlayOnTv: (forcePicker: Boolean) -> Unit,
     onRequest: () -> Unit,
-    onToggleWatchlist: () -> Unit,
     onOpenDetail: () -> Unit,
 ) {
     val colors = LocalPcColors.current
@@ -1866,45 +1836,6 @@ private fun WatchHeroSlideForeground(
                             )
                         }
                     }
-                }
-
-                // My List toggle
-                Row(
-                    modifier = Modifier
-                        .height(38.dp)
-                        .clip(RoundedCornerShape(PcDimens.RadiusSm))
-                        .background(if (inWatchlist) colors.accentSoft else colors.mediaChip)
-                        .border(
-                            width = 0.5.dp,
-                            color = if (inWatchlist) colors.accent.copy(alpha = 0.5f) else colors.mediaChipBorder,
-                            shape = RoundedCornerShape(PcDimens.RadiusSm),
-                        )
-                        .clickable(enabled = !busyWatchlist, onClick = onToggleWatchlist)
-                        .padding(horizontal = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    if (busyWatchlist) {
-                        CircularProgressIndicator(
-                            color = colors.onMedia,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(14.dp),
-                        )
-                    } else {
-                        Icon(
-                            imageVector = if (inWatchlist) Icons.Rounded.Check else Icons.Rounded.Add,
-                            contentDescription = if (inWatchlist) "In My List" else "Add to My List",
-                            tint = if (inWatchlist) colors.accent else colors.onMedia,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                    Text(
-                        text = "My List",
-                        color = if (inWatchlist) colors.accent else colors.onMedia,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                    )
                 }
 
                 // Info icon button when primary button is Play or Request

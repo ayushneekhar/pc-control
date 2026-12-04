@@ -8,6 +8,7 @@ import com.neekhar.pccontrol.core.network.ApiTransportManager
 import com.neekhar.pccontrol.feature.watch.downloads.OfflineWatchItem
 import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadEnqueueResult
 import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadManager
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -22,6 +23,7 @@ import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class SeerrCollectionSheetState(
     val visible: Boolean = false,
@@ -104,7 +106,6 @@ class SeerrViewModel(
         const val TAILSCALE_GUARD_MESSAGE = "Connect to Tailscale to stream or download video"
     }
 
-    private val cachedHome = repository.getCachedWatchHome()
     private val emptyOfflineFlow = MutableStateFlow<List<OfflineWatchItem>>(emptyList())
     val offlineDownloads: StateFlow<List<OfflineWatchItem>>
         get() = downloadManager?.items ?: emptyOfflineFlow
@@ -178,11 +179,7 @@ class SeerrViewModel(
 
     private val _uiState = MutableStateFlow(
         SeerrUiState(
-            watchHome = cachedHome,
-            loadingHome = cachedHome == null,
-            watchlistIds = cachedHome?.watchlistIds?.toSet().orEmpty(),
-            requests = repository.getCachedRequests(),
-            counts = repository.getCachedCounts(),
+            loadingHome = true,
         ),
     )
     val uiState: StateFlow<SeerrUiState> = _uiState.asStateFlow()
@@ -203,6 +200,24 @@ class SeerrViewModel(
     private var noticeClearJob: Job? = null
 
     init {
+        viewModelScope.launch {
+            val (cachedHome, cachedReqs, cachedCounts) = withContext(Dispatchers.IO) {
+                Triple(
+                    repository.getCachedWatchHome(),
+                    repository.getCachedRequests(),
+                    repository.getCachedCounts(),
+                )
+            }
+            _uiState.update { cur ->
+                cur.copy(
+                    watchHome = cur.watchHome ?: cachedHome,
+                    loadingHome = if (cur.watchHome == null && cachedHome != null) false else cur.loadingHome,
+                    watchlistIds = cur.watchlistIds.ifEmpty { cachedHome?.watchlistIds?.toSet().orEmpty() },
+                    requests = cur.requests ?: cachedReqs,
+                    counts = cur.counts ?: cachedCounts,
+                )
+            }
+        }
         viewModelScope.launch {
             queryFlow
                 .debounce(SEARCH_DEBOUNCE_MS)

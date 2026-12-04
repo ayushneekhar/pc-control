@@ -37,6 +37,8 @@ import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.VideocamOff
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -69,6 +71,7 @@ import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.MonoTextStyle
 import com.neekhar.pccontrol.core.theme.tabular
+import com.neekhar.pccontrol.feature.home.CatCamState
 import com.neekhar.pccontrol.core.ui.PcBottomSheet
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
@@ -207,6 +210,18 @@ fun SettingsScreen(
                                 busy = state.kbdLockBusy,
                                 error = state.kbdLockError,
                                 onToggle = viewModel::toggleKbdLock,
+                            )
+                            HorizontalDivider(
+                                modifier = Modifier.padding(start = 52.dp),
+                                color = colors.hairline,
+                                thickness = 0.5.dp,
+                            )
+                            CatCamsListRow(
+                                state = state.catCamState,
+                                pending = state.catCamPending,
+                                busy = state.catCamBusy,
+                                error = state.catCamError,
+                                onToggle = viewModel::toggleCatCam,
                             )
                             HorizontalDivider(
                                 modifier = Modifier.padding(start = 52.dp),
@@ -525,6 +540,85 @@ private fun KeyboardLockListRow(
                 checked = enabled,
                 onCheckedChange = onToggle,
                 enabled = state != null && !unavailable && !busy,
+            )
+        }
+
+        if (!error.isNullOrBlank()) {
+            PcErrorBanner(message = error)
+        }
+    }
+}
+
+@Composable
+private fun CatCamsListRow(
+    state: CatCamState?,
+    pending: Boolean?,
+    busy: Boolean,
+    error: String?,
+    onToggle: (Boolean) -> Unit,
+) {
+    val colors = LocalPcColors.current
+    val type = LocalPcType.current
+    val enabled = pending ?: state?.enabled ?: false
+    val statusText = when {
+        busy -> if (enabled) "Starting…" else "Stopping…"
+        state == null -> "Checking…"
+        enabled -> "On · Shown on Home"
+        else -> "Off · Hidden on Home"
+    }
+    val dotColor = when {
+        busy -> colors.warn
+        state == null -> colors.textFaint
+        enabled -> colors.ok
+        else -> colors.textFaint
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Icon(
+                imageVector = if (enabled) Icons.Rounded.Videocam else Icons.Rounded.VideocamOff,
+                contentDescription = null,
+                tint = colors.textDim,
+                modifier = Modifier.size(20.dp),
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = "Cat cams",
+                    color = colors.text,
+                    style = type.cardTitle,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    PcStatusDot(color = dotColor, size = 6.dp)
+                    Text(
+                        text = statusText,
+                        color = colors.textFaint,
+                        style = type.caption,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            PcSwitch(
+                checked = enabled,
+                onCheckedChange = onToggle,
+                enabled = state != null && !busy,
             )
         }
 

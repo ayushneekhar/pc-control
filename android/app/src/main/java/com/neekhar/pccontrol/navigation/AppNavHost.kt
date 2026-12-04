@@ -94,6 +94,7 @@ import androidx.compose.ui.unit.sp
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination
@@ -285,7 +286,13 @@ fun PcAppShell(
     val settingsViewModel: SettingsViewModel = viewModel(
         key = "pc_settings_vm",
         factory = simpleViewModelFactory {
-            SettingsViewModel(container.apiClient, container.prefs, settingsPlatformBridge, autoLoad = false)
+            SettingsViewModel(
+                api = container.apiClient,
+                prefs = container.prefs,
+                platform = settingsPlatformBridge,
+                autoLoad = false,
+                cache = container.cache,
+            )
         },
     )
     val agentSettingsViewModel: AgentSettingsViewModel = viewModel(
@@ -322,8 +329,14 @@ fun PcAppShell(
         },
     )
 
-    val rootState by rootViewModel.uiState.collectAsStateWithLifecycle()
-    val rootPendingCount = rootState.waitingCount
+    LifecycleStartEffect(rootViewModel) {
+        rootViewModel.setAppForeground(true)
+        onStopOrDispose {
+            rootViewModel.setAppForeground(false)
+        }
+    }
+
+    val rootPendingCount by rootViewModel.waitingCount.collectAsStateWithLifecycle()
 
     // In-memory seeds for instant Seerr detail & person headers
     val seerrItemSeeds = remember { mutableStateMapOf<String, SeerrItem>() }

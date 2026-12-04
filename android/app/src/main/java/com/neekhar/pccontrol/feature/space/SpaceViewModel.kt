@@ -3,6 +3,7 @@ package com.neekhar.pccontrol.feature.space
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.neekhar.pccontrol.core.network.ApiResult
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -16,6 +17,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
 
 enum class SpaceConfirmAction {
@@ -167,18 +169,7 @@ class SpaceViewModel(
     autoLoad: Boolean = true,
 ) : ViewModel() {
 
-    private val initialLocal: SpaceResponse? =
-        repository.getCachedSpace(SpaceScope.ALL) ?: repository.getCachedSpace(SpaceScope.WATCHED)
-    private val initialDrive: DriveStatusResponse? = repository.getCachedDrive()
-
-    private val _uiState = MutableStateFlow(
-        SpaceUiState(
-            localData = initialLocal,
-            driveData = initialDrive,
-            jobs = initialDrive?.jobs.orEmpty(),
-            posterUrls = repository.getCachedPosters(),
-        ),
-    )
+    private val _uiState = MutableStateFlow(SpaceUiState())
     val uiState: StateFlow<SpaceUiState> = _uiState.asStateFlow()
 
     private var sseJob: Job? = null
@@ -187,18 +178,37 @@ class SpaceViewModel(
     private val posterSemaphore = Semaphore(permits = 4)
     private val attemptedPosterKeys = ConcurrentHashMap.newKeySet<String>()
     private var jobsSeq: Long = 0L
-    private var prevJobStatuses: Map<String, String> =
-        initialDrive?.jobs?.associate { it.id to it.status }.orEmpty()
+    private var prevJobStatuses: Map<String, String> = emptyMap()
 
     init {
-        initialLocal?.candidates?.let { resolveMissingCandidatePosters(it) }
-        initialDrive?.items?.let { resolveMissingDrivePosters(it) }
+        viewModelScope.launch {
+            val (cachedLocal, cachedDrive, cachedPosters) = withContext(Dispatchers.IO) {
+                Triple(
+                    repository.getCachedSpace(SpaceScope.ALL) ?: repository.getCachedSpace(SpaceScope.WATCHED),
+                    repository.getCachedDrive(),
+                    repository.getCachedPosters(),
+                )
+            }
+            if (prevJobStatuses.isEmpty() && cachedDrive != null) {
+                prevJobStatuses = cachedDrive.jobs.associate { it.id to it.status }
+            }
+            _uiState.update { cur ->
+                cur.copy(
+                    localData = cur.localData ?: cachedLocal,
+                    driveData = cur.driveData ?: cachedDrive,
+                    jobs = cur.jobs.ifEmpty { cachedDrive?.jobs.orEmpty() },
+                    posterUrls = if (cur.posterUrls.isEmpty()) cachedPosters else (cachedPosters + cur.posterUrls),
+                )
+            }
+        }
         if (autoLoad) {
             loadAll(forceDrive = false)
         }
     }
 
     fun onScreenResume() {
+        _uiState.value.localData?.candidates?.let { resolveMissingCandidatePosters(it) }
+        _uiState.value.driveData?.items?.let { resolveMissingDrivePosters(it) }
         if (loadAllJob?.isActive == true || _uiState.value.isRefreshing) return
         loadAll(forceDrive = false)
     }

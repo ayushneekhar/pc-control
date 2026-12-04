@@ -21,6 +21,7 @@ class WatchOfflineStore(
     private val indexFile: File,
     val mediaRootDir: File,
     private val json: Json = DefaultStoreJson,
+    deferLoad: Boolean = false,
 ) {
     private val lock = Any()
     private val persistLock = Any()
@@ -28,7 +29,9 @@ class WatchOfflineStore(
     val items: StateFlow<List<OfflineWatchItem>> = _items.asStateFlow()
 
     init {
-        loadFromDisk()
+        if (!deferLoad) {
+            loadFromDisk()
+        }
     }
 
     fun itemDir(jellyfinItemId: String): File = File(mediaRootDir, jellyfinItemId)
@@ -170,7 +173,7 @@ class WatchOfflineStore(
         }
     }
 
-    private fun loadFromDisk() {
+    fun loadFromDisk() {
         synchronized(lock) {
             if (!indexFile.isFile) {
                 _items.value = emptyList()

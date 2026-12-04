@@ -59,6 +59,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -84,6 +85,7 @@ import coil3.compose.AsyncImage
 import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import coil3.request.crossfade
+import com.neekhar.pccontrol.core.network.ApiTransport
 import com.neekhar.pccontrol.core.network.PcApiClient
 import com.neekhar.pccontrol.core.storage.LocalCache
 import com.neekhar.pccontrol.core.theme.LocalPcColors
@@ -116,7 +118,9 @@ import com.neekhar.pccontrol.feature.tvremote.TvRemoteFormatters
 import com.neekhar.pccontrol.feature.tvremote.TvRemoteUiState
 import com.neekhar.pccontrol.feature.tvremote.TvRemoteViewModel
 import com.neekhar.pccontrol.feature.watch.player.WatchMediaSegment
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.isActive
 import okhttp3.OkHttpClient
 import org.webrtc.VideoTrack
 import java.util.Locale
@@ -145,6 +149,7 @@ fun HomeScreen(
     viewModel: HomeViewModel = viewModel(factory = HomeViewModel.factory(api, cache)),
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val activeTransport by api.activeTransport.collectAsStateWithLifecycle()
     val tvState: TvRemoteUiState? = if (tvRemoteViewModel != null) {
         tvRemoteViewModel.uiState.collectAsStateWithLifecycle().value
     } else {
@@ -167,6 +172,7 @@ fun HomeScreen(
         state = state,
         okHttpClient = api.okHttpClient,
         isResumed = isResumed,
+        isTailscale = activeTransport == ApiTransport.TAILSCALE,
         tvState = tvState,
         resolveTvImageUrl = { path -> tvRemoteViewModel?.resolveImageUrl(path) },
         onToggleTvPlayPause = { tvRemoteViewModel?.togglePlayPause() },
@@ -176,7 +182,6 @@ fun HomeScreen(
             viewModel.refresh(isPullToRefresh = true)
             tvRemoteViewModel?.refreshNow(userInitiated = false)
         },
-        onEnableCatCams = viewModel::enableCatCams,
         onOpenVitals = onOpenVitals,
         onOpenServices = onOpenServices,
         onOpenCams = onOpenCams,
@@ -195,7 +200,6 @@ fun HomeScreen(
 fun HomeScreenContent(
     state: HomeUiState,
     onRefresh: () -> Unit,
-    onEnableCatCams: () -> Unit,
     onOpenVitals: () -> Unit,
     onOpenServices: () -> Unit,
     onOpenCams: (initialTab: String?) -> Unit,
@@ -208,6 +212,7 @@ fun HomeScreenContent(
     modifier: Modifier = Modifier,
     okHttpClient: OkHttpClient? = null,
     isResumed: Boolean = false,
+    isTailscale: Boolean = true,
     tvState: TvRemoteUiState? = null,
     resolveTvImageUrl: (String?) -> String? = { null },
     onToggleTvPlayPause: () -> Unit = {},
@@ -225,13 +230,19 @@ fun HomeScreenContent(
             visible.isEmpty() || visible.any { it.key == "cameras" }
         }
     }
-    val heroLiveEnabled = isResumed &&
+    val snapshotsEnabled = isTailscale &&
+        isResumed &&
         isCamerasVisible &&
         state.catCamEnabled &&
-        !state.catCamBusy &&
         !state.isOffline &&
-        state.baseUrl.isNotBlank() &&
-        okHttpClient != null
+        state.baseUrl.isNotBlank()
+    val heroLiveEnabled = snapshotsEnabled && okHttpClient != null
+
+    LaunchedEffect(heroLiveEnabled) {
+        if (heroLiveEnabled) {
+            WebRtcRuntime.prewarmAsync(context)
+        }
+    }
 
     val homeTitle = remember(state.info?.host, state.baseUrl) {
         formatHomeTitle(state.info?.host, fallbackUrl = state.baseUrl)
@@ -393,9 +404,9 @@ fun HomeScreenContent(
                     }
                 }
 
-                // Cameras section: exact 24.dp above label, 8.dp from label to card, full 48.dp action touch targets
-                item(key = "cameras") {
-                    if (state.catCamEnabled) {
+                // Cameras section: rendered only when Cat Cams are enabled in Settings
+                if (state.catCamEnabled) {
+                    item(key = "cameras") {
                         Column(
                             modifier = Modifier.padding(horizontal = PcDimens.ScreenPad),
                         ) {
@@ -430,27 +441,12 @@ fun HomeScreenContent(
                             }
                             CamerasMosaicCard(
                                 baseUrl = state.baseUrl,
-                                tick = state.camTick,
                                 okHttpClient = okHttpClient,
+                                snapshotsEnabled = snapshotsEnabled,
                                 heroLiveEnabled = heroLiveEnabled,
                                 detectState = state.detectState,
                                 latestSighting = state.latestSighting,
                                 onClick = { onOpenCams(null) },
-                            )
-                        }
-                    } else {
-                        Box(
-                            modifier = Modifier.padding(
-                                start = PcDimens.ScreenPad,
-                                end = PcDimens.ScreenPad,
-                                top = PcDimens.Space6,
-                            ),
-                        ) {
-                            CatCamsOffCard(
-                                busy = state.catCamBusy,
-                                error = state.catCamError,
-                                onEnable = onEnableCatCams,
-                                onOpenCams = { onOpenCams(null) },
                             )
                         }
                     }
@@ -605,8 +601,8 @@ private fun NeedsAttentionRow(
 @Composable
 private fun CamerasMosaicCard(
     baseUrl: String,
-    tick: Long,
     okHttpClient: OkHttpClient?,
+    snapshotsEnabled: Boolean,
     heroLiveEnabled: Boolean,
     detectState: DetectState?,
     latestSighting: CatSighting?,
@@ -616,6 +612,16 @@ private fun CamerasMosaicCard(
     val type = LocalPcType.current
     val loadedCams = remember { mutableStateMapOf<String, Boolean>() }
     val liveCount = HOME_CAMS.count { loadedCams[it.id] == true }
+
+    // Local 3.5s snapshot ticker scoped to CamerasMosaicCard so HomeScreenContent never recomposes on ticks.
+    var tick by remember { mutableLongStateOf(1L) }
+    LaunchedEffect(snapshotsEnabled) {
+        if (!snapshotsEnabled) return@LaunchedEffect
+        while (isActive) {
+            delay(HOME_CAM_SNAPSHOT_POLL_MS)
+            tick += 1L
+        }
+    }
 
     PcCard(
         contentPadding = PaddingValues(0.dp),
@@ -632,6 +638,7 @@ private fun CamerasMosaicCard(
                 cam = HOME_CAMS[0],
                 baseUrl = baseUrl,
                 tick = tick,
+                snapshotsEnabled = snapshotsEnabled,
                 okHttpClient = okHttpClient,
                 liveEnabled = heroLiveEnabled,
                 onLoadState = { loaded -> loadedCams[HOME_CAMS[0].id] = loaded },
@@ -649,6 +656,7 @@ private fun CamerasMosaicCard(
                     cam = HOME_CAMS[1],
                     baseUrl = baseUrl,
                     tick = tick,
+                    snapshotsEnabled = snapshotsEnabled,
                     onLoadState = { loaded -> loadedCams[HOME_CAMS[1].id] = loaded },
                     modifier = Modifier
                         .weight(1f)
@@ -658,6 +666,7 @@ private fun CamerasMosaicCard(
                     cam = HOME_CAMS[2],
                     baseUrl = baseUrl,
                     tick = tick,
+                    snapshotsEnabled = snapshotsEnabled,
                     onLoadState = { loaded -> loadedCams[HOME_CAMS[2].id] = loaded },
                     modifier = Modifier
                         .weight(1f)
@@ -703,11 +712,14 @@ private fun CamerasMosaicCard(
     }
 }
 
+private const val HOME_CAM_SNAPSHOT_POLL_MS = 3_500L
+
 @Composable
 private fun CameraHeroLiveTile(
     cam: CamDefinition,
     baseUrl: String,
     tick: Long,
+    snapshotsEnabled: Boolean,
     okHttpClient: OkHttpClient?,
     liveEnabled: Boolean,
     onLoadState: (Boolean) -> Unit,
@@ -766,8 +778,8 @@ private fun CameraHeroLiveTile(
         snapshotTick = tick
     }
 
-    val url = remember(baseUrl, cam.id, snapshotTick) {
-        if (baseUrl.isBlank()) null else "$baseUrl/api/frame.jpeg?src=${cam.id}&t=$snapshotTick"
+    val url = remember(baseUrl, cam.id, snapshotTick, snapshotsEnabled) {
+        if (!snapshotsEnabled || baseUrl.isBlank()) null else "$baseUrl/api/frame.jpeg?src=${cam.id}&t=$snapshotTick"
     }
 
     val request = remember(url, context) {
@@ -823,7 +835,7 @@ private fun CameraHeroLiveTile(
         if (videoTrack != null) {
             WebRtcLivePlayer(
                 videoTrack = videoTrack,
-                zoomable = true,
+                zoomable = false,
                 onFirstFrameRendered = { firstFrameRendered = true },
                 modifier = Modifier.fillMaxSize(),
             )
@@ -885,6 +897,7 @@ private fun CameraSnapshotTile(
     cam: CamDefinition,
     baseUrl: String,
     tick: Long,
+    snapshotsEnabled: Boolean,
     onLoadState: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -900,8 +913,8 @@ private fun CameraSnapshotTile(
         }
     }
 
-    val url = remember(baseUrl, cam.id, tick) {
-        if (baseUrl.isBlank()) null else "$baseUrl/api/frame.jpeg?src=${cam.id}&t=$tick"
+    val url = remember(baseUrl, cam.id, tick, snapshotsEnabled) {
+        if (!snapshotsEnabled || baseUrl.isBlank()) null else "$baseUrl/api/frame.jpeg?src=${cam.id}&t=$tick"
     }
 
     val request = remember(url, context) {
@@ -1007,55 +1020,6 @@ private fun CameraTileShimmer(modifier: Modifier = Modifier) {
         end = Offset(startX + 260f, 160f),
     )
     Box(modifier = modifier.background(brush))
-}
-
-@Composable
-private fun CatCamsOffCard(
-    busy: Boolean,
-    error: String?,
-    onEnable: () -> Unit,
-    onOpenCams: () -> Unit,
-) {
-    val colors = LocalPcColors.current
-    val type = LocalPcType.current
-    PcCard(onClick = onOpenCams) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.VideocamOff,
-                contentDescription = null,
-                tint = colors.textFaint,
-                modifier = Modifier.size(22.dp),
-            )
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                Text(
-                    text = "Cat cams off",
-                    color = colors.text,
-                    style = type.cardTitle,
-                )
-                Text(
-                    text = error ?: "Streams & cat detection are paused",
-                    color = if (error != null) colors.bad else colors.textFaint,
-                    style = type.caption,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            PcButton(
-                label = "Enable",
-                onClick = onEnable,
-                variant = PcButtonVariant.Primary,
-                busy = busy,
-                compact = true,
-            )
-        }
-    }
 }
 
 @Composable

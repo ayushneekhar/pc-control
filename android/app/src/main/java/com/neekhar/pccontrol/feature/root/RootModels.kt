@@ -84,6 +84,18 @@ data class RootDecideResponse(
     val error: String? = null,
 )
 
+@Serializable
+data class RootSseHello(
+    val rootd: String = "unknown",
+    val pending: List<RootRequest> = emptyList(),
+)
+
+@Serializable
+data class RootSseRootd(
+    val state: String = "unknown",
+    val pending: List<RootRequest>? = null,
+)
+
 sealed interface SignOutcome {
     data class Signed(val signatureBase64: String) : SignOutcome
     data object Cancelled : SignOutcome

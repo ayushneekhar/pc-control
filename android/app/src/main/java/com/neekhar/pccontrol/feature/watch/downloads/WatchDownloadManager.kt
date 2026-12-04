@@ -62,36 +62,43 @@ class WatchDownloadManager(
 ) {
     private val appContext: Context = context.applicationContext
 
-    private val mediaRootDir: File = run {
+    private val mediaRootDir: File by lazy {
         val ext = appContext.getExternalFilesDir(Environment.DIRECTORY_MOVIES)
         File(ext ?: appContext.filesDir, "watch_offline").apply { mkdirs() }
     }
 
     private val indexFile: File = File(appContext.filesDir, "watch_offline_index.json")
 
-    val store: WatchOfflineStore = WatchOfflineStore(
-        indexFile = indexFile,
-        mediaRootDir = mediaRootDir,
-        json = api.json,
-    )
+    val store: WatchOfflineStore by lazy {
+        WatchOfflineStore(
+            indexFile = indexFile,
+            mediaRootDir = mediaRootDir,
+            json = api.json,
+            deferLoad = true,
+        )
+    }
 
     val items: StateFlow<List<OfflineWatchItem>>
         get() = store.items
 
-    private val downloadClient: OkHttpClient = OkHttpClient.Builder()
-        .protocols(listOf(Protocol.HTTP_1_1))
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(90, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
-        .callTimeout(0, TimeUnit.MILLISECONDS)
-        .retryOnConnectionFailure(true)
-        .build()
+    private val downloadClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(90, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .callTimeout(0, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
 
-    private val subtitleSyncClient: OkHttpClient = downloadClient.newBuilder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .callTimeout(20, TimeUnit.SECONDS)
-        .build()
+    private val subtitleSyncClient: OkHttpClient by lazy {
+        downloadClient.newBuilder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(20, TimeUnit.SECONDS)
+            .build()
+    }
 
     private val syncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val inFlightSubtitleSyncs = ConcurrentHashMap<String, Deferred<OfflineSubtitleSyncResult?>>()
@@ -101,8 +108,11 @@ class WatchDownloadManager(
     private val cancelledFlags = ConcurrentHashMap<String, AtomicBoolean>()
     private val subtitleQueueInfo = ConcurrentHashMap<String, List<WatchDownloadSubtitleInfo>>()
 
-    init {
-        store.recoverInterruptedOnStartup()
+    private val initJob = syncScope.launch {
+        runCatching {
+            store.loadFromDisk()
+            store.recoverInterruptedOnStartup()
+        }
     }
 
     fun isTailscaleActive(): Boolean = transportManager.resolveTransport() == ApiTransport.TAILSCALE
@@ -280,6 +290,7 @@ class WatchDownloadManager(
     }
 
     suspend fun syncDirtyResumePositions() {
+        initJob.join()
         val dirty = store.dirtyResumeItems()
         if (dirty.isEmpty()) return
         for (item in dirty) {

@@ -146,11 +146,13 @@ class AppContainer(
     val spaceRepository: SpaceRepository = SpaceRepository(apiClient, cache)
     val tvRemoteRepository: TvRemoteRepository = TvRemoteRepository(apiClient)
     val watchPlayerRepository: WatchPlayerRepository = WatchPlayerRepository(apiClient)
-    val watchDownloadManager: WatchDownloadManager = WatchDownloadManager(
-        context = appContext,
-        api = apiClient,
-        transportManager = transportManager,
-    )
+    val watchDownloadManager: WatchDownloadManager by lazy {
+        WatchDownloadManager(
+            context = appContext,
+            api = apiClient,
+            transportManager = transportManager,
+        )
+    }
 
     init {
         installPlatformPrefHooks()
@@ -246,7 +248,6 @@ class AppContainer(
                 watchDownloadManager.syncDirtyResumePositions()
             }
         }
-        WebRtcRuntime.prewarmAsync(appContext)
     }
 
     fun createRootSignerBridge(

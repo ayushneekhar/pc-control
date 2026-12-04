@@ -10,17 +10,17 @@ import com.neekhar.pccontrol.core.network.getOrNull
 import com.neekhar.pccontrol.core.storage.LocalCache
 import com.neekhar.pccontrol.feature.system.HealthResponse
 import com.neekhar.pccontrol.feature.system.VitalsResponse
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.decodeFromString
 
 @Immutable
@@ -33,11 +33,8 @@ data class HomeUiState(
     val detectState: DetectState? = null,
     val downloads: DownloadsReply? = null,
     val driveJobs: List<TransferJob> = emptyList(),
-    val catCam: CatCamState = CatCamState(enabled = true),
-    val catCamBusy: Boolean = false,
-    val catCamError: String? = null,
+    val catCam: CatCamState = CatCamState(enabled = false),
     val keyring: KeyringStatus? = null,
-    val camTick: Long = 1L,
     val loaded: Boolean = false,
     val offlineError: Boolean = false,
     val isRefreshing: Boolean = false,
@@ -60,47 +57,74 @@ class HomeViewModel(
     private val cache: LocalCache,
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(loadCachedInitialState())
+    private val _uiState = MutableStateFlow(HomeUiState(baseUrl = api.baseUrl))
     val uiState: StateFlow<HomeUiState> = _uiState.asStateFlow()
 
-    private var camTickJob: Job? = null
     private var sseJobsJob: Job? = null
     private var refreshJob: Job? = null
 
-    private fun loadCachedInitialState(): HomeUiState {
-        val cachedInfo = cache.get<InfoResponse>(CACHE_INFO)
-        val cachedVitals = cache.get<VitalsResponse>(CACHE_VITALS)
-        val cachedHealth = cache.get<HealthResponse>(CACHE_HEALTH)
-        val cachedRoutes = cache.get<List<RouteItem>>(CACHE_ROUTES).orEmpty()
-        val cachedDet = cache.get<DetectState>(CACHE_DET)
-        val cachedDownloads = cache.get<DownloadsReply>(CACHE_DOWNLOADS)
-        val cachedCatCam = cache.get<CatCamState>(CACHE_CATCAM) ?: CatCamState(enabled = true)
-        val cachedJobs = cache.get<List<TransferJob>>(CACHE_DRIVE_JOBS)
-            ?: cache.get<DriveStatusResponse>(CACHE_SPACE_DRIVE)?.jobs
-            ?: emptyList()
-        return HomeUiState(
-            baseUrl = api.baseUrl,
-            info = cachedInfo,
-            vitals = cachedVitals,
-            health = cachedHealth,
-            routes = cachedRoutes,
-            detectState = cachedDet,
-            downloads = cachedDownloads,
-            driveJobs = cachedJobs,
-            catCam = cachedCatCam,
-        )
+    init {
+        viewModelScope.launch {
+            hydrateFromCache()
+        }
+    }
+
+    private suspend fun hydrateFromCache() {
+        val cached = withContext(Dispatchers.IO) {
+            val cachedInfo = cache.get<InfoResponse>(CACHE_INFO)
+            val cachedVitals = cache.get<VitalsResponse>(CACHE_VITALS)
+            val cachedHealth = cache.get<HealthResponse>(CACHE_HEALTH)
+            val cachedRoutes = cache.get<List<RouteItem>>(CACHE_ROUTES).orEmpty()
+            val cachedDet = cache.get<DetectState>(CACHE_DET)
+            val cachedDownloads = cache.get<DownloadsReply>(CACHE_DOWNLOADS)
+            val cachedCatCam = cache.get<CatCamState>(CACHE_CATCAM) ?: CatCamState(enabled = false)
+            val cachedJobs = cache.get<List<TransferJob>>(CACHE_DRIVE_JOBS)
+                ?: cache.get<DriveStatusResponse>(CACHE_SPACE_DRIVE)?.jobs
+                ?: emptyList()
+            HomeUiState(
+                baseUrl = api.baseUrl,
+                info = cachedInfo,
+                vitals = cachedVitals,
+                health = cachedHealth,
+                routes = cachedRoutes,
+                detectState = cachedDet,
+                downloads = cachedDownloads,
+                driveJobs = cachedJobs,
+                catCam = cachedCatCam,
+            )
+        }
+        _uiState.update { cur ->
+            if (cur.loaded) {
+                cur
+            } else {
+                cur.copy(
+                    info = cur.info ?: cached.info,
+                    vitals = cur.vitals ?: cached.vitals,
+                    health = cur.health ?: cached.health,
+                    routes = cur.routes.ifEmpty { cached.routes },
+                    detectState = cur.detectState ?: cached.detectState,
+                    downloads = cur.downloads ?: cached.downloads,
+                    driveJobs = cur.driveJobs.ifEmpty { cached.driveJobs },
+                    catCam = cached.catCam,
+                )
+            }
+        }
     }
 
     fun onResume() {
         _uiState.update { it.copy(baseUrl = api.baseUrl) }
+        // Immediately reflect any Cat Cams toggle changed in Settings before network fetch finishes
+        viewModelScope.launch {
+            val cachedCam = withContext(Dispatchers.IO) { cache.get<CatCamState>(CACHE_CATCAM) }
+            if (cachedCam != null) {
+                _uiState.update { it.copy(catCam = cachedCam) }
+            }
+        }
         refresh(isPullToRefresh = false)
-        startCamTicker()
         startSpaceJobsStream()
     }
 
     fun onPause() {
-        camTickJob?.cancel()
-        camTickJob = null
         sseJobsJob?.cancel()
         sseJobsJob = null
     }
@@ -117,49 +141,6 @@ class HomeViewModel(
             } finally {
                 if (isPullToRefresh) {
                     _uiState.update { it.copy(isRefreshing = false) }
-                }
-            }
-        }
-    }
-
-    fun enableCatCams() {
-        if (_uiState.value.catCamBusy) return
-        viewModelScope.launch {
-            val previous = _uiState.value.catCam
-            _uiState.update {
-                it.copy(
-                    catCam = previous.copy(enabled = true),
-                    catCamBusy = true,
-                    catCamError = null,
-                )
-            }
-            when (
-                val res = api.postJson<CatCamToggleRequest, CatCamState>(
-                    pathOrUrl = "/pc/api/catcam",
-                    body = CatCamToggleRequest(enabled = true),
-                    timeoutMs = 30_000L,
-                )
-            ) {
-                is ApiResult.Success -> {
-                    cache.putAsync(CACHE_CATCAM, res.data)
-                    _uiState.update {
-                        it.copy(
-                            catCam = res.data,
-                            catCamBusy = false,
-                            catCamError = null,
-                            camTick = it.camTick + 1L,
-                        )
-                    }
-                    refresh(isPullToRefresh = false)
-                }
-                is ApiResult.Error -> {
-                    _uiState.update {
-                        it.copy(
-                            catCam = previous,
-                            catCamBusy = false,
-                            catCamError = res.message,
-                        )
-                    }
                 }
             }
         }
@@ -209,23 +190,11 @@ class HomeViewModel(
                 routes = visibleRoutes ?: cur.routes,
                 detectState = det ?: cur.detectState,
                 downloads = downloads ?: cur.downloads,
-                catCam = if (cur.catCamBusy) cur.catCam else (catCam ?: cur.catCam),
+                catCam = catCam ?: cur.catCam,
                 keyring = keyring ?: cur.keyring,
                 loaded = true,
                 offlineError = offline,
             )
-        }
-    }
-
-    private fun startCamTicker() {
-        camTickJob?.cancel()
-        camTickJob = viewModelScope.launch {
-            while (isActive) {
-                delay(CAM_REFRESH_MS)
-                if (_uiState.value.catCamEnabled) {
-                    _uiState.update { it.copy(camTick = it.camTick + 1L) }
-                }
-            }
         }
     }
 
@@ -253,7 +222,6 @@ class HomeViewModel(
     }
 
     companion object {
-        private const val CAM_REFRESH_MS = 1_500L
         private const val CACHE_INFO = "home:info"
         private const val CACHE_VITALS = "home:vitals"
         private const val CACHE_HEALTH = "health:report"

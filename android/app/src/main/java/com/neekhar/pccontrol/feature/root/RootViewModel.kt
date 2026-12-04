@@ -1,24 +1,35 @@
 package com.neekhar.pccontrol.feature.root
 
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.network.PcApiClient
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.decodeFromString
 
+@Immutable
 data class RootAlert(
     val title: String,
     val message: String,
     val requiresReenroll: Boolean = false,
 )
 
+@Immutable
 data class RootUiState(
     val rootdState: RootdState = RootdState.UNKNOWN,
     val isLive: Boolean = false,
@@ -43,44 +54,195 @@ class RootViewModel(
     private val signer: RootSignerBridge,
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(
-        RootUiState(
-            enrolled = !signer.deviceFingerprint().isNullOrBlank() && signer.hasKey(),
-            deviceFingerprint = signer.deviceFingerprint(),
-        ),
-    )
+    private val _uiState = MutableStateFlow(RootUiState())
     val uiState: StateFlow<RootUiState> = _uiState.asStateFlow()
 
-    private var pollJob: Job? = null
+    val waitingCount: StateFlow<Int> = _uiState
+        .map { it.waitingCount }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
+
+    private var sseJob: Job? = null
+    private var fallbackPollJob: Job? = null
+    private var appForeground: Boolean = false
+    private var screenVisible: Boolean = false
 
     init {
-        startPolling()
+        viewModelScope.launch {
+            refreshEnrollmentStateAsync()
+        }
+    }
+
+    fun setAppForeground(foreground: Boolean) {
+        if (appForeground == foreground) return
+        appForeground = foreground
+        if (foreground) {
+            startEventsStream()
+            reconcileFallbackPoll()
+        } else {
+            stopEventsStream()
+            stopFallbackPoll()
+        }
+    }
+
+    fun setScreenVisible(visible: Boolean) {
+        if (screenVisible == visible) return
+        screenVisible = visible
+        if (visible) {
+            viewModelScope.launch {
+                refreshEnrollmentStateAsync()
+                if (!_uiState.value.isLive) {
+                    fetchPending()
+                }
+                if (_uiState.value.rootdState == RootdState.OK) {
+                    fetchHistory()
+                }
+            }
+            reconcileFallbackPoll()
+        } else {
+            stopFallbackPoll()
+        }
     }
 
     fun startPolling() {
-        if (pollJob?.isActive == true) return
-        pollJob = viewModelScope.launch {
-            while (isActive) {
-                refreshEnrollmentState()
+        setAppForeground(true)
+    }
+
+    fun stopPolling() {
+        appForeground = false
+        screenVisible = false
+        stopEventsStream()
+        stopFallbackPoll()
+    }
+
+    private fun startEventsStream() {
+        if (sseJob?.isActive == true) return
+        sseJob = viewModelScope.launch {
+            api.sseFlow("/pc/api/events")
+                .catch {
+                    _uiState.update { it.copy(isLive = false) }
+                    reconcileFallbackPoll()
+                }
+                .collect { event ->
+                    when (event.event) {
+                        "hello" -> {
+                            val payload = runCatching {
+                                api.json.decodeFromString<RootSseHello>(event.data)
+                            }.getOrNull() ?: return@collect
+                            val nextState = RootdState.fromWire(payload.rootd)
+                            val sorted = payload.pending
+                                .filter { it.status == "pending" || it.status == "running" }
+                                .sortedByDescending { it.created }
+                            _uiState.update {
+                                it.copy(
+                                    rootdState = nextState,
+                                    isLive = true,
+                                    pending = sorted,
+                                )
+                            }
+                            stopFallbackPoll()
+                            if (screenVisible && nextState == RootdState.OK) {
+                                launch { fetchHistory() }
+                            }
+                        }
+                        "rootd" -> {
+                            val payload = runCatching {
+                                api.json.decodeFromString<RootSseRootd>(event.data)
+                            }.getOrNull() ?: return@collect
+                            val nextState = RootdState.fromWire(payload.state)
+                            _uiState.update { cur ->
+                                val nextPending = when {
+                                    payload.pending != null -> payload.pending
+                                        .filter { it.status == "pending" || it.status == "running" }
+                                        .sortedByDescending { it.created }
+                                    nextState != RootdState.OK -> emptyList()
+                                    else -> cur.pending
+                                }
+                                cur.copy(
+                                    rootdState = nextState,
+                                    isLive = true,
+                                    pending = nextPending,
+                                )
+                            }
+                            if (screenVisible && nextState == RootdState.OK) {
+                                launch { fetchHistory() }
+                            }
+                        }
+                        "request", "update" -> {
+                            val req = runCatching {
+                                api.json.decodeFromString<RootRequest>(event.data)
+                            }.getOrNull() ?: return@collect
+                            upsertPendingFromSse(req)
+                            if (screenVisible && req.status != "pending" && req.status != "running") {
+                                launch { fetchHistory() }
+                            }
+                        }
+                        "enrolled" -> {
+                            launch { refreshEnrollmentStateAsync() }
+                        }
+                        "ping" -> {
+                            if (!_uiState.value.isLive) {
+                                _uiState.update { it.copy(isLive = true) }
+                                stopFallbackPoll()
+                            }
+                        }
+                    }
+                }
+        }
+    }
+
+    private fun stopEventsStream() {
+        sseJob?.cancel()
+        sseJob = null
+        _uiState.update { it.copy(isLive = false) }
+    }
+
+    private fun reconcileFallbackPoll() {
+        if (!appForeground || !screenVisible || _uiState.value.isLive) {
+            stopFallbackPoll()
+            return
+        }
+        if (fallbackPollJob?.isActive == true) return
+        fallbackPollJob = viewModelScope.launch {
+            while (isActive && appForeground && screenVisible && !_uiState.value.isLive) {
+                delay(FALLBACK_POLL_INTERVAL_MS)
+                if (!appForeground || !screenVisible || _uiState.value.isLive) break
                 fetchPending()
                 if (_uiState.value.rootdState == RootdState.OK) {
                     fetchHistory()
                 }
-                delay(POLL_INTERVAL_MS)
             }
         }
     }
 
-    fun stopPolling() {
-        pollJob?.cancel()
-        pollJob = null
+    private fun stopFallbackPoll() {
+        fallbackPollJob?.cancel()
+        fallbackPollJob = null
+    }
+
+    private fun upsertPendingFromSse(req: RootRequest) {
+        _uiState.update { state ->
+            val without = state.pending.filterNot { it.id == req.id }
+            val nextPending = if (req.status == "pending" || req.status == "running") {
+                (without + req).sortedByDescending { it.created }
+            } else {
+                without
+            }
+            val nextDetail = if (state.selectedId == req.id) req else state.detailRequest
+            state.copy(
+                rootdState = RootdState.OK,
+                isLive = true,
+                pending = nextPending,
+                detailRequest = nextDetail,
+            )
+        }
     }
 
     fun refresh() {
         viewModelScope.launch {
             _uiState.update { it.copy(isRefreshing = true) }
             try {
-                refreshEnrollmentState()
+                refreshEnrollmentStateAsync()
                 fetchPending()
                 if (_uiState.value.rootdState == RootdState.OK) {
                     fetchHistory()
@@ -92,8 +254,16 @@ class RootViewModel(
     }
 
     fun refreshEnrollmentState() {
-        val fp = signer.deviceFingerprint()
-        val enrolled = !fp.isNullOrBlank() && signer.hasKey()
+        viewModelScope.launch {
+            refreshEnrollmentStateAsync()
+        }
+    }
+
+    private suspend fun refreshEnrollmentStateAsync() {
+        val (fp, enrolled) = withContext(Dispatchers.IO) {
+            val f = signer.deviceFingerprint()
+            f to (!f.isNullOrBlank() && signer.hasKey())
+        }
         _uiState.update { it.copy(enrolled = enrolled, deviceFingerprint = fp) }
     }
 
@@ -303,6 +473,6 @@ class RootViewModel(
     }
 
     companion object {
-        private const val POLL_INTERVAL_MS = 5_000L
+        private const val FALLBACK_POLL_INTERVAL_MS = 30_000L
     }
 }

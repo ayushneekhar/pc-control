@@ -353,7 +353,13 @@ fun CamsScreen(
         replayFullscreen = false
     }
 
+    // Lazy-prewarm WebRTC only when CamsScreen is actually opened
+    LaunchedEffect(Unit) {
+        WebRtcRuntime.prewarmAsync(context)
+    }
+
     // WebRTC live connections (video runs only on Live tab; audio runs across tabs while active)
+    // When watching a single camera fullscreen, tear down the two hidden cameras so only 1 HW decoder runs.
     val runLiveVideo = isForeground && stackActive && activeTab == CamsTab.LIVE
     val runAudioLinks = isForeground && stackActive
 
@@ -372,17 +378,21 @@ fun CamsScreen(
     }
 
     val catFeed = rememberLiveCamFeed(
-        src = if (runLiveVideo) CamId.CAT.id else null,
+        src = if (runLiveVideo && (fullscreenCam == null || fullscreenCam == CamId.CAT)) CamId.CAT.id else null,
         camId = CamId.CAT,
         apiClient = apiClient,
     )
     val cat2Feed = rememberLiveCamFeed(
-        src = if (runLiveVideo) CamId.CAT2.id else null,
+        src = if (runLiveVideo && (fullscreenCam == null || fullscreenCam == CamId.CAT2)) CamId.CAT2.id else null,
         camId = CamId.CAT2,
         apiClient = apiClient,
     )
     val cat3Feed = rememberLiveCamFeed(
-        src = if (runLiveVideo) (if (cat3Hd) CamsConfig.HD_STREAM else CamId.CAT3.id) else null,
+        src = if (runLiveVideo && (fullscreenCam == null || fullscreenCam == CamId.CAT3)) {
+            if (cat3Hd) CamsConfig.HD_STREAM else CamId.CAT3.id
+        } else {
+            null
+        },
         camId = CamId.CAT3,
         apiClient = apiClient,
         firstFrameMs = if (cat3Hd) CamsConfig.HD_WAIT_MS else null,

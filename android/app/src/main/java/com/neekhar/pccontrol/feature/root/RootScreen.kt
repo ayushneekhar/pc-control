@@ -56,6 +56,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.MonoTextStyle
@@ -86,10 +88,17 @@ fun RootScreen(
     initialRequestId: String? = null,
     onOpenSettings: () -> Unit = {},
 ) {
-    val state by viewModel.uiState.collectAsState()
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
     val colors = LocalPcColors.current
     val type = LocalPcType.current
     val pullState = rememberPullToRefreshState()
+
+    LifecycleResumeEffect(viewModel) {
+        viewModel.setScreenVisible(true)
+        onPauseOrDispose {
+            viewModel.setScreenVisible(false)
+        }
+    }
 
     LaunchedEffect(initialRequestId) {
         if (!initialRequestId.isNullOrBlank()) {

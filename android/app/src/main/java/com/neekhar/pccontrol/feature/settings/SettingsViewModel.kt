@@ -8,6 +8,9 @@ import com.neekhar.pccontrol.core.network.PcApiClient
 import com.neekhar.pccontrol.core.platform.ApkUpdateState
 import com.neekhar.pccontrol.core.storage.AppPrefs
 import com.neekhar.pccontrol.core.storage.AppPrefsSnapshot
+import com.neekhar.pccontrol.core.storage.LocalCache
+import com.neekhar.pccontrol.feature.home.CatCamState
+import com.neekhar.pccontrol.feature.home.CatCamToggleRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
@@ -53,6 +56,11 @@ data class SettingsUiState(
     val kbdLockPending: Boolean? = null,
     val kbdLockBusy: Boolean = false,
     val kbdLockError: String? = null,
+    // PC Controls: Cat Cams (controls stack + visibility on Home)
+    val catCamState: CatCamState? = null,
+    val catCamPending: Boolean? = null,
+    val catCamBusy: Boolean = false,
+    val catCamError: String? = null,
     // PC Controls: Keyring
     val keyringStatus: KeyringStatus? = null,
     val keyringVaultSupported: Boolean = false,
@@ -107,7 +115,18 @@ class SettingsViewModel(
     private val prefs: AppPrefs,
     private val platform: SettingsPlatformBridge,
     autoLoad: Boolean = true,
+    private val cache: LocalCache? = null,
 ) : ViewModel() {
+
+    private data class HydratedPlatformState(
+        val keyringVaultSupported: Boolean,
+        val keyringHasSaved: Boolean,
+        val currentVersionName: String,
+        val currentVersionCode: Int,
+        val fcmDiagnostics: FcmDiagnostics,
+        val crashReports: List<CrashReportEntry>,
+        val cachedCatCam: CatCamState?,
+    )
 
     private val _uiState = MutableStateFlow(
         SettingsUiState(
@@ -122,14 +141,8 @@ class SettingsViewModel(
             savedApiToken = prefs.current.value.apiToken,
             savedCfAccessClientId = prefs.current.value.cfAccessClientId,
             savedCfAccessClientSecret = prefs.current.value.cfAccessClientSecret,
-            keyringVaultSupported = platform.keyringVaultSupported(),
-            keyringHasSaved = platform.keyringHasSaved(),
             themeMode = ThemeMode.fromId(prefs.current.value.themeMode.storageValue),
-            currentVersionName = platform.currentVersionName(),
-            currentVersionCode = platform.currentVersionCode(),
             apkUpdateState = platform.apkUpdateState.value,
-            fcmDiagnostics = platform.fcmDiagnostics(),
-            crashReports = platform.loadCrashReports(),
         ),
     )
     val uiState: StateFlow<SettingsUiState> = _uiState.asStateFlow()
@@ -141,6 +154,30 @@ class SettingsViewModel(
 
     init {
         viewModelScope.launch {
+            val hydrated = withContext(Dispatchers.IO) {
+                HydratedPlatformState(
+                    keyringVaultSupported = platform.keyringVaultSupported(),
+                    keyringHasSaved = platform.keyringHasSaved(),
+                    currentVersionName = platform.currentVersionName(),
+                    currentVersionCode = platform.currentVersionCode(),
+                    fcmDiagnostics = mergeFcmDiagnostics(platform.fcmDiagnostics(), prefs.current.value),
+                    crashReports = platform.loadCrashReports(),
+                    cachedCatCam = cache?.get<CatCamState>(CACHE_KEY_CATCAM),
+                )
+            }
+            _uiState.update { cur ->
+                cur.copy(
+                    keyringVaultSupported = hydrated.keyringVaultSupported,
+                    keyringHasSaved = hydrated.keyringHasSaved,
+                    currentVersionName = hydrated.currentVersionName,
+                    currentVersionCode = hydrated.currentVersionCode,
+                    fcmDiagnostics = hydrated.fcmDiagnostics,
+                    crashReports = hydrated.crashReports,
+                    catCamState = cur.catCamState ?: hydrated.cachedCatCam,
+                )
+            }
+        }
+        viewModelScope.launch {
             var observedInitialPush = false
             var lastObservedPushToken: String? = null
             var lastObservedPushError: String? = null
@@ -151,7 +188,9 @@ class SettingsViewModel(
                 lastObservedPushToken = snap.pushToken
                 lastObservedPushError = snap.pushError
 
-                val mergedFcm = mergeFcmDiagnostics(platform.fcmDiagnostics(), snap)
+                val mergedFcm = withContext(Dispatchers.IO) {
+                    mergeFcmDiagnostics(platform.fcmDiagnostics(), snap)
+                }
                 _uiState.update { cur ->
                     val shouldUpdateInputs = !cur.connectionDirty
                     cur.copy(
@@ -223,16 +262,20 @@ class SettingsViewModel(
                     launch { loadAgentSummary() }
                     launch { loadVpn() }
                     launch { loadKbdLock() }
+                    launch { loadCatCam() }
                     launch { loadKeyring() }
                     launch { loadNotifSettings() }
                     launch { loadPushDiagnostics(allowAutoRegister = true) }
                     launch { checkForApkUpdateSuspend() }
                 }
             } finally {
+                val (crashes, hasSaved) = withContext(Dispatchers.IO) {
+                    platform.loadCrashReports() to platform.keyringHasSaved()
+                }
                 _uiState.update {
                     it.copy(
-                        crashReports = platform.loadCrashReports(),
-                        keyringHasSaved = platform.keyringHasSaved(),
+                        crashReports = crashes,
+                        keyringHasSaved = hasSaved,
                         isRefreshing = false,
                     )
                 }
@@ -556,6 +599,45 @@ class SettingsViewModel(
                 is ApiResult.Error -> {
                     _uiState.update {
                         it.copy(kbdLockState = previous, kbdLockPending = null, kbdLockBusy = false, kbdLockError = res.message)
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Cat Cams ----
+
+    private suspend fun loadCatCam() {
+        when (val res = api.getJson<CatCamState>("/pc/api/catcam")) {
+            is ApiResult.Success -> {
+                cache?.putAsync(CACHE_KEY_CATCAM, res.data)
+                _uiState.update { it.copy(catCamState = res.data, catCamError = null) }
+            }
+            is ApiResult.Error -> _uiState.update { it.copy(catCamError = res.message) }
+        }
+    }
+
+    fun toggleCatCam(enabled: Boolean) {
+        if (_uiState.value.catCamBusy) return
+        val previous = _uiState.value.catCamState
+        _uiState.update { it.copy(catCamPending = enabled, catCamBusy = true, catCamError = null) }
+        viewModelScope.launch {
+            when (
+                val res = api.postJson<CatCamToggleRequest, CatCamState>(
+                    pathOrUrl = "/pc/api/catcam",
+                    body = CatCamToggleRequest(enabled = enabled),
+                    timeoutMs = 30_000L,
+                )
+            ) {
+                is ApiResult.Success -> {
+                    cache?.putAsync(CACHE_KEY_CATCAM, res.data)
+                    _uiState.update {
+                        it.copy(catCamState = res.data, catCamPending = null, catCamBusy = false, catCamError = null)
+                    }
+                }
+                is ApiResult.Error -> {
+                    _uiState.update {
+                        it.copy(catCamState = previous, catCamPending = null, catCamBusy = false, catCamError = res.message)
                     }
                 }
             }
@@ -929,6 +1011,7 @@ class SettingsViewModel(
     }
 
     companion object {
+        private const val CACHE_KEY_CATCAM = "catcam:state"
         const val GITHUB_VERSION_URL = "https://github.com/ayushneekhar/pc-control/releases/latest/download/version.json"
         const val GITHUB_APK_URL = "https://github.com/ayushneekhar/pc-control/releases/latest/download/pc-control.apk"
     }

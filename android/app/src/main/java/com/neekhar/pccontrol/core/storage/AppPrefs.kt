@@ -59,6 +59,7 @@ data class AppPrefsSnapshot(
     val smartDownloadsEnabled: Boolean = false,
     val smartDownloadsKeepCount: Int = 2,
     val smartDownloadsAutoDeleteDays: Int = 3,
+    val chatStashedDraftsJson: String = "",
 ) {
     /** True when the unified off-Tailscale Cloudflare Public API has both URL and Bearer token set. */
     val isPublicApiConfigured: Boolean
@@ -104,6 +105,7 @@ class AppPrefs internal constructor(
         val SMART_DOWNLOADS_ENABLED = booleanPreferencesKey("smart_downloads_enabled")
         val SMART_DOWNLOADS_KEEP_COUNT = intPreferencesKey("smart_downloads_keep_count")
         val SMART_DOWNLOADS_AUTO_DELETE_DAYS = intPreferencesKey("smart_downloads_auto_delete_days")
+        val CHAT_STASHED_DRAFTS = stringPreferencesKey("chat_stashed_drafts")
     }
 
     private val _current = MutableStateFlow(AppPrefsSnapshot())
@@ -137,6 +139,7 @@ class AppPrefs internal constructor(
     val pushToken: Flow<String?> = snapshots.map { it.pushToken }.distinctUntilChanged()
     val pushError: Flow<String?> = snapshots.map { it.pushError }.distinctUntilChanged()
     val liveDismissedIds: Flow<Set<String>> = snapshots.map { it.liveDismissedIds }.distinctUntilChanged()
+    val chatStashedDraftsJson: Flow<String> = snapshots.map { it.chatStashedDraftsJson }.distinctUntilChanged()
 
     init {
         scope.launch {
@@ -356,6 +359,14 @@ class AppPrefs internal constructor(
         }
     }
 
+    suspend fun setChatStashedDraftsJson(rawJson: String) {
+        val clean = rawJson.trim()
+        _current.value = _current.value.copy(chatStashedDraftsJson = clean)
+        dataStore.edit { prefs ->
+            if (clean.isEmpty()) prefs.remove(Keys.CHAT_STASHED_DRAFTS) else prefs[Keys.CHAT_STASHED_DRAFTS] = clean
+        }
+    }
+
     private fun Preferences.toSnapshot(): AppPrefsSnapshot = AppPrefsSnapshot(
         serverUrl = normalizeServerUrl(this[Keys.SERVER_URL] ?: DEFAULT_SERVER_URL),
         apiUrl = normalizeApiUrl(this[Keys.API_URL] ?: DEFAULT_API_URL),
@@ -385,6 +396,7 @@ class AppPrefs internal constructor(
         smartDownloadsEnabled = this[Keys.SMART_DOWNLOADS_ENABLED] ?: false,
         smartDownloadsKeepCount = (this[Keys.SMART_DOWNLOADS_KEEP_COUNT] ?: 2).coerceIn(1, 5),
         smartDownloadsAutoDeleteDays = (this[Keys.SMART_DOWNLOADS_AUTO_DELETE_DAYS] ?: 3).coerceIn(0, 30),
+        chatStashedDraftsJson = this[Keys.CHAT_STASHED_DRAFTS] ?: "",
     )
 
     companion object {

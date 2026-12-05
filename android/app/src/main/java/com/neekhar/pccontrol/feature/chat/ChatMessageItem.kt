@@ -163,6 +163,9 @@ fun ChatMessageItem(
     onNotify: (String) -> Unit = {},
     showSuggestions: Boolean = false,
     onTapSuggestion: ((String) -> Unit)? = null,
+    isLatestAssistant: Boolean = false,
+    onApprovePlan: (() -> Unit)? = null,
+    onPlanFeedback: ((ChatMessage) -> Unit)? = null,
     searchQuery: String = "",
     isActiveSearchMatch: Boolean = false,
     modifier: Modifier = Modifier,
@@ -527,7 +530,52 @@ fun ChatMessageItem(
                             fullText = msg.text,
                             onRevealGrow = if (msg.isStreaming) onStreamingRevealGrow else null,
                         )
-                        if (displayText.isNotEmpty()) {
+                        val parsedPlan = remember(msg.id, msg.status, msg.text) {
+                            if (!msg.isStreaming && !msg.isError && !msg.isPending) {
+                                ProposedPlanParser.detect(msg.text)
+                            } else {
+                                null
+                            }
+                        }
+                        if (parsedPlan != null) {
+                            if (parsedPlan.beforePlanText.isNotBlank()) {
+                                MarkdownMessageBody(
+                                    text = parsedPlan.beforePlanText,
+                                    isUser = false,
+                                    muted = false,
+                                    resolveAttachmentSource = resolveAttachmentSource,
+                                    onOpenUrl = onOpenUrl,
+                                    onCopyCode = onCopyCode,
+                                    onPressImage = onPressImage,
+                                    onLongPress = triggerLongPress,
+                                    onNotify = onNotify,
+                                    searchQuery = searchQuery,
+                                    isActiveSearchMatch = isActiveSearchMatch,
+                                )
+                            }
+                            ProposedPlanCard(
+                                messageId = msg.id,
+                                plan = parsedPlan,
+                                showActions = isLatestAssistant && onApprovePlan != null && onPlanFeedback != null,
+                                onProceed = { onApprovePlan?.invoke() },
+                                onGiveFeedback = { onPlanFeedback?.invoke(msg) },
+                            )
+                            if (parsedPlan.afterPlanText.isNotBlank()) {
+                                MarkdownMessageBody(
+                                    text = parsedPlan.afterPlanText,
+                                    isUser = false,
+                                    muted = false,
+                                    resolveAttachmentSource = resolveAttachmentSource,
+                                    onOpenUrl = onOpenUrl,
+                                    onCopyCode = onCopyCode,
+                                    onPressImage = onPressImage,
+                                    onLongPress = triggerLongPress,
+                                    onNotify = onNotify,
+                                    searchQuery = searchQuery,
+                                    isActiveSearchMatch = isActiveSearchMatch,
+                                )
+                            }
+                        } else if (displayText.isNotEmpty()) {
                             MarkdownMessageBody(
                                 text = displayText,
                                 isUser = false,

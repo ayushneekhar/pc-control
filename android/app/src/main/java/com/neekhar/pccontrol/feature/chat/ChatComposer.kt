@@ -6,6 +6,11 @@ import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -42,10 +47,13 @@ import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.BookmarkAdd
+import androidx.compose.material.icons.rounded.Brush
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FormatQuote
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -97,6 +105,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
 import java.io.ByteArrayOutputStream
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -124,6 +133,28 @@ fun ChatComposer(
     onRemoveCitation: (String) -> Unit = {},
     onCancelEdit: () -> Unit,
     onError: (String) -> Unit,
+    // Wave 2 composer extensions
+    activeQuota: ActiveQuotaStatus? = null,
+    showQuotaBanner: Boolean = false,
+    stashedDrafts: List<StashedDraft> = emptyList(),
+    pendingQuestion: PendingUserRequest? = null,
+    pendingSecret: PendingUserRequest? = null,
+    submittingRequestIds: Set<String> = emptySet(),
+    queuedRuns: List<QueuedRunItem> = emptyList(),
+    queueBusyIds: Set<String> = emptySet(),
+    onOpenQuotaDetails: () -> Unit = onOpenModelPicker,
+    onSwitchSuggestedQuota: (SuggestedInstanceSwitch) -> Unit = {},
+    onDismissQuotaBanner: () -> Unit = {},
+    onStashDraft: () -> Unit = {},
+    onRestoreStash: (StashedDraft) -> Unit = {},
+    onDeleteStash: (String) -> Unit = {},
+    onSelectSlashCommand: (SlashCommandSpec) -> Unit = {},
+    onSubmitPendingQuestion: (String, JsonObject) -> Unit = { _, _ -> },
+    onSubmitSecretRequest: (PendingUserRequest, Map<String, String>) -> Unit = { _, _ -> },
+    onDismissPendingRequest: (String) -> Unit = {},
+    onEditQueuedRun: (QueuedRunItem, String?) -> Unit = { _, _ -> },
+    onCancelQueuedRun: (QueuedRunItem) -> Unit = {},
+    onSteerQueuedRun: (QueuedRunItem) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val draft by draftFlow.collectAsStateWithLifecycle()
@@ -248,6 +279,15 @@ fun ChatComposer(
     val innerButtonBg = colors.surfaceRaised.copy(alpha = if (colors.isDark) 0.82f else 0.90f)
     val pillTapInteraction = remember { MutableInteractionSource() }
 
+    val voiceController = rememberVoiceInputController(
+        currentDraft = { textFieldState.text.toString() },
+        onTranscriptUpdate = { merged -> onDraftChange(merged) },
+        onError = onError,
+    )
+    val matchedSlashCommands = remember(draft, running) {
+        SlashCommands.match(draft, running)
+    }
+
     Column(
         verticalArrangement = Arrangement.spacedBy(8.dp),
         modifier = modifier
@@ -261,6 +301,102 @@ fun ChatComposer(
             )
             .padding(start = 14.dp, end = 14.dp, top = 16.dp, bottom = 8.dp),
     ) {
+        // Wave 2: Slash command picker when draft starts with '/'
+        AnimatedVisibility(
+            visible = matchedSlashCommands.isNotEmpty(),
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
+            SlashCommandMenu(
+                commands = matchedSlashCommands,
+                onSelect = onSelectSlashCommand,
+            )
+        }
+
+        // Wave 2: Private secret input card (highest priority interactive card)
+        AnimatedVisibility(
+            visible = pendingSecret != null,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
+            pendingSecret?.let { secReq ->
+                SecretRequestCard(
+                    request = secReq,
+                    submitting = secReq.requestId in submittingRequestIds,
+                    onSubmitSecret = onSubmitSecretRequest,
+                    onDismiss = onDismissPendingRequest,
+                )
+            }
+        }
+
+        // Wave 2: Interactive T3 pending question card
+        AnimatedVisibility(
+            visible = pendingQuestion != null && pendingSecret == null,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
+            pendingQuestion?.let { qReq ->
+                PendingQuestionCard(
+                    request = qReq,
+                    submitting = qReq.requestId in submittingRequestIds,
+                    onSubmit = onSubmitPendingQuestion,
+                    onDismiss = onDismissPendingRequest,
+                )
+            }
+        }
+
+        // Wave 2: Stacked queued follow-up controls
+        AnimatedVisibility(
+            visible = queuedRuns.isNotEmpty(),
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
+            QueuedRunsBar(
+                items = queuedRuns,
+                busyIds = queueBusyIds,
+                onEditRun = onEditQueuedRun,
+                onCancelRun = onCancelQueuedRun,
+                onSteerRun = onSteerQueuedRun,
+            )
+        }
+
+        // Wave 2: Near/at limit instance-switch banner
+        AnimatedVisibility(
+            visible = showQuotaBanner && activeQuota != null,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
+            activeQuota?.let { quota ->
+                QuotaSwitchBanner(
+                    quota = quota,
+                    onSwitchSuggested = onSwitchSuggestedQuota,
+                    onOpenPicker = onOpenModelPicker,
+                    onDismiss = onDismissQuotaBanner,
+                )
+            }
+        }
+
+        // Wave 2: Live voice dictation pill with animated audio-level bars
+        AnimatedVisibility(
+            visible = voiceController.listening,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
+            VoiceInputPill(controller = voiceController)
+        }
+
+        // Wave 2: Stashed drafts restore/delete bar
+        AnimatedVisibility(
+            visible = stashedDrafts.isNotEmpty(),
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
+            ComposerStashBar(
+                stashedDrafts = stashedDrafts,
+                onRestore = onRestoreStash,
+                onDelete = onDeleteStash,
+            )
+        }
         // Select-to-Quote removable citation chips
         if (quotedCitations.isNotEmpty()) {
             val citScroll = rememberScrollState()
@@ -445,7 +581,55 @@ fun ChatComposer(
             }
         }
 
-        // Translucent floating glass composer pill: + on left | expanding multiline input | provider icon | Send/Stop
+        // Compact model + inline quota strip with 1-tap draft Stash pill when draft is non-empty
+        if (activeQuota != null || draft.isNotBlank()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Box(modifier = Modifier.weight(1f)) {
+                    if (activeQuota != null) {
+                        ComposerQuotaPill(
+                            modelChipLabel = modelChipLabel,
+                            quota = activeQuota,
+                            onClickModel = onOpenModelPicker,
+                            onClickQuota = onOpenQuotaDetails,
+                        )
+                    }
+                }
+                if (draft.isNotBlank() && !voiceController.listening) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(colors.surface.copy(alpha = 0.90f))
+                            .border(0.5.dp, colors.hairline, RoundedCornerShape(999.dp))
+                            .pcHoverHighlight()
+                            .clickable {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onStashDraft()
+                            }
+                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.BookmarkAdd,
+                            contentDescription = "Stash draft",
+                            tint = colors.textDim,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = "Stash",
+                            color = colors.textDim,
+                            style = type.micro,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Translucent floating glass composer pill: + on left | expanding multiline input | mic | provider icon | Send/Stop
         Row(
             verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -557,11 +741,43 @@ fun ChatComposer(
                 )
             }
 
-            // Icon-only official provider button directly left of Send/Stop (44dp touch target)
+            // Native SpeechRecognizer voice input button (40dp touch target)
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .size(44.dp)
+                    .size(40.dp)
+                    .alpha(if (voiceController.isAvailable) 1f else 0.45f)
+                    .clip(CircleShape)
+                    .pcHoverHighlight()
+                    .clickable {
+                        if (voiceController.listening) {
+                            voiceController.finish()
+                        } else {
+                            voiceController.start()
+                        }
+                    },
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(if (voiceController.listening) colors.accentSoft else innerButtonBg),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Mic,
+                        contentDescription = if (voiceController.listening) "Stop voice input" else "Voice input",
+                        tint = if (voiceController.listening) colors.accent else colors.textDim,
+                        modifier = Modifier.size(17.dp),
+                    )
+                }
+            }
+
+            // Icon-only official provider button directly left of Send/Stop (40dp touch target)
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(40.dp)
                     .clip(CircleShape)
                     .pcHoverHighlight()
                     .clickable(onClick = onOpenModelPicker),
@@ -569,7 +785,7 @@ fun ChatComposer(
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(36.dp)
+                        .size(34.dp)
                         .clip(CircleShape)
                         .background(innerButtonBg),
                 ) {
@@ -580,7 +796,7 @@ fun ChatComposer(
                         } else {
                             "Switch model and effort"
                         },
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(17.dp),
                     )
                 }
             }
@@ -620,7 +836,21 @@ fun ChatComposer(
                             .size(44.dp)
                             .clip(CircleShape)
                             .pcHoverHighlight(enabled = canSend)
-                            .clickable(enabled = canSend, onClick = onSend),
+                            .combinedClickable(
+                                enabled = canSend,
+                                onClickLabel = if (running) "Queue message" else "Send message",
+                                onLongClickLabel = "Stash draft",
+                                onClick = {
+                                    if (voiceController.listening) voiceController.finish()
+                                    onSend()
+                                },
+                                onLongClick = {
+                                    if (draft.isNotBlank()) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        onStashDraft()
+                                    }
+                                },
+                            ),
                     ) {
                         Box(
                             contentAlignment = Alignment.Center,
@@ -662,6 +892,7 @@ fun PendingAttachmentsOverlay(
     resolveAttachmentSource: (String) -> ChatAttachmentSource,
     onPressImage: (PreviewImageItem) -> Unit,
     onRemoveAttachment: (String) -> Unit,
+    onAnnotateImage: ((ChatAttachment) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     if (pendingAttachments.isEmpty() && uploadingCount <= 0) return
@@ -690,6 +921,11 @@ fun PendingAttachmentsOverlay(
                                 mimeType = att.mimeType,
                             )
                         )
+                    },
+                    onAnnotate = if (onAnnotateImage != null) {
+                        { onAnnotateImage(att) }
+                    } else {
+                        null
                     },
                     onRemove = { onRemoveAttachment(att.id) },
                 )
@@ -732,6 +968,7 @@ private fun PendingImageChip(
     attachment: ChatAttachment,
     source: ChatAttachmentSource,
     onPress: () -> Unit,
+    onAnnotate: (() -> Unit)? = null,
     onRemove: () -> Unit,
 ) {
     val colors = LocalPcColors.current
@@ -765,6 +1002,27 @@ private fun PendingImageChip(
                 .pcPointerHand()
                 .clickable(onClick = onPress),
         )
+        if (onAnnotate != null) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 2.dp, bottom = 2.dp)
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(colors.bg.copy(alpha = 0.92f))
+                    .border(0.5.dp, colors.accent.copy(alpha = 0.65f), CircleShape)
+                    .pcHoverHighlight()
+                    .clickable(onClick = onAnnotate),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Brush,
+                    contentDescription = "Annotate ${attachment.name}",
+                    tint = colors.accent,
+                    modifier = Modifier.size(12.dp),
+                )
+            }
+        }
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier

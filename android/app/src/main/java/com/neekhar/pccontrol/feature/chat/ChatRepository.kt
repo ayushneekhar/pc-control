@@ -5,6 +5,8 @@ import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.network.ApiTransport
 import com.neekhar.pccontrol.core.network.PcApiClient
 import com.neekhar.pccontrol.core.storage.LocalCache
+import com.neekhar.pccontrol.feature.agent.AgentUsageResponse
+import com.neekhar.pccontrol.feature.agent.UsageSummary
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -19,6 +21,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -139,6 +142,16 @@ class ChatRepository(
         if (clean.isNotEmpty()) {
             localCache?.putString(LAST_SEEN_MSG_ID_CACHE_KEY, clean)
         }
+    }
+
+    fun loadCachedAgentUsage(): AgentUsageResponse? =
+        localCache?.get<AgentUsageResponse>(UsageSummary.CACHE_AGENT_USAGE)
+
+    fun getAgentUsageCacheTimestamp(): Long? =
+        localCache?.getTimestamp(UsageSummary.CACHE_AGENT_USAGE)
+
+    suspend fun saveCachedAgentUsageAsync(usage: AgentUsageResponse) {
+        localCache?.putAsync(UsageSummary.CACHE_AGENT_USAGE, usage)
     }
 
     // ---------------------------------------------------------------- HTTP helpers
@@ -449,6 +462,89 @@ class ChatRepository(
             if (!forceRefresh) {
                 peekInFlight.remove(key)
             }
+        }
+    }
+
+    // ---------------------------------------------------------------- Wave 2: Pending requests, T3 queue, usage & image download
+
+    suspend fun fetchPendingRequests(): List<PendingUserRequest> {
+        val raw = executeRequest("GET", "/pc/api/chat/pending-requests", timeoutMs = 10_000L)
+        val parsed = json.decodeFromString<PendingRequestsResponse>(raw)
+        return parsed.requests.mapNotNull { PendingRequestParser.parse(it, fallbackThreadId = parsed.threadId) }
+    }
+
+    suspend fun respondPendingRequest(
+        requestId: String,
+        answers: JsonObject,
+        threadId: String? = null,
+    ): PendingRequestRespondResponse {
+        val body = PendingRequestRespondBody(
+            requestId = requestId,
+            answers = answers,
+            threadId = threadId?.takeIf { it.isNotBlank() },
+        )
+        val raw = executeRequest(
+            method = "POST",
+            path = "/pc/api/chat/pending-requests/respond",
+            jsonBody = json.encodeToString(body),
+            timeoutMs = 15_000L,
+        )
+        return json.decodeFromString(raw)
+    }
+
+    suspend fun fetchQueue(): List<QueuedRunItem> {
+        val raw = executeRequest("GET", "/pc/api/chat/queue", timeoutMs = 10_000L)
+        val parsed = json.decodeFromString<ChatQueueResponse>(raw)
+        return parsed.items.mapNotNull { QueuedRunParser.parse(it) }
+    }
+
+    suspend fun performQueueAction(
+        action: String,
+        queuedRunId: String,
+        text: String? = null,
+        targetRunId: String? = null,
+    ): ChatQueueActionResponse {
+        val body = ChatQueueActionRequest(
+            action = action,
+            queuedRunId = queuedRunId,
+            text = text?.takeIf { it.isNotBlank() },
+            targetRunId = targetRunId?.takeIf { it.isNotBlank() },
+        )
+        val raw = executeRequest(
+            method = "POST",
+            path = "/pc/api/chat/queue/action",
+            jsonBody = json.encodeToString(body),
+            timeoutMs = 15_000L,
+        )
+        return json.decodeFromString(raw)
+    }
+
+    suspend fun fetchAgentUsage(force: Boolean = false): AgentUsageResponse {
+        val path = if (force) "/pc/api/agent/usage?refresh=1" else "/pc/api/agent/usage"
+        val raw = executeRequest("GET", path, timeoutMs = 15_000L)
+        val parsed = json.decodeFromString<AgentUsageResponse>(raw)
+        saveCachedAgentUsageAsync(parsed)
+        return parsed
+    }
+
+    suspend fun downloadAttachmentBytes(source: ChatAttachmentSource): ByteArray = withContext(Dispatchers.IO) {
+        val reqBuilder = Request.Builder()
+            .url(source.uri)
+            .header("User-Agent", PcApiClient.USER_AGENT)
+        for ((k, v) in source.headers) {
+            reqBuilder.header(k, v)
+        }
+        val client = baseHttpClient.newBuilder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .build()
+        client.newCall(reqBuilder.build()).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IOException("Failed to load image (HTTP ${resp.code})")
+            }
+            val bytes = resp.body?.bytes() ?: throw IOException("Empty image body")
+            if (bytes.isEmpty()) throw IOException("Empty image body")
+            bytes
         }
     }
 

@@ -15,12 +15,15 @@
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
-    <!-- Android 11+ package visibility for native app tiles (e.g. Jellyfin) -->
+    <!-- Android 11+ package visibility for native app tiles (e.g. Jellyfin) & speech recognition -->
     <queries>
         <package android:name="org.jellyfin.mobile" />
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="https" />
+        </intent>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
         </intent>
     </queries>
 

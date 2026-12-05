@@ -1,5 +1,6 @@
 package com.neekhar.pccontrol.feature.chat
 
+import com.neekhar.pccontrol.feature.agent.AgentUsageResponse
 import kotlinx.serialization.json.JsonPrimitive
 
 data class ChatUiState(
@@ -39,12 +40,22 @@ data class ChatUiState(
     val activeSearchHitIndex: Int = -1,
     val searchingServer: Boolean = false,
     val jumpingToSearchHit: Boolean = false,
+    // Wave 2 state
+    val pendingRequests: List<PendingUserRequest> = emptyList(),
+    val submittingRequestIds: Set<String> = emptySet(),
+    val dismissedRequestIds: Set<String> = emptySet(),
+    val t3QueuedRuns: List<QueuedRunItem> = emptyList(),
+    val queueBusyIds: Set<String> = emptySet(),
+    val stashedDrafts: List<StashedDraft> = emptyList(),
+    val agentUsage: AgentUsageResponse? = null,
+    val dismissedQuotaBannerKey: String? = null,
+    val redactedSecretClientIds: Set<String> = emptySet(),
 ) {
     val activeSearchMessageId: String?
         get() = searchHits.getOrNull(activeSearchHitIndex)?.messageId
 
     val listItems: List<ChatMessage> by lazy(LazyThreadSafetyMode.NONE) {
-        ChatLogic.buildChatListItems(
+        val rawItems = ChatLogic.buildChatListItems(
             messages = messages,
             running = running,
             sending = sending,
@@ -52,6 +63,85 @@ data class ChatUiState(
             activeProgress = activeProgress,
             queuedIds = queuedIds,
         )
+        if (redactedSecretClientIds.isEmpty()) {
+            rawItems
+        } else {
+            rawItems.map { item ->
+                if (item.isUser && item.clientId != null && item.clientId in redactedSecretClientIds) {
+                    item.copy(text = "•••••••• (submitted securely)")
+                } else {
+                    item
+                }
+            }
+        }
+    }
+
+    val activeQuota: ActiveQuotaStatus? by lazy(LazyThreadSafetyMode.NONE) {
+        QuotaStatusResolver.resolve(
+            engine = engine,
+            settings = agentSettings,
+            usage = agentUsage,
+        )
+    }
+
+    val activeQuotaBannerKey: String
+        get() {
+            val inst = if (engine == ChatEngines.GEMINI) agentSettings?.gemini?.instanceId.orEmpty() else "claude"
+            return "$engine:$inst"
+        }
+
+    val showQuotaSwitchBanner: Boolean
+        get() {
+            val q = activeQuota ?: return false
+            return q.isNearLimit && dismissedQuotaBannerKey != activeQuotaBannerKey
+        }
+
+    val visibleSecretRequest: PendingUserRequest? by lazy(LazyThreadSafetyMode.NONE) {
+        val serverSecret = pendingRequests.firstOrNull {
+            it.kind == PendingRequestKind.SECRET && it.requestId !in dismissedRequestIds
+        }
+        serverSecret ?: SecretPromptDetector.detectFromLatestAssistant(
+            messages = messages,
+            running = running,
+            dismissedIds = dismissedRequestIds,
+            hasActiveServerSecretRequest = pendingRequests.any { it.kind == PendingRequestKind.SECRET },
+        )
+    }
+
+    val visiblePendingQuestion: PendingUserRequest? by lazy(LazyThreadSafetyMode.NONE) {
+        pendingRequests.firstOrNull {
+            it.kind == PendingRequestKind.QUESTION && it.requestId !in dismissedRequestIds
+        }
+    }
+
+    val displayQueuedRuns: List<QueuedRunItem> by lazy(LazyThreadSafetyMode.NONE) {
+        if (t3QueuedRuns.isEmpty() && (!running || queuedIds.isEmpty())) {
+            emptyList()
+        } else {
+            val combined = mutableListOf<QueuedRunItem>()
+            combined.addAll(t3QueuedRuns)
+            val coveredTexts = t3QueuedRuns.mapTo(HashSet()) { it.text.trim() }
+            val coveredIds = t3QueuedRuns.mapTo(HashSet()) { it.id }
+            if (running && queuedIds.isNotEmpty()) {
+                for (msg in messages) {
+                    if (msg.isUser && !msg.optimistic && (msg.queued || msg.id in queuedIds)) {
+                        if (msg.id !in coveredIds && (msg.text.trim().isEmpty() || msg.text.trim() !in coveredTexts)) {
+                            combined.add(
+                                QueuedRunItem(
+                                    id = msg.id,
+                                    text = msg.text,
+                                    createdAt = msg.createdAt,
+                                    attachmentCount = msg.attachments?.size ?: 0,
+                                    source = QueuedRunSource.LOCAL_CHAT_QUEUE,
+                                    localMessage = msg,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+            combined
+        }
     }
 
     val canSend: Boolean

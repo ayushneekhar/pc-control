@@ -238,6 +238,22 @@ class SeerrHelpersTest {
     }
 
     @Test
+    fun formatTvPlayButtonLabel_handlesThresholdAndFallbackDeviceName() {
+        assertEquals(
+            "Play on Lumio Arc 7",
+            SeerrHelpers.formatTvPlayButtonLabel(0L, "Lumio Arc 7"),
+        )
+        assertEquals(
+            "Play on Lumio Arc 7",
+            SeerrHelpers.formatTvPlayButtonLabel(10L * 10_000_000L, "   "),
+        )
+        assertEquals(
+            "Resume on Living Room TV",
+            SeerrHelpers.formatTvPlayButtonLabel(11L * 10_000_000L, "Living Room TV"),
+        )
+    }
+
+    @Test
     fun mediaBadgePills_and_boxSetCountLabel_formatCleanly() {
         assertEquals(emptyList<String>(), SeerrHelpers.mediaBadgePills(null))
         val full = WatchMediaBadges(

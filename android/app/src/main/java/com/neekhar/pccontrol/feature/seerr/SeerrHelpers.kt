@@ -339,6 +339,23 @@ object SeerrHelpers {
         return if (isOffline) "Play offline" else "Play"
     }
 
+    /**
+     * Builds the primary Projector/TV Play/Resume button label:
+     * - `Resume on <deviceName>` when [resumePositionTicks] exceeds [RESUME_THRESHOLD_TICKS]
+     * - `Play on <deviceName>` otherwise
+     */
+    fun formatTvPlayButtonLabel(
+        resumePositionTicks: Long,
+        deviceName: String,
+    ): String {
+        val cleanName = deviceName.trim().ifEmpty { "Lumio Arc 7" }
+        return if (resumePositionTicks > RESUME_THRESHOLD_TICKS) {
+            "Resume on $cleanName"
+        } else {
+            "Play on $cleanName"
+        }
+    }
+
     fun defaultEpisodeSeason(seasons: List<SeerrSeason>): Int? {
         if (seasons.isEmpty()) return null
         val regular = seasons.filter { it.seasonNumber > 0 }.sortedBy { it.seasonNumber }

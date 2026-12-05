@@ -537,6 +537,32 @@ class SpaceViewModel(
         }
     }
 
+    fun offloadLocalItemImmediately(item: SpaceCandidate) {
+        val state = _uiState.value
+        if (state.isBusyAction || state.driveExplicitlyUnconfigured || item.id in state.lockedLocalIds) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusyAction = true, error = null) }
+            try {
+                executeOffload(listOf(item))
+            } finally {
+                _uiState.update { it.copy(isBusyAction = false) }
+            }
+        }
+    }
+
+    fun restoreDriveItemImmediately(item: DriveItem) {
+        val state = _uiState.value
+        if (state.isBusyAction || item.relPath in state.lockedDrivePaths) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusyAction = true, error = null) }
+            try {
+                executeRestore(listOf(item))
+            } finally {
+                _uiState.update { it.copy(isBusyAction = false) }
+            }
+        }
+    }
+
     fun dismissConfirm() {
         if (_uiState.value.isBusyAction) return
         _uiState.update { it.copy(confirmAction = null) }

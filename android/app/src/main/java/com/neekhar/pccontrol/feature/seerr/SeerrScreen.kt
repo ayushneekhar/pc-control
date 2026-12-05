@@ -59,6 +59,7 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shuffle
+import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -99,6 +100,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -591,11 +593,22 @@ fun SeerrScreen(
                                 // 1. Full-Width Edge-to-Edge Hero Carousel
                                 val heroItems = home.effectiveHeroItems
                                 if (heroItems.isNotEmpty()) {
+                                    val activeTvName = tvState?.connectedDeviceName?.takeIf { it.isNotBlank() }
+                                        ?: tvState?.selectedDeviceName?.takeIf { sel ->
+                                            sel.isNotBlank() && tvState.availableDevices.any {
+                                                it.deviceName.equals(sel, ignoreCase = true)
+                                            }
+                                        }
+                                        ?: tvState?.availableDevices?.firstOrNull()?.deviceName?.takeIf { it.isNotBlank() }
+                                        ?: tvState?.projectorName?.takeIf { it.isNotBlank() }
+                                        ?: "Lumio Arc 7"
                                     item(key = "hero_carousel") {
                                         WatchHeroCarousel(
                                             items = heroItems,
                                             playingOnTvKey = state.playingOnTvKey,
                                             busyMovieId = state.busyMovieId,
+                                            projectorPrimaryEnabled = tvRemoteViewModel != null,
+                                            activeTvName = activeTvName,
                                             resolveImageUrl = viewModel::resolveImageUrl,
                                             findCompletedOffline = viewModel::findCompletedOffline,
                                             onPlayOnPhone = { hero, heroOffline ->
@@ -1425,6 +1438,8 @@ private fun WatchHeroCarousel(
     items: List<WatchItem>,
     playingOnTvKey: String?,
     busyMovieId: Int?,
+    projectorPrimaryEnabled: Boolean,
+    activeTvName: String,
     resolveImageUrl: (String?) -> String?,
     findCompletedOffline: (jellyfinItemId: String?, tmdbId: Int, mediaType: String) -> OfflineWatchItem?,
     onPlayOnPhone: (WatchItem, OfflineWatchItem?) -> Unit,
@@ -1603,6 +1618,8 @@ private fun WatchHeroCarousel(
                 item = slideItem,
                 resolvedLogoUrl = resolveImageUrl(slideItem.logoUrl),
                 offlineItem = heroOffline,
+                projectorPrimaryEnabled = projectorPrimaryEnabled,
+                activeTvName = activeTvName,
                 busyPlayOnTv = playingOnTvKey == "hero:${slideItem.mediaType}:${slideItem.id}",
                 busyRequest = busyMovieId == slideItem.id,
                 hasMultipleSlides = items.size > 1,
@@ -1670,6 +1687,8 @@ private fun WatchHeroSlideForeground(
     item: WatchItem,
     resolvedLogoUrl: String?,
     offlineItem: OfflineWatchItem?,
+    projectorPrimaryEnabled: Boolean,
+    activeTvName: String,
     busyPlayOnTv: Boolean,
     busyRequest: Boolean,
     hasMultipleSlides: Boolean,
@@ -1682,8 +1701,9 @@ private fun WatchHeroSlideForeground(
     val type = LocalPcType.current
     val badge = SeerrHelpers.statusBadge(item.status)
     val ratingStr = SeerrHelpers.formatVoteAverage(item.voteAverage)
-    val isAvailable = item.status == SeerrStatus.AVAILABLE
+    val isAvailable = item.status == SeerrStatus.AVAILABLE || item.status == SeerrStatus.PARTIAL
     val isDownloadedOffline = offlineItem != null
+    val projectorPrimary = isAvailable && projectorPrimaryEnabled
     val canRequest = !isAvailable && (
         (item.isMovie && SeerrHelpers.isRequestableMovie(item.status)) || item.isTv
         )
@@ -1789,6 +1809,18 @@ private fun WatchHeroSlideForeground(
                 val showRequestPrimary = !showPlayPrimary && canRequest
 
                 when {
+                    projectorPrimary -> {
+                        WatchHeroPrimaryTvPlayButton(
+                            label = SeerrHelpers.formatTvPlayButtonLabel(
+                                resumePositionTicks = item.positionTicks,
+                                deviceName = activeTvName,
+                            ),
+                            busy = busyPlayOnTv,
+                            onClick = { onPlayOnTv(false) },
+                            onOpenPicker = { onPlayOnTv(true) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
                     showPlayPrimary -> {
                         PcButton(
                             label = playLabel,
@@ -1822,37 +1854,24 @@ private fun WatchHeroSlideForeground(
                     }
                 }
 
-                // Play on TV / Cast button (always shown when available; long-press / right-click opens device picker)
-                if (isAvailable) {
+                // Compact Phone Play icon button when primary Play targets the projector
+                if (projectorPrimary) {
                     Box(
                         modifier = Modifier
                             .size(38.dp)
                             .clip(RoundedCornerShape(PcDimens.RadiusSm))
                             .background(colors.mediaChip)
                             .border(0.5.dp, colors.mediaChipBorder, RoundedCornerShape(PcDimens.RadiusSm))
-                            .pcHoverHighlight(enabled = !busyPlayOnTv)
-                            .onSecondaryClick(enabled = !busyPlayOnTv) { onPlayOnTv(true) }
-                            .combinedClickable(
-                                enabled = !busyPlayOnTv,
-                                onClick = { onPlayOnTv(false) },
-                                onLongClick = { onPlayOnTv(true) },
-                            ),
+                            .pcHoverHighlight()
+                            .clickable(role = Role.Button, onClick = onPlayOnPhone),
                         contentAlignment = Alignment.Center,
                     ) {
-                        if (busyPlayOnTv) {
-                            CircularProgressIndicator(
-                                color = colors.accent,
-                                strokeWidth = 2.dp,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.Tv,
-                                contentDescription = "Play on TV",
-                                tint = colors.onMedia,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Rounded.Smartphone,
+                            contentDescription = "Play on phone",
+                            tint = colors.onMedia,
+                            modifier = Modifier.size(18.dp),
+                        )
                     }
                 }
 
@@ -1877,6 +1896,62 @@ private fun WatchHeroSlideForeground(
                 }
             }
         }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun WatchHeroPrimaryTvPlayButton(
+    label: String,
+    busy: Boolean,
+    onClick: () -> Unit,
+    onOpenPicker: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalPcColors.current
+    val isClickable = !busy
+    val shape = RoundedCornerShape(PcDimens.RadiusSm)
+
+    Row(
+        modifier = modifier
+            .height(38.dp)
+            .clip(shape)
+            .background(colors.accent)
+            .alpha(if (busy) 0.85f else 1f)
+            .pcHoverHighlight(enabled = isClickable)
+            .onSecondaryClick(enabled = isClickable) { onOpenPicker() }
+            .combinedClickable(
+                enabled = isClickable,
+                role = Role.Button,
+                onClick = onClick,
+                onLongClick = onOpenPicker,
+            )
+            .padding(horizontal = PcDimens.Space3),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+    ) {
+        if (busy) {
+            CircularProgressIndicator(
+                color = colors.onAccent,
+                strokeWidth = 2.dp,
+                modifier = Modifier.size(15.dp),
+            )
+        } else {
+            Icon(
+                imageVector = Icons.Rounded.Tv,
+                contentDescription = null,
+                tint = colors.onAccent,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+        Text(
+            text = label,
+            color = colors.onAccent,
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

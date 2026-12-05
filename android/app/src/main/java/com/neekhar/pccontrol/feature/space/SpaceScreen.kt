@@ -638,9 +638,9 @@ fun SpaceScreen(
                     focusedItem = null
                     when (activeFocus) {
                         is FocusedSpaceItem.Local ->
-                            viewModel.selectOnlyLocalAndConfirm(activeFocus.item.id, SpaceConfirmAction.OFFLOAD)
+                            viewModel.offloadLocalItemImmediately(activeFocus.item)
                         is FocusedSpaceItem.Drive ->
-                            viewModel.selectOnlyDriveAndConfirm(activeFocus.item.relPath, SpaceConfirmAction.RESTORE)
+                            viewModel.restoreDriveItemImmediately(activeFocus.item)
                     }
                 },
                 onDeleteAction = {

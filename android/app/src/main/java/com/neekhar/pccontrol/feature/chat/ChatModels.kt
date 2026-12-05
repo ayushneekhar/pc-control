@@ -2,11 +2,15 @@ package com.neekhar.pccontrol.feature.chat
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 
 object ChatEngines {
@@ -459,6 +463,327 @@ data class QuotedCitation(
     val messageId: String,
     val senderLabel: String,
     val excerpt: String,
+)
+
+// ---------------------------------------------------------------- Wave 2: Pending Requests & Secrets
+
+@Serializable
+data class PendingRequestsResponse(
+    val ok: Boolean = true,
+    val threadId: String? = null,
+    val engine: String? = null,
+    val requests: List<JsonObject> = emptyList(),
+    val ts: Long = 0L,
+)
+
+@Serializable
+data class PendingRequestRespondBody(
+    val requestId: String,
+    val answers: JsonObject,
+    val threadId: String? = null,
+    val engine: String? = null,
+)
+
+@Serializable
+data class PendingRequestRespondResponse(
+    val ok: Boolean = true,
+    val threadId: String? = null,
+    val engine: String? = null,
+    val requestId: String = "",
+    val result: JsonObject = JsonObject(emptyMap()),
+    val ts: Long = 0L,
+)
+
+enum class PendingRequestKind {
+    QUESTION,
+    SECRET,
+}
+
+data class PendingQuestionOption(
+    val label: String,
+    val value: String,
+    val description: String? = null,
+)
+
+data class PendingQuestion(
+    val key: String,
+    val header: String? = null,
+    val question: String,
+    val multiSelect: Boolean = false,
+    val options: List<PendingQuestionOption> = emptyList(),
+)
+
+data class PendingSecretField(
+    val name: String,
+    val label: String,
+    val placeholder: String? = null,
+    val isSecret: Boolean = true,
+)
+
+data class PendingUserRequest(
+    val requestId: String,
+    val threadId: String? = null,
+    val kind: PendingRequestKind = PendingRequestKind.QUESTION,
+    val title: String? = null,
+    val reason: String? = null,
+    val questions: List<PendingQuestion> = emptyList(),
+    val secretFields: List<PendingSecretField> = emptyList(),
+)
+
+object PendingRequestParser {
+    private fun JsonObject.str(vararg keys: String): String? {
+        for (k in keys) {
+            val v = (this[k] as? JsonPrimitive)?.contentOrNull?.trim()
+            if (!v.isNullOrEmpty()) return v
+        }
+        return null
+    }
+
+    private fun JsonObject.bool(vararg keys: String): Boolean? {
+        for (k in keys) {
+            val v = (this[k] as? JsonPrimitive)?.booleanOrNull
+            if (v != null) return v
+        }
+        return null
+    }
+
+    fun parse(raw: JsonObject, fallbackThreadId: String? = null): PendingUserRequest? {
+        val rid = raw.str("requestId", "request_id", "id") ?: return null
+        val tid = raw.str("threadId", "thread_id") ?: fallbackThreadId
+        val rawKind = raw.str("kind", "type", "requestType")?.lowercase() ?: ""
+        val isSecretExplicit = rawKind.contains("secret") ||
+            raw.bool("isSecret", "secret", "masked") == true ||
+            raw["fields"] is JsonArray ||
+            (raw.str("label") != null && raw["questions"] == null)
+
+        val title = raw.str("title", "label", "header")
+        val reason = raw.str("reason", "description", "subtitle")
+
+        if (isSecretExplicit) {
+            val fields = parseSecretFields(raw, fallbackLabel = title ?: "Secret value")
+            return PendingUserRequest(
+                requestId = rid,
+                threadId = tid,
+                kind = PendingRequestKind.SECRET,
+                title = title ?: "Private secret input",
+                reason = reason,
+                secretFields = fields,
+            )
+        }
+
+        val rawQuestions = (raw["questions"] as? JsonArray).orEmpty()
+        val parsedQuestions = rawQuestions.mapIndexedNotNull { idx, elem ->
+            val qObj = elem as? JsonObject ?: return@mapIndexedNotNull null
+            val qText = qObj.str("question", "prompt", "text", "label") ?: return@mapIndexedNotNull null
+            val qKey = qObj.str("id", "key", "name") ?: idx.toString()
+            val qHeader = qObj.str("header", "title")
+            val multi = qObj.bool("multiSelect", "is_multi_select", "isMultiSelect", "multiple") ?: false
+            val opts = parseOptions(qObj["options"] as? JsonArray)
+            PendingQuestion(
+                key = qKey,
+                header = qHeader,
+                question = qText,
+                multiSelect = multi,
+                options = opts,
+            )
+        }
+
+        // If a single-question prompt looks explicitly like a secret request with no options
+        if (parsedQuestions.size == 1 && parsedQuestions[0].options.isEmpty() && isLikelySecretPromptText(parsedQuestions[0].question)) {
+            return PendingUserRequest(
+                requestId = rid,
+                threadId = tid,
+                kind = PendingRequestKind.SECRET,
+                title = parsedQuestions[0].header ?: title ?: "Private secret input",
+                reason = parsedQuestions[0].question,
+                secretFields = listOf(
+                    PendingSecretField(
+                        name = parsedQuestions[0].key,
+                        label = parsedQuestions[0].header ?: "Secret",
+                        placeholder = "Enter value securely",
+                        isSecret = true,
+                    ),
+                ),
+            )
+        }
+
+        val effectiveQuestions = if (parsedQuestions.isNotEmpty()) {
+            parsedQuestions
+        } else {
+            val singlePrompt = raw.str("question", "prompt", "text", "message")
+            if (singlePrompt != null) {
+                listOf(
+                    PendingQuestion(
+                        key = "0",
+                        header = title,
+                        question = singlePrompt,
+                        multiSelect = raw.bool("multiSelect", "is_multi_select") ?: false,
+                        options = parseOptions(raw["options"] as? JsonArray),
+                    ),
+                )
+            } else {
+                emptyList()
+            }
+        }
+
+        if (effectiveQuestions.isEmpty()) return null
+        return PendingUserRequest(
+            requestId = rid,
+            threadId = tid,
+            kind = PendingRequestKind.QUESTION,
+            title = title,
+            reason = reason,
+            questions = effectiveQuestions,
+        )
+    }
+
+    private fun parseOptions(arr: JsonArray?): List<PendingQuestionOption> {
+        if (arr == null) return emptyList()
+        return arr.mapNotNull { el ->
+            when (el) {
+                is JsonPrimitive -> {
+                    val s = el.contentOrNull?.trim()
+                    if (s.isNullOrEmpty()) null else PendingQuestionOption(label = s, value = s)
+                }
+                is JsonObject -> {
+                    val label = el.str("label", "title", "text", "value") ?: return@mapNotNull null
+                    val value = el.str("value", "id", "label") ?: label
+                    val desc = el.str("description", "subtitle", "detail")
+                    PendingQuestionOption(label = label, value = value, description = desc)
+                }
+                else -> null
+            }
+        }
+    }
+
+    private fun parseSecretFields(raw: JsonObject, fallbackLabel: String): List<PendingSecretField> {
+        val rawFields = raw["fields"] as? JsonArray
+        val parsed = rawFields?.mapIndexedNotNull { idx, el ->
+            val obj = el as? JsonObject ?: return@mapIndexedNotNull null
+            val name = obj.str("name", "id", "key") ?: idx.toString()
+            val label = obj.str("label", "title", "name") ?: "Field ${idx + 1}"
+            val placeholder = obj.str("placeholder")
+            val isSec = obj.bool("secret", "isSecret", "masked") ?: true
+            PendingSecretField(name = name, label = label, placeholder = placeholder, isSecret = isSec)
+        }.orEmpty()
+        if (parsed.isNotEmpty()) return parsed
+        return listOf(
+            PendingSecretField(
+                name = "value",
+                label = fallbackLabel,
+                placeholder = raw.str("placeholder") ?: "Enter secret value",
+                isSecret = true,
+            ),
+        )
+    }
+
+    private val SECRET_REQUEST_PROMPT_REGEX = Regex(
+        """(?i)(?:\b(?:enter|provide|paste|type|supply|input|share)\b.{0,40}\b(?:password|passphrase|api[\s_-]?key|access[\s_-]?token|auth[\s_-]?token|bearer[\s_-]?token|secret[\s_-]?key|client[\s_-]?secret|sudo\s+password|pin\b|pairing\s+code)\b|\[secret-request\]|request_secret)""",
+    )
+
+    fun isLikelySecretPromptText(text: String): Boolean {
+        val clean = text.trim()
+        if (clean.isEmpty() || clean.length > 1200) return false
+        return SECRET_REQUEST_PROMPT_REGEX.containsMatchIn(clean)
+    }
+}
+
+// ---------------------------------------------------------------- Wave 2: T3 Queued Runs
+
+@Serializable
+data class ChatQueueResponse(
+    val ok: Boolean = true,
+    val threadId: String? = null,
+    val engine: String? = null,
+    val items: List<JsonObject> = emptyList(),
+    val ts: Long = 0L,
+)
+
+@Serializable
+data class ChatQueueActionRequest(
+    val action: String, // "edit" | "cancel" | "promote_to_steer"
+    val queuedRunId: String,
+    val text: String? = null,
+    val targetRunId: String? = null,
+    val threadId: String? = null,
+    val engine: String? = null,
+)
+
+@Serializable
+data class ChatQueueActionResponse(
+    val ok: Boolean = true,
+    val action: String = "",
+    val threadId: String? = null,
+    val engine: String? = null,
+    val queuedRunId: String = "",
+    val result: JsonObject = JsonObject(emptyMap()),
+    val ts: Long = 0L,
+)
+
+enum class QueuedRunSource {
+    T3_QUEUE,
+    LOCAL_CHAT_QUEUE,
+}
+
+data class QueuedRunItem(
+    val id: String,
+    val text: String,
+    val createdAt: Double? = null,
+    val attachmentCount: Int = 0,
+    val source: QueuedRunSource = QueuedRunSource.T3_QUEUE,
+    val localMessage: ChatMessage? = null,
+)
+
+object QueuedRunParser {
+    fun parse(raw: JsonObject): QueuedRunItem? {
+        val id = listOf("queuedRunId", "queued_run_id", "runId", "id")
+            .firstNotNullOfOrNull { k -> (raw[k] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() } }
+            ?: return null
+        val text = listOf("text", "message", "prompt", "preview", "summary")
+            .firstNotNullOfOrNull { k -> (raw[k] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() } }
+            ?: ""
+        val createdAt = listOf("createdAt", "created_at", "ts")
+            .firstNotNullOfOrNull { k -> (raw[k] as? JsonPrimitive)?.doubleOrNull }
+        val attCount = (raw["attachmentCount"] as? JsonPrimitive)?.intOrNull
+            ?: (raw["attachments"] as? JsonArray)?.size
+            ?: 0
+        return QueuedRunItem(
+            id = id,
+            text = text,
+            createdAt = createdAt,
+            attachmentCount = attCount,
+            source = QueuedRunSource.T3_QUEUE,
+        )
+    }
+}
+
+// ---------------------------------------------------------------- Wave 2: Draft Stash
+
+@Serializable
+data class StashedDraft(
+    val id: String,
+    val text: String,
+    val createdAtMs: Long,
+)
+
+// ---------------------------------------------------------------- Wave 2: Inline Quota & Instance Switch
+
+data class SuggestedInstanceSwitch(
+    val targetEngine: String,
+    val targetInstanceId: String?,
+    val targetLabel: String,
+    val targetRemainingPct: Int?,
+)
+
+data class ActiveQuotaStatus(
+    val activeLabel: String,
+    val usedPct: Int,
+    val remainingPct: Int,
+    val windowShortLabel: String, // "5h" or "7d"
+    val resetsIn: String? = null,
+    val isNearLimit: Boolean = false, // >= 90% used
+    val isAtLimit: Boolean = false, // >= 98% used
+    val suggestedSwitch: SuggestedInstanceSwitch? = null,
 )
 
 @Serializable

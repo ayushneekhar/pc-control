@@ -3,6 +3,7 @@ package com.neekhar.pccontrol.feature.chat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.neekhar.pccontrol.core.storage.AppPrefs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -20,6 +21,12 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import java.util.Collections
 
 sealed interface ChatUiEvent {
@@ -31,7 +38,10 @@ sealed interface ChatUiEvent {
 
 class ChatViewModel(
     private val repository: ChatRepository,
+    private val appPrefs: AppPrefs? = null,
 ) : ViewModel() {
+
+    private val stashJson = Json { ignoreUnknownKeys = true }
 
     private val _uiState = MutableStateFlow(buildInitialState())
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
@@ -55,6 +65,7 @@ class ChatViewModel(
     private var sseJob: Job? = null
     private var pauseGraceJob: Job? = null
     private var pollJob: Job? = null
+    private var pendingQueuePollJob: Job? = null
     private var persistJob: Job? = null
     private var deltaFlushJob: Job? = null
     private var pendingDeltaEvent: ChatSseEvent.Delta? = null
@@ -68,8 +79,30 @@ class ChatViewModel(
     private val modelApplyMutex = Mutex()
     private var pendingModelApplies: Int = 0
     private var lastAgentSettingsFetchMs: Long = repository.getAgentSettingsCacheTimestamp() ?: 0L
+    private var lastAgentUsageFetchMs: Long = repository.getAgentUsageCacheTimestamp() ?: 0L
     private var lastPrewarmMs: Long = 0L
     private var pendingVisitLastSeenId: String? = repository.loadLastSeenMessageId()
+
+    init {
+        appPrefs?.let { prefs ->
+            viewModelScope.launch {
+                prefs.chatStashedDraftsJson.collect { raw ->
+                    val decoded = decodeStashedDrafts(raw)
+                    _uiState.update { state ->
+                        if (state.stashedDrafts == decoded) state else state.copy(stashedDrafts = decoded)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun decodeStashedDrafts(raw: String): List<StashedDraft> {
+        if (raw.isBlank()) return emptyList()
+        return runCatching { stashJson.decodeFromString<List<StashedDraft>>(raw) }
+            .getOrDefault(emptyList())
+            .filter { it.text.isNotBlank() }
+            .take(MAX_STASHED_DRAFTS)
+    }
 
     private fun latestSettledMessageId(messages: List<ChatMessage>): String? =
         messages.lastOrNull { !it.optimistic && !it.isPending && !it.isStreaming && !it.isSystem }?.id
@@ -87,12 +120,16 @@ class ChatViewModel(
     private fun buildInitialState(): ChatUiState {
         val cached = repository.loadCachedChatState()
         val cachedSettings = repository.loadCachedAgentSettings()
+        val cachedUsage = repository.loadCachedAgentUsage()
+        val initialStash = appPrefs?.current?.value?.chatStashedDraftsJson?.let { decodeStashedDrafts(it) }.orEmpty()
         return ChatUiState(
             messages = cached?.messages.orEmpty(),
             engine = ChatEngines.normalize(cached?.engine),
             hasMore = cached?.hasMore ?: false,
             loadingInitial = cached == null,
             agentSettings = cachedSettings,
+            agentUsage = cachedUsage,
+            stashedDrafts = initialStash,
         )
     }
 
@@ -109,10 +146,13 @@ class ChatViewModel(
             val hasWarmMessages = _uiState.value.messages.any { !it.optimistic && !it.isStreaming }
             refreshMessages(silent = true, preferDelta = hasWarmMessages)
             refreshAgentSettings(force = false)
+            refreshAgentUsage(force = false)
+            refreshPendingRequestsAndQueue()
             if (sseJob?.isActive != true) {
                 startSseStream()
             }
             updatePollingLoop()
+            updatePendingQueuePollingLoop()
         } else {
             latestSettledMessageId(_uiState.value.messages)?.let { latestId ->
                 repository.saveLastSeenMessageId(latestId)
@@ -123,6 +163,8 @@ class ChatViewModel(
             }
             pollJob?.cancel()
             pollJob = null
+            pendingQueuePollJob?.cancel()
+            pendingQueuePollJob = null
             pauseGraceJob?.cancel()
             pauseGraceJob = viewModelScope.launch {
                 delay(PAUSE_SSE_GRACE_MS)
@@ -181,6 +223,7 @@ class ChatViewModel(
                             handleDeltaEvent(ev)
                         } else {
                             cancelPendingDeltaFlush()
+                            val wasRunning = _uiState.value.running
                             val steeredSnapshot = snapshotSteeredIds()
                             val next = ChatReducer.onSseEvent(
                                 state = _uiState.value,
@@ -193,7 +236,14 @@ class ChatViewModel(
                             if (ev is ChatSseEvent.Snapshot && hasConnectedOnce && ev.replayGap) {
                                 refreshMessages(silent = true, preferDelta = true)
                             }
+                            if (wasRunning != next.running) {
+                                refreshPendingRequestsAndQueue()
+                                if (!next.running) {
+                                    refreshAgentUsage(force = false)
+                                }
+                            }
                             updatePollingLoop()
+                            updatePendingQueuePollingLoop()
                         }
                     }
                 }
@@ -248,9 +298,21 @@ class ChatViewModel(
 
     private fun schedulePersistChatState(messages: List<ChatMessage>, engine: String, hasMore: Boolean) {
         persistJob?.cancel()
+        val redactedClientIds = _uiState.value.redactedSecretClientIds
+        val safeMessages = if (redactedClientIds.isEmpty()) {
+            messages
+        } else {
+            messages.map { m ->
+                if (m.isUser && m.clientId != null && m.clientId in redactedClientIds) {
+                    m.copy(text = "•••••••• (submitted securely)")
+                } else {
+                    m
+                }
+            }
+        }
         persistJob = viewModelScope.launch {
             delay(CACHE_PERSIST_DEBOUNCE_MS)
-            repository.saveCachedChatStateAsync(messages, engine, hasMore)
+            repository.saveCachedChatStateAsync(safeMessages, engine, hasMore)
         }
     }
 
@@ -340,6 +402,7 @@ class ChatViewModel(
                 _uiState.value = next
                 schedulePersistChatState(next.messages, next.engine, next.hasMore)
                 updatePollingLoop()
+                updatePendingQueuePollingLoop()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -710,6 +773,7 @@ class ChatViewModel(
                 _uiState.value = next
                 schedulePersistChatState(next.messages, next.engine, next.hasMore)
                 updatePollingLoop()
+                updatePendingQueuePollingLoop()
             } catch (e: CancellationException) {
                 optimisticSteeredIds.remove(msg.id)
                 throw e
@@ -1195,6 +1259,446 @@ class ChatViewModel(
         }
     }
 
+    // ---------------------------------------------------------------- Wave 2: Pending requests, Secrets, T3 Queue, Stash, Annotation, Quota
+
+    private fun updatePendingQueuePollingLoop() {
+        val s = _uiState.value
+        val shouldPoll = isForeground && (
+            s.running ||
+                s.pendingRequests.isNotEmpty() ||
+                s.t3QueuedRuns.isNotEmpty() ||
+                s.queuedIds.isNotEmpty()
+            )
+        if (!shouldPoll) {
+            pendingQueuePollJob?.cancel()
+            pendingQueuePollJob = null
+            return
+        }
+        if (pendingQueuePollJob?.isActive == true) return
+        pendingQueuePollJob = viewModelScope.launch {
+            while (isActive && isForeground) {
+                delay(PENDING_QUEUE_POLL_MS)
+                val cur = _uiState.value
+                val keepGoing = cur.running ||
+                    cur.pendingRequests.isNotEmpty() ||
+                    cur.t3QueuedRuns.isNotEmpty() ||
+                    cur.queuedIds.isNotEmpty()
+                if (!keepGoing) break
+                refreshPendingRequestsAndQueue()
+            }
+        }
+    }
+
+    fun refreshPendingRequestsAndQueue() {
+        viewModelScope.launch {
+            coroutineScope {
+                val pendingDef = async { runCatching { repository.fetchPendingRequests() }.getOrNull() }
+                val queueDef = async { runCatching { repository.fetchQueue() }.getOrNull() }
+                val pending = pendingDef.await()
+                val queue = queueDef.await()
+                _uiState.update { cur ->
+                    val nextPending = pending ?: cur.pendingRequests
+                    val nextQueue = queue ?: cur.t3QueuedRuns
+                    val activeIds = nextPending.mapTo(HashSet()) { it.requestId }
+                    val prunedDismissed = cur.dismissedRequestIds.filterTo(HashSet()) {
+                        it.startsWith(SecretPromptDetector.SYNTHETIC_PREFIX) || it in activeIds
+                    }
+                    cur.copy(
+                        pendingRequests = nextPending,
+                        t3QueuedRuns = nextQueue,
+                        dismissedRequestIds = prunedDismissed,
+                    )
+                }
+                updatePendingQueuePollingLoop()
+            }
+        }
+    }
+
+    fun respondToPendingRequest(requestId: String, answers: JsonObject) {
+        if (requestId.isBlank() || requestId in _uiState.value.submittingRequestIds) return
+        val threadId = _uiState.value.pendingRequests.firstOrNull { it.requestId == requestId }?.threadId
+        _uiState.update { it.copy(submittingRequestIds = it.submittingRequestIds + requestId) }
+        viewModelScope.launch {
+            try {
+                repository.respondPendingRequest(requestId = requestId, answers = answers, threadId = threadId)
+                _uiState.update { state ->
+                    state.copy(
+                        pendingRequests = state.pendingRequests.filterNot { it.requestId == requestId },
+                        submittingRequestIds = state.submittingRequestIds - requestId,
+                    )
+                }
+                _events.tryEmit(ChatUiEvent.ShowToast("Response submitted"))
+                refreshMessages(silent = true, preferDelta = true)
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(submittingRequestIds = it.submittingRequestIds - requestId) }
+                throw e
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        submittingRequestIds = it.submittingRequestIds - requestId,
+                        error = e.message ?: "Failed to submit answer",
+                    )
+                }
+            }
+        }
+    }
+
+    fun submitSecretRequest(request: PendingUserRequest, fieldValues: Map<String, String>) {
+        val rid = request.requestId
+        if (rid.isBlank() || rid in _uiState.value.submittingRequestIds) return
+        if (fieldValues.values.all { it.isBlank() }) return
+
+        _uiState.update { it.copy(submittingRequestIds = it.submittingRequestIds + rid) }
+        viewModelScope.launch {
+            try {
+                if (rid.startsWith(SecretPromptDetector.SYNTHETIC_PREFIX)) {
+                    // Send directly to backend without inserting plaintext secret into the chat list or draft.
+                    val payloadText = if (fieldValues.size == 1) {
+                        fieldValues.values.first().trim()
+                    } else {
+                        fieldValues.entries.joinToString("\n") { (k, v) -> "$k: ${v.trim()}" }
+                    }
+                    val clientId = ChatLogic.makeClientId()
+                    _uiState.update { state ->
+                        state.copy(
+                            redactedSecretClientIds = state.redactedSecretClientIds + clientId,
+                            dismissedRequestIds = state.dismissedRequestIds + rid,
+                        )
+                    }
+                    sendMutex.withLock {
+                        val res = repository.sendMessage(
+                            text = payloadText,
+                            clientId = clientId,
+                            attachments = emptyList(),
+                            replyToId = null,
+                        )
+                        val redactedUser = res.userMessage.copy(text = "•••••••• (submitted securely)")
+                        val redactedRes = res.copy(userMessage = redactedUser)
+                        val next = ChatReducer.onSendSuccess(
+                            state = _uiState.value,
+                            optUserId = "",
+                            response = redactedRes,
+                            optimisticSteeredIds = snapshotSteeredIds(),
+                        )
+                        _uiState.value = next.copy(
+                            submittingRequestIds = next.submittingRequestIds - rid,
+                        )
+                        schedulePersistChatState(next.messages, next.engine, next.hasMore)
+                    }
+                    _events.tryEmit(ChatUiEvent.ShowToast("Submitted securely"))
+                    updatePollingLoop()
+                    updatePendingQueuePollingLoop()
+                } else {
+                    val answersJson = buildJsonObject {
+                        for ((k, v) in fieldValues) {
+                            put(k, v)
+                        }
+                    }
+                    repository.respondPendingRequest(
+                        requestId = rid,
+                        answers = answersJson,
+                        threadId = request.threadId,
+                    )
+                    _uiState.update { state ->
+                        state.copy(
+                            pendingRequests = state.pendingRequests.filterNot { it.requestId == rid },
+                            submittingRequestIds = state.submittingRequestIds - rid,
+                        )
+                    }
+                    _events.tryEmit(ChatUiEvent.ShowToast("Submitted securely"))
+                    refreshMessages(silent = true, preferDelta = true)
+                }
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(submittingRequestIds = it.submittingRequestIds - rid) }
+                throw e
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        submittingRequestIds = it.submittingRequestIds - rid,
+                        error = e.message ?: "Failed to submit secret",
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissPendingRequest(requestId: String) {
+        if (requestId.isBlank()) return
+        _uiState.update { state ->
+            state.copy(dismissedRequestIds = state.dismissedRequestIds + requestId)
+        }
+    }
+
+    fun editQueuedRun(item: QueuedRunItem, updatedText: String?) {
+        if (item.source == QueuedRunSource.LOCAL_CHAT_QUEUE) {
+            item.localMessage?.let { startEditMessage(it) }
+            return
+        }
+        val clean = updatedText?.trim().orEmpty()
+        if (clean.isEmpty() || item.id in _uiState.value.queueBusyIds) return
+        _uiState.update { it.copy(queueBusyIds = it.queueBusyIds + item.id) }
+        viewModelScope.launch {
+            try {
+                repository.performQueueAction(action = "edit", queuedRunId = item.id, text = clean)
+                _uiState.update { state ->
+                    state.copy(
+                        t3QueuedRuns = state.t3QueuedRuns.map { q ->
+                            if (q.id == item.id) q.copy(text = clean) else q
+                        },
+                        queueBusyIds = state.queueBusyIds - item.id,
+                    )
+                }
+                _events.tryEmit(ChatUiEvent.ShowToast("Updated queued message"))
+                refreshPendingRequestsAndQueue()
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(queueBusyIds = it.queueBusyIds - item.id) }
+                throw e
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        queueBusyIds = it.queueBusyIds - item.id,
+                        error = e.message ?: "Could not edit queued message",
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelQueuedRun(item: QueuedRunItem) {
+        if (item.source == QueuedRunSource.LOCAL_CHAT_QUEUE) {
+            item.localMessage?.let { deleteQueuedMessage(it) }
+            return
+        }
+        if (item.id in _uiState.value.queueBusyIds) return
+        _uiState.update { it.copy(queueBusyIds = it.queueBusyIds + item.id) }
+        viewModelScope.launch {
+            try {
+                repository.performQueueAction(action = "cancel", queuedRunId = item.id)
+                _uiState.update { state ->
+                    state.copy(
+                        t3QueuedRuns = state.t3QueuedRuns.filterNot { it.id == item.id },
+                        queueBusyIds = state.queueBusyIds - item.id,
+                    )
+                }
+                _events.tryEmit(ChatUiEvent.ShowToast("Cancelled queued message"))
+                refreshMessages(silent = true, preferDelta = true)
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(queueBusyIds = it.queueBusyIds - item.id) }
+                throw e
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        queueBusyIds = it.queueBusyIds - item.id,
+                        error = e.message ?: "Could not cancel queued message",
+                    )
+                }
+            }
+        }
+    }
+
+    fun steerQueuedRun(item: QueuedRunItem) {
+        if (item.source == QueuedRunSource.LOCAL_CHAT_QUEUE) {
+            item.localMessage?.let { steerQueuedMessage(it) }
+            return
+        }
+        if (item.id in _uiState.value.queueBusyIds) return
+        _uiState.update { it.copy(queueBusyIds = it.queueBusyIds + item.id) }
+        viewModelScope.launch {
+            try {
+                repository.performQueueAction(action = "promote_to_steer", queuedRunId = item.id)
+                _uiState.update { state ->
+                    state.copy(
+                        t3QueuedRuns = state.t3QueuedRuns.filterNot { it.id == item.id },
+                        queueBusyIds = state.queueBusyIds - item.id,
+                    )
+                }
+                _events.tryEmit(ChatUiEvent.ShowToast("Steering active turn"))
+                refreshMessages(silent = true, preferDelta = true)
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(queueBusyIds = it.queueBusyIds - item.id) }
+                throw e
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        queueBusyIds = it.queueBusyIds - item.id,
+                        error = e.message ?: "Could not steer queued message",
+                    )
+                }
+            }
+        }
+    }
+
+    fun approveProposedPlan() {
+        if (_uiState.value.uploadingCount > 0) return
+        sendMessagePayload(
+            text = "Proceed with the plan.",
+            attachments = emptyList(),
+            clearComposer = false,
+            replyTo = null,
+            restoreEditOnError = null,
+        )
+    }
+
+    fun givePlanFeedback(msg: ChatMessage) {
+        startReply(msg)
+    }
+
+    fun stashCurrentDraft() {
+        val current = _draft.value.trim()
+        if (current.isEmpty()) return
+        val entry = StashedDraft(
+            id = "stash-${System.currentTimeMillis()}-${current.hashCode()}",
+            text = current,
+            createdAtMs = System.currentTimeMillis(),
+        )
+        val next = (listOf(entry) + _uiState.value.stashedDrafts.filterNot { it.text == current })
+            .take(MAX_STASHED_DRAFTS)
+        _draft.value = ""
+        _uiState.update { it.copy(stashedDrafts = next) }
+        persistStashedDrafts(next)
+        _events.tryEmit(ChatUiEvent.ShowToast("Draft stashed"))
+    }
+
+    fun restoreStashedDraft(entry: StashedDraft) {
+        val existing = _draft.value.trim()
+        val remaining = _uiState.value.stashedDrafts.filterNot { it.id == entry.id }
+        val next = if (existing.isNotEmpty() && existing != entry.text) {
+            val swapped = StashedDraft(
+                id = "stash-${System.currentTimeMillis()}-${existing.hashCode()}",
+                text = existing,
+                createdAtMs = System.currentTimeMillis(),
+            )
+            (listOf(swapped) + remaining).take(MAX_STASHED_DRAFTS)
+        } else {
+            remaining
+        }
+        _draft.value = entry.text
+        _uiState.update { it.copy(stashedDrafts = next) }
+        persistStashedDrafts(next)
+        _events.tryEmit(ChatUiEvent.FocusComposer)
+    }
+
+    fun deleteStashedDraft(id: String) {
+        val next = _uiState.value.stashedDrafts.filterNot { it.id == id }
+        _uiState.update { it.copy(stashedDrafts = next) }
+        persistStashedDrafts(next)
+    }
+
+    private fun persistStashedDrafts(drafts: List<StashedDraft>) {
+        val prefs = appPrefs ?: return
+        viewModelScope.launch {
+            val encoded = if (drafts.isEmpty()) "" else stashJson.encodeToString(drafts)
+            runCatching { prefs.setChatStashedDraftsJson(encoded) }
+        }
+    }
+
+    suspend fun downloadAttachmentBytes(url: String): ByteArray {
+        val src = repository.resolveAttachmentSource(url)
+        return repository.downloadAttachmentBytes(src)
+    }
+
+    fun replacePendingAttachment(oldAttachmentId: String, annotatedFile: PickedLocalFile) {
+        _uiState.update { it.copy(uploadingCount = it.uploadingCount + 1, error = null) }
+        viewModelScope.launch {
+            try {
+                val uploaded = repository.uploadAttachment(annotatedFile)
+                _uiState.update { state ->
+                    val replaced = state.pendingAttachments.map { att ->
+                        if (att.id == oldAttachmentId) uploaded else att
+                    }
+                    val finalList = if (replaced.any { it.id == uploaded.id }) replaced else replaced + uploaded
+                    state.copy(
+                        pendingAttachments = finalList.take(MAX_ATTACHMENTS),
+                        uploadingCount = (state.uploadingCount - 1).coerceAtLeast(0),
+                    )
+                }
+                _events.tryEmit(ChatUiEvent.ShowToast("Annotation saved"))
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(uploadingCount = (it.uploadingCount - 1).coerceAtLeast(0)) }
+                throw e
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        uploadingCount = (it.uploadingCount - 1).coerceAtLeast(0),
+                        error = e.message ?: "Failed to save annotated image",
+                    )
+                }
+            }
+        }
+    }
+
+    fun refreshAgentUsage(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force &&
+            _uiState.value.agentUsage != null &&
+            (now - lastAgentUsageFetchMs) < AGENT_USAGE_TTL_MS
+        ) {
+            return
+        }
+        viewModelScope.launch {
+            try {
+                val usage = repository.fetchAgentUsage(force = force)
+                lastAgentUsageFetchMs = System.currentTimeMillis()
+                _uiState.update { it.copy(agentUsage = usage) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Gracefully keep cached quota without interrupting chat
+            }
+        }
+    }
+
+    fun dismissQuotaBanner() {
+        _uiState.update { it.copy(dismissedQuotaBannerKey = it.activeQuotaBannerKey) }
+    }
+
+    fun applySuggestedInstanceSwitch(target: SuggestedInstanceSwitch) {
+        val patch = if (target.targetEngine == ChatEngines.GEMINI && !target.targetInstanceId.isNullOrBlank()) {
+            ChatAgentSettingsPatch(
+                gemini = GeminiSettingsPatch(instanceId = target.targetInstanceId),
+            )
+        } else {
+            ChatAgentSettingsPatch()
+        }
+        applyModelSelection(
+            AgentSelectionResult(
+                engine = target.targetEngine,
+                patch = patch,
+            ),
+        )
+        _uiState.update { it.copy(dismissedQuotaBannerKey = null) }
+        _events.tryEmit(ChatUiEvent.ShowToast("Switched to ${target.targetLabel}"))
+    }
+
+    fun quickSwitchEngine(targetEngine: String) {
+        val norm = ChatEngines.normalize(targetEngine)
+        _draft.value = ""
+        if (_uiState.value.engine == norm) {
+            _events.tryEmit(ChatUiEvent.ShowToast("Already using ${ChatLogic.formatEngineLabel(norm)}"))
+            return
+        }
+        applyModelSelection(
+            AgentSelectionResult(
+                engine = norm,
+                patch = ChatAgentSettingsPatch(),
+            ),
+        )
+        _events.tryEmit(ChatUiEvent.ShowToast("Switched to ${ChatLogic.formatEngineLabel(norm)}"))
+    }
+
+    fun sendSlashCommandLiteral(commandText: String) {
+        val clean = commandText.trim()
+        if (clean.isEmpty()) return
+        _draft.value = ""
+        sendMessagePayload(
+            text = clean,
+            attachments = emptyList(),
+            clearComposer = true,
+            replyTo = null,
+            restoreEditOnError = null,
+        )
+    }
+
     fun notifyCopied(label: String = "Copied") {
         _events.tryEmit(ChatUiEvent.ShowToast(label))
     }
@@ -1203,6 +1707,7 @@ class ChatViewModel(
         pauseGraceJob?.cancel()
         sseJob?.cancel()
         pollJob?.cancel()
+        pendingQueuePollJob?.cancel()
         persistJob?.cancel()
         deltaFlushJob?.cancel()
         searchJob?.cancel()
@@ -1212,22 +1717,28 @@ class ChatViewModel(
 
     companion object {
         private const val DISCONNECTED_POLL_MS = 1_500L
+        private const val PENDING_QUEUE_POLL_MS = 3_500L
         private const val PAUSE_SSE_GRACE_MS = 30_000L
         private const val AGENT_SETTINGS_TTL_MS = 5L * 60L * 1000L
+        private const val AGENT_USAGE_TTL_MS = 90_000L
         private const val CACHE_PERSIST_DEBOUNCE_MS = 500L
         private const val DELTA_UI_BATCH_MS = 40L
         private const val PREWARM_THROTTLE_MS = 45_000L
         private const val SEARCH_DEBOUNCE_MS = 220L
         private const val MAX_SEARCH_LOAD_PAGES = 6
+        private const val MAX_STASHED_DRAFTS = 8
 
-        fun factory(repository: ChatRepository): ViewModelProvider.Factory =
+        fun factory(
+            repository: ChatRepository,
+            appPrefs: AppPrefs? = null,
+        ): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
                     require(modelClass.isAssignableFrom(ChatViewModel::class.java)) {
                         "Unknown ViewModel class: ${modelClass.name}"
                     }
-                    return ChatViewModel(repository) as T
+                    return ChatViewModel(repository, appPrefs) as T
                 }
             }
     }

@@ -154,6 +154,12 @@ fun ChatScreen(
             it.isAssistant && !it.isPending && !it.isStreaming && !it.isError && it.suggestions.isNotEmpty()
         }?.id
     }
+    val latestCompletedAssistantId = remember(listItems, state.running) {
+        if (state.running) null
+        else listItems.lastOrNull { !it.isSystem }
+            ?.takeIf { it.isAssistant && !it.isPending && !it.isStreaming && !it.isError }
+            ?.id
+    }
     var selectedSessionId by rememberSaveable { mutableStateOf<String?>(null) }
 
     var showModelPicker by remember { mutableStateOf(false) }
@@ -166,6 +172,7 @@ fun ChatScreen(
     var contextMenuAnchor by remember { mutableStateOf(Offset.Zero) }
     var isDragTargetOver by remember { mutableStateOf(false) }
     var previewImage by remember { mutableStateOf<PreviewImageItem?>(null) }
+    var annotatingAttachment by remember { mutableStateOf<ChatAttachment?>(null) }
     var toastText by remember { mutableStateOf<String?>(null) }
     var toastNonce by remember { mutableIntStateOf(0) }
     var focusTrigger by remember { mutableIntStateOf(0) }
@@ -701,6 +708,9 @@ fun ChatScreen(
                                         onNotify = onItemNotify,
                                         showSuggestions = item.id == latestDoneAssistantId,
                                         onTapSuggestion = viewModel::sendFollowUpSuggestion,
+                                        isLatestAssistant = item.id == latestCompletedAssistantId,
+                                        onApprovePlan = viewModel::approveProposedPlan,
+                                        onPlanFeedback = viewModel::givePlanFeedback,
                                         searchQuery = if (state.searchActive) state.searchQuery.trim() else "",
                                         isActiveSearchMatch = state.searchActive && state.activeSearchMessageId == item.id,
                                     )
@@ -1010,6 +1020,10 @@ fun ChatScreen(
                         previewImage = img
                     },
                     onRemoveAttachment = viewModel::removeAttachment,
+                    onAnnotateImage = { att ->
+                        keyboard?.hide()
+                        annotatingAttachment = att
+                    },
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .widthIn(max = composerMaxWidth)
@@ -1135,6 +1149,84 @@ fun ChatScreen(
                 onRemoveCitation = viewModel::removeQuotedCitation,
                 onCancelEdit = viewModel::cancelEdit,
                 onError = { msg -> viewModel.notifyCopied(msg) },
+                activeQuota = state.activeQuota,
+                showQuotaBanner = state.showQuotaSwitchBanner,
+                stashedDrafts = state.stashedDrafts,
+                pendingQuestion = state.visiblePendingQuestion,
+                pendingSecret = state.visibleSecretRequest,
+                submittingRequestIds = state.submittingRequestIds,
+                queuedRuns = state.displayQueuedRuns,
+                queueBusyIds = state.queueBusyIds,
+                onOpenQuotaDetails = {
+                    keyboard?.hide()
+                    if (onOpenAgentSettings != null) {
+                        onOpenAgentSettings()
+                    } else {
+                        showModelPicker = true
+                    }
+                },
+                onSwitchSuggestedQuota = viewModel::applySuggestedInstanceSwitch,
+                onDismissQuotaBanner = viewModel::dismissQuotaBanner,
+                onStashDraft = viewModel::stashCurrentDraft,
+                onRestoreStash = viewModel::restoreStashedDraft,
+                onDeleteStash = viewModel::deleteStashedDraft,
+                onSelectSlashCommand = { spec ->
+                    when (spec.action) {
+                        SlashCommandAction.NEW_CHAT -> {
+                            viewModel.onDraftChanged("")
+                            showNewChatDialog = true
+                        }
+
+                        SlashCommandAction.SEND_LITERAL -> {
+                            viewModel.sendSlashCommandLiteral(spec.templateText.ifBlank { spec.command })
+                        }
+
+                        SlashCommandAction.INSERT_TEMPLATE -> {
+                            viewModel.onDraftChanged(spec.templateText)
+                            focusTrigger += 1
+                        }
+
+                        SlashCommandAction.OPEN_USAGE -> {
+                            viewModel.onDraftChanged("")
+                            keyboard?.hide()
+                            viewModel.refreshAgentUsage(force = true)
+                            if (onOpenAgentSettings != null) {
+                                onOpenAgentSettings()
+                            } else {
+                                viewModel.sendSlashCommandLiteral("/usage")
+                            }
+                        }
+
+                        SlashCommandAction.SWITCH_CLAUDE -> {
+                            viewModel.quickSwitchEngine(ChatEngines.CLAUDE)
+                        }
+
+                        SlashCommandAction.SWITCH_GEMINI -> {
+                            viewModel.quickSwitchEngine(ChatEngines.GEMINI)
+                        }
+
+                        SlashCommandAction.OPEN_SEARCH -> {
+                            viewModel.onDraftChanged("")
+                            viewModel.openSearch()
+                        }
+
+                        SlashCommandAction.STOP_GENERATION -> {
+                            viewModel.onDraftChanged("")
+                            viewModel.stopGeneration()
+                        }
+
+                        SlashCommandAction.STASH_DRAFT -> {
+                            viewModel.onDraftChanged("")
+                            viewModel.notifyCopied("Type a draft first, then tap Stash")
+                        }
+                    }
+                },
+                onSubmitPendingQuestion = viewModel::respondToPendingRequest,
+                onSubmitSecretRequest = viewModel::submitSecretRequest,
+                onDismissPendingRequest = viewModel::dismissPendingRequest,
+                onEditQueuedRun = viewModel::editQueuedRun,
+                onCancelQueuedRun = viewModel::cancelQueuedRun,
+                onSteerQueuedRun = viewModel::steerQueuedRun,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .widthIn(max = composerMaxWidth)
@@ -1425,6 +1517,19 @@ fun ChatScreen(
             onDismiss = { previewImage = null },
             onOpenExternalUrl = openUrl,
             onMessage = { msg -> viewModel.notifyCopied(msg) },
+        )
+    }
+
+    // Full-screen Compose Canvas ImageAnnotatorDialog for pending screenshot attachments
+    annotatingAttachment?.let { att ->
+        ImageAnnotatorDialog(
+            attachment = att,
+            loadBytes = { viewModel.downloadAttachmentBytes(att.url) },
+            onSaveAnnotated = { annotatedFile ->
+                annotatingAttachment = null
+                viewModel.replacePendingAttachment(att.id, annotatedFile)
+            },
+            onDismiss = { annotatingAttachment = null },
         )
     }
 }

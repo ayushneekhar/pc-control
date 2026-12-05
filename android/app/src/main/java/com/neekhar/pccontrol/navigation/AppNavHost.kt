@@ -281,7 +281,7 @@ fun PcAppShell(
 
     val chatViewModel: ChatViewModel = viewModel(
         key = "pc_chat_vm",
-        factory = ChatViewModel.factory(container.chatRepository),
+        factory = ChatViewModel.factory(container.chatRepository, container.prefs),
     )
     val rootViewModel: RootViewModel = viewModel(
         key = "pc_root_vm",

@@ -796,6 +796,7 @@ fun ChatScreen(
                                         }
                                     }
                                 }
+                                }
                                 if (showNewDividerAfter) {
                                     NewMessagesDivider(modifier = Modifier.padding(top = 10.dp))
                                 }

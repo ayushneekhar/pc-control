@@ -157,6 +157,12 @@ fun ChatMessageItem(
     onPressImage: (PreviewImageItem) -> Unit,
     onToggleActivityExpand: ((Boolean) -> Unit)? = null,
     onStreamingRevealGrow: (() -> Unit)? = null,
+    t3ThreadPeeks: Map<String, T3ThreadPeekResponse?> = emptyMap(),
+    onRequestT3ThreadPeek: (String) -> Unit = {},
+    onPeekT3Thread: ((T3ThreadPeekTarget) -> Unit)? = null,
+    onNotify: (String) -> Unit = {},
+    showSuggestions: Boolean = false,
+    onTapSuggestion: ((String) -> Unit)? = null,
     searchQuery: String = "",
     isActiveSearchMatch: Boolean = false,
     modifier: Modifier = Modifier,
@@ -178,6 +184,7 @@ fun ChatMessageItem(
             LiveStreamingActivityCard(
                 progress = msg.progress,
                 onToggleExpand = onToggleActivityExpand,
+                onCopyCommand = onCopyCode,
             )
         }
         return
@@ -302,6 +309,7 @@ fun ChatMessageItem(
                                     onCopyCode = onCopyCode,
                                     onPressImage = onPressImage,
                                     onLongPress = triggerLongPress,
+                                    onNotify = onNotify,
                                     searchQuery = searchQuery,
                                     isActiveSearchMatch = isActiveSearchMatch,
                                 )
@@ -388,9 +396,17 @@ fun ChatMessageItem(
             ),
     ) {
         if (!msg.isStreaming && hasCompletedProgress && msg.progress != null) {
-            CompletedProgressBlock(messageId = msg.id, progress = msg.progress)
+            CompletedProgressBlock(
+                messageId = msg.id,
+                progress = msg.progress,
+                onCopyCommand = onCopyCode,
+            )
         } else if (msg.isStreaming && msg.progress != null && msg.progress.steps.isNotEmpty()) {
-            CompletedProgressBlock(messageId = msg.id, progress = msg.progress)
+            CompletedProgressBlock(
+                messageId = msg.id,
+                progress = msg.progress,
+                onCopyCommand = onCopyCode,
+            )
         }
 
         SwipeableMessageRow(
@@ -491,6 +507,19 @@ fun ChatMessageItem(
                             onLongPress = triggerLongPress,
                         )
                     }
+                    if (msg.htmlRenders.isNotEmpty()) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            for (render in msg.htmlRenders) {
+                                HtmlRenderCard(
+                                    render = render,
+                                    onNotify = onNotify,
+                                )
+                            }
+                        }
+                    }
                     if (hasText) {
                         val displayText = rememberStreamingDisplayText(
                             messageId = msg.id,
@@ -508,6 +537,7 @@ fun ChatMessageItem(
                                 onCopyCode = onCopyCode,
                                 onPressImage = onPressImage,
                                 onLongPress = triggerLongPress,
+                                onNotify = onNotify,
                                 searchQuery = searchQuery,
                                 isActiveSearchMatch = isActiveSearchMatch,
                             )
@@ -516,9 +546,20 @@ fun ChatMessageItem(
                         if (t3Links.isNotEmpty()) {
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 for ((label, url) in t3Links) {
-                                    T3ThreadLinkChip(
+                                    val tid = remember(url) { ChatLogic.extractT3ThreadId(url) }
+                                    LiveT3ThreadLinkChip(
                                         label = label,
-                                        onClick = { onOpenUrl(url) },
+                                        url = url,
+                                        peek = if (tid != null) t3ThreadPeeks[tid] else null,
+                                        onRequestPeek = onRequestT3ThreadPeek,
+                                        onPeekClick = { target ->
+                                            if (onPeekT3Thread != null) {
+                                                onPeekT3Thread(target)
+                                            } else {
+                                                onOpenUrl(target.url)
+                                            }
+                                        },
+                                        onOpenUrl = onOpenUrl,
                                     )
                                 }
                             }
@@ -538,6 +579,14 @@ fun ChatMessageItem(
                                 )
                             }
                         }
+                    } else if (msg.isStreaming && msg.htmlRenders.isNotEmpty()) {
+                        StreamingCursorIndicator()
+                    }
+                    if (showSuggestions && !msg.isStreaming && !msg.isError && msg.suggestions.isNotEmpty() && onTapSuggestion != null) {
+                        FollowUpSuggestionPills(
+                            suggestions = msg.suggestions,
+                            onTapSuggestion = onTapSuggestion,
+                        )
                     }
                 }
             }
@@ -791,311 +840,6 @@ private fun StreamingCursorIndicator(
     )
 }
 
-@Composable
-fun LiveStreamingActivityCard(
-    progress: ChatProgress?,
-    modifier: Modifier = Modifier,
-    onToggleExpand: ((Boolean) -> Unit)? = null,
-) {
-    val colors = LocalPcColors.current
-    val type = LocalPcType.current
-    var expanded by remember { mutableStateOf(false) }
-    val steps = progress?.steps.orEmpty()
-    val currentStep = ChatLogic.currentProgressStepText(progress)
-    val stepAnnotated = remember(currentStep) {
-        buildActivityStepAnnotatedString(
-            raw = currentStep,
-            textColor = null,
-            codeColor = Color.Unspecified,
-            codeFontSize = 12.5.sp,
-        )
-    }
-
-    val transition = rememberInfiniteTransition(label = "activityShimmer")
-    // Read shimmerPhaseState strictly in draw phase (drawBehind / drawWithContent) -> 0 recompositions/sec.
-    val shimmerPhaseState = transition.animateFloat(
-        initialValue = -0.4f,
-        targetValue = 1.4f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1500, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "shimmerPhase",
-    )
-    val accentColor = colors.accent
-    val shimmerHighlight = colors.text
-
-    Column(
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-        modifier = modifier.fillMaxWidth(),
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 32.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .then(
-                    if (steps.isNotEmpty()) {
-                        Modifier
-                            .pcHoverHighlight()
-                            .clickable {
-                                val next = !expanded
-                                expanded = next
-                                onToggleExpand?.invoke(next)
-                            }
-                    } else {
-                        Modifier
-                    },
-                )
-                .padding(vertical = 4.dp),
-        ) {
-            // Subtle pulsing status dot (draw-phase only)
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .drawBehind {
-                        val phase = shimmerPhaseState.value
-                        val alpha = 0.65f + 0.35f * (1f - kotlin.math.abs(phase - 0.5f).coerceIn(0f, 1f))
-                        drawCircle(color = accentColor.copy(alpha = alpha))
-                    },
-            )
-            Text(
-                text = stepAnnotated,
-                color = colors.textDim,
-                style = TextStyle(
-                    fontFamily = type.body.fontFamily,
-                    fontSize = 14.sp,
-                    lineHeight = 20.sp,
-                    fontWeight = FontWeight.Medium,
-                ),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .weight(1f, fill = false)
-                    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                    .drawWithContent {
-                        drawContent()
-                        val phase = shimmerPhaseState.value
-                        val w = size.width.coerceAtLeast(120f)
-                        val center = phase * w
-                        val half = (w * 0.32f).coerceAtLeast(64f)
-                        drawRect(
-                            brush = Brush.horizontalGradient(
-                                colors = listOf(Color.Transparent, shimmerHighlight, Color.Transparent),
-                                startX = center - half,
-                                endX = center + half,
-                            ),
-                            blendMode = BlendMode.SrcAtop,
-                        )
-                    },
-            )
-            if (steps.isNotEmpty()) {
-                Text(
-                    text = "${steps.size}",
-                    style = type.micro.tabular(),
-                    color = colors.textFaint,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(colors.surfaceRaised)
-                        .padding(horizontal = 7.dp, vertical = 1.dp),
-                )
-                Icon(
-                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                    contentDescription = if (expanded) "Hide steps" else "Show steps",
-                    tint = colors.textFaint,
-                    modifier = Modifier.size(16.dp),
-                )
-            }
-        }
-
-        AnimatedVisibility(visible = expanded && steps.isNotEmpty()) {
-            ProgressStepTimeline(
-                steps = steps,
-                startedEpochSec = progress?.started ?: 0.0,
-            )
-        }
-    }
-}
-
-@Composable
-private fun CompletedProgressBlock(
-    messageId: String,
-    progress: ChatProgress,
-) {
-    val colors = LocalPcColors.current
-    val type = LocalPcType.current
-    var expanded by remember(messageId) { mutableStateOf(false) }
-    val summary = remember(progress) { ChatLogic.formatProgressSummary(progress) } ?: return
-    val hasTools = remember(progress) {
-        (progress.toolCount ?: 0) > 0 || progress.steps.any { it.isTool }
-    }
-
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier
-                .clip(RoundedCornerShape(999.dp))
-                .background(colors.surface)
-                .border(0.5.dp, colors.hairline, RoundedCornerShape(999.dp))
-                .pcHoverHighlight()
-                .clickable { expanded = !expanded }
-                .padding(start = 10.dp, end = 8.dp, top = 5.dp, bottom = 5.dp),
-        ) {
-            Icon(
-                imageVector = if (hasTools) Icons.Rounded.Build else Icons.Rounded.AutoAwesome,
-                contentDescription = null,
-                tint = colors.textDim,
-                modifier = Modifier.size(13.dp),
-            )
-            Text(
-                text = summary,
-                style = type.caption.tabular().copy(fontWeight = FontWeight.Medium),
-                color = colors.textDim,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Icon(
-                imageVector = if (expanded) Icons.Rounded.ExpandMore else Icons.Rounded.KeyboardArrowRight,
-                contentDescription = if (expanded) "Hide trace" else "Show trace",
-                tint = colors.textFaint,
-                modifier = Modifier.size(15.dp),
-            )
-        }
-        AnimatedVisibility(visible = expanded) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(colors.surface)
-                    .border(0.5.dp, colors.hairline, RoundedCornerShape(12.dp))
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-            ) {
-                ProgressStepTimeline(
-                    steps = progress.steps,
-                    startedEpochSec = progress.started,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun ProgressStepTimeline(
-    steps: List<ChatProgressStep>,
-    startedEpochSec: Double = 0.0,
-) {
-    val colors = LocalPcColors.current
-    val type = LocalPcType.current
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(IntrinsicSize.Min)
-            .padding(start = 3.dp),
-    ) {
-        Box(
-            modifier = Modifier
-                .width(1.5.dp)
-                .fillMaxHeight()
-                .background(colors.hairline),
-        )
-        Column(
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier
-                .weight(1f)
-                .padding(start = 10.dp, top = 2.dp, bottom = 2.dp),
-        ) {
-            for (step in steps) {
-                val isReasoning = step.isReasoning
-                val stepTextColor = if (isReasoning) colors.textFaint else colors.textDim
-                val stepCodeColor = colors.text.copy(alpha = 0.82f)
-                val stepAnnotated = remember(step.text, stepTextColor, stepCodeColor) {
-                    buildActivityStepAnnotatedString(
-                        raw = step.text,
-                        textColor = stepTextColor,
-                        codeColor = stepCodeColor,
-                        codeFontSize = 11.5.sp,
-                    )
-                }
-                val relTime = remember(step.t, startedEpochSec) {
-                    ChatLogic.formatStepRelativeTime(step.t, startedEpochSec)
-                }
-                Row(
-                    verticalAlignment = Alignment.Top,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .padding(top = 7.dp)
-                            .size(5.dp)
-                            .clip(CircleShape)
-                            .then(
-                                if (isReasoning) {
-                                    Modifier.border(1.dp, colors.textFaint, CircleShape)
-                                } else {
-                                    Modifier.background(
-                                        if (step.isTool) colors.accent.copy(alpha = 0.8f) else colors.textFaint,
-                                    )
-                                },
-                            ),
-                    )
-                    Text(
-                        text = stepAnnotated,
-                        style = type.caption.copy(
-                            lineHeight = 19.sp,
-                            fontStyle = if (isReasoning) FontStyle.Italic else FontStyle.Normal,
-                        ),
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (relTime != null) {
-                        Text(
-                            text = relTime,
-                            style = type.micro.tabular(),
-                            color = colors.textFaint,
-                            modifier = Modifier.padding(top = 2.dp),
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-private fun buildActivityStepAnnotatedString(
-    raw: String,
-    textColor: Color?,
-    codeColor: Color,
-    codeFontSize: TextUnit,
-): AnnotatedString {
-    val tokens = ChatLogic.parseActivityStepTokens(raw)
-    return buildAnnotatedString {
-        if (textColor != null) {
-            withStyle(SpanStyle(color = textColor)) {
-                appendInlineTokens(
-                    tokens = tokens,
-                    accentColor = textColor,
-                    codeBg = Color.Transparent,
-                    codeColor = codeColor,
-                    codeFontSize = codeFontSize,
-                    onOpenUrl = {},
-                )
-            }
-        } else {
-            appendInlineTokens(
-                tokens = tokens,
-                accentColor = Color.Unspecified,
-                codeBg = Color.Transparent,
-                codeColor = codeColor,
-                codeFontSize = codeFontSize,
-                onOpenUrl = {},
-            )
-        }
-    }
-}
-
 // ---------------------------------------------------------------- Rich Native Markdown Renderer
 
 @Composable
@@ -1108,6 +852,7 @@ private fun MarkdownMessageBody(
     onCopyCode: (String) -> Unit,
     onPressImage: (PreviewImageItem) -> Unit,
     onLongPress: (() -> Unit)?,
+    onNotify: (String) -> Unit = {},
     searchQuery: String = "",
     isActiveSearchMatch: Boolean = false,
 ) {
@@ -1120,15 +865,27 @@ private fun MarkdownMessageBody(
     ) {
         segments.forEach { seg ->
             when (seg) {
-                is MessageSegment.CodeBlock -> CodeBlockCard(
-                    lang = seg.lang,
-                    code = seg.code,
-                    isUser = isUser,
-                    onCopyCode = onCopyCode,
-                    onLongPress = onLongPress,
-                    searchQuery = searchQuery,
-                    isActiveSearchMatch = isActiveSearchMatch,
-                )
+                is MessageSegment.CodeBlock -> {
+                    if (seg.lang.equals("mermaid", ignoreCase = true)) {
+                        MermaidDiagramCard(
+                            code = seg.code,
+                            isUser = isUser,
+                            onCopyCode = onCopyCode,
+                            onLongPress = onLongPress,
+                            onNotify = onNotify,
+                        )
+                    } else {
+                        CodeBlockCard(
+                            lang = seg.lang,
+                            code = seg.code,
+                            isUser = isUser,
+                            onCopyCode = onCopyCode,
+                            onLongPress = onLongPress,
+                            searchQuery = searchQuery,
+                            isActiveSearchMatch = isActiveSearchMatch,
+                        )
+                    }
+                }
 
                 is MessageSegment.Table -> MarkdownTableCard(
                     headers = seg.headers,
@@ -1151,6 +908,22 @@ private fun MarkdownMessageBody(
                     onLongPress = onLongPress,
                 )
 
+                is MessageSegment.Details -> DetailsBlockCard(
+                    summary = seg.summary,
+                    body = seg.body,
+                    initiallyOpen = seg.initiallyOpen,
+                    isUser = isUser,
+                    muted = muted,
+                    resolveAttachmentSource = resolveAttachmentSource,
+                    onOpenUrl = onOpenUrl,
+                    onCopyCode = onCopyCode,
+                    onPressImage = onPressImage,
+                    onLongPress = onLongPress,
+                    onNotify = onNotify,
+                    searchQuery = searchQuery,
+                    isActiveSearchMatch = isActiveSearchMatch,
+                )
+
                 is MessageSegment.Text -> MarkdownTextBlock(
                     text = seg.text,
                     isUser = isUser,
@@ -1159,6 +932,88 @@ private fun MarkdownMessageBody(
                     searchQuery = searchQuery,
                     isActiveSearchMatch = isActiveSearchMatch,
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailsBlockCard(
+    summary: String,
+    body: String,
+    initiallyOpen: Boolean,
+    isUser: Boolean,
+    muted: Boolean,
+    resolveAttachmentSource: (String) -> ChatAttachmentSource,
+    onOpenUrl: (String) -> Unit,
+    onCopyCode: (String) -> Unit,
+    onPressImage: (PreviewImageItem) -> Unit,
+    onLongPress: (() -> Unit)?,
+    onNotify: (String) -> Unit,
+    searchQuery: String = "",
+    isActiveSearchMatch: Boolean = false,
+) {
+    val colors = LocalPcColors.current
+    val type = LocalPcType.current
+    val hasSearchHitInside = remember(body, searchQuery) {
+        searchQuery.isNotBlank() && body.contains(searchQuery, ignoreCase = true)
+    }
+    var expanded by remember(summary, body, initiallyOpen) { mutableStateOf(initiallyOpen) }
+    val isExpanded = expanded || hasSearchHitInside
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (isUser) colors.bg else colors.surface)
+            .border(0.5.dp, colors.hairline, RoundedCornerShape(12.dp)),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .pcHoverHighlight()
+                .clickable { expanded = !expanded }
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+        ) {
+            Icon(
+                imageVector = if (isExpanded) Icons.Rounded.ExpandMore else Icons.Rounded.KeyboardArrowRight,
+                contentDescription = if (isExpanded) "Collapse details" else "Expand details",
+                tint = colors.accent,
+                modifier = Modifier.size(16.dp),
+            )
+            Text(
+                text = summary.ifBlank { "Details" },
+                color = colors.text,
+                style = type.body.copy(fontSize = 14.sp, fontWeight = FontWeight.Medium),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        AnimatedVisibility(visible = isExpanded && body.isNotBlank()) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                ) {
+                    MarkdownMessageBody(
+                        text = body,
+                        isUser = isUser,
+                        muted = muted,
+                        resolveAttachmentSource = resolveAttachmentSource,
+                        onOpenUrl = onOpenUrl,
+                        onCopyCode = onCopyCode,
+                        onPressImage = onPressImage,
+                        onLongPress = onLongPress,
+                        onNotify = onNotify,
+                        searchQuery = searchQuery,
+                        isActiveSearchMatch = isActiveSearchMatch,
+                    )
+                }
             }
         }
     }
@@ -1552,7 +1407,7 @@ internal fun buildInlineAnnotatedString(
     }
 }
 
-private fun AnnotatedString.Builder.appendInlineTokens(
+internal fun AnnotatedString.Builder.appendInlineTokens(
     tokens: List<InlineToken>,
     accentColor: Color,
     codeBg: Color,
@@ -1748,6 +1603,9 @@ private fun AnnotatedString.Builder.appendInlineTokens(
 
 // ---------------------------------------------------------------- Code Block Card
 
+private const val CODE_FOLD_THRESHOLD_LINES = 18
+private const val CODE_FOLD_PREVIEW_LINES = 14
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun CodeBlockCard(
@@ -1760,12 +1618,32 @@ private fun CodeBlockCard(
     isActiveSearchMatch: Boolean = false,
 ) {
     val colors = LocalPcColors.current
+    val type = LocalPcType.current
     var justCopied by remember(code) { mutableStateOf(false) }
+
+    val lines = remember(code) { code.split('\n') }
+    val totalLines = lines.size
+    val isFoldable = totalLines > CODE_FOLD_THRESHOLD_LINES
+    val searchHitsFoldedTail = remember(code, lines, searchQuery, isFoldable) {
+        if (!isFoldable || searchQuery.isBlank()) false
+        else lines.drop(CODE_FOLD_PREVIEW_LINES).any { it.contains(searchQuery, ignoreCase = true) }
+    }
+    var expanded by remember(code) { mutableStateOf(false) }
+    val showAll = !isFoldable || expanded || searchHitsFoldedTail
+    val displayedCode = remember(code, lines, showAll) {
+        if (showAll) code else lines.take(CODE_FOLD_PREVIEW_LINES).joinToString("\n")
+    }
+
+    val diffStats = remember(lang, code) {
+        if (CodeSyntaxHighlighter.isDiffLanguage(lang)) CodeSyntaxHighlighter.computeDiffStats(code) else null
+    }
+
     val hlBg = if (isActiveSearchMatch) colors.accent else colors.accent.copy(alpha = 0.26f)
     val hlFg = if (isActiveSearchMatch) colors.onAccent else colors.text
-    val codeAnnotated = remember(code, searchQuery, isActiveSearchMatch, hlBg, hlFg) {
+    val codeAnnotated = remember(displayedCode, lang, colors, searchQuery, isActiveSearchMatch, hlBg, hlFg) {
+        val highlighted = CodeSyntaxHighlighter.highlight(displayedCode, lang, colors)
         applySearchHighlight(
-            source = AnnotatedString(code),
+            source = highlighted,
             query = searchQuery,
             highlightBg = hlBg,
             highlightFg = hlFg,
@@ -1788,7 +1666,7 @@ private fun CodeBlockCard(
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(start = 10.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
@@ -1800,8 +1678,40 @@ private fun CodeBlockCard(
                 fontSize = 11.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false),
             )
+
+            if (diffStats != null && diffStats.hasChanges) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (diffStats.added > 0) {
+                        Text(
+                            text = "+${diffStats.added}",
+                            color = colors.ok,
+                            style = type.micro.tabular().copy(fontWeight = FontWeight.SemiBold),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(colors.okSoft)
+                                .padding(horizontal = 6.dp, vertical = 1.dp),
+                        )
+                    }
+                    if (diffStats.removed > 0) {
+                        Text(
+                            text = "-${diffStats.removed}",
+                            color = colors.bad,
+                            style = type.micro.tabular().copy(fontWeight = FontWeight.SemiBold),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(colors.badSoft)
+                                .padding(horizontal = 6.dp, vertical = 1.dp),
+                        )
+                    }
+                }
+            }
+
+            Box(modifier = Modifier.weight(1f))
+
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1853,6 +1763,30 @@ private fun CodeBlockCard(
                     lineHeight = 18.sp,
                 ),
             )
+        }
+        if (isFoldable) {
+            HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .pcHoverHighlight()
+                    .clickable { expanded = !expanded }
+                    .padding(vertical = 7.dp),
+            ) {
+                Icon(
+                    imageVector = if (showAll) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(15.dp),
+                )
+                Text(
+                    text = if (showAll) "Collapse" else "Show all $totalLines lines",
+                    color = colors.accent,
+                    style = type.caption.tabular().copy(fontWeight = FontWeight.Medium),
+                )
+            }
         }
     }
 }
@@ -2309,53 +2243,84 @@ private fun ReplyQuoteBlock(
 }
 
 @Composable
-private fun T3ThreadLinkChip(
-    label: String,
-    onClick: () -> Unit,
+private fun FollowUpSuggestionPills(
+    suggestions: List<String>,
+    onTapSuggestion: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (suggestions.isEmpty()) return
+    val colors = LocalPcColors.current
+    val type = LocalPcType.current
+    val scrollState = rememberScrollState()
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(top = 4.dp)
+            .pcHorizontalWheelScroll(scrollState)
+            .horizontalScroll(scrollState),
+    ) {
+        for (suggestion in suggestions) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(colors.surface)
+                    .border(0.5.dp, colors.hairline, RoundedCornerShape(999.dp))
+                    .pcHoverHighlight()
+                    .clickable { onTapSuggestion(suggestion) }
+                    .padding(horizontal = 11.dp, vertical = 6.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.AutoAwesome,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(12.dp),
+                )
+                Text(
+                    text = suggestion,
+                    color = colors.text,
+                    style = type.caption.copy(fontWeight = FontWeight.Medium),
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun NewMessagesDivider(
+    modifier: Modifier = Modifier,
 ) {
     val colors = LocalPcColors.current
+    val type = LocalPcType.current
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        modifier = Modifier
-            .clip(RoundedCornerShape(12.dp))
-            .background(colors.surface)
-            .border(0.5.dp, colors.hairline, RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 11.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
     ) {
-        Image(
-            painter = painterResource(id = R.drawable.ic_brand_t3code),
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .size(20.dp)
-                .clip(RoundedCornerShape(5.dp)),
+        HorizontalDivider(
+            color = colors.accent.copy(alpha = 0.35f),
+            thickness = 0.75.dp,
+            modifier = Modifier.weight(1f),
         )
         Text(
-            text = label,
-            color = colors.text,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false),
-        )
-        Text(
-            text = "T3",
+            text = "New",
             color = colors.accent,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
+            style = type.micro.copy(fontWeight = FontWeight.SemiBold),
             modifier = Modifier
                 .clip(RoundedCornerShape(999.dp))
                 .background(colors.accentSoft)
-                .padding(horizontal = 7.dp, vertical = 2.dp),
+                .padding(horizontal = 9.dp, vertical = 2.dp),
         )
-        Icon(
-            imageVector = Icons.Rounded.OpenInNew,
-            contentDescription = "Open in T3 Code",
-            tint = colors.textFaint,
-            modifier = Modifier.size(14.dp),
+        HorizontalDivider(
+            color = colors.accent.copy(alpha = 0.35f),
+            thickness = 0.75.dp,
+            modifier = Modifier.weight(1f),
         )
     }
 }

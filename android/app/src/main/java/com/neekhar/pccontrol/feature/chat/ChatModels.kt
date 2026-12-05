@@ -58,13 +58,30 @@ data class ChatReplyRef(
 }
 
 @Serializable
+data class HtmlRenderPayload(
+    val id: String = "",
+    val title: String = "Visual",
+    val html: String = "",
+    val height: Int = 420,
+)
+
+@Serializable
 data class ChatProgressStep(
     val t: Double = 0.0,
     val text: String = "",
     val kind: String? = null, // "reasoning" | "tool" | "text"
+    val toolName: String? = null,
+    val category: String? = null, // "read" | "edit" | "shell" | "search" | "web" | "mcp" | "other"
+    val summary: String? = null,
+    val command: String? = null,
+    val output: String? = null,
+    val startedAt: Double? = null,
+    val elapsedMs: Long? = null,
+    val status: String? = null, // "running" | "done" | "error"
 ) {
     val isReasoning: Boolean get() = kind.equals("reasoning", ignoreCase = true)
     val isTool: Boolean get() = kind.equals("tool", ignoreCase = true)
+    val displayText: String get() = summary?.takeIf { it.isNotBlank() } ?: text
 }
 
 @Serializable
@@ -122,6 +139,8 @@ data class ChatMessage(
     val kind: String? = null,
     val attachments: List<ChatAttachment>? = null,
     val progress: ChatProgress? = null,
+    val htmlRenders: List<HtmlRenderPayload> = emptyList(),
+    val suggestions: List<String> = emptyList(),
     val optimistic: Boolean = false,
     val queued: Boolean = false,
     val steered: Boolean = false,
@@ -266,6 +285,7 @@ sealed interface ChatSseEvent {
         val createdAt: Double,
         val running: Boolean,
         val ts: Long,
+        val htmlRenders: List<HtmlRenderPayload> = emptyList(),
     ) : ChatSseEvent
 
     data class Progress(
@@ -408,6 +428,37 @@ class PickedLocalFile(
     val name: String,
     val mimeType: String,
     val bytes: ByteArray,
+)
+
+@Serializable
+data class T3ThreadPeekMessage(
+    val id: String = "",
+    val role: String = ChatRoles.ASSISTANT,
+    val text: String = "",
+    val createdAt: Double = 0.0,
+)
+
+@Serializable
+data class T3ThreadPeekResponse(
+    val ok: Boolean = true,
+    val threadId: String = "",
+    val title: String = "",
+    val status: String = "idle", // "working" | "completed" | "failed" | "idle"
+    val rawStatus: String = "",
+    val model: String? = null,
+    val provider: String? = null,
+    val elapsedMs: Long? = null,
+    val runCount: Int = 0,
+    val lastAssistantMessage: String = "",
+    val messages: List<T3ThreadPeekMessage> = emptyList(),
+    val ts: Long = 0L,
+)
+
+data class QuotedCitation(
+    val id: String,
+    val messageId: String,
+    val senderLabel: String,
+    val excerpt: String,
 )
 
 @Serializable

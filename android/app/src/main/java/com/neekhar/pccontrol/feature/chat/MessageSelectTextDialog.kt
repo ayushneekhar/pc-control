@@ -1,5 +1,7 @@
 package com.neekhar.pccontrol.feature.chat
 
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -27,6 +29,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.FormatQuote
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -39,6 +42,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalTextToolbar
+import androidx.compose.ui.platform.TextToolbar
+import androidx.compose.ui.platform.TextToolbarStatus
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -65,9 +73,12 @@ fun MessageSelectTextDialog(
     msg: ChatMessage,
     onCopyAll: (String) -> Unit,
     onDismiss: () -> Unit,
+    onQuoteInReply: ((ChatMessage, String) -> Unit)? = null,
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val context = LocalContext.current
+    val platformToolbar = LocalTextToolbar.current
 
     val rawText = remember(msg) { (msg.text.ifBlank { msg.error.orEmpty() }).trim() }
     val hasRichFormatting = remember(rawText) {
@@ -77,9 +88,40 @@ fun MessageSelectTextDialog(
             rawText.contains("](") ||
             rawText.contains("\n#") ||
             rawText.startsWith("#") ||
-            rawText.contains("\n|")
+            rawText.contains("\n|") ||
+            rawText.contains("<details", ignoreCase = true)
     }
     var showRaw by remember(msg.id) { mutableStateOf(false) }
+    var activeCopyAction by remember(msg.id) { mutableStateOf<(() -> Unit)?>(null) }
+
+    val capturingToolbar = remember(platformToolbar) {
+        object : TextToolbar {
+            override val status: TextToolbarStatus
+                get() = platformToolbar.status
+
+            override fun showMenu(
+                rect: Rect,
+                onCopyRequested: (() -> Unit)?,
+                onPasteRequested: (() -> Unit)?,
+                onCutRequested: (() -> Unit)?,
+                onSelectAllRequested: (() -> Unit)?,
+            ) {
+                activeCopyAction = onCopyRequested
+                platformToolbar.showMenu(
+                    rect = rect,
+                    onCopyRequested = onCopyRequested,
+                    onPasteRequested = onPasteRequested,
+                    onCutRequested = onCutRequested,
+                    onSelectAllRequested = onSelectAllRequested,
+                )
+            }
+
+            override fun hide() {
+                activeCopyAction = null
+                platformToolbar.hide()
+            }
+        }
+    }
 
     val metaLabel = remember(msg) {
         when {
@@ -186,7 +228,10 @@ fun MessageSelectTextDialog(
 
                 // Selectable body
                 val scrollState = rememberScrollState()
-                CompositionLocalProvider(LocalTextSelectionColors provides selectionColors) {
+                CompositionLocalProvider(
+                    LocalTextSelectionColors provides selectionColors,
+                    LocalTextToolbar provides capturingToolbar,
+                ) {
                     SelectionContainer(
                         modifier = Modifier
                             .weight(1f, fill = false)
@@ -216,19 +261,63 @@ fun MessageSelectTextDialog(
                 // Footer bar
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 10.dp),
                 ) {
                     Text(
-                        text = "Long-press & drag to select",
-                        color = colors.textFaint,
+                        text = if (activeCopyAction != null) "Selection ready" else "Drag to select",
+                        color = if (activeCopyAction != null) colors.accent else colors.textFaint,
                         style = type.caption,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
+                    if (onQuoteInReply != null && rawText.isNotBlank()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(if (activeCopyAction != null) colors.accentSoft else colors.surfaceRaised)
+                                .border(
+                                    0.5.dp,
+                                    if (activeCopyAction != null) colors.accent.copy(alpha = 0.6f) else colors.hairline,
+                                    RoundedCornerShape(999.dp),
+                                )
+                                .pcHoverHighlight()
+                                .clickable {
+                                    var excerpt = rawText
+                                    val copyCb = activeCopyAction
+                                    if (copyCb != null) {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        runCatching { copyCb.invoke() }
+                                        val selected = runCatching {
+                                            cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim()
+                                        }.getOrNull()
+                                        if (!selected.isNullOrBlank()) {
+                                            excerpt = selected
+                                        }
+                                    }
+                                    onQuoteInReply(msg, excerpt)
+                                    onDismiss()
+                                }
+                                .padding(horizontal = 11.dp, vertical = 6.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FormatQuote,
+                                contentDescription = null,
+                                tint = colors.accent,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = "Quote in reply",
+                                color = if (activeCopyAction != null) colors.accent else colors.text,
+                                style = type.caption.copy(fontWeight = FontWeight.Medium),
+                            )
+                        }
+                    }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -366,6 +455,27 @@ private fun SelectableMarkdownContent(text: String) {
                         color = colors.textDim,
                         style = type.caption,
                     )
+                }
+
+                is MessageSegment.Details -> {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.bg)
+                            .border(0.5.dp, colors.hairline, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                    ) {
+                        Text(
+                            text = seg.summary,
+                            color = colors.text,
+                            style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                        )
+                        if (seg.body.isNotBlank()) {
+                            SelectableMarkdownContent(text = seg.body)
+                        }
+                    }
                 }
 
                 is MessageSegment.Text -> {

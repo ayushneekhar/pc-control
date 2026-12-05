@@ -8967,6 +8967,12 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(200, AGENT_SETTINGS.get())
             if path == "/api/chat/link-preview":
                 return self.send_json(*link_preview_mod.handle_link_preview((qs.get("url") or [""])[0]))
+            if path == "/api/chat/t3-thread":
+                return self.send_json(*_chat_manager().handle_t3_thread_peek(qs))
+            if path == "/api/chat/pending-requests":
+                return self.send_json(*_chat_manager().handle_get_pending_requests(qs))
+            if path == "/api/chat/queue":
+                return self.send_json(*_chat_manager().handle_get_queue(qs))
             m = re.fullmatch(r"/api/chat/file/([0-9a-f]{16})", path)
             if m:
                 res = _chat_manager().handle_get_file(m.group(1))
@@ -9140,6 +9146,10 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(*AGENT_SETTINGS.update(b))
             if path == "/api/chat/agent/switch":
                 return self.send_json(*AGENT.switch(b.get("engine")))
+            if path == "/api/chat/pending-requests/respond":
+                return self.send_json(*_chat_manager().handle_respond_pending_request(b))
+            if path == "/api/chat/queue/action":
+                return self.send_json(*_chat_manager().handle_queue_action(b))
             r4 = route_round4_post(path, b)
             if r4 is not None:
                 return self.send_json(*r4)

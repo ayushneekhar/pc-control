@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import collections
 import dataclasses
+import hashlib
 import http.client
 import inspect
 import io
@@ -105,6 +106,11 @@ PREWARM_COOLDOWN_S = 30.0
 COMPACT_FULL_STEPS_TAIL = 10
 MAX_PROGRESS_STEPS = 40
 MAX_PROGRESS_STEP_LEN = 110
+MAX_HTML_RENDER_BYTES = 512 * 1024
+MAX_HTML_RENDERS_PER_MSG = 8
+MAX_STEP_COMMAND_LEN = 500
+MAX_STEP_OUTPUT_LEN = 1200
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
 DEFAULT_CLAUDE_MODEL = "claude-opus-5-5"
 VALID_CLAUDE_EFFORTS = frozenset(("low", "medium", "high", "xhigh", "max", "ultrathink"))
 CLAUDE_T3_BOOTSTRAP = (
@@ -1887,6 +1893,368 @@ def format_t3_activity_item(
     return None
 
 
+def _clean_step_output(raw: Any, max_len: int = MAX_STEP_OUTPUT_LEN) -> str | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (dict, list)):
+        try:
+            text = json.dumps(raw, ensure_ascii=False)
+        except Exception:
+            text = str(raw)
+    else:
+        text = str(raw)
+    text = _ANSI_ESCAPE_RE.sub("", text).replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return None
+    if len(text) > max_len:
+        return text[: max_len - 1].rstrip() + "…"
+    return text
+
+
+def _extract_epoch_seconds(val: Any) -> float | None:
+    if isinstance(val, (int, float)) and val > 0:
+        return float(val) / 1000.0 if val > 1e12 else float(val)
+    return None
+
+
+def classify_tool_category(tool_name: str = "", item_type: str = "", title: str = "") -> str:
+    """Classify a tool/activity item into one of: read, edit, shell, search, web, mcp, other."""
+    name = (tool_name or "").strip()
+    name_l = name.lower()
+    itype = (item_type or "").strip().lower()
+    title_l = (title or "").strip().lower()
+
+    if itype == "command_execution" or name_l in ("bash", "run_command", "shell", "exec", "terminal"):
+        return "shell"
+    if itype == "file_change" or name_l in (
+        "edit",
+        "multiedit",
+        "notebookedit",
+        "write",
+        "edit_file",
+        "write_file",
+        "write_to_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "apply_patch",
+    ):
+        return "edit"
+    if name_l in ("read", "view_file", "read_file", "view_file_outline", "view_code_item"):
+        return "read"
+    if name_l in ("grep", "glob", "grep_search", "find_by_name", "list_dir", "ripgrep", "search"):
+        return "search"
+    if itype == "web_search" or name_l in ("websearch", "webfetch", "search_web", "read_url_content", "web_search", "fetch"):
+        return "web"
+    if (
+        itype == "mcp_tool_call"
+        or name_l.startswith("mcp__")
+        or name_l.startswith("mcp_")
+        or name_l.startswith("t3_")
+        or name_l in ("html_render", "html_preview", "call_mcp_tool")
+    ):
+        return "mcp"
+    if title_l.startswith(("read ", "view ")):
+        return "read"
+    if title_l.startswith(("edit ", "write ", "update ", "patch ")):
+        return "edit"
+    if title_l.startswith(("run ", "running ", "$ ")):
+        return "shell"
+    if title_l.startswith(("search", "grep", "find ", "glob")):
+        return "search"
+    if title_l.startswith(("web ", "fetch ")):
+        return "web"
+    return "other"
+
+
+def _is_html_render_tool_name(name: str) -> bool:
+    n = (name or "").strip().lower()
+    if not n:
+        return False
+    return (
+        n == "html_render"
+        or n.endswith("__html_render")
+        or n.endswith("_html_render")
+        or n.endswith(":html_render")
+        or n.endswith("/html_render")
+    )
+
+
+def _read_safe_html_file(raw_path: str) -> str | None:
+    p_str = (raw_path or "").strip()
+    if not p_str:
+        return None
+    try:
+        resolved = Path(p_str).expanduser().resolve()
+    except OSError:
+        return None
+    if resolved.suffix.lower() not in (".html", ".htm"):
+        return None
+    home_dir = Path(HOME).resolve()
+    tmp_dir = Path("/tmp").resolve()
+    allowed = False
+    for root in (home_dir, tmp_dir):
+        try:
+            resolved.relative_to(root)
+            allowed = True
+            break
+        except ValueError:
+            continue
+    if not allowed or not resolved.is_file():
+        return None
+    try:
+        st = resolved.stat()
+        if st.st_size <= 0 or st.st_size > MAX_HTML_RENDER_BYTES:
+            return None
+        return resolved.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def extract_html_render_from_activity_item(item: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract an `html_render` payload `{id, title, html, height}` from a T3 activity item, if present."""
+    if not isinstance(item, dict):
+        return None
+    item_type = str(item.get("type") or "").strip().lower()
+    title_raw = str(item.get("title") or "").strip()
+    text = str(item.get("text") or "").strip()
+
+    payload: dict[str, Any] | None = None
+    if item_type == "html_render" and isinstance(item.get("html"), str):
+        payload = item
+    else:
+        direct_name = str(item.get("toolName") or item.get("name") or "").strip()
+        if _is_html_render_tool_name(direct_name):
+            cand = item.get("input") or item.get("arguments")
+            if isinstance(cand, dict):
+                payload = cand
+        if payload is None and text.startswith("{"):
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                tname = str(parsed.get("toolName") or parsed.get("name") or "").strip()
+                if _is_html_render_tool_name(tname):
+                    cand = parsed.get("input")
+                    if not isinstance(cand, dict):
+                        cand = parsed.get("arguments") if isinstance(parsed.get("arguments"), dict) else None
+                    if cand is not None:
+                        payload = cand
+                elif isinstance(parsed.get("html"), str) and (
+                    "html_render" in title_raw.lower() or item_type in ("html_render", "mcp_tool_call", "dynamic_tool")
+                ):
+                    if "title" in parsed or "height" in parsed:
+                        payload = parsed
+        if payload is None and "html_render" in title_raw.lower():
+            cand = item.get("input") or item.get("arguments")
+            if isinstance(cand, dict):
+                payload = cand
+
+    if not isinstance(payload, dict):
+        return None
+
+    html = payload.get("html")
+    if not isinstance(html, str) or not html.strip():
+        path_val = payload.get("path")
+        html = _read_safe_html_file(path_val) if isinstance(path_val, str) else None
+    if not isinstance(html, str) or not html.strip():
+        return None
+    if len(html.encode("utf-8", errors="ignore")) > MAX_HTML_RENDER_BYTES:
+        html = html[:MAX_HTML_RENDER_BYTES]
+
+    render_title = _clip(payload.get("title") or title_raw or "Visual", 120) or "Visual"
+    raw_height = payload.get("height")
+    try:
+        height = int(raw_height) if raw_height is not None else 420
+    except (TypeError, ValueError):
+        height = 420
+    height = max(80, min(2000, height))
+
+    raw_id = item.get("itemId")
+    pos = item.get("position")
+    if isinstance(raw_id, str) and raw_id.strip():
+        render_id = raw_id.strip()
+    elif isinstance(pos, int):
+        render_id = f"html-pos-{pos}"
+    else:
+        digest = hashlib.sha1(f"{render_title}:{html[:512]}".encode("utf-8", errors="ignore")).hexdigest()[:12]
+        render_id = f"html-{digest}"
+
+    return {
+        "id": render_id,
+        "title": render_title,
+        "html": html,
+        "height": height,
+    }
+
+
+def parse_t3_activity_step(
+    item: dict[str, Any],
+    max_len: int = MAX_PROGRESS_STEP_LEN,
+) -> dict[str, Any] | None:
+    """Parse one T3 `view='activity'` item into a rich structured step dict or None to skip."""
+    formatted = format_t3_activity_item(item, max_len=max_len)
+    if formatted is None:
+        return None
+    kind, summary = formatted
+    item_type = str(item.get("type") or "").strip().lower()
+    title = str(item.get("title") or "").strip()
+    text = str(item.get("text") or "").strip()
+    raw_status = str(item.get("status") or "").strip().lower()
+
+    if raw_status in _T3_IN_PROGRESS_STATUSES:
+        step_status = "running"
+    elif raw_status in ("failed", "error", "cancelled", "interrupted", "rolled_back") or bool(item.get("isError")):
+        step_status = "error"
+    else:
+        step_status = "done"
+
+    tool_name = str(item.get("toolName") or item.get("name") or "").strip()
+    command: str | None = None
+    output: str | None = None
+
+    if item_type == "reasoning":
+        tool_name = tool_name or "Reasoning"
+    elif item_type == "command_execution":
+        tool_name = tool_name or "Bash"
+        lines = text.splitlines()
+        first_idx = next((idx for idx, ln in enumerate(lines) if ln.strip()), None)
+        if first_idx is not None:
+            first_line = lines[first_idx].strip()
+            if first_line.startswith("$ "):
+                cmd_raw = first_line[2:].strip()
+                if cmd_raw:
+                    command = cmd_raw[: MAX_STEP_COMMAND_LEN - 1] + "…" if len(cmd_raw) > MAX_STEP_COMMAND_LEN else cmd_raw
+                rest = "\n".join(lines[first_idx + 1 :])
+                output = _clean_step_output(rest)
+            else:
+                output = _clean_step_output(text)
+    elif item_type == "file_change":
+        tool_name = tool_name or "Edit"
+    elif item_type == "web_search":
+        tool_name = tool_name or "WebSearch"
+    elif text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            parsed_name = str(parsed.get("toolName") or parsed.get("name") or "").strip()
+            if parsed_name:
+                tool_name = parsed_name
+            tinput = parsed.get("input")
+            if not isinstance(tinput, dict):
+                tinput = parsed.get("arguments") if isinstance(parsed.get("arguments"), dict) else {}
+            if isinstance(tinput, dict) and tool_name.lower() in ("bash", "run_command", "shell"):
+                cmd_raw = _first_str(tinput, ("command", "CommandLine", "cmd"))
+                if cmd_raw:
+                    command = cmd_raw[: MAX_STEP_COMMAND_LEN - 1] + "…" if len(cmd_raw) > MAX_STEP_COMMAND_LEN else cmd_raw
+            if parsed.get("output") is not None:
+                output = _clean_step_output(parsed.get("output"))
+            elif parsed.get("result") is not None and not _is_html_render_tool_name(tool_name):
+                output = _clean_step_output(parsed.get("result"))
+            if parsed.get("isError") or parsed.get("error"):
+                step_status = "error"
+
+    if output is None and item.get("output") is not None:
+        output = _clean_step_output(item.get("output"))
+
+    if not tool_name:
+        tool_name = title or item_type or ("Reasoning" if kind == "reasoning" else "Tool")
+
+    category = "other" if kind == "reasoning" else classify_tool_category(tool_name, item_type, title)
+
+    started_at: float | None = None
+    for k in ("startedAt", "createdAt", "timestamp", "t"):
+        ts = _extract_epoch_seconds(item.get(k))
+        if ts is not None:
+            started_at = ts
+            break
+
+    elapsed_ms: int | None = None
+    for k in ("elapsedMs", "durationMs"):
+        v = item.get(k)
+        if isinstance(v, (int, float)) and v >= 0:
+            elapsed_ms = int(round(v))
+            break
+    if elapsed_ms is None and started_at is not None:
+        for k in ("completedAt", "finishedAt", "updatedAt"):
+            end_ts = _extract_epoch_seconds(item.get(k))
+            if end_ts is not None and end_ts >= started_at:
+                elapsed_ms = int(round((end_ts - started_at) * 1000.0))
+                break
+
+    step: dict[str, Any] = {
+        "kind": kind,
+        "text": summary,
+        "summary": summary,
+        "toolName": _truncate_inline(tool_name, 64),
+        "category": category,
+        "status": step_status,
+    }
+    if command:
+        step["command"] = command
+    if output:
+        step["output"] = output
+    if started_at is not None:
+        step["startedAt"] = started_at
+    if elapsed_ms is not None:
+        step["elapsedMs"] = elapsed_ms
+    return step
+
+
+def compute_followup_suggestions(
+    reply_text: str,
+    progress: dict[str, Any] | None = None,
+    *,
+    is_error: bool = False,
+    html_renders: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    """Compute 0-3 crisp, context-aware follow-up quick pills for a completed assistant turn."""
+    if is_error:
+        return ["Retry", "Explain the error"]
+
+    text = (reply_text or "").strip()
+    if not text or text == "(no response)":
+        return []
+
+    steps = progress.get("steps") if isinstance(progress, dict) and isinstance(progress.get("steps"), list) else []
+    categories = {str(s.get("category") or "") for s in steps if isinstance(s, dict)}
+    lower = text.lower()
+
+    # Don't clutter short casual acknowledgements with suggestions.
+    if len(text) < 65 and not steps and not html_renders and "```" not in text and "?" not in text:
+        return []
+
+    out: list[str] = []
+
+    def _add(label: str) -> None:
+        clean = label.strip()
+        if clean and clean not in out and len(out) < 3:
+            out.append(clean)
+
+    if any(tok in lower for tok in ("github actions", "workflow run", "ci run", "ci build", "actions/runs")):
+        _add("Check CI status")
+    if any(tok in lower for tok in ("apk", "release build", "assembleRelease".lower(), "new release", "ota")):
+        _add("Install latest APK")
+    if "edit" in categories or any(tok in lower for tok in ("committed", "git commit", "pushed to", "pull request", "pr #")):
+        _add("Show git diff")
+        if "pytest" not in lower and "tests pass" not in lower and "all tests" not in lower:
+            _add("Run tests")
+    if "app.t3.codes/threads/" in lower or "t3-thread://" in lower:
+        _add("Check thread status")
+    if html_renders:
+        _add("Summarize key takeaways")
+    if any(tok in lower for tok in ("would you like me to", "want me to", "shall i", "should i proceed", "ready to proceed")):
+        _add("Go ahead")
+    elif re.search(r"(?:^|\n)\s*1\.\s+.+\n\s*2\.\s+", text):
+        _add("Proceed with option 1")
+    if "shell" in categories and any(tok in lower for tok in ("failed", "error", "traceback", "exception")):
+        _add("Fix and re-run")
+
+    return out[:3]
+
+
 def _is_thread_missing_error(exc: Exception) -> bool:
     msg = str(exc).lower()
     return (
@@ -1954,6 +2322,19 @@ def _callback_accepts_step_id(cb: Callable[..., None] | None) -> tuple[bool, boo
     )
     has_pos3 = len(params) >= 3 or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
     return has_kw, has_pos3
+
+
+def _callback_accepts_kwarg(cb: Callable[..., None] | None, kw_name: str) -> bool:
+    if cb is None:
+        return False
+    try:
+        params = list(inspect.signature(cb).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.kind == inspect.Parameter.VAR_KEYWORD or p.name == kw_name
+        for p in params
+    )
 
 
 @dataclasses.dataclass
@@ -2462,8 +2843,11 @@ class T3ThreadAdapter:
         accepts_pos3: bool,
         on_delta: Callable[[str], None] | None = None,
         stream_state: dict[str, Any] | None = None,
+        on_html_render: Callable[[dict[str, Any]], None] | None = None,
+        seen_html_renders: dict[str, int] | None = None,
+        accepts_meta: bool = False,
     ) -> int:
-        """Fetch incremental T3 activity items and forward new/updated steps & assistant text deltas.
+        """Fetch incremental T3 activity items and forward new/updated steps, html_renders & assistant text deltas.
 
         Returns the updated `after_pos` cursor (advancing only past completed items so
         `in_progress` items are re-checked on the next poll and updated in place).
@@ -2532,23 +2916,40 @@ class T3ThreadAdapter:
                                     pass
                     continue
 
+                if on_html_render is not None:
+                    render = extract_html_render_from_activity_item(item)
+                    if render is not None:
+                        rid = render["id"]
+                        sig = len(render["html"])
+                        if seen_html_renders is None or seen_html_renders.get(rid) != sig:
+                            if seen_html_renders is not None:
+                                seen_html_renders[rid] = sig
+                            try:
+                                on_html_render(render)
+                            except Exception:
+                                pass
+
                 if on_step is None:
                     continue
-                formatted = format_t3_activity_item(item)
-                if formatted is None:
+                parsed_step = parse_t3_activity_step(item)
+                if parsed_step is None:
                     continue
-                kind, step_text = formatted
+                kind = str(parsed_step["kind"])
+                step_text = str(parsed_step["text"])
                 raw_id = item.get("itemId")
                 item_id = str(raw_id) if isinstance(raw_id, str) and raw_id else (
                     f"pos:{pos}" if isinstance(pos, int) else None
                 )
+                dedupe_val = f"{step_text}|{parsed_step.get('status')}|{len(str(parsed_step.get('output') or ''))}"
                 if item_id is not None:
-                    if seen_items.get(item_id) == step_text:
+                    if seen_items.get(item_id) == dedupe_val:
                         continue
-                    seen_items[item_id] = step_text
+                    seen_items[item_id] = dedupe_val
 
                 try:
-                    if accepts_kw:
+                    if accepts_meta and accepts_kw:
+                        on_step(step_text, kind, step_id=item_id, meta=parsed_step)
+                    elif accepts_kw:
                         on_step(step_text, kind, step_id=item_id)
                     elif accepts_pos3:
                         on_step(step_text, kind, item_id)
@@ -2566,40 +2967,45 @@ class T3ThreadAdapter:
             cur_after = max(cur_after, page_max_pos)
         return cur_after
 
-    def fetch_run_activity_trace(
+    def fetch_run_activity_bundle(
         self,
         thread_id: str,
         run_id: str | None,
         after_pos: int | None = None,
-    ) -> dict[str, Any] | None:
-        """Best-effort: build a persisted progress trace dict for a completed T3 run."""
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        """Best-effort: build `(progress_trace, html_renders)` for a completed T3 run."""
         if not thread_id or not run_id:
-            return None
+            return None, []
         try:
             args: dict[str, Any] = {
                 "threadId": thread_id,
                 "view": "activity",
                 "limit": 80,
-                "maxCharsPerItem": 2000,
+                "maxCharsPerItem": 20000,
             }
             if after_pos is not None:
                 args["afterPosition"] = after_pos
             res = self.client.call_tool("t3_thread_read", args)
         except Exception:
-            return None
+            return None, []
         items = res.get("items") if isinstance(res.get("items"), list) else []
         steps: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
+        html_renders: list[dict[str, Any]] = []
+        seen_render_ids: set[str] = set()
         for item in items:
             if not isinstance(item, dict):
                 continue
             item_run_id = item.get("runId")
             if isinstance(item_run_id, str) and item_run_id and item_run_id != run_id:
                 continue
-            formatted = format_t3_activity_item(item)
-            if formatted is None:
+            render = extract_html_render_from_activity_item(item)
+            if render is not None and render["id"] not in seen_render_ids and len(html_renders) < MAX_HTML_RENDERS_PER_MSG:
+                seen_render_ids.add(render["id"])
+                html_renders.append(render)
+            parsed_step = parse_t3_activity_step(item)
+            if parsed_step is None:
                 continue
-            kind, step_text = formatted
             raw_id = item.get("itemId")
             pos = item.get("position")
             item_id = str(raw_id) if isinstance(raw_id, str) and raw_id else (
@@ -2609,15 +3015,27 @@ class T3ThreadAdapter:
                 if item_id in seen_ids:
                     continue
                 seen_ids.add(item_id)
-            ts_val = 0.0
-            for k in ("createdAt", "timestamp", "t"):
-                v = item.get(k)
-                if isinstance(v, (int, float)) and v > 0:
-                    ts_val = float(v) / 1000.0 if v > 1e12 else float(v)
-                    break
-            steps.append({"t": ts_val, "text": step_text, "kind": kind})
+            ts_val = parsed_step.get("startedAt") or 0.0
+            step_entry: dict[str, Any] = {
+                "t": float(ts_val),
+                "text": parsed_step["text"],
+                "kind": parsed_step["kind"],
+                "toolName": parsed_step["toolName"],
+                "category": parsed_step["category"],
+                "summary": parsed_step["summary"],
+                "status": "done" if parsed_step.get("status") == "running" else parsed_step.get("status", "done"),
+            }
+            if parsed_step.get("command"):
+                step_entry["command"] = parsed_step["command"]
+            if parsed_step.get("output"):
+                step_entry["output"] = parsed_step["output"]
+            if ts_val > 0.0:
+                step_entry["startedAt"] = float(ts_val)
+            if parsed_step.get("elapsedMs") is not None:
+                step_entry["elapsedMs"] = int(parsed_step["elapsedMs"])
+            steps.append(step_entry)
         if not steps:
-            return None
+            return None, html_renders
         tool_count = sum(1 for s in steps if s.get("kind") == "tool")
         reasoning_count = sum(1 for s in steps if s.get("kind") == "reasoning")
         ts_list = [s["t"] for s in steps if s["t"] > 0.0]
@@ -2634,7 +3052,17 @@ class T3ThreadAdapter:
         }
         if duration_s is not None:
             out["duration_s"] = duration_s
-        return out
+        return out, html_renders
+
+    def fetch_run_activity_trace(
+        self,
+        thread_id: str,
+        run_id: str | None,
+        after_pos: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Best-effort: build a persisted progress trace dict for a completed T3 run."""
+        trace, _ = self.fetch_run_activity_bundle(thread_id, run_id, after_pos)
+        return trace
 
     @staticmethod
     def _extract_wait_state(
@@ -2866,6 +3294,9 @@ class T3ThreadAdapter:
         on_delta: Callable[[str], None] | None = None,
         stream_state: dict[str, Any] | None = None,
         record_submitted: Callable[[str | None], None] | None = None,
+        on_html_render: Callable[[dict[str, Any]], None] | None = None,
+        seen_html_renders: dict[str, int] | None = None,
+        accepts_meta: bool = False,
     ) -> tuple[str | None, str, dict[str, Any], int]:
         """Block via `t3_thread_wait` with decoupled 200-250ms activity/delta polling until `run_id` settles."""
         last_waited: dict[str, Any] = {}
@@ -2908,7 +3339,7 @@ class T3ThreadAdapter:
         poller_thread: threading.Thread | None = None
 
         use_bg_poller = (
-            (on_step is not None or on_delta is not None)
+            (on_step is not None or on_delta is not None or on_html_render is not None)
             and self.activity_poll_interval_s > 0.0
             and self.poll_wait_ms >= 500
         )
@@ -2941,6 +3372,9 @@ class T3ThreadAdapter:
                             accepts_pos3=accepts_pos3,
                             on_delta=on_delta,
                             stream_state=stream_state,
+                            on_html_render=on_html_render,
+                            seen_html_renders=seen_html_renders,
+                            accepts_meta=accepts_meta,
                         )
                         with poll_lock:
                             if new_pos > shared_state["activity_pos"]:
@@ -3071,7 +3505,7 @@ class T3ThreadAdapter:
                     active_run_id = run_id
                     notify_t3_state(run_id, queued_run_id, active_run_id, is_t3_queued)
 
-                if (on_step is not None or on_delta is not None) and not is_stale:
+                if (on_step is not None or on_delta is not None or on_html_render is not None) and not is_stale:
                     with poll_lock:
                         cur_pos = int(shared_state["activity_pos"])
                         cur_pos = self._poll_activity(
@@ -3085,6 +3519,9 @@ class T3ThreadAdapter:
                             accepts_pos3=accepts_pos3,
                             on_delta=on_delta,
                             stream_state=stream_state,
+                            on_html_render=on_html_render,
+                            seen_html_renders=seen_html_renders,
+                            accepts_meta=accepts_meta,
                         )
                         shared_state["activity_pos"] = cur_pos
                         activity_pos = cur_pos
@@ -3194,6 +3631,7 @@ class T3ThreadAdapter:
         is_stopped: Callable[[], bool] | None = None,
         on_unsolicited_runs: Callable[[str, list[dict[str, Any]]], None] | None = None,
         user_id: str | None = None,
+        on_html_render: Callable[[dict[str, Any]], None] | None = None,
     ) -> str:
         state = self._read_thread_state()
         thread_id = state.get("thread_id") if isinstance(state.get("thread_id"), str) else None
@@ -3446,8 +3884,10 @@ class T3ThreadAdapter:
                 _notify_t3_state(run_id, queued_run_id, active_run_id, is_t3_queued)
 
             accepts_kw, accepts_pos3 = _callback_accepts_step_id(on_step)
+            accepts_meta = _callback_accepts_kwarg(on_step, "meta")
             activity_pos = start_pos if start_pos is not None else -1
             seen_activity_items: dict[str, str] = {}
+            seen_html_renders: dict[str, int] = {}
             stream_state: dict[str, Any] = {"texts": {}, "last_emitted": ""}
             deadline = time.monotonic() + self.timeout
 
@@ -3474,6 +3914,9 @@ class T3ThreadAdapter:
                 on_delta=on_delta,
                 stream_state=stream_state,
                 record_submitted=_record_submitted,
+                on_html_render=on_html_render,
+                seen_html_renders=seen_html_renders,
+                accepts_meta=accepts_meta,
             )
             _merge_recent_runs(last_waited.get("recentRuns"))
             if is_stopped is not None and is_stopped():
@@ -3584,6 +4027,9 @@ class T3ThreadAdapter:
                                 on_delta=on_delta,
                                 stream_state=stream_state,
                                 record_submitted=_record_submitted,
+                                on_html_render=on_html_render,
+                                seen_html_renders=seen_html_renders,
+                                accepts_meta=accepts_meta,
                             )
                             _merge_recent_runs(last_waited.get("recentRuns"))
                             if is_stopped is not None and is_stopped():
@@ -3649,6 +4095,9 @@ class T3ThreadAdapter:
                         is_primary=False,
                         on_delta=on_delta,
                         stream_state=stream_state,
+                        on_html_render=on_html_render,
+                        seen_html_renders=seen_html_renders,
+                        accepts_meta=accepts_meta,
                     )
                     _merge_recent_runs(last_waited.get("recentRuns"))
                     if is_stopped is not None and is_stopped():
@@ -4554,6 +5003,8 @@ class ChatManager:
         text: str,
         progress: dict[str, Any] | None = None,
         reply_to: str | None = None,
+        html_renders: list[dict[str, Any]] | None = None,
+        suggestions: list[str] | None = None,
     ) -> tuple[dict[str, Any], bool]:
         now = self._monotonic_now()
         rec: dict[str, Any] = {
@@ -4569,6 +5020,15 @@ class ChatManager:
             rec["reply_to"] = reply_to
         if progress is not None:
             rec["progress"] = progress
+        if html_renders:
+            rec["htmlRenders"] = list(html_renders[:MAX_HTML_RENDERS_PER_MSG])
+        eff_suggestions = (
+            suggestions
+            if suggestions is not None
+            else compute_followup_suggestions(text, progress, is_error=False, html_renders=html_renders)
+        )
+        if eff_suggestions:
+            rec["suggestions"] = eff_suggestions[:3]
         msg = self.store.append(rec)
         pub = _public_message(msg)
         self._emit(
@@ -4685,7 +5145,14 @@ class ChatManager:
                     last_known_map[tid] = rid
 
             progress_trace: dict[str, Any] | None = None
-            if hasattr(adapter, "fetch_run_activity_trace"):
+            unsolicited_html_renders: list[dict[str, Any]] = []
+            if hasattr(adapter, "fetch_run_activity_bundle"):
+                try:
+                    progress_trace, unsolicited_html_renders = adapter.fetch_run_activity_bundle(tid, rid, last_pos)
+                except Exception:
+                    progress_trace = None
+                    unsolicited_html_renders = []
+            elif hasattr(adapter, "fetch_run_activity_trace"):
                 try:
                     progress_trace = adapter.fetch_run_activity_trace(tid, rid, last_pos)
                 except Exception:
@@ -4714,6 +5181,7 @@ class ChatManager:
                 text=final_text,
                 progress=progress_trace,
                 reply_to=reply_to_id,
+                html_renders=unsolicited_html_renders or None,
             )
             return True
 
@@ -5001,6 +5469,8 @@ class ChatManager:
         stream_created_at = 0.0
         raw_steps: list[dict[str, Any]] = []
         step_index_by_id: dict[str, int] = {}
+        html_renders: list[dict[str, Any]] = []
+        html_render_index_by_id: dict[str, int] = {}
         progress_lock = threading.Lock()
         last_publish = 0.0
         flush_timer: list[threading.Timer | None] = [None]
@@ -5011,16 +5481,23 @@ class ChatManager:
         delta_timer: list[threading.Timer | None] = [None]
         job_finished = threading.Event()
 
-        def _publish_delta(text_val: str) -> None:
+        def _snapshot_html_renders() -> list[dict[str, Any]]:
+            with progress_lock:
+                return [dict(r) for r in html_renders]
+
+        def _publish_delta(text_val: str, *, force_emit: bool = False) -> None:
             nonlocal stream_created_at, last_delta_text
-            if job_finished.is_set() or job.get("stopped") or not text_val:
+            renders_snap = _snapshot_html_renders()
+            if job_finished.is_set() or job.get("stopped"):
+                return
+            if not text_val and not (force_emit and renders_snap):
                 return
             if stream_created_at <= 0.0:
                 stream_created_at = self._monotonic_now()
             prev = last_delta_text
             delta_suffix = text_val[len(prev):] if prev and text_val.startswith(prev) else None
             last_delta_text = text_val
-            stream_snap = {
+            stream_snap: dict[str, Any] = {
                 "id": assistant_msg_id,
                 "role": "assistant",
                 "engine": engine,
@@ -5029,23 +5506,54 @@ class ChatManager:
                 "status": "streaming",
                 "reply_to": user_id,
             }
+            if renders_snap:
+                stream_snap["htmlRenders"] = renders_snap
             with self._lock:
                 if job_finished.is_set() or job.get("stopped"):
                     return
                 self._active_stream = stream_snap
-            self._emit(
-                "delta",
-                {
-                    "id": assistant_msg_id,
-                    "reply_to": user_id,
-                    "engine": engine,
-                    "text": text_val,
-                    "delta": delta_suffix,
-                    "created_at": stream_created_at,
-                    "running": True,
-                    "ts": int(self.clock()),
-                },
-            )
+            payload: dict[str, Any] = {
+                "id": assistant_msg_id,
+                "reply_to": user_id,
+                "engine": engine,
+                "text": text_val,
+                "delta": delta_suffix,
+                "created_at": stream_created_at,
+                "running": True,
+                "ts": int(self.clock()),
+            }
+            if renders_snap:
+                payload["htmlRenders"] = renders_snap
+            self._emit("delta", payload)
+
+        def on_html_render(render: dict[str, Any]) -> None:
+            if job_finished.is_set() or job.get("stopped") or not isinstance(render, dict):
+                return
+            rid = str(render.get("id") or "").strip()
+            html_str = render.get("html")
+            if not rid or not isinstance(html_str, str) or not html_str.strip():
+                return
+            clean_render = {
+                "id": rid,
+                "title": _clip(render.get("title") or "Visual", 120) or "Visual",
+                "html": html_str,
+                "height": max(80, min(2000, int(render.get("height") or 420))),
+            }
+            changed = False
+            with progress_lock:
+                if rid in html_render_index_by_id:
+                    idx = html_render_index_by_id[rid]
+                    if html_renders[idx] != clean_render:
+                        html_renders[idx] = clean_render
+                        changed = True
+                elif len(html_renders) < MAX_HTML_RENDERS_PER_MSG:
+                    html_render_index_by_id[rid] = len(html_renders)
+                    html_renders.append(clean_render)
+                    changed = True
+            if changed:
+                with delta_lock:
+                    cur_txt = pending_delta_text or last_delta_text
+                _publish_delta(cur_txt, force_emit=True)
 
         def on_delta(full_text: str) -> None:
             nonlocal last_delta_publish, pending_delta_text
@@ -5083,14 +5591,41 @@ class ChatManager:
             if should_publish:
                 _publish_delta(full_text)
 
+        def _serialize_step(s: dict[str, Any], *, finalize: bool = False, is_error_turn: bool = False) -> dict[str, Any]:
+            out_s: dict[str, Any] = {
+                "t": s["t"],
+                "text": s["text"],
+                "kind": s.get("kind") or "tool",
+            }
+            if s.get("toolName"):
+                out_s["toolName"] = s["toolName"]
+            if s.get("category"):
+                out_s["category"] = s["category"]
+            if s.get("summary"):
+                out_s["summary"] = s["summary"]
+            if s.get("command"):
+                out_s["command"] = s["command"]
+            if s.get("output"):
+                out_s["output"] = s["output"]
+            if s.get("startedAt") is not None:
+                out_s["startedAt"] = s["startedAt"]
+            st = s.get("status")
+            if finalize and st == "running":
+                st = "error" if is_error_turn else "done"
+            if st:
+                out_s["status"] = st
+            elapsed_val = s.get("elapsedMs")
+            if finalize and elapsed_val is None and s.get("startedAt") is not None:
+                elapsed_val = max(0, int(round((float(self.clock()) - float(s["startedAt"])) * 1000.0)))
+            if elapsed_val is not None:
+                out_s["elapsedMs"] = int(elapsed_val)
+            return out_s
+
         def _publish_progress() -> None:
             if job_finished.is_set() or job.get("stopped"):
                 return
             with progress_lock:
-                snap_steps = [
-                    {"t": s["t"], "text": s["text"], "kind": s.get("kind") or "tool"}
-                    for s in raw_steps[-MAX_PROGRESS_STEPS:]
-                ]
+                snap_steps = [_serialize_step(s) for s in raw_steps[-MAX_PROGRESS_STEPS:]]
             snap: dict[str, Any] | None = None
             with self._lock:
                 if not job_finished.is_set() and not job.get("stopped"):
@@ -5114,25 +5649,74 @@ class ChatManager:
                     },
                 )
 
-        def on_step(step_text: str, kind: str = "tool", step_id: str | None = None) -> None:
+        def on_step(
+            step_text: str,
+            kind: str = "tool",
+            step_id: str | None = None,
+            meta: dict[str, Any] | None = None,
+        ) -> None:
             nonlocal last_publish
             cleaned = _truncate_inline(step_text, MAX_PROGRESS_STEP_LEN)
             if not cleaned:
                 return
             now_mono = time.monotonic()
+            now_epoch = float(self.clock())
             should_publish = False
             delay_s = 0.0
+            m = meta if isinstance(meta, dict) else {}
+            inferred_category = m.get("category") or (
+                "other" if kind == "reasoning" else classify_tool_category(str(m.get("toolName") or ""), "", cleaned)
+            )
+            inferred_status = str(m.get("status") or "done")
             with progress_lock:
                 if step_id and step_id in step_index_by_id:
                     idx = step_index_by_id[step_id]
-                    if raw_steps[idx]["text"] == cleaned:
+                    cur = raw_steps[idx]
+                    prev_sig = (cur.get("text"), cur.get("status"), cur.get("output"), cur.get("command"))
+                    cur["text"] = cleaned
+                    cur["summary"] = cleaned
+                    cur["kind"] = kind
+                    if m.get("toolName"):
+                        cur["toolName"] = m["toolName"]
+                    if inferred_category:
+                        cur["category"] = inferred_category
+                    if m.get("command"):
+                        cur["command"] = m["command"]
+                    if m.get("output"):
+                        cur["output"] = m["output"]
+                    if m.get("status"):
+                        prev_st = cur.get("status")
+                        cur["status"] = inferred_status
+                        if prev_st == "running" and inferred_status != "running" and cur.get("elapsedMs") is None:
+                            s_at = cur.get("startedAt") or cur.get("t") or now_epoch
+                            cur["elapsedMs"] = max(0, int(round((now_epoch - float(s_at)) * 1000.0)))
+                    if m.get("elapsedMs") is not None:
+                        cur["elapsedMs"] = int(m["elapsedMs"])
+                    new_sig = (cur.get("text"), cur.get("status"), cur.get("output"), cur.get("command"))
+                    if prev_sig == new_sig:
                         return
-                    raw_steps[idx]["text"] = cleaned
-                    raw_steps[idx]["kind"] = kind
                 else:
                     if not step_id and raw_steps and raw_steps[-1]["text"] == cleaned:
                         return
-                    raw_steps.append({"t": float(self.clock()), "text": cleaned, "kind": kind})
+                    step_started = m.get("startedAt") if isinstance(m.get("startedAt"), (int, float)) else now_epoch
+                    entry: dict[str, Any] = {
+                        "t": now_epoch,
+                        "text": cleaned,
+                        "summary": cleaned,
+                        "kind": kind,
+                        "category": inferred_category,
+                        "startedAt": float(step_started),
+                        "status": inferred_status,
+                    }
+                    if m.get("toolName"):
+                        entry["toolName"] = m["toolName"]
+                    if m.get("command"):
+                        entry["command"] = m["command"]
+                    if m.get("output"):
+                        entry["output"] = m["output"]
+                    if m.get("elapsedMs") is not None:
+                        entry["elapsedMs"] = int(m["elapsedMs"])
+                    raw_steps.append(entry)
                     if step_id:
                         step_index_by_id[step_id] = len(raw_steps) - 1
                 elapsed = now_mono - last_publish
@@ -5213,7 +5797,7 @@ class ChatManager:
                 "steps": [],
             }
 
-        def _build_final_progress() -> dict[str, Any] | None:
+        def _build_final_progress(*, is_error_turn: bool = False) -> dict[str, Any] | None:
             with progress_lock:
                 steps_copy = list(raw_steps)
             # Drop trailing assistant text steps emitted after the last tool_use (the final reply itself).
@@ -5231,7 +5815,7 @@ class ChatManager:
                 "tool_count": tool_count,
                 "reasoning_count": reasoning_count,
                 "steps": [
-                    {"t": s["t"], "text": s["text"], "kind": s.get("kind") or "tool"}
+                    _serialize_step(s, finalize=True, is_error_turn=is_error_turn)
                     for s in steps_copy[-MAX_PROGRESS_STEPS:]
                 ],
             }
@@ -5245,6 +5829,8 @@ class ChatManager:
                 send_kwargs["on_step"] = on_step
             if self._callable_accepts_param(getattr(adapter, "send", None), "on_delta"):
                 send_kwargs["on_delta"] = on_delta
+            if self._callable_accepts_param(getattr(adapter, "send", None), "on_html_render"):
+                send_kwargs["on_html_render"] = on_html_render
             if self._callable_accepts_param(getattr(adapter, "send", None), "on_t3_state"):
                 send_kwargs["on_t3_state"] = on_t3_state
             if self._callable_accepts_param(getattr(adapter, "send", None), "get_promoted_run_id"):
@@ -5264,7 +5850,14 @@ class ChatManager:
                 msg_rec = None
             else:
                 reply = str(raw_reply or "").strip() or "(no response)"
-                final_progress = _build_final_progress()
+                final_progress = _build_final_progress(is_error_turn=False)
+                final_html_renders = _snapshot_html_renders()
+                suggestions = compute_followup_suggestions(
+                    reply,
+                    final_progress,
+                    is_error=False,
+                    html_renders=final_html_renders,
+                )
                 msg_rec = {
                     "id": assistant_msg_id,
                     "role": "assistant",
@@ -5277,6 +5870,10 @@ class ChatManager:
                 }
                 if final_progress is not None:
                     msg_rec["progress"] = final_progress
+                if final_html_renders:
+                    msg_rec["htmlRenders"] = final_html_renders
+                if suggestions:
+                    msg_rec["suggestions"] = suggestions
                 self.store.append_memory(msg_rec)
                 job["_post_persist"] = (msg_rec, label, reply, False)
         except Exception as exc:
@@ -5284,7 +5881,8 @@ class ChatManager:
                 msg_rec = None
             else:
                 err = _clip(str(exc) or type(exc).__name__, 300)
-                final_progress = _build_final_progress()
+                final_progress = _build_final_progress(is_error_turn=True)
+                suggestions = compute_followup_suggestions(err, final_progress, is_error=True)
                 msg_rec = {
                     "id": assistant_msg_id,
                     "role": "assistant",
@@ -5297,6 +5895,8 @@ class ChatManager:
                 }
                 if final_progress is not None:
                     msg_rec["progress"] = final_progress
+                if suggestions:
+                    msg_rec["suggestions"] = suggestions
                 self.store.append_memory(msg_rec)
                 job["_post_persist"] = (msg_rec, f"{label} · Error", err, True)
         finally:
@@ -6377,4 +6977,342 @@ class ChatManager:
             "engine": engine,
             "threadId": thread_id,
             "running": snap["running"],
+        }
+
+    # ---- T3 Live Thread Peek, Pending Requests & Queue endpoints
+
+    def _resolve_t3_context(
+        self,
+        *,
+        thread_id: str | None = None,
+        engine: str | None = None,
+    ) -> tuple[Any, str | None, str]:
+        """Resolve `(t3_client, thread_id, engine)` for T3 MCP inspection/control endpoints."""
+        eng = (
+            engine.strip().lower()
+            if isinstance(engine, str) and engine.strip().lower() in VALID_ENGINES
+            else self._current_engine()
+        )
+        primary = self.gemini_adapter if eng == "gemini" else self.claude_adapter
+        secondary = self.claude_adapter if eng == "gemini" else self.gemini_adapter
+        client = getattr(primary, "client", None) or getattr(secondary, "client", None)
+        if client is None:
+            client = T3Client()
+
+        tid = thread_id.strip() if isinstance(thread_id, str) and thread_id.strip() else None
+        if not tid:
+            with self._lock:
+                if self._active_job is not None and self._active_job.get("engine") == eng:
+                    jt = self._active_job.get("t3_thread_id")
+                    if isinstance(jt, str) and jt.strip():
+                        tid = jt.strip()
+        if not tid and primary is not None and hasattr(primary, "active_thread_id"):
+            try:
+                cand = primary.active_thread_id()
+                if isinstance(cand, str) and cand.strip():
+                    tid = cand.strip()
+            except Exception:
+                tid = None
+        return client, tid, eng
+
+    def handle_t3_thread_peek(self, qs: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
+        """GET /pc/api/chat/t3-thread?threadId=<id> — live T3 thread status & recent messages peek."""
+        raw_tid = ((qs.get("threadId") or qs.get("thread_id") or [""])[0] or "").strip()
+        if not raw_tid or len(raw_tid) > 200:
+            return 400, {"error": "threadId is required"}
+
+        client, _, _ = self._resolve_t3_context(thread_id=raw_tid)
+        if not hasattr(client, "call_tool"):
+            return 503, {"error": "T3 client unavailable"}
+        try:
+            res = client.call_tool(
+                "t3_thread_read",
+                {
+                    "threadId": raw_tid,
+                    "view": "messages",
+                    "limit": 12,
+                    "maxCharsPerItem": 4000,
+                },
+            )
+        except Exception as exc:
+            if _is_thread_missing_error(exc):
+                return 404, {"error": "T3 thread not found", "threadId": raw_tid}
+            return 502, {"error": _clip(str(exc) or "Failed to read T3 thread", 240)}
+
+        res = res if isinstance(res, dict) else {}
+        thread_obj = res.get("thread") if isinstance(res.get("thread"), dict) else {}
+        recent_runs = res.get("recentRuns") if isinstance(res.get("recentRuns"), list) else []
+        raw_items = res.get("items") if isinstance(res.get("items"), list) else []
+
+        title = str(thread_obj.get("title") or res.get("title") or "").strip()
+        raw_status = str(thread_obj.get("status") or res.get("status") or "").strip().lower()
+        active_run_id = thread_obj.get("activeRunId") or res.get("activeRunId")
+
+        latest_run = recent_runs[-1] if recent_runs and isinstance(recent_runs[-1], dict) else {}
+        latest_run_status = str(latest_run.get("status") or "").strip().lower()
+
+        messages: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_items):
+            if not isinstance(item, dict):
+                continue
+            itype = str(item.get("type") or "").strip().lower()
+            if itype not in ("user_message", "assistant_message"):
+                continue
+            txt = str(item.get("text") or "").strip()
+            if not txt:
+                continue
+            mid = str(item.get("itemId") or item.get("messageId") or f"m-{idx}")
+            ts_val = (
+                _extract_epoch_seconds(item.get("createdAt"))
+                or _extract_epoch_seconds(item.get("timestamp"))
+                or 0.0
+            )
+            messages.append(
+                {
+                    "id": mid,
+                    "role": "user" if itype == "user_message" else "assistant",
+                    "text": txt,
+                    "createdAt": ts_val,
+                }
+            )
+
+        last_assistant = next((m["text"] for m in reversed(messages) if m["role"] == "assistant"), "")
+
+        if active_run_id or raw_status in ("running", "starting", "in_progress", "queued", "preparing", "waiting"):
+            norm_status = "working"
+        elif raw_status in ("failed", "error", "cancelled", "interrupted", "rolled_back") or (
+            not raw_status and latest_run_status in ("failed", "error", "cancelled", "interrupted", "rolled_back")
+        ):
+            norm_status = "failed"
+        elif raw_status == "completed" or latest_run_status == "completed" or bool(last_assistant):
+            norm_status = "completed"
+        else:
+            norm_status = "idle"
+
+        model_sel = thread_obj.get("modelSelection") if isinstance(thread_obj.get("modelSelection"), dict) else {}
+        model_val = (
+            model_sel.get("model")
+            or thread_obj.get("model")
+            or latest_run.get("model")
+            or res.get("model")
+        )
+        provider_val = (
+            model_sel.get("provider")
+            or thread_obj.get("provider")
+            or latest_run.get("provider")
+            or res.get("provider")
+        )
+
+        elapsed_ms: int | None = None
+        for k in ("elapsedMs", "durationMs"):
+            v = latest_run.get(k)
+            if isinstance(v, (int, float)) and v >= 0:
+                elapsed_ms = int(round(v))
+                break
+        if elapsed_ms is None:
+            r_start = (
+                _extract_epoch_seconds(latest_run.get("startedAt"))
+                or _extract_epoch_seconds(latest_run.get("createdAt"))
+                or _extract_epoch_seconds(thread_obj.get("createdAt"))
+            )
+            if r_start is not None:
+                r_end = (
+                    _extract_epoch_seconds(latest_run.get("completedAt"))
+                    or _extract_epoch_seconds(latest_run.get("finishedAt"))
+                    or (float(self.clock()) if norm_status == "working" else _extract_epoch_seconds(thread_obj.get("updatedAt")))
+                )
+                if r_end is not None and r_end >= r_start:
+                    elapsed_ms = int(round((r_end - r_start) * 1000.0))
+
+        return 200, {
+            "ok": True,
+            "threadId": raw_tid,
+            "title": title,
+            "status": norm_status,
+            "rawStatus": raw_status or latest_run_status or norm_status,
+            "model": str(model_val).strip() if isinstance(model_val, str) and model_val.strip() else None,
+            "provider": str(provider_val).strip() if isinstance(provider_val, str) and provider_val.strip() else None,
+            "elapsedMs": elapsed_ms,
+            "runCount": len(recent_runs),
+            "lastAssistantMessage": _clip(last_assistant, 2000) if last_assistant else "",
+            "messages": messages[-8:],
+            "ts": int(self.clock()),
+        }
+
+    def handle_get_pending_requests(self, qs: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
+        """GET /pc/api/chat/pending-requests — list + read pending interactive user questions in T3."""
+        req_tid = ((qs.get("threadId") or qs.get("thread_id") or [""])[0] or "").strip() or None
+        req_eng = ((qs.get("engine") or [""])[0] or "").strip() or None
+        client, tid, eng = self._resolve_t3_context(thread_id=req_tid, engine=req_eng)
+        if not tid:
+            return 200, {"ok": True, "threadId": None, "engine": eng, "requests": [], "ts": int(self.clock())}
+        if not hasattr(client, "call_tool"):
+            return 503, {"error": "T3 client unavailable"}
+
+        try:
+            listed = client.call_tool("t3_pending_request", {"action": "list", "threadId": tid})
+        except Exception as exc:
+            if _is_thread_missing_error(exc):
+                return 200, {"ok": True, "threadId": tid, "engine": eng, "requests": [], "ts": int(self.clock())}
+            return 502, {"error": _clip(str(exc) or "Failed to list pending requests", 240)}
+
+        listed = listed if isinstance(listed, dict) else {}
+        raw_list = (
+            listed.get("requests")
+            or listed.get("requestIds")
+            or listed.get("items")
+            or listed.get("pendingRequests")
+            or []
+        )
+        detailed: list[dict[str, Any]] = []
+        if isinstance(raw_list, list):
+            for entry in raw_list[:10]:
+                rid = (
+                    entry.strip()
+                    if isinstance(entry, str) and entry.strip()
+                    else str(entry.get("requestId") or entry.get("id") or "").strip()
+                    if isinstance(entry, dict)
+                    else ""
+                )
+                if not rid:
+                    continue
+                if isinstance(entry, dict) and entry.get("questions"):
+                    detailed.append(entry)
+                    continue
+                try:
+                    detail = client.call_tool(
+                        "t3_pending_request",
+                        {"action": "read", "threadId": tid, "requestId": rid},
+                    )
+                    if isinstance(detail, dict):
+                        item_out = dict(detail)
+                        item_out.setdefault("requestId", rid)
+                        detailed.append(item_out)
+                except Exception:
+                    detailed.append({"requestId": rid})
+
+        return 200, {
+            "ok": True,
+            "threadId": tid,
+            "engine": eng,
+            "requests": detailed,
+            "ts": int(self.clock()),
+        }
+
+    def handle_respond_pending_request(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """POST /pc/api/chat/pending-requests/respond — answer a pending T3 user question."""
+        raw_rid = body.get("requestId") or body.get("request_id")
+        if not isinstance(raw_rid, str) or not raw_rid.strip():
+            return 400, {"error": "requestId is required"}
+        answers = body.get("answers")
+        if not isinstance(answers, dict):
+            return 400, {"error": "answers must be an object"}
+        req_tid = body.get("threadId") or body.get("thread_id")
+        req_eng = body.get("engine")
+        client, tid, eng = self._resolve_t3_context(
+            thread_id=req_tid if isinstance(req_tid, str) else None,
+            engine=req_eng if isinstance(req_eng, str) else None,
+        )
+        if not tid:
+            return 404, {"error": "No active T3 thread"}
+        if not hasattr(client, "call_tool"):
+            return 503, {"error": "T3 client unavailable"}
+
+        try:
+            res = client.call_tool(
+                "t3_pending_request",
+                {
+                    "action": "respond",
+                    "threadId": tid,
+                    "requestId": raw_rid.strip(),
+                    "answers": answers,
+                },
+            )
+        except Exception as exc:
+            return 502, {"error": _clip(str(exc) or "Failed to respond to pending request", 240)}
+
+        return 200, {
+            "ok": True,
+            "threadId": tid,
+            "engine": eng,
+            "requestId": raw_rid.strip(),
+            "result": res if isinstance(res, dict) else {},
+            "ts": int(self.clock()),
+        }
+
+    def handle_get_queue(self, qs: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
+        """GET /pc/api/chat/queue — inspect T3 queued messages for the active thread."""
+        req_tid = ((qs.get("threadId") or qs.get("thread_id") or [""])[0] or "").strip() or None
+        req_eng = ((qs.get("engine") or [""])[0] or "").strip() or None
+        client, tid, eng = self._resolve_t3_context(thread_id=req_tid, engine=req_eng)
+        if not tid:
+            return 200, {"ok": True, "threadId": None, "engine": eng, "items": [], "ts": int(self.clock())}
+        if not hasattr(client, "call_tool"):
+            return 503, {"error": "T3 client unavailable"}
+
+        try:
+            res = client.call_tool("t3_queue", {"action": "list", "threadId": tid})
+        except Exception as exc:
+            if _is_thread_missing_error(exc):
+                return 200, {"ok": True, "threadId": tid, "engine": eng, "items": [], "ts": int(self.clock())}
+            return 502, {"error": _clip(str(exc) or "Failed to list T3 queue", 240)}
+
+        res = res if isinstance(res, dict) else {}
+        items = res.get("items") or res.get("queuedRuns") or res.get("queue") or []
+        return 200, {
+            "ok": True,
+            "threadId": tid,
+            "engine": eng,
+            "items": items if isinstance(items, list) else [],
+            "ts": int(self.clock()),
+        }
+
+    def handle_queue_action(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """POST /pc/api/chat/queue/action — edit, cancel, or promote_to_steer a queued T3 run."""
+        action = str(body.get("action") or "").strip().lower()
+        if action not in ("edit", "cancel", "promote_to_steer"):
+            return 400, {"error": "action must be edit, cancel, or promote_to_steer"}
+        raw_qid = body.get("queuedRunId") or body.get("queued_run_id")
+        if not isinstance(raw_qid, str) or not raw_qid.strip():
+            return 400, {"error": "queuedRunId is required"}
+
+        req_tid = body.get("threadId") or body.get("thread_id")
+        req_eng = body.get("engine")
+        client, tid, eng = self._resolve_t3_context(
+            thread_id=req_tid if isinstance(req_tid, str) else None,
+            engine=req_eng if isinstance(req_eng, str) else None,
+        )
+        if not tid:
+            return 404, {"error": "No active T3 thread"}
+        if not hasattr(client, "call_tool"):
+            return 503, {"error": "T3 client unavailable"}
+
+        call_args: dict[str, Any] = {
+            "action": action,
+            "threadId": tid,
+            "queuedRunId": raw_qid.strip(),
+        }
+        if action == "edit":
+            raw_text = body.get("text")
+            if not isinstance(raw_text, str) or not raw_text.strip():
+                return 400, {"error": "text is required for edit"}
+            call_args["text"] = raw_text.strip()
+        elif action == "promote_to_steer":
+            raw_target = body.get("targetRunId") or body.get("target_run_id")
+            if isinstance(raw_target, str) and raw_target.strip():
+                call_args["targetRunId"] = raw_target.strip()
+
+        try:
+            res = client.call_tool("t3_queue", call_args)
+        except Exception as exc:
+            return 502, {"error": _clip(str(exc) or f"Failed to {action} queued run", 240)}
+
+        return 200, {
+            "ok": True,
+            "action": action,
+            "threadId": tid,
+            "engine": eng,
+            "queuedRunId": raw_qid.strip(),
+            "result": res if isinstance(res, dict) else {},
+            "ts": int(self.clock()),
         }

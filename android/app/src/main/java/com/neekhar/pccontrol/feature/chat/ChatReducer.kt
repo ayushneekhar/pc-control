@@ -29,6 +29,10 @@ data class ChatUiState(
     val applyModelError: String? = null,
     val unreadCount: Int = 0,
     val linkPreviews: Map<String, LinkPreview?> = emptyMap(),
+    val t3ThreadPeeks: Map<String, T3ThreadPeekResponse?> = emptyMap(),
+    val t3ThreadPeekLoading: Set<String> = emptySet(),
+    val quotedCitations: List<QuotedCitation> = emptyList(),
+    val newDividerAfterMessageId: String? = null,
     val searchActive: Boolean = false,
     val searchQuery: String = "",
     val searchHits: List<ChatSearchHit> = emptyList(),
@@ -51,10 +55,10 @@ data class ChatUiState(
     }
 
     val canSend: Boolean
-        get() = (draft.isNotBlank() || pendingAttachments.isNotEmpty()) && uploadingCount == 0
+        get() = (draft.isNotBlank() || pendingAttachments.isNotEmpty() || quotedCitations.isNotEmpty()) && uploadingCount == 0
 
     val hasActiveDraft: Boolean
-        get() = draft.isNotBlank() || pendingAttachments.isNotEmpty() || uploadingCount > 0
+        get() = draft.isNotBlank() || pendingAttachments.isNotEmpty() || quotedCitations.isNotEmpty() || uploadingCount > 0
 
     val modelChipLabel: String
         get() {
@@ -172,6 +176,8 @@ object ChatReducer {
             editingState = if (clearComposer) null else state.editingState,
             editingQueuedMessageId = if (clearComposer) null else state.editingQueuedMessageId,
             replyTo = if (clearComposer) null else state.replyTo,
+            quotedCitations = if (clearComposer) emptyList() else state.quotedCitations,
+            newDividerAfterMessageId = null,
             unreadCount = 0,
             error = null,
         )
@@ -216,6 +222,7 @@ object ChatReducer {
         restoreReply: ChatReplyRef?,
         error: String,
         restoreEditingQueuedId: String? = null,
+        restoreCitations: List<QuotedCitation> = emptyList(),
     ): ChatUiState {
         val nextMessages = state.messages.filterNot { it.id == optUserId }
         val nextSendingCount = (state.sendingCount - 1).coerceAtLeast(0)
@@ -228,6 +235,7 @@ object ChatReducer {
             editingState = if (restoreComposer) restoreEdit else state.editingState,
             editingQueuedMessageId = if (restoreComposer) restoreEditingQueuedId else state.editingQueuedMessageId,
             replyTo = if (restoreComposer) restoreReply else state.replyTo,
+            quotedCitations = if (restoreComposer) restoreCitations else state.quotedCitations,
             running = nextRunning,
             activeProgress = if (!nextRunning) null else state.activeProgress,
             sending = nextSendingCount > 0,
@@ -398,6 +406,11 @@ object ChatReducer {
                     event.createdAt > 0.0 -> event.createdAt
                     else -> (state.messages.maxOfOrNull { it.createdAt } ?: 0.0) + 0.001
                 }
+                val mergedRenders = if (event.htmlRenders.isNotEmpty()) {
+                    event.htmlRenders
+                } else {
+                    existing?.htmlRenders.orEmpty()
+                }
                 val streamMsg = ChatMessage(
                     id = event.id,
                     role = ChatRoles.ASSISTANT,
@@ -407,6 +420,7 @@ object ChatReducer {
                     status = ChatStatuses.STREAMING,
                     replyTo = event.replyTo?.takeIf { it.isNotBlank() }?.let { JsonPrimitive(it) } ?: existing?.replyTo,
                     progress = state.activeProgress ?: existing?.progress,
+                    htmlRenders = mergedRenders,
                     optimistic = false,
                 )
                 val nextMessages = ChatLogic.upsertChatMessage(
@@ -469,6 +483,7 @@ object ChatReducer {
             activeProgress = if (response.running) state.activeProgress else null,
             messages = nextMessages,
             resetting = false,
+            newDividerAfterMessageId = null,
             unreadCount = 0,
             error = null,
         )

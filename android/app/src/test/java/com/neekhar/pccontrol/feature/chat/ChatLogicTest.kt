@@ -1034,4 +1034,86 @@ class ChatLogicTest {
         assertEquals(listOf("m1", "m2", "m3"), updated.messages.map { it.id })
         assertTrue(updated.hasMore)
     }
+
+    @Test
+    fun parseMessageSegments_extractsCollapsibleDetailsBlocks() {
+        val md = """
+            Before text.
+            <details>
+            <summary>Build logs</summary>
+            Line 1
+            Line 2
+            </details>
+            <details open>
+            <summary>Summary</summary>
+            Open body
+            </details>
+            After text.
+        """.trimIndent()
+        val segs = ChatLogic.parseMessageSegments(md)
+        assertEquals(4, segs.size)
+        assertTrue(segs[0] is MessageSegment.Text)
+        val d1 = segs[1] as MessageSegment.Details
+        assertEquals("Build logs", d1.summary)
+        assertEquals("Line 1\nLine 2", d1.body)
+        assertFalse(d1.initiallyOpen)
+        val d2 = segs[2] as MessageSegment.Details
+        assertEquals("Summary", d2.summary)
+        assertEquals("Open body", d2.body)
+        assertTrue(d2.initiallyOpen)
+        assertTrue(segs[3] is MessageSegment.Text)
+    }
+
+    @Test
+    fun extractT3ThreadId_andTurnJumpItems_andDiffStats_andDeltaHtmlRenders() {
+        assertEquals(
+            "mcp:abc-123",
+            ChatLogic.extractT3ThreadId("https://app.t3.codes/threads/env-1/mcp%3Aabc-123"),
+        )
+        assertEquals(
+            "thr-42",
+            ChatLogic.extractT3ThreadId("t3-thread://v2/env-1/thr-42"),
+        )
+        assertEquals(null, ChatLogic.extractT3ThreadId("https://example.com/threads/a/b"))
+
+        val items = listOf(
+            ChatMessage(id = "u1", role = ChatRoles.USER, text = "First prompt", createdAt = 1.0),
+            ChatMessage(id = "a1", role = ChatRoles.ASSISTANT, text = "First answer", createdAt = 2.0),
+            ChatMessage(id = "u2", role = ChatRoles.USER, text = "Second prompt", createdAt = 3.0),
+        )
+        val turns = ChatLogic.extractTurnJumpItems(items)
+        assertEquals(2, turns.size)
+        assertEquals(1, turns[0].turnNumber)
+        assertEquals(0, turns[0].listIndex)
+        assertEquals(2, turns[1].turnNumber)
+        assertEquals(2, turns[1].listIndex)
+
+        val diff = """
+            --- a/foo.kt
+            +++ b/foo.kt
+            @@ -1,2 +1,3 @@
+            -val x = 1
+            +val x = 2
+            +val y = 3
+        """.trimIndent()
+        val stats = CodeSyntaxHighlighter.computeDiffStats(diff)
+        assertEquals(2, stats.added)
+        assertEquals(1, stats.removed)
+        val highlighted = CodeSyntaxHighlighter.highlight(diff, "diff", com.neekhar.pccontrol.core.theme.DarkPcColors)
+        assertEquals(diff, highlighted.text)
+        assertTrue(highlighted.spanStyles.isNotEmpty())
+
+        val sse = """
+            id: 42
+            event: delta
+            data: {"id":"a-stream","reply_to":"u1","engine":"claude","text":"","running":true,"ts":10,"htmlRenders":[{"id":"h1","title":"Chart","html":"<div>ok</div>","height":320}]}
+
+        """.trimIndent() + "\n"
+        val parsed = ChatLogic.parseChatSseBlocks(sse)
+        assertEquals(1, parsed.events.size)
+        val delta = parsed.events[0] as ChatSseEvent.Delta
+        assertEquals(1, delta.htmlRenders.size)
+        assertEquals("Chart", delta.htmlRenders[0].title)
+        assertEquals(320, delta.htmlRenders[0].height)
+    }
 }

@@ -76,6 +76,12 @@ sealed interface MessageSegment {
         val url: String,
         val linkUrl: String? = null,
     ) : MessageSegment
+
+    data class Details(
+        val summary: String,
+        val body: String,
+        val initiallyOpen: Boolean = false,
+    ) : MessageSegment
 }
 
 sealed interface InlineToken {
@@ -127,6 +133,11 @@ object ChatLogic {
     private val dataImageBase64Re = Regex("""^data:image/[a-z0-9.+-]+;base64,""", RegexOption.IGNORE_CASE)
     private val relativePathRe = Regex("""^/[^\s]*$""")
     private val codeFenceRe = Regex("""```(?:([a-zA-Z0-9_+#.-]+)[ \t]*\r?\n|[ \t]*\r?\n)?([\s\S]*?)```""")
+    private val detailsBlockRe = Regex(
+        """<details(\s[^>]*)?>\s*(?:<summary[^>]*>([\s\S]*?)</summary>)?([\s\S]*?)</details>""",
+        setOf(RegexOption.IGNORE_CASE),
+    )
+    private val htmlTagStripRe = Regex("""<[^>]+>""")
     private val linkUrlSchemeRe = Regex("""^[a-zA-Z][a-zA-Z0-9+.-]*://""")
     private val trailingPunctRe = Regex("""[.,;:!?'"\]}]""")
     private const val MAX_INLINE_DEPTH = 8
@@ -565,7 +576,13 @@ object ChatLogic {
                 "delta" -> {
                     val id = (obj["id"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
                     val text = (obj["text"] as? JsonPrimitive)?.contentOrNull.orEmpty()
-                    if (id.isNotEmpty() && text.isNotEmpty()) {
+                    val htmlRenders = (obj["htmlRenders"] as? JsonArray)
+                        ?.mapNotNull { el ->
+                            runCatching { json.decodeFromJsonElement<HtmlRenderPayload>(el) }.getOrNull()
+                        }
+                        ?.filter { it.html.isNotBlank() }
+                        ?: emptyList()
+                    if (id.isNotEmpty() && (text.isNotEmpty() || htmlRenders.isNotEmpty())) {
                         val replyTo = (obj["reply_to"] as? JsonPrimitive)?.contentOrNull
                         val engineRaw = (obj["engine"] as? JsonPrimitive)?.contentOrNull
                         val engine = when (engineRaw?.lowercase(Locale.US)) {
@@ -587,6 +604,7 @@ object ChatLogic {
                                 createdAt = createdAt,
                                 running = running,
                                 ts = ts,
+                                htmlRenders = htmlRenders,
                             )
                         )
                     }
@@ -694,6 +712,20 @@ object ChatLogic {
         val threadId = decodeOnce(m.groupValues[2]).trim()
         if (envId.isEmpty() || threadId.isEmpty()) return null
         return "https://app.t3.codes/threads/${encodeSegment(envId)}/${encodeSegment(threadId)}"
+    }
+
+    /** Extract the decoded T3 `threadId` from a `t3-thread://v2/...` or `https://app.t3.codes/threads/...` URL. */
+    fun extractT3ThreadId(url: String): String? {
+        val trimmed = url.trim()
+        val rawId = t3ThreadSchemeRe.matchEntire(trimmed)?.groupValues?.getOrNull(2)
+            ?: t3ThreadWebRe.find(trimmed)?.groupValues?.getOrNull(2)
+            ?: return null
+        val decoded = try {
+            URLDecoder.decode(rawId, StandardCharsets.UTF_8.name())
+        } catch (_: Exception) {
+            rawId
+        }.trim()
+        return decoded.takeIf { it.isNotEmpty() }
     }
 
     /** Resolve a tapped Markdown/chat link URL (`http(s)` or `t3-thread://v2/...`) into an openable URL. */
@@ -1108,6 +1140,7 @@ object ChatLogic {
 
                 is MessageSegment.CodeBlock,
                 is MessageSegment.Image,
+                is MessageSegment.Details,
                 -> Unit
             }
         }
@@ -1499,7 +1532,45 @@ object ChatLogic {
         return out
     }
 
-    /** Split message text into plain text, GFM tables, Markdown images, and fenced code blocks. */
+    private fun splitDetailsAndTables(text: String): List<MessageSegment> {
+        if (!text.contains("<details", ignoreCase = true)) {
+            return splitTextAndTables(text)
+        }
+        val out = mutableListOf<MessageSegment>()
+        var lastIdx = 0
+        for (m in detailsBlockRe.findAll(text)) {
+            if (m.range.first > lastIdx) {
+                val before = text.substring(lastIdx, m.range.first).trim('\r', '\n')
+                if (before.isNotBlank()) {
+                    out.addAll(splitTextAndTables(before))
+                }
+            }
+            val attrs = m.groups[1]?.value.orEmpty()
+            val initiallyOpen = attrs.contains("open", ignoreCase = true)
+            val rawSummary = m.groups[2]?.value.orEmpty()
+                .replace(htmlTagStripRe, "")
+                .trim()
+                .ifEmpty { "Details" }
+            val body = m.groups[3]?.value.orEmpty().trim('\r', '\n')
+            out.add(
+                MessageSegment.Details(
+                    summary = rawSummary,
+                    body = body,
+                    initiallyOpen = initiallyOpen,
+                )
+            )
+            lastIdx = m.range.last + 1
+        }
+        if (lastIdx < text.length) {
+            val tail = text.substring(lastIdx).trim('\r', '\n')
+            if (tail.isNotBlank()) {
+                out.addAll(splitTextAndTables(tail))
+            }
+        }
+        return out
+    }
+
+    /** Split message text into plain text, GFM tables, Markdown images, `<details>` blocks, and fenced code blocks. */
     fun parseMessageSegments(text: String): List<MessageSegment> {
         if (text.isEmpty()) return emptyList()
         val out = mutableListOf<MessageSegment>()
@@ -1508,7 +1579,7 @@ object ChatLogic {
             if (match.range.first > lastIndex) {
                 val plain = text.substring(lastIndex, match.range.first)
                 if (plain.isNotBlank()) {
-                    out.addAll(splitTextAndTables(plain.trim('\r', '\n')))
+                    out.addAll(splitDetailsAndTables(plain.trim('\r', '\n')))
                 }
             }
             val lang = match.groups[1]?.value?.trim() ?: ""
@@ -1521,7 +1592,7 @@ object ChatLogic {
             val tail = text.substring(lastIndex)
             if (tail.isNotBlank() || out.isEmpty()) {
                 val trimmedTail = tail.trim('\r', '\n')
-                val parsed = splitTextAndTables(trimmedTail)
+                val parsed = splitDetailsAndTables(trimmedTail)
                 if (parsed.isNotEmpty()) {
                     out.addAll(parsed)
                 } else if (out.isEmpty()) {
@@ -2139,6 +2210,28 @@ object ChatLogic {
             return if (delta < 0) total - 1 else 0
         }
         return ((currentIndex + delta) % total + total) % total
+    }
+
+    /** Extract user prompts in chronological order for the Turn-Jump Minimap. */
+    fun extractTurnJumpItems(listItems: List<ChatMessage>): List<TurnJumpItem> {
+        if (listItems.isEmpty()) return emptyList()
+        val out = mutableListOf<TurnJumpItem>()
+        var turnNum = 0
+        listItems.forEachIndexed { idx, msg ->
+            if (msg.isUser && !msg.isSystem && !msg.isPending) {
+                turnNum += 1
+                out.add(
+                    TurnJumpItem(
+                        turnNumber = turnNum,
+                        messageId = msg.id,
+                        listIndex = idx,
+                        preview = formatMessagePreview(msg),
+                        createdAt = msg.createdAt,
+                    )
+                )
+            }
+        }
+        return out
     }
 }
 

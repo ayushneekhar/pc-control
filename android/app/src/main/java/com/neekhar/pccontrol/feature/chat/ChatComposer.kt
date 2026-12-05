@@ -45,6 +45,7 @@ import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.FormatQuote
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -109,6 +110,7 @@ fun ChatComposer(
     pendingAttachmentsCount: Int,
     uploadingCount: Int,
     replyTo: ChatReplyRef?,
+    quotedCitations: List<QuotedCitation> = emptyList(),
     editingState: EditingMessageState?,
     editingQueued: Boolean = false,
     focusTrigger: Int,
@@ -119,6 +121,7 @@ fun ChatComposer(
     onPrewarm: () -> Unit,
     onPickFiles: (List<PickedLocalFile>) -> Unit,
     onCancelReply: () -> Unit,
+    onRemoveCitation: (String) -> Unit = {},
     onCancelEdit: () -> Unit,
     onError: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -237,9 +240,9 @@ fun ChatComposer(
         }
     }
 
-    val canSend = (draft.isNotBlank() || pendingAttachmentsCount > 0) && uploadingCount == 0
+    val canSend = (draft.isNotBlank() || pendingAttachmentsCount > 0 || quotedCitations.isNotEmpty()) && uploadingCount == 0
     val canAddAttachment = (pendingAttachmentsCount + uploadingCount) < MAX_ATTACHMENTS
-    val showStopAction = running && draft.isBlank() && pendingAttachmentsCount == 0
+    val showStopAction = running && draft.isBlank() && pendingAttachmentsCount == 0 && quotedCitations.isEmpty()
     val glassSurface = colors.surface.copy(alpha = if (colors.isDark) 0.80f else 0.88f)
     val glassBorder = if (colors.isDark) Color.White.copy(alpha = 0.12f) else colors.hairline
     val innerButtonBg = colors.surfaceRaised.copy(alpha = if (colors.isDark) 0.82f else 0.90f)
@@ -258,6 +261,77 @@ fun ChatComposer(
             )
             .padding(start = 14.dp, end = 14.dp, top = 16.dp, bottom = 8.dp),
     ) {
+        // Select-to-Quote removable citation chips
+        if (quotedCitations.isNotEmpty()) {
+            val citScroll = rememberScrollState()
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .pcHorizontalWheelScroll(citScroll)
+                    .horizontalScroll(citScroll),
+            ) {
+                for (citation in quotedCitations) {
+                    val cleanExcerpt = remember(citation.excerpt) {
+                        MarkdownStripper.stripToSingleLine(citation.excerpt)
+                            .ifBlank { citation.excerpt.replace('\n', ' ').trim() }
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .widthIn(max = 260.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(glassSurface)
+                            .border(0.75.dp, colors.accent.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                            .padding(start = 8.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FormatQuote,
+                            contentDescription = null,
+                            tint = colors.accent,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(1.dp),
+                            modifier = Modifier.weight(1f, fill = false),
+                        ) {
+                            Text(
+                                text = citation.senderLabel,
+                                color = colors.accent,
+                                style = type.micro.copy(fontWeight = FontWeight.SemiBold),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = cleanExcerpt,
+                                color = colors.textDim,
+                                style = type.caption,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .pcHoverHighlight()
+                                .clickable { onRemoveCitation(citation.id) },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Remove citation",
+                                tint = colors.textDim,
+                                modifier = Modifier.size(13.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // Reply-to quote bar
         if (replyTo != null) {
             Row(

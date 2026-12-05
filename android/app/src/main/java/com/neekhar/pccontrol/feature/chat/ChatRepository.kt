@@ -71,6 +71,18 @@ class ChatRepository(
     }
     private val previewInFlight = ConcurrentHashMap<String, Boolean>()
 
+    private data class CachedThreadPeek(
+        val peek: T3ThreadPeekResponse?,
+        val expiresAtMs: Long,
+    )
+
+    private val peekLock = Any()
+    private val peekCache = object : LinkedHashMap<String, CachedThreadPeek>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedThreadPeek>?): Boolean =
+            size > T3_PEEK_MAX_ENTRIES
+    }
+    private val peekInFlight = ConcurrentHashMap<String, Boolean>()
+
     // ---------------------------------------------------------------- Target resolution
 
     /**
@@ -117,6 +129,16 @@ class ChatRepository(
 
     suspend fun saveCachedAgentSettingsAsync(settings: ChatAgentSettings) {
         localCache?.putAsync(AGENT_SETTINGS_CACHE_KEY, settings)
+    }
+
+    fun loadLastSeenMessageId(): String? =
+        localCache?.getString(LAST_SEEN_MSG_ID_CACHE_KEY)?.takeIf { it.isNotBlank() }
+
+    fun saveLastSeenMessageId(messageId: String) {
+        val clean = messageId.trim()
+        if (clean.isNotEmpty()) {
+            localCache?.putString(LAST_SEEN_MSG_ID_CACHE_KEY, clean)
+        }
     }
 
     // ---------------------------------------------------------------- HTTP helpers
@@ -377,6 +399,59 @@ class ChatRepository(
         }
     }
 
+    // ---------------------------------------------------------------- Live T3 Thread Status & Peek
+
+    fun getCachedT3ThreadPeek(threadId: String): Pair<Boolean, T3ThreadPeekResponse?> {
+        val key = threadId.trim()
+        if (key.isEmpty()) return true to null
+        val now = System.currentTimeMillis()
+        synchronized(peekLock) {
+            val entry = peekCache[key] ?: return false to null
+            if (now >= entry.expiresAtMs) {
+                peekCache.remove(key)
+                return false to null
+            }
+            return true to entry.peek
+        }
+    }
+
+    suspend fun fetchT3ThreadPeek(
+        threadId: String,
+        forceRefresh: Boolean = false,
+    ): T3ThreadPeekResponse? {
+        val key = threadId.trim()
+        if (key.isEmpty()) return null
+        if (!forceRefresh) {
+            val (hit, cached) = getCachedT3ThreadPeek(key)
+            if (hit) return cached
+        }
+        if (!forceRefresh && peekInFlight.putIfAbsent(key, true) != null) {
+            return null
+        }
+        return try {
+            val encoded = URLEncoder.encode(key, StandardCharsets.UTF_8.name())
+            val raw = executeRequest(
+                method = "GET",
+                path = "/pc/api/chat/t3-thread?threadId=$encoded",
+                timeoutMs = T3_PEEK_TIMEOUT_MS,
+            )
+            val parsed = json.decodeFromString<T3ThreadPeekResponse>(raw)
+            val ttl = if (parsed.status == "working") T3_PEEK_WORKING_TTL_MS else T3_PEEK_SETTLED_TTL_MS
+            synchronized(peekLock) {
+                peekCache[key] = CachedThreadPeek(parsed, System.currentTimeMillis() + ttl)
+            }
+            parsed
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        } finally {
+            if (!forceRefresh) {
+                peekInFlight.remove(key)
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- Live SSE Stream
 
     /**
@@ -501,6 +576,7 @@ class ChatRepository(
     companion object {
         private const val CHAT_STATE_CACHE_KEY = "chat:state"
         private const val AGENT_SETTINGS_CACHE_KEY = "agent:settings"
+        private const val LAST_SEEN_MSG_ID_CACHE_KEY = "chat:last_seen_msg_id"
         private const val MAX_CACHED_MESSAGES = 80
         private const val DEFAULT_TIMEOUT_MS = 15_000L
         private const val PREWARM_TIMEOUT_MS = 3_000L
@@ -509,6 +585,10 @@ class ChatRepository(
         private const val LINK_PREVIEW_MAX_ENTRIES = 128
         private const val LINK_PREVIEW_HIT_TTL_MS = 6L * 60L * 60L * 1000L
         private const val LINK_PREVIEW_MISS_TTL_MS = 10L * 60L * 1000L
+        private const val T3_PEEK_TIMEOUT_MS = 8_000L
+        private const val T3_PEEK_MAX_ENTRIES = 48
+        private const val T3_PEEK_WORKING_TTL_MS = 12_000L
+        private const val T3_PEEK_SETTLED_TTL_MS = 60_000L
         private const val SSE_INITIAL_RETRY_MS = 1_000L
         private const val SSE_MAX_RETRY_MS = 15_000L
         private const val SSE_READ_WATCHDOG_SEC = 35L

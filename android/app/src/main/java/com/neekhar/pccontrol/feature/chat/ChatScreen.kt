@@ -147,10 +147,19 @@ fun ChatScreen(
     val listItems = state.listItems
     val listState = rememberLazyListState()
     val sessions = remember(listItems) { ChatLogic.extractChatSessions(listItems) }
+    val turnJumpItems = remember(listItems) { ChatLogic.extractTurnJumpItems(listItems) }
+    val latestDoneAssistantId = remember(listItems, state.running) {
+        if (state.running) null
+        else listItems.lastOrNull {
+            it.isAssistant && !it.isPending && !it.isStreaming && !it.isError && it.suggestions.isNotEmpty()
+        }?.id
+    }
     var selectedSessionId by rememberSaveable { mutableStateOf<String?>(null) }
 
     var showModelPicker by remember { mutableStateOf(false) }
     var showNewChatDialog by remember { mutableStateOf(false) }
+    var showMinimap by remember { mutableStateOf(false) }
+    var peekTarget by remember { mutableStateOf<T3ThreadPeekTarget?>(null) }
     var actionSheetMsg by remember { mutableStateOf<ChatMessage?>(null) }
     var selectTextMsg by remember { mutableStateOf<ChatMessage?>(null) }
     var contextMenuMsgId by remember { mutableStateOf<String?>(null) }
@@ -472,6 +481,16 @@ fun ChatScreen(
             }
         }
     }
+    val onItemPeekT3Thread = remember(keyboard, viewModel) {
+        { target: T3ThreadPeekTarget ->
+            keyboard?.hide()
+            peekTarget = target
+            viewModel.requestT3ThreadPeek(target.threadId, force = false)
+        }
+    }
+    val onItemNotify = remember(viewModel) {
+        { message: String -> viewModel.notifyCopied(message) }
+    }
     val onItemStreamingRevealGrow = remember(scope, viewModel) {
         {
             val cur = viewModel.uiState.value
@@ -644,36 +663,47 @@ fun ChatScreen(
                             }
                             val itemLinkPreview = if (itemPreviewUrl != null) state.linkPreviews[itemPreviewUrl] else null
 
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .onSecondaryClick(enabled = canOpenActions) { offset ->
-                                        keyboard?.hide()
-                                        contextMenuAnchor = offset
-                                        contextMenuMsgId = item.id
-                                    },
-                            ) {
-                                ChatMessageItem(
-                                    msg = item,
-                                    canRetry = canRetry,
-                                    isQueued = isQueued,
-                                    canSteer = canSteer,
-                                    linkPreview = itemLinkPreview,
-                                    resolveAttachmentSource = viewModel::resolveAttachmentSource,
-                                    onRequestLinkPreview = viewModel::requestLinkPreview,
-                                    onOpenUrl = openUrl,
-                                    onLongPress = onItemLongPress,
-                                    onReply = onItemReply,
-                                    onCopyCode = onItemCopyCode,
-                                    onRetry = onItemRetry,
-                                    onSteer = onItemSteer,
-                                    onPressReplyQuote = onItemPressReplyQuote,
-                                    onPressImage = onItemPressImage,
-                                    onToggleActivityExpand = onItemToggleActivityExpand,
-                                    onStreamingRevealGrow = if (item.isStreaming) onItemStreamingRevealGrow else null,
-                                    searchQuery = if (state.searchActive) state.searchQuery.trim() else "",
-                                    isActiveSearchMatch = state.searchActive && state.activeSearchMessageId == item.id,
-                                )
+                            val showNewDividerAfter = state.newDividerAfterMessageId != null &&
+                                state.newDividerAfterMessageId == item.id &&
+                                index < listItems.lastIndex
+
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .onSecondaryClick(enabled = canOpenActions) { offset ->
+                                            keyboard?.hide()
+                                            contextMenuAnchor = offset
+                                            contextMenuMsgId = item.id
+                                        },
+                                ) {
+                                    ChatMessageItem(
+                                        msg = item,
+                                        canRetry = canRetry,
+                                        isQueued = isQueued,
+                                        canSteer = canSteer,
+                                        linkPreview = itemLinkPreview,
+                                        resolveAttachmentSource = viewModel::resolveAttachmentSource,
+                                        onRequestLinkPreview = viewModel::requestLinkPreview,
+                                        onOpenUrl = openUrl,
+                                        onLongPress = onItemLongPress,
+                                        onReply = onItemReply,
+                                        onCopyCode = onItemCopyCode,
+                                        onRetry = onItemRetry,
+                                        onSteer = onItemSteer,
+                                        onPressReplyQuote = onItemPressReplyQuote,
+                                        onPressImage = onItemPressImage,
+                                        onToggleActivityExpand = onItemToggleActivityExpand,
+                                        onStreamingRevealGrow = if (item.isStreaming) onItemStreamingRevealGrow else null,
+                                        t3ThreadPeeks = state.t3ThreadPeeks,
+                                        onRequestT3ThreadPeek = viewModel::requestT3ThreadPeek,
+                                        onPeekT3Thread = onItemPeekT3Thread,
+                                        onNotify = onItemNotify,
+                                        showSuggestions = item.id == latestDoneAssistantId,
+                                        onTapSuggestion = viewModel::sendFollowUpSuggestion,
+                                        searchQuery = if (state.searchActive) state.searchQuery.trim() else "",
+                                        isActiveSearchMatch = state.searchActive && state.activeSearchMessageId == item.id,
+                                    )
 
                                 if (contextMenuMsgId == item.id) {
                                     val copyText = remember(item) { (item.text.ifBlank { item.error.orEmpty() }).trim() }
@@ -765,6 +795,9 @@ fun ChatScreen(
                                             )
                                         }
                                     }
+                                }
+                                if (showNewDividerAfter) {
+                                    NewMessagesDivider(modifier = Modifier.padding(top = 10.dp))
                                 }
                             }
                         }
@@ -887,12 +920,22 @@ fun ChatScreen(
                         }
                     }
 
-                    // Floating Search + New chat buttons cleanly seated inside the top-right scrim
+                    // Floating Turn-Jump Minimap + Search + New chat buttons cleanly seated inside the top-right scrim
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(0.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
                         modifier = Modifier.align(Alignment.CenterEnd),
                     ) {
+                        if (turnJumpItems.size >= 2) {
+                            TimelineMinimapPill(
+                                turnCount = turnJumpItems.size,
+                                onClick = {
+                                    keyboard?.hide()
+                                    showMinimap = true
+                                },
+                                modifier = Modifier.padding(end = 2.dp),
+                            )
+                        }
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
@@ -1070,6 +1113,7 @@ fun ChatScreen(
                 pendingAttachmentsCount = state.pendingAttachments.size,
                 uploadingCount = state.uploadingCount,
                 replyTo = state.replyTo,
+                quotedCitations = state.quotedCitations,
                 editingState = state.editingState,
                 editingQueued = state.editingQueuedMessageId != null,
                 focusTrigger = focusTrigger,
@@ -1087,6 +1131,7 @@ fun ChatScreen(
                 onPrewarm = viewModel::triggerPrewarm,
                 onPickFiles = viewModel::uploadFiles,
                 onCancelReply = viewModel::cancelReply,
+                onRemoveCitation = viewModel::removeQuotedCitation,
                 onCancelEdit = viewModel::cancelEdit,
                 onError = { msg -> viewModel.notifyCopied(msg) },
                 modifier = Modifier
@@ -1327,12 +1372,46 @@ fun ChatScreen(
         }
     }
 
-    // Partial text selection dialog
+    // Partial text selection dialog (with Select-to-Quote citation chips)
     selectTextMsg?.let { target ->
         MessageSelectTextDialog(
             msg = target,
             onCopyAll = { txt -> copyToClipboard(txt) },
+            onQuoteInReply = { quotedMsg, excerpt ->
+                viewModel.addQuotedCitation(quotedMsg, excerpt)
+                viewModel.notifyCopied("Quoted in reply")
+            },
             onDismiss = { selectTextMsg = null },
+        )
+    }
+
+    // Turn-Jump Minimap bottom sheet
+    if (showMinimap && turnJumpItems.isNotEmpty()) {
+        val visibleListIndex = (listState.firstVisibleItemIndex - if (state.hasMore) 1 else 0).coerceAtLeast(0)
+        TimelineMinimapSheet(
+            turns = turnJumpItems,
+            currentVisibleListIndex = visibleListIndex,
+            onJumpToTurn = { turn ->
+                scope.launch {
+                    val lazyIdx = turn.listIndex + if (state.hasMore) 1 else 0
+                    listState.animateScrollToItem(lazyIdx)
+                }
+            },
+            onDismiss = { showMinimap = false },
+        )
+    }
+
+    // Live T3 Coding Thread Peek bottom sheet
+    peekTarget?.let { target ->
+        val peekData = state.t3ThreadPeeks[target.threadId]
+        val isLoadingPeek = target.threadId in state.t3ThreadPeekLoading
+        LiveThreadPeekSheet(
+            target = target,
+            peek = peekData,
+            loading = isLoadingPeek,
+            onRefresh = { viewModel.requestT3ThreadPeek(target.threadId, force = true) },
+            onOpenInT3 = { openUrl(target.url) },
+            onDismiss = { peekTarget = null },
         )
     }
 

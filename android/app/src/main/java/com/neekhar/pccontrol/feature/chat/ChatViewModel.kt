@@ -69,6 +69,20 @@ class ChatViewModel(
     private var pendingModelApplies: Int = 0
     private var lastAgentSettingsFetchMs: Long = repository.getAgentSettingsCacheTimestamp() ?: 0L
     private var lastPrewarmMs: Long = 0L
+    private var pendingVisitLastSeenId: String? = repository.loadLastSeenMessageId()
+
+    private fun latestSettledMessageId(messages: List<ChatMessage>): String? =
+        messages.lastOrNull { !it.optimistic && !it.isPending && !it.isStreaming && !it.isSystem }?.id
+
+    private fun computeNewDividerAnchor(messages: List<ChatMessage>, lastSeenId: String?): String? {
+        if (lastSeenId.isNullOrBlank() || messages.isEmpty()) return null
+        val seenIdx = messages.indexOfFirst { it.id == lastSeenId }
+        if (seenIdx < 0 || seenIdx >= messages.lastIndex) return null
+        val hasNewAssistant = messages
+            .subList(seenIdx + 1, messages.size)
+            .any { it.isAssistant && !it.isPending && !it.isStreaming }
+        return if (hasNewAssistant) lastSeenId else null
+    }
 
     private fun buildInitialState(): ChatUiState {
         val cached = repository.loadCachedChatState()
@@ -90,6 +104,7 @@ class ChatViewModel(
         if (visible) {
             pauseGraceJob?.cancel()
             pauseGraceJob = null
+            pendingVisitLastSeenId = repository.loadLastSeenMessageId()
             triggerPrewarm()
             val hasWarmMessages = _uiState.value.messages.any { !it.optimistic && !it.isStreaming }
             refreshMessages(silent = true, preferDelta = hasWarmMessages)
@@ -99,6 +114,13 @@ class ChatViewModel(
             }
             updatePollingLoop()
         } else {
+            latestSettledMessageId(_uiState.value.messages)?.let { latestId ->
+                repository.saveLastSeenMessageId(latestId)
+                pendingVisitLastSeenId = latestId
+            }
+            if (_uiState.value.newDividerAfterMessageId != null) {
+                _uiState.update { it.copy(newDividerAfterMessageId = null) }
+            }
             pollJob?.cancel()
             pollJob = null
             pauseGraceJob?.cancel()
@@ -298,11 +320,23 @@ class ChatViewModel(
                     after = afterId,
                     compact = afterId == null,
                 )
-                val next = ChatReducer.onMessagesLoaded(
+                val loaded = ChatReducer.onMessagesLoaded(
                     state = _uiState.value,
                     response = res,
                     optimisticSteeredIds = snapshotSteeredIds(),
                 )
+                val dividerAnchor = loaded.newDividerAfterMessageId
+                    ?: computeNewDividerAnchor(loaded.messages, pendingVisitLastSeenId)
+                val next = if (dividerAnchor != loaded.newDividerAfterMessageId) {
+                    loaded.copy(newDividerAfterMessageId = dividerAnchor)
+                } else {
+                    loaded
+                }
+                if (dividerAnchor != null) {
+                    pendingVisitLastSeenId = null
+                } else {
+                    latestSettledMessageId(next.messages)?.let { repository.saveLastSeenMessageId(it) }
+                }
                 _uiState.value = next
                 schedulePersistChatState(next.messages, next.engine, next.hasMore)
                 updatePollingLoop()
@@ -414,18 +448,92 @@ class ChatViewModel(
         }
     }
 
+    private fun formatCitationsPrefix(citations: List<QuotedCitation>): String {
+        if (citations.isEmpty()) return ""
+        return citations.joinToString("\n\n") { c ->
+            val lines = c.excerpt.trim().lines().joinToString("\n") { "> $it" }
+            lines
+        }
+    }
+
     fun sendCurrentDraft() {
         val state = _uiState.value
         val currentDraft = _draft.value
-        if ((currentDraft.isBlank() && state.pendingAttachments.isEmpty()) || state.uploadingCount > 0) return
+        val citations = state.quotedCitations
+        if ((currentDraft.isBlank() && state.pendingAttachments.isEmpty() && citations.isEmpty()) || state.uploadingCount > 0) {
+            return
+        }
+        val composedText = if (citations.isEmpty()) {
+            currentDraft
+        } else {
+            val prefix = formatCitationsPrefix(citations)
+            val body = currentDraft.trim()
+            if (body.isEmpty()) prefix else "$prefix\n\n$body"
+        }
         sendMessagePayload(
-            text = currentDraft,
+            text = composedText,
             attachments = state.pendingAttachments,
             clearComposer = true,
             replyTo = state.replyTo,
             restoreEditOnError = state.editingState,
             replaceQueuedMessageId = state.editingQueuedMessageId,
+            restoreDraftOverride = currentDraft,
+            restoreCitationsOnError = citations,
         )
+    }
+
+    fun sendFollowUpSuggestion(suggestion: String) {
+        val clean = suggestion.trim()
+        if (clean.isEmpty()) return
+        val state = _uiState.value
+        if (_draft.value.isNotBlank()) {
+            val merged = "${_draft.value.trimEnd()}\n$clean"
+            _draft.value = merged
+            _events.tryEmit(ChatUiEvent.FocusComposer)
+            return
+        }
+        if (state.uploadingCount > 0) return
+        sendMessagePayload(
+            text = clean,
+            attachments = emptyList(),
+            clearComposer = false,
+            replyTo = null,
+            restoreEditOnError = null,
+        )
+    }
+
+    fun addQuotedCitation(msg: ChatMessage, excerpt: String) {
+        val clean = excerpt.trim()
+        if (clean.isEmpty()) return
+        val clipped = if (clean.length > 600) clean.substring(0, 599) + "…" else clean
+        val sender = when {
+            msg.isUser -> "You"
+            msg.isSystem -> "System"
+            else -> ChatLogic.formatEngineLabel(msg.engine)
+        }
+        val citation = QuotedCitation(
+            id = "cit-${System.currentTimeMillis()}-${clipped.hashCode()}",
+            messageId = msg.id,
+            senderLabel = sender,
+            excerpt = clipped,
+        )
+        _uiState.update { state ->
+            val deduped = state.quotedCitations.filterNot {
+                it.messageId == msg.id && it.excerpt == clipped
+            }
+            state.copy(quotedCitations = (deduped + citation).takeLast(4))
+        }
+        _events.tryEmit(ChatUiEvent.FocusComposer)
+    }
+
+    fun removeQuotedCitation(citationId: String) {
+        _uiState.update { state ->
+            state.copy(quotedCitations = state.quotedCitations.filterNot { it.id == citationId })
+        }
+    }
+
+    fun clearQuotedCitations() {
+        _uiState.update { it.copy(quotedCitations = emptyList()) }
     }
 
     fun resendMessage(msg: ChatMessage) {
@@ -459,6 +567,8 @@ class ChatViewModel(
         replyTo: ChatReplyRef?,
         restoreEditOnError: EditingMessageState?,
         replaceQueuedMessageId: String? = null,
+        restoreDraftOverride: String? = null,
+        restoreCitationsOnError: List<QuotedCitation> = emptyList(),
     ) {
         val trimmed = text.trim()
         if (trimmed.isEmpty() && attachments.isEmpty()) return
@@ -527,9 +637,10 @@ class ChatViewModel(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    val draftToRestore = restoreDraftOverride ?: trimmed
                     val shouldRestoreDraft = clearComposer && _draft.value.isBlank()
                     if (shouldRestoreDraft) {
-                        _draft.value = trimmed
+                        _draft.value = draftToRestore
                     }
                     _uiState.update { cur ->
                         ChatReducer.onSendFailure(
@@ -537,12 +648,13 @@ class ChatViewModel(
                             optUserId = optUser.id,
                             wasRunning = wasRunning,
                             restoreComposer = shouldRestoreDraft,
-                            restoreDraft = trimmed,
+                            restoreDraft = draftToRestore,
                             restoreAttachments = attachments,
                             restoreEdit = restoreEditOnError,
                             restoreReply = replyTo,
                             error = e.message ?: "Failed to send message",
                             restoreEditingQueuedId = replaceQueuedMessageId,
+                            restoreCitations = restoreCitationsOnError,
                         )
                     }
                 }
@@ -1043,6 +1155,43 @@ class ChatViewModel(
         viewModelScope.launch {
             val preview = repository.fetchLinkPreview(key)
             _uiState.update { it.copy(linkPreviews = it.linkPreviews + (key to preview)) }
+        }
+    }
+
+    // ---------------------------------------------------------------- Live T3 Thread Status & Peek
+
+    fun requestT3ThreadPeek(threadId: String, force: Boolean = false) {
+        val key = threadId.trim()
+        if (key.isEmpty()) return
+        if (!force) {
+            val (hit, cached) = repository.getCachedT3ThreadPeek(key)
+            if (hit) {
+                _uiState.update { it.copy(t3ThreadPeeks = it.t3ThreadPeeks + (key to cached)) }
+                return
+            }
+            if (key in _uiState.value.t3ThreadPeekLoading) return
+        }
+
+        _uiState.update { it.copy(t3ThreadPeekLoading = it.t3ThreadPeekLoading + key) }
+        viewModelScope.launch {
+            try {
+                val peek = repository.fetchT3ThreadPeek(key, forceRefresh = force)
+                _uiState.update { state ->
+                    state.copy(
+                        t3ThreadPeeks = if (peek != null || !state.t3ThreadPeeks.containsKey(key)) {
+                            state.t3ThreadPeeks + (key to peek)
+                        } else {
+                            state.t3ThreadPeeks
+                        },
+                        t3ThreadPeekLoading = state.t3ThreadPeekLoading - key,
+                    )
+                }
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(t3ThreadPeekLoading = it.t3ThreadPeekLoading - key) }
+                throw e
+            } catch (_: Exception) {
+                _uiState.update { it.copy(t3ThreadPeekLoading = it.t3ThreadPeekLoading - key) }
+            }
         }
     }
 

@@ -60,6 +60,14 @@ data class TvRemoteUiState(
     val projectorPowerBusy: Boolean = false,
     val projectorPowerPendingAction: String? = null,
     val projectorPowerError: String? = null,
+    val activeTab: TvRemoteTab = TvRemoteTab.NOW_PLAYING,
+    val remoteInputMode: ProjectorRemoteInputMode = ProjectorRemoteInputMode.DPAD,
+    val projectorRemoteStatus: ProjectorRemoteStatusResponse? = null,
+    val projectorRemoteLoading: Boolean = false,
+    val projectorRemotePairingBusy: Boolean = false,
+    val projectorRemoteError: String? = null,
+    val projectorRemoteSendingText: Boolean = false,
+    val projectorRemoteLaunchingApp: String? = null,
 ) {
     val isProjectorOn: Boolean
         get() = projectorPowerState == ProjectorPowerStatus.ON
@@ -168,6 +176,8 @@ class TvRemoteViewModel(
     private var projectorPowerJob: Job? = null
     private var clearProjectorErrorJob: Job? = null
     private var postWakeRefreshJob: Job? = null
+    private var projectorRemotePollJob: Job? = null
+    private var clearRemoteErrorJob: Job? = null
     private var seekPositionLockUntilMs: Long = 0L
 
     // Preserves newly downloaded subtitle tracks against any transient stale /Sessions snapshot
@@ -179,8 +189,229 @@ class TvRemoteViewModel(
         if (fullScreenActive == active) return
         fullScreenActive = active
         reconcileLiveConnection(forceRestart = false)
+        reconcileProjectorRemotePoll()
         if (active) {
             refreshProjectorPower(forceRefresh = false)
+            refreshProjectorRemoteStatus()
+        }
+    }
+
+    fun selectTab(tab: TvRemoteTab) {
+        if (_uiState.value.activeTab == tab) return
+        _uiState.update { it.copy(activeTab = tab, projectorRemoteError = null) }
+        reconcileProjectorRemotePoll()
+        if (tab == TvRemoteTab.REMOTE) {
+            refreshProjectorRemoteStatus()
+        }
+    }
+
+    fun selectRemoteInputMode(mode: ProjectorRemoteInputMode) {
+        _uiState.update { it.copy(remoteInputMode = mode) }
+    }
+
+    fun refreshProjectorRemoteStatus() {
+        viewModelScope.launch {
+            fetchProjectorRemoteStatusInternal()
+        }
+    }
+
+    private suspend fun fetchProjectorRemoteStatusInternal() {
+        _uiState.update { it.copy(projectorRemoteLoading = true) }
+        when (val res = repository.getProjectorRemoteStatus()) {
+            is ApiResult.Success -> {
+                _uiState.update { cur ->
+                    cur.copy(
+                        projectorRemoteStatus = res.data,
+                        projectorRemoteLoading = false,
+                    )
+                }
+            }
+            is ApiResult.Error -> {
+                _uiState.update { cur ->
+                    cur.copy(projectorRemoteLoading = false)
+                }
+            }
+        }
+    }
+
+    private fun reconcileProjectorRemotePoll() {
+        val shouldPoll = fullScreenActive && _uiState.value.activeTab == TvRemoteTab.REMOTE
+        if (!shouldPoll) {
+            projectorRemotePollJob?.cancel()
+            projectorRemotePollJob = null
+            return
+        }
+        if (projectorRemotePollJob?.isActive == true) return
+        projectorRemotePollJob = viewModelScope.launch {
+            while (isActive) {
+                delay(PROJECTOR_REMOTE_POLL_MS)
+                if (!fullScreenActive || _uiState.value.activeTab != TvRemoteTab.REMOTE) {
+                    projectorRemotePollJob = null
+                    return@launch
+                }
+                fetchProjectorRemoteStatusInternal()
+            }
+        }
+    }
+
+    private fun showRemoteError(message: String) {
+        clearRemoteErrorJob?.cancel()
+        _uiState.update { it.copy(projectorRemoteError = message) }
+        clearRemoteErrorJob = viewModelScope.launch {
+            delay(5_000L)
+            _uiState.update { it.copy(projectorRemoteError = null) }
+        }
+    }
+
+    fun startProjectorRemotePairing() {
+        if (_uiState.value.projectorRemotePairingBusy) return
+        clearRemoteErrorJob?.cancel()
+        viewModelScope.launch {
+            _uiState.update { it.copy(projectorRemotePairingBusy = true, projectorRemoteError = null) }
+            when (val res = repository.startProjectorRemotePairing()) {
+                is ApiResult.Success -> {
+                    _uiState.update { cur ->
+                        val prev = cur.projectorRemoteStatus ?: ProjectorRemoteStatusResponse(ok = true)
+                        cur.copy(
+                            projectorRemotePairingBusy = false,
+                            projectorRemoteError = null,
+                            projectorRemoteStatus = prev.copy(
+                                pairingActive = res.data.pairingActive,
+                                ip = res.data.ip ?: prev.ip,
+                                error = null,
+                            ),
+                        )
+                    }
+                }
+                is ApiResult.Error -> {
+                    _uiState.update { it.copy(projectorRemotePairingBusy = false) }
+                    showRemoteError(res.message)
+                }
+            }
+        }
+    }
+
+    fun finishProjectorRemotePairing(code: String) {
+        val cleaned = code.trim().replace(" ", "").replace("-", "")
+        if (cleaned.isEmpty() || _uiState.value.projectorRemotePairingBusy) return
+        clearRemoteErrorJob?.cancel()
+        viewModelScope.launch {
+            _uiState.update { it.copy(projectorRemotePairingBusy = true, projectorRemoteError = null) }
+            when (val res = repository.finishProjectorRemotePairing(cleaned)) {
+                is ApiResult.Success -> {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            projectorRemotePairingBusy = false,
+                            projectorRemoteError = null,
+                            projectorRemoteStatus = res.data,
+                        )
+                    }
+                }
+                is ApiResult.Error -> {
+                    _uiState.update { cur ->
+                        val prev = cur.projectorRemoteStatus
+                        cur.copy(
+                            projectorRemotePairingBusy = false,
+                            projectorRemoteStatus = prev?.copy(pairingActive = false),
+                        )
+                    }
+                    showRemoteError(res.message)
+                }
+            }
+        }
+    }
+
+    fun cancelProjectorRemotePairing() {
+        _uiState.update { cur ->
+            cur.copy(
+                projectorRemotePairingBusy = false,
+                projectorRemoteError = null,
+                projectorRemoteStatus = cur.projectorRemoteStatus?.copy(pairingActive = false),
+            )
+        }
+        viewModelScope.launch {
+            fetchProjectorRemoteStatusInternal()
+        }
+    }
+
+    fun unpairProjectorRemote() {
+        if (_uiState.value.projectorRemotePairingBusy) return
+        clearRemoteErrorJob?.cancel()
+        viewModelScope.launch {
+            _uiState.update { it.copy(projectorRemotePairingBusy = true, projectorRemoteError = null) }
+            when (val res = repository.unpairProjectorRemote()) {
+                is ApiResult.Success -> {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            projectorRemotePairingBusy = false,
+                            projectorRemoteError = null,
+                            projectorRemoteStatus = res.data,
+                        )
+                    }
+                }
+                is ApiResult.Error -> {
+                    _uiState.update { it.copy(projectorRemotePairingBusy = false) }
+                    showRemoteError(res.message)
+                }
+            }
+        }
+    }
+
+    fun sendProjectorRemoteKey(key: String, direction: String = "SHORT") {
+        viewModelScope.launch {
+            when (val res = repository.sendProjectorRemoteKey(key = key, direction = direction)) {
+                is ApiResult.Success -> {
+                    if (_uiState.value.projectorRemoteError != null) {
+                        _uiState.update { it.copy(projectorRemoteError = null) }
+                    }
+                    if (key == "VOLUME_UP" || key == "VOLUME_DOWN" || key == "MUTE" || key == "VOLUME_MUTE") {
+                        delay(350L)
+                        fetchProjectorRemoteStatusInternal()
+                    }
+                }
+                is ApiResult.Error -> {
+                    if (direction != "END_LONG") {
+                        showRemoteError(res.message)
+                    }
+                }
+            }
+        }
+    }
+
+    fun sendProjectorRemoteText(text: String, onSuccess: () -> Unit = {}) {
+        if (text.isEmpty() || _uiState.value.projectorRemoteSendingText) return
+        clearRemoteErrorJob?.cancel()
+        viewModelScope.launch {
+            _uiState.update { it.copy(projectorRemoteSendingText = true, projectorRemoteError = null) }
+            when (val res = repository.sendProjectorRemoteText(text)) {
+                is ApiResult.Success -> {
+                    _uiState.update { it.copy(projectorRemoteSendingText = false) }
+                    onSuccess()
+                }
+                is ApiResult.Error -> {
+                    _uiState.update { it.copy(projectorRemoteSendingText = false) }
+                    showRemoteError(res.message)
+                }
+            }
+        }
+    }
+
+    fun launchProjectorRemoteApp(app: String) {
+        if (app.isBlank() || _uiState.value.projectorRemoteLaunchingApp != null) return
+        clearRemoteErrorJob?.cancel()
+        viewModelScope.launch {
+            _uiState.update { it.copy(projectorRemoteLaunchingApp = app, projectorRemoteError = null) }
+            when (val res = repository.launchProjectorRemoteApp(app)) {
+                is ApiResult.Success -> {
+                    _uiState.update { it.copy(projectorRemoteLaunchingApp = null) }
+                    delay(1_200L)
+                    fetchProjectorRemoteStatusInternal()
+                }
+                is ApiResult.Error -> {
+                    _uiState.update { it.copy(projectorRemoteLaunchingApp = null) }
+                    showRemoteError(res.message)
+                }
+            }
         }
     }
 
@@ -198,6 +429,7 @@ class TvRemoteViewModel(
             fetchDevicesInternal()
             fetchSessionInternal()
             fetchProjectorPowerInternal(forceRefresh = userInitiated)
+            fetchProjectorRemoteStatusInternal()
             if (userInitiated) {
                 _uiState.update { it.copy(refreshing = false) }
             }
@@ -276,9 +508,11 @@ class TvRemoteViewModel(
                             delay(2_000L)
                             fetchDevicesInternal()
                             fetchSessionInternal()
+                            fetchProjectorRemoteStatusInternal()
                             delay(4_000L)
                             fetchDevicesInternal()
                             fetchSessionInternal()
+                            fetchProjectorRemoteStatusInternal()
                         }
                     } else {
                         scheduleResync(delayMs = 1_500L)
@@ -1138,6 +1372,8 @@ class TvRemoteViewModel(
         projectorPowerJob?.cancel()
         clearProjectorErrorJob?.cancel()
         postWakeRefreshJob?.cancel()
+        projectorRemotePollJob?.cancel()
+        clearRemoteErrorJob?.cancel()
         super.onCleared()
     }
 
@@ -1145,6 +1381,7 @@ class TvRemoteViewModel(
         private const val LOCAL_TICK_MS = 1_000L
         private const val SEEK_LOCK_MS = 1_500L
         private const val SUBTITLE_OFFSET_DEBOUNCE_MS = 650L
+        private const val PROJECTOR_REMOTE_POLL_MS = 4_000L
         internal const val VOLUME_RESYNC_DELAY_MS = 250L
     }
 }

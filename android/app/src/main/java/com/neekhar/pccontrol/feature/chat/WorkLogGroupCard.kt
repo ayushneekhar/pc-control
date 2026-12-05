@@ -121,6 +121,7 @@ internal fun formatElapsedMillisCompact(elapsedMs: Long): String {
 fun LiveStreamingActivityCard(
     progress: ChatProgress?,
     modifier: Modifier = Modifier,
+    busyReason: String? = null,
     onToggleExpand: ((Boolean) -> Unit)? = null,
     onCopyCommand: ((String) -> Unit)? = null,
 ) {
@@ -129,7 +130,11 @@ fun LiveStreamingActivityCard(
     var expanded by remember { mutableStateOf(false) }
     val steps = progress?.steps.orEmpty()
     val latestStep = steps.lastOrNull()
-    val currentStep = ChatLogic.currentProgressStepText(progress)
+    val currentStep = if (steps.isEmpty() && !busyReason.isNullOrBlank()) {
+        busyReason
+    } else {
+        ChatLogic.currentProgressStepText(progress)
+    }
     val stepAnnotated = remember(currentStep) {
         buildActivityStepAnnotatedString(
             raw = currentStep,

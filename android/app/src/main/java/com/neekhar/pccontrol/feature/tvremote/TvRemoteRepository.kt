@@ -127,6 +127,69 @@ class TvRemoteRepository(
         )
     }
 
+    suspend fun getProjectorRemoteStatus(): ApiResult<ProjectorRemoteStatusResponse> {
+        return api.getJson<ProjectorRemoteStatusResponse>(
+            pathOrUrl = "/pc/api/projector/remote/status",
+            timeoutMs = 6_000L,
+            firstTailscaleTimeoutMs = FAST_TAILSCALE_TIMEOUT_MS,
+            retryOnTransportError = true,
+        )
+    }
+
+    suspend fun startProjectorRemotePairing(): ApiResult<ProjectorRemotePairStartResponse> {
+        return api.postJson<ProjectorRemotePairStartResponse>(
+            pathOrUrl = "/pc/api/projector/remote/pair/start",
+            bodyJson = "{}",
+            timeoutMs = 15_000L,
+        )
+    }
+
+    suspend fun finishProjectorRemotePairing(code: String): ApiResult<ProjectorRemoteStatusResponse> {
+        return api.postJson<ProjectorRemotePairFinishRequest, ProjectorRemoteStatusResponse>(
+            pathOrUrl = "/pc/api/projector/remote/pair/finish",
+            body = ProjectorRemotePairFinishRequest(code = code),
+            timeoutMs = 18_000L,
+        )
+    }
+
+    suspend fun unpairProjectorRemote(): ApiResult<ProjectorRemoteStatusResponse> {
+        return api.postJson<ProjectorRemoteStatusResponse>(
+            pathOrUrl = "/pc/api/projector/remote/unpair",
+            bodyJson = "{}",
+            timeoutMs = 10_000L,
+        )
+    }
+
+    suspend fun sendProjectorRemoteKey(
+        key: String,
+        direction: String = "SHORT",
+    ): ApiResult<ProjectorRemoteKeyResponse> {
+        return api.postJson<ProjectorRemoteKeyRequest, ProjectorRemoteKeyResponse>(
+            pathOrUrl = "/pc/api/projector/remote/key",
+            body = ProjectorRemoteKeyRequest(key = key, direction = direction),
+            timeoutMs = 5_000L,
+            firstTailscaleTimeoutMs = FAST_TAILSCALE_TIMEOUT_MS,
+            retryOnTransportError = false,
+        )
+    }
+
+    suspend fun sendProjectorRemoteText(text: String): ApiResult<ProjectorRemoteTextResponse> {
+        return api.postJson<ProjectorRemoteTextRequest, ProjectorRemoteTextResponse>(
+            pathOrUrl = "/pc/api/projector/remote/text",
+            body = ProjectorRemoteTextRequest(text = text),
+            timeoutMs = 8_000L,
+            firstTailscaleTimeoutMs = FAST_TAILSCALE_TIMEOUT_MS,
+        )
+    }
+
+    suspend fun launchProjectorRemoteApp(app: String): ApiResult<ProjectorRemoteLaunchResponse> {
+        return api.postJson<ProjectorRemoteLaunchRequest, ProjectorRemoteLaunchResponse>(
+            pathOrUrl = "/pc/api/projector/remote/launch",
+            body = ProjectorRemoteLaunchRequest(app = app),
+            timeoutMs = 10_000L,
+        )
+    }
+
     suspend fun playOnTv(
         mediaUrl: String? = null,
         tmdbId: Int? = null,

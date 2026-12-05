@@ -713,6 +713,7 @@ fun ChatScreen(
                                         onPlanFeedback = viewModel::givePlanFeedback,
                                         searchQuery = if (state.searchActive) state.searchQuery.trim() else "",
                                         isActiveSearchMatch = state.searchActive && state.activeSearchMessageId == item.id,
+                                        busyReason = if (item.isPending) state.busyReason else null,
                                     )
 
                                 if (contextMenuMsgId == item.id) {

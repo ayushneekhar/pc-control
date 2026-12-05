@@ -205,6 +205,91 @@ data class ProjectorPowerResponse(
     val error: String? = null,
 )
 
+enum class TvRemoteTab {
+    NOW_PLAYING,
+    REMOTE,
+}
+
+enum class ProjectorRemoteInputMode {
+    DPAD,
+    TRACKPAD,
+}
+
+@Serializable
+data class ProjectorRemoteStatusResponse(
+    val ok: Boolean = false,
+    val available: Boolean = true,
+    val paired: Boolean = false,
+    val connected: Boolean = false,
+    val ip: String? = null,
+    val currentApp: String? = null,
+    val currentAppLabel: String? = null,
+    val volume: Int? = null,
+    val maxVolume: Int? = null,
+    val muted: Boolean? = null,
+    val isOn: Boolean? = null,
+    val pairingActive: Boolean = false,
+    val adbFallbackAvailable: Boolean = false,
+    val error: String? = null,
+)
+
+@Serializable
+data class ProjectorRemotePairStartResponse(
+    val ok: Boolean = false,
+    val pairingActive: Boolean = false,
+    val ip: String? = null,
+    val message: String? = null,
+    val error: String? = null,
+)
+
+@Serializable
+data class ProjectorRemotePairFinishRequest(
+    val code: String,
+)
+
+@Serializable
+data class ProjectorRemoteKeyRequest(
+    val key: String,
+    val direction: String = "SHORT",
+)
+
+@Serializable
+data class ProjectorRemoteKeyResponse(
+    val ok: Boolean = false,
+    val key: String? = null,
+    val direction: String? = null,
+    val transport: String? = null,
+    val latencyMs: Int? = null,
+    val error: String? = null,
+)
+
+@Serializable
+data class ProjectorRemoteTextRequest(
+    val text: String,
+)
+
+@Serializable
+data class ProjectorRemoteTextResponse(
+    val ok: Boolean = false,
+    val transport: String? = null,
+    val length: Int? = null,
+    val error: String? = null,
+)
+
+@Serializable
+data class ProjectorRemoteLaunchRequest(
+    val app: String,
+)
+
+@Serializable
+data class ProjectorRemoteLaunchResponse(
+    val ok: Boolean = false,
+    val app: String? = null,
+    val label: String? = null,
+    val transport: String? = null,
+    val error: String? = null,
+)
+
 data class TvReleaseTokens(
     val resolution: String? = null,
     val source: String? = null,

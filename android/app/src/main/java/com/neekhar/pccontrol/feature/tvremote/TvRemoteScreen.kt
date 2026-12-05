@@ -127,6 +127,7 @@ import com.neekhar.pccontrol.core.ui.PcEmptyState
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcIconButton
 import com.neekhar.pccontrol.core.ui.PcScaffold
+import com.neekhar.pccontrol.core.ui.PcSegmentedControl
 import com.neekhar.pccontrol.core.ui.PcTone
 import com.neekhar.pccontrol.core.ui.pcPointerHand
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
@@ -203,9 +204,19 @@ fun TvRemoteScreen(
         )
     }
 
+    val remoteStatus = state.projectorRemoteStatus
     val (statusText, statusTone) = when {
         state.projectorPowerBusy && state.projectorPowerPendingAction == "on" -> "Waking projector…" to PcTone.Warn
         state.projectorPowerBusy && state.projectorPowerPendingAction == "off" -> "Putting projector to sleep…" to PcTone.Dim
+        state.activeTab == TvRemoteTab.REMOTE -> when {
+            remoteStatus?.pairingActive == true -> "Pairing projector…" to PcTone.Warn
+            remoteStatus?.paired == true && remoteStatus.connected -> {
+                val app = remoteStatus.currentAppLabel?.takeIf { it.isNotBlank() }
+                (if (app != null) "Remote connected · $app" else "Remote connected") to PcTone.Ok
+            }
+            remoteStatus?.paired == true -> "Projector asleep" to PcTone.Dim
+            else -> "Remote · Not paired" to PcTone.Faint
+        }
         !state.loaded && state.session == null -> "Connecting…" to PcTone.Faint
         state.isPlaying && !state.isPaused -> "Playing" to PcTone.Ok
         state.isPlaying && state.isPaused -> "Paused" to PcTone.Warn
@@ -345,6 +356,16 @@ fun TvRemoteScreen(
                     ),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
+                PcSegmentedControl(
+                    options = listOf("Now Playing", "Remote"),
+                    selectedIndex = if (state.activeTab == TvRemoteTab.NOW_PLAYING) 0 else 1,
+                    onSelect = { idx ->
+                        viewModel.selectTab(
+                            if (idx == 0) TvRemoteTab.NOW_PLAYING else TvRemoteTab.REMOTE,
+                        )
+                    },
+                )
+
                 state.projectorPowerActionLabel?.takeIf { it.isNotBlank() }?.let { powerLabel ->
                     PcCard(contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)) {
                         Row(
@@ -375,6 +396,28 @@ fun TvRemoteScreen(
                     )
                 }
 
+                if (state.activeTab == TvRemoteTab.REMOTE) {
+                    ProjectorRemotePanel(
+                        projectorName = state.projectorName,
+                        projectorIsOn = state.isProjectorOn,
+                        projectorPowerBusy = state.projectorPowerBusy,
+                        remoteStatus = state.projectorRemoteStatus,
+                        inputMode = state.remoteInputMode,
+                        pairingBusy = state.projectorRemotePairingBusy,
+                        sendingText = state.projectorRemoteSendingText,
+                        launchingApp = state.projectorRemoteLaunchingApp,
+                        errorMessage = state.projectorRemoteError,
+                        onSelectInputMode = viewModel::selectRemoteInputMode,
+                        onStartPairing = viewModel::startProjectorRemotePairing,
+                        onFinishPairing = viewModel::finishProjectorRemotePairing,
+                        onCancelPairing = viewModel::cancelProjectorRemotePairing,
+                        onUnpair = viewModel::unpairProjectorRemote,
+                        onSendKey = viewModel::sendProjectorRemoteKey,
+                        onSendText = viewModel::sendProjectorRemoteText,
+                        onLaunchApp = viewModel::launchProjectorRemoteApp,
+                        onTogglePower = viewModel::toggleProjectorPower,
+                    )
+                } else {
                 if (!state.commandError.isNullOrBlank()) {
                     PcErrorBanner(
                         title = "TV Remote",
@@ -697,6 +740,7 @@ fun TvRemoteScreen(
                             }
                         }
                     }
+                }
                 }
             }
         }

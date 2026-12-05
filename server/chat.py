@@ -3991,6 +3991,66 @@ def is_telegram_tool(tool_name: str) -> bool:
 # ---------------------------------------------------------------- T3 Run Event Watcher
 
 
+def _extract_t3_thread_busy_info(res: Any) -> dict[str, Any]:
+    """Parse a `t3_thread_read` payload into external T3 busy state and human reason."""
+    if not isinstance(res, dict):
+        return {
+            "busy": False,
+            "reason": None,
+            "active_run_id": None,
+            "pending_bg_tasks": 0,
+        }
+    thread_obj = res.get("thread") if isinstance(res.get("thread"), dict) else {}
+    raw_status = str(thread_obj.get("status") or res.get("status") or "").strip().lower()
+    raw_work_state = str(thread_obj.get("workState") or res.get("workState") or "").strip().lower()
+    active_run_id = str(thread_obj.get("activeRunId") or res.get("activeRunId") or "").strip() or None
+
+    pending_bg_count = 0
+    for cand in (
+        thread_obj.get("pendingBackgroundTasks"),
+        res.get("pendingBackgroundTasks"),
+        thread_obj.get("pendingBackgroundTaskCount"),
+        res.get("pendingBackgroundTaskCount"),
+    ):
+        if isinstance(cand, list):
+            pending_bg_count = max(pending_bg_count, len(cand))
+        elif isinstance(cand, int) and not isinstance(cand, bool) and cand > 0:
+            pending_bg_count = max(pending_bg_count, cand)
+
+    busy = (
+        bool(active_run_id)
+        or raw_status in _T3_IN_PROGRESS_STATUSES
+        or raw_work_state in ("working", "waiting_for_children")
+        or pending_bg_count > 0
+    )
+    if not busy:
+        return {
+            "busy": False,
+            "reason": None,
+            "active_run_id": None,
+            "pending_bg_tasks": 0,
+        }
+
+    if pending_bg_count > 0 or raw_work_state == "waiting_for_children":
+        reason = (
+            "Waiting on background task…"
+            if pending_bg_count <= 1
+            else f"Waiting on {pending_bg_count} background tasks…"
+        )
+    elif raw_status == "waiting":
+        reason = "Waiting for input…"
+    else:
+        reason = "Agent is working…"
+
+    return {
+        "busy": True,
+        "reason": reason,
+        "active_run_id": active_run_id,
+        "pending_bg_tasks": pending_bg_count,
+        "work_state": raw_work_state,
+    }
+
+
 class T3RunEventWatcher:
     """Event-driven MCP `events/stream` subscriber for active T3 chat threads and external watched threads."""
 
@@ -4002,6 +4062,7 @@ class T3RunEventWatcher:
         delivery_store: T3DeliveryStateStore,
         on_unsolicited_run: Callable[[str, Any, str, str], None],
         on_external_event: Callable[[str, str, dict[str, Any], dict[str, Any]], None] | None = None,
+        on_thread_settled: Callable[[str, str, str, str], None] | None = None,
         get_default_client: Callable[[], Any] | None = None,
         reconnect_base_s: float = 1.0,
         reconnect_max_s: float = 15.0,
@@ -4012,6 +4073,7 @@ class T3RunEventWatcher:
         self.delivery_store = delivery_store
         self.on_unsolicited_run = on_unsolicited_run
         self.on_external_event = on_external_event
+        self.on_thread_settled = on_thread_settled
         self.get_default_client = get_default_client
         self.reconnect_base_s = max(0.05, float(reconnect_base_s))
         self.reconnect_max_s = max(self.reconnect_base_s, float(reconnect_max_s))
@@ -4212,6 +4274,19 @@ class T3RunEventWatcher:
         self._refresh_event.set()
         self._close_active_responses()
 
+    def _enqueue_thread_settled(
+        self,
+        engine: str,
+        thread_id: str,
+        run_id: str,
+        outcome: str,
+    ) -> None:
+        if self._stop_event.is_set() or self.on_thread_settled is None:
+            return
+        with self._lock:
+            self._pending_deliveries += 1
+        self._delivery_queue.put(("settled", engine, thread_id, run_id, outcome))
+
     def _delivery_loop(self) -> None:
         while True:
             item = self._delivery_queue.get()
@@ -4225,6 +4300,9 @@ class T3RunEventWatcher:
                     elif item[0] == "external" and self.on_external_event is not None:
                         _, thread_id, event_name, data, meta = item
                         self.on_external_event(thread_id, event_name, data, meta)
+                    elif item[0] == "settled" and self.on_thread_settled is not None:
+                        _, engine, thread_id, run_id, outcome = item
+                        self.on_thread_settled(engine, thread_id, run_id, outcome)
             except Exception as exc:
                 print(
                     f"chat event delivery error ({item[1:]}): {type(exc).__name__}: {exc}",
@@ -4295,13 +4373,14 @@ class T3RunEventWatcher:
                             if ext_meta is not None:
                                 self._enqueue_external_event(tid, event_name, data, ext_meta)
                         if event_name == "thread.run_settled" and tid and rid and tid in chat_thread_map:
+                            engine, adapter = chat_thread_map[tid]
                             should_deliver = self.coordinator.on_run_settled(tid, rid, outcome)
                             if should_deliver:
                                 if outcome == "completed":
-                                    engine, adapter = chat_thread_map[tid]
                                     self.enqueue_delivery(engine, adapter, tid, rid)
                                 elif outcome in ("failed", "cancelled", "interrupted", "rolled_back"):
                                     self.delivery_store.clear_submitted(tid, rid)
+                            self._enqueue_thread_settled(engine, tid, rid, outcome)
                     elif method == "notifications/events/terminated":
                         saw_terminated = True
                         break
@@ -4434,6 +4513,7 @@ class ChatManager:
         wake_pending_file: str | None = None,
         progress_min_interval: float = PROGRESS_MIN_INTERVAL,
         watch_t3_events: bool = False,
+        t3_busy_cache_ttl: float = 2.0,
     ) -> None:
         self.store = store or ChatHistoryStore()
         self.engine_fn = engine_fn or active_engine
@@ -4472,6 +4552,8 @@ class ChatManager:
             maxlen=SSE_EVENT_RING_SIZE
         )
         self._last_prewarm: dict[str, float] = {}
+        self._t3_busy_cache_ttl = max(0.0, float(t3_busy_cache_ttl))
+        self._t3_busy_cache: dict[str, dict[str, Any]] = {}
         self._event_watcher: T3RunEventWatcher | None = None
         self._worker = threading.Thread(target=self._worker_loop, name="pcapi-chat-worker", daemon=True)
         self._worker.start()
@@ -4526,6 +4608,7 @@ class ChatManager:
                 delivery_store=self.delivery_store,
                 on_unsolicited_run=self.deliver_unsolicited_run,
                 on_external_event=self._on_watched_thread_event,
+                on_thread_settled=self._on_t3_thread_settled,
                 get_default_client=self._default_t3_client,
                 reconnect_base_s=reconnect_base_s,
                 reconnect_max_s=reconnect_max_s,
@@ -4865,9 +4948,165 @@ class ChatManager:
                 ids.insert(0, aid)
         return ids
 
-    def snapshot_state(self) -> dict[str, Any]:
+    def _local_running_locked(self) -> bool:
+        return self._in_flight > 0 or bool(self._queue) or self.store.has_pending()
+
+    def _probe_t3_thread_busy(
+        self,
+        engine: str | None = None,
+        *,
+        force: bool = False,
+        emit_on_change: bool = False,
+    ) -> dict[str, Any]:
+        """Lightweight cached check of whether the active T3 thread is busy externally."""
+        eng = engine if engine in VALID_ENGINES else self._current_engine()
+        adapter = self.gemini_adapter if eng == "gemini" else self.claude_adapter
+        empty = {
+            "busy": False,
+            "reason": None,
+            "active_run_id": None,
+            "pending_bg_tasks": 0,
+            "thread_id": None,
+        }
+        if adapter is None or not hasattr(adapter, "active_thread_id"):
+            return empty
+        client = getattr(adapter, "client", None)
+        if client is None or not hasattr(client, "call_tool"):
+            return empty
+        try:
+            tid = adapter.active_thread_id()
+        except Exception:
+            tid = None
+        if not isinstance(tid, str) or not tid.strip():
+            return empty
+        tid = tid.strip()
+
+        now_mono = time.monotonic()
+        prev_busy: bool | None = None
         with self._lock:
-            running = self._in_flight > 0 or bool(self._queue) or self.store.has_pending()
+            cached = self._t3_busy_cache.get(eng)
+            if cached is not None:
+                prev_busy = bool(cached.get("busy"))
+                if (
+                    not force
+                    and cached.get("thread_id") == tid
+                    and (now_mono - float(cached.get("checked_at") or 0.0)) < self._t3_busy_cache_ttl
+                ):
+                    return {
+                        "busy": bool(cached.get("busy")),
+                        "reason": cached.get("reason"),
+                        "active_run_id": cached.get("active_run_id"),
+                        "pending_bg_tasks": int(cached.get("pending_bg_tasks") or 0),
+                        "thread_id": tid,
+                    }
+
+        try:
+            res = client.call_tool(
+                "t3_thread_read",
+                {"threadId": tid, "view": "activity", "limit": 1},
+            )
+            info = _extract_t3_thread_busy_info(res)
+            active_rid = info.get("active_run_id")
+            if (
+                info.get("busy")
+                and isinstance(active_rid, str)
+                and active_rid
+                and int(info.get("pending_bg_tasks") or 0) == 0
+                and info.get("work_state") != "waiting_for_children"
+                and self.delivery_store.has_run(tid, active_rid)
+            ):
+                info = {
+                    "busy": False,
+                    "reason": None,
+                    "active_run_id": None,
+                    "pending_bg_tasks": 0,
+                    "work_state": "",
+                }
+        except Exception:
+            info = {
+                "busy": False,
+                "reason": None,
+                "active_run_id": None,
+                "pending_bg_tasks": 0,
+                "work_state": "",
+            }
+
+        entry = {
+            **info,
+            "thread_id": tid,
+            "checked_at": time.monotonic(),
+        }
+        should_emit = False
+        queued_ids: list[str] = []
+        with self._lock:
+            old = self._t3_busy_cache.get(eng)
+            if old is not None:
+                prev_busy = bool(old.get("busy"))
+            self._t3_busy_cache[eng] = entry
+            if emit_on_change and prev_busy is not None and prev_busy != bool(info["busy"]):
+                if not self._local_running_locked():
+                    should_emit = True
+                    queued_ids = self._queued_message_ids_locked()
+
+        if should_emit:
+            self._emit(
+                "state",
+                {
+                    "running": bool(info["busy"]),
+                    "busy_reason": info["reason"],
+                    "engine": eng,
+                    "queued_ids": queued_ids,
+                    "ts": int(self.clock()),
+                },
+            )
+
+        return {
+            "busy": bool(info["busy"]),
+            "reason": info["reason"],
+            "active_run_id": info["active_run_id"],
+            "pending_bg_tasks": int(info["pending_bg_tasks"] or 0),
+            "thread_id": tid,
+        }
+
+    def _on_t3_thread_settled(
+        self,
+        engine: str,
+        thread_id: str,
+        run_id: str,
+        outcome: str,
+    ) -> None:
+        """Refresh T3 busy state on `thread.run_settled` and broadcast idle transition over SSE."""
+        eng = engine if engine in VALID_ENGINES else self._current_engine()
+        with self._lock:
+            local_running = self._local_running_locked()
+            prev_cached = self._t3_busy_cache.get(eng)
+            was_busy = bool(prev_cached.get("busy")) if prev_cached is not None else False
+            if local_running:
+                self._t3_busy_cache.pop(eng, None)
+                return
+        probed = self._probe_t3_thread_busy(eng, force=True, emit_on_change=False)
+        with self._lock:
+            local_running = self._local_running_locked()
+            queued_ids = self._queued_message_ids_locked()
+        if local_running:
+            return
+        now_busy = bool(probed["busy"])
+        if was_busy != now_busy:
+            self._emit(
+                "state",
+                {
+                    "running": now_busy,
+                    "busy_reason": probed["reason"],
+                    "engine": eng,
+                    "queued_ids": queued_ids,
+                    "ts": int(self.clock()),
+                },
+            )
+
+    def snapshot_state(self) -> dict[str, Any]:
+        cur_engine = self._current_engine()
+        with self._lock:
+            local_running = self._local_running_locked()
             queued_ids = self._queued_message_ids_locked()
             p = self._active_progress
             prog = (
@@ -4880,9 +5119,17 @@ class ChatManager:
                 else None
             )
             streaming = self._snapshot_active_stream_locked()
+        busy_reason: str | None = None
+        running = local_running
+        if not local_running:
+            probed = self._probe_t3_thread_busy(cur_engine, emit_on_change=False)
+            if probed["busy"]:
+                running = True
+                busy_reason = probed["reason"]
         return {
-            "engine": self._current_engine(),
+            "engine": cur_engine,
             "running": running,
+            "busy_reason": busy_reason,
             "progress": prog,
             "streaming": streaming,
             "queued_ids": queued_ids,
@@ -4921,9 +5168,13 @@ class ChatManager:
         eng = self.engine_fn()
         return eng if eng in VALID_ENGINES else "claude"
 
-    def is_running(self) -> bool:
+    def is_running(self, *, include_t3: bool = True) -> bool:
         with self._lock:
-            return self._in_flight > 0 or bool(self._queue) or self.store.has_pending()
+            if self._local_running_locked():
+                return True
+        if not include_t3:
+            return False
+        return bool(self._probe_t3_thread_busy(self._current_engine(), emit_on_change=False)["busy"])
 
     def _new_id(self) -> str:
         return secrets.token_hex(8)
@@ -5655,9 +5906,10 @@ class ChatManager:
             messages, has_more, after_found = self.store.get_messages_after(after, limit=limit)
         else:
             messages, has_more = self.store.get_messages(before=before, limit=limit, include_id=include_id)
+        cur_engine = self._current_engine()
         with self._lock:
             queued_ids = self._queued_message_ids_locked()
-            running = self._in_flight > 0 or bool(self._queue) or self.store.has_pending()
+            local_running = self._local_running_locked()
             p = self._active_progress
             prog = (
                 {
@@ -5670,6 +5922,13 @@ class ChatManager:
             )
             streaming = self._snapshot_active_stream_locked()
             event_seq = self._event_seq
+        running = local_running
+        busy_reason: str | None = None
+        if not local_running:
+            probed = self._probe_t3_thread_busy(cur_engine, emit_on_change=True)
+            if probed["busy"]:
+                running = True
+                busy_reason = probed["reason"]
         if compact and len(messages) > COMPACT_FULL_STEPS_TAIL:
             cutoff = len(messages) - COMPACT_FULL_STEPS_TAIL
             pub_messages = [
@@ -5680,8 +5939,9 @@ class ChatManager:
             pub_messages = [_public_message(m) for m in messages]
         payload: dict[str, Any] = {
             "messages": pub_messages,
-            "engine": self._current_engine(),
+            "engine": cur_engine,
             "running": running,
+            "busy_reason": busy_reason,
             "progress": prog,
             "streaming": streaming,
             "queued_ids": queued_ids,

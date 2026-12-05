@@ -9,6 +9,7 @@ data class ChatUiState(
     val engine: String = ChatEngines.CLAUDE,
     val hasMore: Boolean = false,
     val running: Boolean = false,
+    val busyReason: String? = null,
     val activeProgress: ChatProgress? = null,
     val sseConnected: Boolean = false,
     val loadingInitial: Boolean = true,
@@ -225,6 +226,7 @@ object ChatReducer {
             queuedIds = deriveQueuedIds(merged, response.running),
             engine = ChatEngines.normalize(response.engine),
             running = response.running,
+            busyReason = if (response.running) response.busyReason else null,
             activeProgress = if (response.running) ChatLogic.mergeProgress(state.activeProgress, response.progress) else null,
             hasMore = nextHasMore,
             loadingInitial = false,
@@ -446,6 +448,7 @@ object ChatReducer {
             state.copy(
                 engine = ChatEngines.normalize(event.engine),
                 running = event.running,
+                busyReason = if (event.running) event.busyReason else null,
                 activeProgress = mergedProgress,
                 messages = reconciled,
                 queuedIds = if (event.running) event.queuedIds.toSet() else emptySet(),
@@ -551,6 +554,7 @@ object ChatReducer {
             state.copy(
                 engine = event.engine?.let { ChatEngines.normalize(it) } ?: state.engine,
                 running = event.running,
+                busyReason = if (event.running) event.busyReason else null,
                 activeProgress = if (event.running) state.activeProgress else null,
                 messages = reconciled,
                 queuedIds = if (event.running) event.queuedIds.toSet() else emptySet(),

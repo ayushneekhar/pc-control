@@ -81,6 +81,7 @@ import chat as chat_mod  # noqa: E402
 import http_pool as http_pool_mod  # noqa: E402
 import link_preview as link_preview_mod  # noqa: E402
 import projector as projector_mod  # noqa: E402
+import projector_remote as projector_remote_mod  # noqa: E402
 import subtitle_offset as subtitle_offset_mod  # noqa: E402
 import t3client as t3client_mod  # noqa: E402
 import usage as usage_mod  # noqa: E402
@@ -90,6 +91,7 @@ CHAT = None
 WATCH = None
 SUBTITLE_OFFSETS = None
 PROJECTOR = None
+PROJECTOR_REMOTE = None
 T3_OAUTH_WATCHER = None
 
 
@@ -101,6 +103,15 @@ def _projector_controller():
             save_config_fn=save_config,
         )
     return PROJECTOR
+
+
+def _projector_remote_controller():
+    global PROJECTOR_REMOTE
+    if PROJECTOR_REMOTE is None:
+        PROJECTOR_REMOTE = projector_remote_mod.ProjectorRemoteController(
+            projector_controller=_projector_controller(),
+        )
+    return PROJECTOR_REMOTE
 
 
 def _subtitle_offset_store():
@@ -8251,6 +8262,8 @@ def route_round4_get(path, qs):
     if path == "/api/tv/projector/power":
         refresh = (qs.get("refresh") or [""])[0] in ("1", "true", "yes")
         return _projector_controller().get_status(force_refresh=refresh)
+    if path == "/api/projector/remote/status":
+        return _projector_remote_controller().get_status()
     if path == "/api/watch/home":
         refresh = (qs.get("refresh") or [""])[0] in ("1", "true", "yes")
         return _watch_service().home(force_refresh=refresh)
@@ -8341,7 +8354,22 @@ def route_round4_post(path, b):
     if path == "/api/jellyfin/tv/subtitle-offset":
         return jellyfin_tv_subtitle_offset(b)
     if path == "/api/tv/projector/power":
-        return _projector_controller().handle_power_action(b)
+        code, res = _projector_controller().handle_power_action(b)
+        if code == 200 and isinstance(res, dict) and res.get("state") == "on" and PROJECTOR_REMOTE is not None:
+            PROJECTOR_REMOTE.trigger_reconnect()
+        return code, res
+    if path == "/api/projector/remote/pair/start":
+        return _projector_remote_controller().handle_pair_start()
+    if path == "/api/projector/remote/pair/finish":
+        return _projector_remote_controller().handle_pair_finish(b)
+    if path == "/api/projector/remote/unpair":
+        return _projector_remote_controller().handle_unpair()
+    if path == "/api/projector/remote/key":
+        return _projector_remote_controller().handle_key(b)
+    if path == "/api/projector/remote/text":
+        return _projector_remote_controller().handle_text(b)
+    if path == "/api/projector/remote/launch":
+        return _projector_remote_controller().handle_launch(b)
     if path == "/api/kbd-lock":
         return kbd_lock_set(b)
     if path == "/api/seerr/request":
@@ -9607,6 +9635,7 @@ def main():
     HUB = Hub()
     WATCHER = ServiceWatcher(NOTIFY).start()
     KEYRING.notify_if_locked_on_startup()
+    _projector_remote_controller()
     srv = Server(("127.0.0.1", PORT), H)
 
     def _on_shutdown_signal(_signum, _frame):
@@ -9626,6 +9655,8 @@ def main():
         hub = _TV_SESSION_HUB
         if hub is not None:
             hub.stop(timeout=2.0)
+        if PROJECTOR_REMOTE is not None:
+            PROJECTOR_REMOTE.stop(timeout=2.0)
         srv.server_close()
 
 

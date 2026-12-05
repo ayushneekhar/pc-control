@@ -545,26 +545,6 @@ class ChatViewModel(
         )
     }
 
-    fun sendFollowUpSuggestion(suggestion: String) {
-        val clean = suggestion.trim()
-        if (clean.isEmpty()) return
-        val state = _uiState.value
-        if (_draft.value.isNotBlank()) {
-            val merged = "${_draft.value.trimEnd()}\n$clean"
-            _draft.value = merged
-            _events.tryEmit(ChatUiEvent.FocusComposer)
-            return
-        }
-        if (state.uploadingCount > 0) return
-        sendMessagePayload(
-            text = clean,
-            attachments = emptyList(),
-            clearComposer = false,
-            replyTo = null,
-            restoreEditOnError = null,
-        )
-    }
-
     fun addQuotedCitation(msg: ChatMessage, excerpt: String) {
         val clean = excerpt.trim()
         if (clean.isEmpty()) return

@@ -131,23 +131,23 @@ class HtmlRenderAndStepParsingTests(unittest.TestCase):
         )
         self.assertEqual(err_step["status"], "error")
 
-    def test_compute_followup_suggestions(self):
-        self.assertEqual(chat_mod.compute_followup_suggestions("Timeout", is_error=True), ["Retry", "Explain the error"])
+    def test_compute_followup_suggestions_disabled(self):
+        self.assertEqual(chat_mod.compute_followup_suggestions("Timeout", is_error=True), [])
         self.assertEqual(chat_mod.compute_followup_suggestions("Done."), [])
-
-        ci_sugs = chat_mod.compute_followup_suggestions(
-            "Pushed commit abc1234 and triggered GitHub Actions workflow run to build the APK.",
-            progress={"steps": [{"category": "edit"}]},
+        self.assertEqual(
+            chat_mod.compute_followup_suggestions(
+                "Pushed commit abc1234 and triggered GitHub Actions workflow run to build the APK.",
+                progress={"steps": [{"category": "edit"}]},
+            ),
+            [],
         )
-        self.assertIn("Check CI status", ci_sugs)
-        self.assertIn("Install latest APK", ci_sugs)
-        self.assertLessEqual(len(ci_sugs), 3)
-
-        chart_sugs = chat_mod.compute_followup_suggestions(
-            "Here is the weekly breakdown of CPU usage across your services over the last seven days.",
-            html_renders=[{"id": "h1", "title": "CPU", "html": "<div></div>", "height": 300}],
+        self.assertEqual(
+            chat_mod.compute_followup_suggestions(
+                "Here is the weekly breakdown of CPU usage across your services over the last seven days.",
+                html_renders=[{"id": "h1", "title": "CPU", "html": "<div></div>", "height": 300}],
+            ),
+            [],
         )
-        self.assertIn("Summarize key takeaways", chart_sugs)
 
 
 class ChatManagerWave1EndToEndTests(unittest.TestCase):
@@ -259,7 +259,7 @@ class ChatManagerWave1EndToEndTests(unittest.TestCase):
                 self.assertEqual(len(assist.get("htmlRenders") or []), 1)
                 self.assertEqual(assist["htmlRenders"][0]["title"], "Build Timing")
                 self.assertEqual(assist["htmlRenders"][0]["height"], 320)
-                self.assertIn("Check CI status", assist.get("suggestions") or [])
+                self.assertFalse(assist.get("suggestions"))
 
                 steps = assist["progress"]["steps"]
                 shell_step = next(s for s in steps if s.get("category") == "shell")

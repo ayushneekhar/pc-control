@@ -148,12 +148,6 @@ fun ChatScreen(
     val listState = rememberLazyListState()
     val sessions = remember(listItems) { ChatLogic.extractChatSessions(listItems) }
     val turnJumpItems = remember(listItems) { ChatLogic.extractTurnJumpItems(listItems) }
-    val latestDoneAssistantId = remember(listItems, state.running) {
-        if (state.running) null
-        else listItems.lastOrNull {
-            it.isAssistant && !it.isPending && !it.isStreaming && !it.isError && it.suggestions.isNotEmpty()
-        }?.id
-    }
     val latestCompletedAssistantId = remember(listItems, state.running) {
         if (state.running) null
         else listItems.lastOrNull { !it.isSystem }
@@ -706,8 +700,6 @@ fun ChatScreen(
                                         onRequestT3ThreadPeek = viewModel::requestT3ThreadPeek,
                                         onPeekT3Thread = onItemPeekT3Thread,
                                         onNotify = onItemNotify,
-                                        showSuggestions = item.id == latestDoneAssistantId,
-                                        onTapSuggestion = viewModel::sendFollowUpSuggestion,
                                         isLatestAssistant = item.id == latestCompletedAssistantId,
                                         onApprovePlan = viewModel::approveProposedPlan,
                                         onPlanFeedback = viewModel::givePlanFeedback,

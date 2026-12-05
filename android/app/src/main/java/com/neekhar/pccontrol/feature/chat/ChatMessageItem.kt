@@ -38,7 +38,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.BrokenImage
 import androidx.compose.material.icons.rounded.Build
@@ -161,8 +160,6 @@ fun ChatMessageItem(
     onRequestT3ThreadPeek: (String) -> Unit = {},
     onPeekT3Thread: ((T3ThreadPeekTarget) -> Unit)? = null,
     onNotify: (String) -> Unit = {},
-    showSuggestions: Boolean = false,
-    onTapSuggestion: ((String) -> Unit)? = null,
     isLatestAssistant: Boolean = false,
     onApprovePlan: (() -> Unit)? = null,
     onPlanFeedback: ((ChatMessage) -> Unit)? = null,
@@ -631,12 +628,6 @@ fun ChatMessageItem(
                         }
                     } else if (msg.isStreaming && msg.htmlRenders.isNotEmpty()) {
                         StreamingCursorIndicator()
-                    }
-                    if (showSuggestions && !msg.isStreaming && !msg.isError && msg.suggestions.isNotEmpty() && onTapSuggestion != null) {
-                        FollowUpSuggestionPills(
-                            suggestions = msg.suggestions,
-                            onTapSuggestion = onTapSuggestion,
-                        )
                     }
                 }
             }
@@ -2286,54 +2277,6 @@ private fun ReplyQuoteBlock(
                     lineHeight = 16.5.sp,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun FollowUpSuggestionPills(
-    suggestions: List<String>,
-    onTapSuggestion: (String) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    if (suggestions.isEmpty()) return
-    val colors = LocalPcColors.current
-    val type = LocalPcType.current
-    val scrollState = rememberScrollState()
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(top = 4.dp)
-            .pcHorizontalWheelScroll(scrollState)
-            .horizontalScroll(scrollState),
-    ) {
-        for (suggestion in suggestions) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(colors.surface)
-                    .border(0.5.dp, colors.hairline, RoundedCornerShape(999.dp))
-                    .pcHoverHighlight()
-                    .clickable { onTapSuggestion(suggestion) }
-                    .padding(horizontal = 11.dp, vertical = 6.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.AutoAwesome,
-                    contentDescription = null,
-                    tint = colors.accent,
-                    modifier = Modifier.size(12.dp),
-                )
-                Text(
-                    text = suggestion,
-                    color = colors.text,
-                    style = type.caption.copy(fontWeight = FontWeight.Medium),
-                    maxLines = 1,
                 )
             }
         }

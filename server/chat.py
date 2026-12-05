@@ -1864,49 +1864,8 @@ def compute_followup_suggestions(
     is_error: bool = False,
     html_renders: list[dict[str, Any]] | None = None,
 ) -> list[str]:
-    """Compute 0-3 crisp, context-aware follow-up quick pills for a completed assistant turn."""
-    if is_error:
-        return ["Retry", "Explain the error"]
-
-    text = (reply_text or "").strip()
-    if not text or text == "(no response)":
-        return []
-
-    steps = progress.get("steps") if isinstance(progress, dict) and isinstance(progress.get("steps"), list) else []
-    categories = {str(s.get("category") or "") for s in steps if isinstance(s, dict)}
-    lower = text.lower()
-
-    # Don't clutter short casual acknowledgements with suggestions.
-    if len(text) < 65 and not steps and not html_renders and "```" not in text and "?" not in text:
-        return []
-
-    out: list[str] = []
-
-    def _add(label: str) -> None:
-        clean = label.strip()
-        if clean and clean not in out and len(out) < 3:
-            out.append(clean)
-
-    if any(tok in lower for tok in ("github actions", "workflow run", "ci run", "ci build", "actions/runs")):
-        _add("Check CI status")
-    if any(tok in lower for tok in ("apk", "release build", "assembleRelease".lower(), "new release", "ota")):
-        _add("Install latest APK")
-    if "edit" in categories or any(tok in lower for tok in ("committed", "git commit", "pushed to", "pull request", "pr #")):
-        _add("Show git diff")
-        if "pytest" not in lower and "tests pass" not in lower and "all tests" not in lower:
-            _add("Run tests")
-    if "app.t3.codes/threads/" in lower or "t3-thread://" in lower:
-        _add("Check thread status")
-    if html_renders:
-        _add("Summarize key takeaways")
-    if any(tok in lower for tok in ("would you like me to", "want me to", "shall i", "should i proceed", "ready to proceed")):
-        _add("Go ahead")
-    elif re.search(r"(?:^|\n)\s*1\.\s+.+\n\s*2\.\s+", text):
-        _add("Proceed with option 1")
-    if "shell" in categories and any(tok in lower for tok in ("failed", "error", "traceback", "exception")):
-        _add("Fix and re-run")
-
-    return out[:3]
+    """Heuristic follow-up suggestion pills are disabled; always return an empty list."""
+    return []
 
 
 def _is_thread_missing_error(exc: Exception) -> bool:
@@ -4677,13 +4636,6 @@ class ChatManager:
             rec["progress"] = progress
         if html_renders:
             rec["htmlRenders"] = list(html_renders[:MAX_HTML_RENDERS_PER_MSG])
-        eff_suggestions = (
-            suggestions
-            if suggestions is not None
-            else compute_followup_suggestions(text, progress, is_error=False, html_renders=html_renders)
-        )
-        if eff_suggestions:
-            rec["suggestions"] = eff_suggestions[:3]
         msg = self.store.append(rec)
         pub = _public_message(msg)
         self._emit(
@@ -5673,12 +5625,6 @@ class ChatManager:
                 reply = str(raw_reply or "").strip() or "(no response)"
                 final_progress = _build_final_progress(is_error_turn=False)
                 final_html_renders = _snapshot_html_renders()
-                suggestions = compute_followup_suggestions(
-                    reply,
-                    final_progress,
-                    is_error=False,
-                    html_renders=final_html_renders,
-                )
                 msg_rec = {
                     "id": assistant_msg_id,
                     "role": "assistant",
@@ -5696,8 +5642,6 @@ class ChatManager:
                     msg_rec["progress"] = final_progress
                 if final_html_renders:
                     msg_rec["htmlRenders"] = final_html_renders
-                if suggestions:
-                    msg_rec["suggestions"] = suggestions
                 self.store.append_memory(msg_rec)
                 job["_post_persist"] = (msg_rec, label, reply, False, channel != "telegram")
         except Exception as exc:
@@ -5706,7 +5650,6 @@ class ChatManager:
             else:
                 err = _clip(str(exc) or type(exc).__name__, 300)
                 final_progress = _build_final_progress(is_error_turn=True)
-                suggestions = compute_followup_suggestions(err, final_progress, is_error=True)
                 msg_rec = {
                     "id": assistant_msg_id,
                     "role": "assistant",
@@ -5722,8 +5665,6 @@ class ChatManager:
                     msg_rec["reply_to"] = user_id
                 if final_progress is not None:
                     msg_rec["progress"] = final_progress
-                if suggestions:
-                    msg_rec["suggestions"] = suggestions
                 self.store.append_memory(msg_rec)
                 job["_post_persist"] = (msg_rec, f"{label} · Error", err, True, channel != "telegram")
         finally:

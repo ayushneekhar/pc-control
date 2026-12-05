@@ -230,6 +230,10 @@ data class ProjectorRemoteStatusResponse(
     val isOn: Boolean? = null,
     val pairingActive: Boolean = false,
     val adbFallbackAvailable: Boolean = false,
+    val imeActive: Boolean = false,
+    val imeText: String? = null,
+    val imeHint: String? = null,
+    val imeCounter: Int? = null,
     val error: String? = null,
 )
 

@@ -177,6 +177,7 @@ class TvRemoteViewModel(
     private var clearProjectorErrorJob: Job? = null
     private var postWakeRefreshJob: Job? = null
     private var projectorRemotePollJob: Job? = null
+    private var projectorRemoteKeyRefreshJob: Job? = null
     private var clearRemoteErrorJob: Job? = null
     private var seekPositionLockUntilMs: Long = 0L
 
@@ -364,9 +365,23 @@ class TvRemoteViewModel(
                     if (_uiState.value.projectorRemoteError != null) {
                         _uiState.update { it.copy(projectorRemoteError = null) }
                     }
-                    if (key == "VOLUME_UP" || key == "VOLUME_DOWN" || key == "MUTE" || key == "VOLUME_MUTE") {
-                        delay(350L)
-                        fetchProjectorRemoteStatusInternal()
+                    if (direction != "END_LONG" && (
+                            key == "VOLUME_UP" ||
+                                key == "VOLUME_DOWN" ||
+                                key == "MUTE" ||
+                                key == "VOLUME_MUTE" ||
+                                key == "DPAD_CENTER" ||
+                                key == "SEARCH" ||
+                                key == "BACK" ||
+                                key == "HOME" ||
+                                key == "ENTER"
+                            )
+                    ) {
+                        projectorRemoteKeyRefreshJob?.cancel()
+                        projectorRemoteKeyRefreshJob = viewModelScope.launch {
+                            delay(350L)
+                            fetchProjectorRemoteStatusInternal()
+                        }
                     }
                 }
                 is ApiResult.Error -> {
@@ -1373,6 +1388,7 @@ class TvRemoteViewModel(
         clearProjectorErrorJob?.cancel()
         postWakeRefreshJob?.cancel()
         projectorRemotePollJob?.cancel()
+        projectorRemoteKeyRefreshJob?.cancel()
         clearRemoteErrorJob?.cancel()
         super.onCleared()
     }
@@ -1381,7 +1397,7 @@ class TvRemoteViewModel(
         private const val LOCAL_TICK_MS = 1_000L
         private const val SEEK_LOCK_MS = 1_500L
         private const val SUBTITLE_OFFSET_DEBOUNCE_MS = 650L
-        private const val PROJECTOR_REMOTE_POLL_MS = 4_000L
+        private const val PROJECTOR_REMOTE_POLL_MS = 1_800L
         internal const val VOLUME_RESYNC_DELAY_MS = 250L
     }
 }

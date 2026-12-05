@@ -600,7 +600,7 @@ fun SeerrDetailScreen(
                         val isAvailable = item.status == SeerrStatus.AVAILABLE || item.status == SeerrStatus.PARTIAL
                         val hasCompletedOffline = movieOfflineItem?.isCompleted == true
                         val canPlayOnPhone = isAvailable || hasCompletedOffline
-                        val projectorPrimary = isAvailable && state.isTailscaleActive && tvRemoteViewModel != null
+                        val projectorPrimary = isAvailable && tvRemoteViewModel != null
 
                         val playOnPhoneAction: () -> Unit = {
                             val targetJfId = when {

@@ -75,7 +75,9 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -147,7 +149,10 @@ fun ProjectorRemotePanel(
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalPcColors.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     var showKeyboard by remember { mutableStateOf(false) }
+    var prevImeActive by remember { mutableStateOf(false) }
     var textInput by remember { mutableStateOf("") }
     var pinInput by remember { mutableStateOf("") }
     var showUnpairDialog by remember { mutableStateOf(false) }
@@ -155,10 +160,27 @@ fun ProjectorRemotePanel(
     val paired = remoteStatus?.paired == true
     val connected = remoteStatus?.connected == true
     val pairingActive = remoteStatus?.pairingActive == true
+    val imeActive = remoteStatus?.imeActive == true
 
     LaunchedEffect(pairingActive) {
         if (!pairingActive) {
             pinInput = ""
+        }
+    }
+
+    LaunchedEffect(imeActive) {
+        if (imeActive && !prevImeActive) {
+            showKeyboard = true
+        } else if (!imeActive && prevImeActive) {
+            showKeyboard = false
+        }
+        prevImeActive = imeActive
+    }
+
+    LaunchedEffect(showKeyboard) {
+        if (!showKeyboard) {
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
         }
     }
 
@@ -256,12 +278,14 @@ fun ProjectorRemotePanel(
             ProjectorKeyboardBar(
                 value = textInput,
                 sending = sendingText,
+                placeholder = remoteStatus?.imeHint?.takeIf { it.isNotBlank() } ?: "Type into TV search box…",
                 onValueChange = { textInput = it },
                 onSendText = {
                     val toSend = textInput
                     if (toSend.isNotEmpty()) {
                         onSendText(toSend) {
                             textInput = ""
+                            showKeyboard = false
                         }
                     }
                 },
@@ -1115,11 +1139,13 @@ private fun VolumePillRepeatableSegment(
 private fun ProjectorKeyboardBar(
     value: String,
     sending: Boolean,
+    placeholder: String,
     onValueChange: (String) -> Unit,
     onSendText: () -> Unit,
 ) {
     val colors = LocalPcColors.current
     val haptic = LocalHapticFeedback.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val bringIntoViewRequester = remember { BringIntoViewRequester() }
     val focusRequester = remember { FocusRequester() }
     val scope = rememberCoroutineScope()
@@ -1127,6 +1153,7 @@ private fun ProjectorKeyboardBar(
     LaunchedEffect(Unit) {
         delay(120L)
         runCatching { focusRequester.requestFocus() }
+        keyboardController?.show()
         delay(220L)
         bringIntoViewRequester.bringIntoView()
     }
@@ -1143,7 +1170,7 @@ private fun ProjectorKeyboardBar(
             PcCompactTextField(
                 value = value,
                 onValueChange = onValueChange,
-                placeholder = "Type into TV search box…",
+                placeholder = placeholder,
                 enabled = !sending,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                 keyboardActions = KeyboardActions(

@@ -20,6 +20,16 @@ import pcapi  # noqa: E402
 import projector_remote as pr  # noqa: E402
 
 
+class FakeRemoteProtocol:
+    """Minimal stand-in for androidtvremote2.remote.RemoteProtocol."""
+
+    def __init__(self) -> None:
+        self.received_raw: list[bytes] = []
+
+    def _handle_message(self, raw_msg: bytes) -> None:
+        self.received_raw.append(raw_msg)
+
+
 class FakeAndroidTVRemote:
     """In-memory mock of androidtvremote2.AndroidTVRemote."""
 
@@ -68,6 +78,7 @@ class FakeAndroidTVRemote:
         self.connected = False
         self.keep_reconnecting_called = False
         self.invalid_auth_cb = None
+        self._remote_message_protocol: FakeRemoteProtocol | None = None
 
         FakeAndroidTVRemote.instances.append(self)
 
@@ -110,6 +121,7 @@ class FakeAndroidTVRemote:
             FakeAndroidTVRemote.next_connect_error = None
             raise err
         self.connected = True
+        self._remote_message_protocol = FakeRemoteProtocol()
 
     def keep_reconnecting(self, invalid_auth_callback=None) -> None:
         self.keep_reconnecting_called = True
@@ -442,5 +454,106 @@ def test_pcapi_routes_dispatch_to_projector_remote(tmp_path, monkeypatch):
         code, res = pcapi.route_round4_post("/api/projector/remote/unpair", {})
         assert code == 200
         assert res["paired"] is False
+    finally:
+        ctrl.stop()
+
+
+def test_ime_show_request_toggles_ime_active(tmp_path):
+    assert pr.RemoteMessage is not None, "androidtvremote2 RemoteMessage must be importable in test env"
+    ctrl, _proj = _make_controller(tmp_path)
+    try:
+        assert ctrl.handle_pair_start()[0] == 200
+        code, st = ctrl.handle_pair_finish({"code": "A1B2C3"})
+        assert code == 200
+        assert st["imeActive"] is False
+        assert st["imeText"] is None
+        assert st["imeHint"] is None
+        assert st["imeCounter"] is None
+
+        active = FakeAndroidTVRemote.instances[-1]
+        proto = active._remote_message_protocol
+        assert proto is not None
+
+        def _send_ime_show(value: str = "", label: str = "", counter_field: int = 1, with_status: bool = True) -> None:
+            msg = pr.RemoteMessage()
+            if with_status:
+                msg.remote_ime_show_request.remote_text_field_status.counter_field = counter_field
+                msg.remote_ime_show_request.remote_text_field_status.value = value
+                msg.remote_ime_show_request.remote_text_field_status.label = label
+            else:
+                msg.remote_ime_show_request.SetInParent()
+            proto._handle_message(msg.SerializeToString())
+
+        # 1. Opening an empty search box with hint sets imeActive=True
+        _send_ime_show(value="", label="Search YouTube", counter_field=7, with_status=True)
+        _, st = ctrl.get_status()
+        assert st["imeActive"] is True
+        assert st["imeText"] is None
+        assert st["imeHint"] == "Search YouTube"
+        assert st["imeCounter"] == 7
+        assert len(proto.received_raw) == 1
+
+        # 2. Updating with text captures imeText
+        _send_ime_show(value="dune", label="Search", counter_field=8, with_status=True)
+        _, st = ctrl.get_status()
+        assert st["imeActive"] is True
+        assert st["imeText"] == "dune"
+        assert st["imeHint"] == "Search"
+        assert st["imeCounter"] == 8
+
+        # 3. Empty remote_ime_show_request (no text_field_status) closes IME
+        _send_ime_show(with_status=False)
+        _, st = ctrl.get_status()
+        assert st["imeActive"] is False
+        assert st["imeText"] is None
+        assert st["imeHint"] is None
+
+        # 4. DPAD_CENTER before text entry keeps imeActive=True; after text entry closes IME
+        _send_ime_show(value="", label="Search", counter_field=9, with_status=True)
+        assert ctrl.handle_key({"key": "DPAD_CENTER"})[0] == 200
+        assert ctrl.get_status()[1]["imeActive"] is True
+        assert ctrl.handle_text({"text": "interstellar"})[0] == 200
+        assert ctrl.get_status()[1]["imeActive"] is True
+        assert ctrl.handle_key({"key": "DPAD_CENTER"})[0] == 200
+        assert ctrl.get_status()[1]["imeActive"] is False
+
+        # 5. BACK and HOME close IME
+        _send_ime_show(value="", label="Search", counter_field=10, with_status=True)
+        assert ctrl.handle_key({"key": "BACK"})[0] == 200
+        assert ctrl.get_status()[1]["imeActive"] is False
+
+        _send_ime_show(value="", label="Search", counter_field=11, with_status=True)
+        assert ctrl.handle_key({"key": "HOME"})[0] == 200
+        assert ctrl.get_status()[1]["imeActive"] is False
+
+        # 6. App change resets imeActive
+        _send_ime_show(value="", label="Search", counter_field=12, with_status=True)
+        for cb in active.app_cbs:
+            cb("com.google.android.youtube.tv")
+        assert ctrl.get_status()[1]["imeActive"] is False
+
+        # 7. Sleep (is_on=False) and disconnect (available=False) reset imeActive
+        _send_ime_show(value="", label="Search", counter_field=13, with_status=True)
+        for cb in active.on_cbs:
+            cb(False)
+        assert ctrl.get_status()[1]["imeActive"] is False
+
+        _send_ime_show(value="", label="Search", counter_field=14, with_status=True)
+        for cb in active.avail_cbs:
+            cb(False)
+        assert ctrl.get_status()[1]["imeActive"] is False
+
+        # 8. Reconnect with a fresh RemoteProtocol re-attaches the IME hook
+        new_proto = FakeRemoteProtocol()
+        active._remote_message_protocol = new_proto
+        for cb in active.avail_cbs:
+            cb(True)
+        msg = pr.RemoteMessage()
+        msg.remote_ime_show_request.remote_text_field_status.counter_field = 15
+        msg.remote_ime_show_request.remote_text_field_status.label = "Search Movies"
+        new_proto._handle_message(msg.SerializeToString())
+        _, st = ctrl.get_status()
+        assert st["imeActive"] is True
+        assert st["imeHint"] == "Search Movies"
     finally:
         ctrl.stop()

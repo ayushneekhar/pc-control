@@ -65,11 +65,13 @@ try:
         ConnectionClosed,
         InvalidAuth,
     )
+    from androidtvremote2.remotemessage_pb2 import RemoteMessage
 
     ANDROIDTVREMOTE_AVAILABLE = True
     _IMPORT_ERROR: str | None = None
 except Exception as _exc:  # pragma: no cover - degraded mode if package missing
     AndroidTVRemote = None  # type: ignore[assignment,misc]
+    RemoteMessage = None  # type: ignore[assignment,misc]
 
     class CannotConnect(Exception):  # type: ignore[no-redef]
         pass
@@ -209,6 +211,16 @@ APP_DEEP_LINKS: dict[str, str] = {
 
 _SAFE_PACKAGE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+_IME_CLOSE_KEYS = frozenset({
+    "BACK",
+    "HOME",
+    "ESCAPE",
+    "ENTER",
+    "POWER",
+    "SLEEP",
+    "APP_SWITCH",
+    "TV_INPUT",
+})
 
 
 def normalize_key(raw_key: Any) -> str | None:
@@ -303,6 +315,11 @@ class ProjectorRemoteController:
         self._pairing_active = False
         self._last_error: str | None = None
         self._last_ip: str | None = None
+        self._ime_active = False
+        self._ime_text: str | None = None
+        self._ime_hint: str | None = None
+        self._ime_counter: int | None = None
+        self._ime_text_sent = False
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._loop_thread: threading.Thread | None = None
@@ -600,6 +617,13 @@ class ProjectorRemoteController:
         self._disconnect_active_remote()
         self._disconnect_pairing_remote()
 
+    def _reset_ime_locked(self) -> None:
+        self._ime_active = False
+        self._ime_text = None
+        self._ime_hint = None
+        self._ime_counter = None
+        self._ime_text_sent = False
+
     def _disconnect_active_remote(self) -> None:
         rem = self._remote
         self._remote = None
@@ -610,6 +634,7 @@ class ProjectorRemoteController:
                 pass
         with self._state_lock:
             self._connected = False
+            self._reset_ime_locked()
 
     def _disconnect_pairing_remote(self) -> None:
         prem = self._pairing_remote
@@ -637,22 +662,80 @@ class ProjectorRemoteController:
             enable_voice=False,
         )
 
+    def _handle_remote_message(self, msg: Any) -> None:
+        """Inspect incoming Android TV RemoteMessage frames for IME open/close state."""
+        if msg is None or not hasattr(msg, "HasField"):
+            return
+        try:
+            if msg.HasField("remote_ime_show_request"):
+                req = msg.remote_ime_show_request
+                if hasattr(req, "HasField") and req.HasField("remote_text_field_status"):
+                    status = req.remote_text_field_status
+                    raw_val = getattr(status, "value", "")
+                    raw_hint = getattr(status, "label", "")
+                    raw_counter = getattr(status, "counter_field", None)
+                    with self._state_lock:
+                        self._ime_active = True
+                        self._ime_text = raw_val if isinstance(raw_val, str) and raw_val != "" else None
+                        self._ime_hint = raw_hint.strip() if isinstance(raw_hint, str) and raw_hint.strip() else None
+                        self._ime_counter = raw_counter if isinstance(raw_counter, int) else None
+                        self._ime_text_sent = False
+                else:
+                    with self._state_lock:
+                        self._reset_ime_locked()
+        except Exception:
+            pass
+
+    def _inspect_raw_remote_message(self, raw_msg: bytes) -> None:
+        if RemoteMessage is None or not raw_msg:
+            return
+        msg = RemoteMessage()
+        try:
+            msg.ParseFromString(raw_msg)
+        except Exception:
+            return
+        self._handle_remote_message(msg)
+
+    def _attach_protocol_ime_hook(self, remote: Any) -> None:
+        """Wrap RemoteProtocol._handle_message so remote_ime_show_request frames update imeActive."""
+        proto = getattr(remote, "_remote_message_protocol", None)
+        if proto is None or getattr(proto, "_pcapi_ime_hooked", False):
+            return
+        orig_handle = getattr(proto, "_handle_message", None)
+        if not callable(orig_handle):
+            return
+
+        def _wrapped_handle_message(raw_msg: bytes) -> None:
+            orig_handle(raw_msg)
+            self._inspect_raw_remote_message(raw_msg)
+
+        proto._handle_message = _wrapped_handle_message
+        proto._pcapi_ime_hooked = True
+
     def _attach_remote_callbacks(self, remote: Any) -> None:
         def _on_available(available: bool) -> None:
             with self._state_lock:
                 self._connected = bool(available)
                 if not available:
                     self._is_on = False
-            if not available and self._wake_event is not None:
+                    self._reset_ime_locked()
+            if available:
+                self._attach_protocol_ime_hook(remote)
+            elif self._wake_event is not None:
                 self._wake_event.set()
 
         def _on_is_on(is_on: bool) -> None:
             with self._state_lock:
                 self._is_on = bool(is_on)
+                if not is_on:
+                    self._reset_ime_locked()
 
         def _on_current_app(app: str) -> None:
+            normalized = (app or "").strip() or None
             with self._state_lock:
-                self._current_app = (app or "").strip() or None
+                if normalized != self._current_app:
+                    self._reset_ime_locked()
+                self._current_app = normalized
 
         def _on_volume(vol_info: Any) -> None:
             if not isinstance(vol_info, dict):
@@ -740,6 +823,7 @@ class ProjectorRemoteController:
             return False
 
         self._remote = remote
+        self._attach_protocol_ime_hook(remote)
         self._sync_state_from_remote(remote, connected=True)
         if hasattr(remote, "keep_reconnecting"):
             try:
@@ -899,6 +983,7 @@ class ProjectorRemoteController:
             self._muted = None
             self._pairing_active = False
             self._last_error = None
+            self._reset_ime_locked()
         return 200, self._build_status_payload()
 
     async def _async_send_key(self, key: str, direction: str) -> tuple[bool, str | None]:
@@ -969,6 +1054,10 @@ class ProjectorRemoteController:
             is_on = self._is_on if connected else None
             pairing_active = self._pairing_active
             last_error = self._last_error
+            ime_active = bool(self._ime_active) if connected else False
+            ime_text = self._ime_text if (connected and ime_active) else None
+            ime_hint = self._ime_hint if (connected and ime_active) else None
+            ime_counter = self._ime_counter if (connected and ime_active) else None
         return {
             "ok": True,
             "available": self._remote_factory is not None,
@@ -983,6 +1072,10 @@ class ProjectorRemoteController:
             "isOn": is_on,
             "pairingActive": pairing_active,
             "adbFallbackAvailable": self._projector is not None,
+            "imeActive": ime_active,
+            "imeText": ime_text,
+            "imeHint": ime_hint,
+            "imeCounter": ime_counter,
             "error": last_error,
         }
 
@@ -1042,6 +1135,10 @@ class ProjectorRemoteController:
             except Exception:
                 sent = False
             if sent:
+                if direction != "END_LONG":
+                    with self._state_lock:
+                        if key in _IME_CLOSE_KEYS or (key == "DPAD_CENTER" and self._ime_text_sent):
+                            self._reset_ime_locked()
                 return 200, {
                     "ok": True,
                     "key": key,
@@ -1083,6 +1180,9 @@ class ProjectorRemoteController:
             except Exception:
                 sent = False
             if sent:
+                with self._state_lock:
+                    if self._ime_active:
+                        self._ime_text_sent = True
                 return 200, {
                     "ok": True,
                     "transport": "androidtvremote2",
@@ -1133,6 +1233,8 @@ class ProjectorRemoteController:
                 except Exception:
                     sent = False
                 if sent:
+                    with self._state_lock:
+                        self._reset_ime_locked()
                     return 200, {
                         "ok": True,
                         "app": resolved,
@@ -1142,6 +1244,8 @@ class ProjectorRemoteController:
 
             adb_ok, adb_detail = self._adb_fallback_launch(app_key, resolved)
             if adb_ok:
+                with self._state_lock:
+                    self._reset_ime_locked()
                 return 200, {
                     "ok": True,
                     "app": adb_detail if isinstance(adb_detail, str) and adb_detail else resolved,
@@ -1159,6 +1263,8 @@ class ProjectorRemoteController:
         # deep-links and silently ignores Android package names, so launch via ADB first.
         adb_ok, adb_detail = self._adb_fallback_launch(app_key, resolved)
         if adb_ok:
+            with self._state_lock:
+                self._reset_ime_locked()
             return 200, {
                 "ok": True,
                 "app": adb_detail if isinstance(adb_detail, str) and adb_detail else resolved,
@@ -1174,6 +1280,8 @@ class ProjectorRemoteController:
             except Exception:
                 sent = False
             if sent:
+                with self._state_lock:
+                    self._reset_ime_locked()
                 return 200, {
                     "ok": True,
                     "app": resolved,

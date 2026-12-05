@@ -310,20 +310,37 @@ def test_paired_key_text_and_launch_commands(tmp_path):
         assert res["transport"] == "androidtvremote2"
         assert active.texts_sent == ["interstellar"]
 
-        # App launch (alias + custom package)
+        # Package-name app launches use ADB first (androidtvremote2 ignores non-URL package names)
+        code, res = ctrl.handle_launch({"app": "youtube"})
+        assert code == 200
+        assert res["transport"] == "adb"
+        assert res["app"] == "com.google.android.youtube.tv"
+        assert "com.google.android.youtube.tv" in proj.launched_packages
+
+        code, res = ctrl.handle_launch({"app": "jellyfin"})
+        assert code == 200
+        assert res["transport"] == "adb"
+        assert res["app"] == "com.neekhar.jellyfinprojectortv"
+        assert proj.jellyfin_launched is True
+
+        # URL deep-link launches go directly through androidtvremote2
+        code, res = ctrl.handle_launch({"app": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"})
+        assert code == 200
+        assert res["transport"] == "androidtvremote2"
+        assert active.apps_launched == ["https://www.youtube.com/watch?v=dQw4w9WgXcQ"]
+
+        # When ADB is unavailable, known apps fall back to androidtvremote2 with their deep-link URL
+        proj.adb_ok = False
         code, res = ctrl.handle_launch({"app": "youtube"})
         assert code == 200
         assert res["transport"] == "androidtvremote2"
-        assert res["app"] == "com.google.android.youtube.tv"
+        assert res["deepLink"] == "https://www.youtube.com"
+        assert active.apps_launched[-1] == "https://www.youtube.com"
+
+        # Package with no known deep-link returns 503 when ADB is unavailable
         code, res = ctrl.handle_launch({"app": "jellyfin"})
-        assert code == 200
-        assert res["app"] == "com.neekhar.jellyfinprojectortv"
-        assert active.apps_launched == [
-            "com.google.android.youtube.tv",
-            "com.neekhar.jellyfinprojectortv",
-        ]
-        # ADB should never have been touched while paired & connected
-        assert proj.adb_cmds == []
+        assert code == 503
+        assert res["ok"] is False
     finally:
         ctrl.stop()
 

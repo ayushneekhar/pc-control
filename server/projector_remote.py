@@ -193,6 +193,20 @@ APP_LABELS: dict[str, str] = {
     "com.android.vending": "Play Store",
 }
 
+APP_DEEP_LINKS: dict[str, str] = {
+    "youtube": "https://www.youtube.com",
+    "com.google.android.youtube.tv": "https://www.youtube.com",
+    "netflix": "https://www.netflix.com/title",
+    "com.netflix.ninja": "https://www.netflix.com/title",
+    "spotify": "https://open.spotify.com",
+    "com.spotify.tv.android": "https://open.spotify.com",
+    "prime": "https://app.primevideo.com",
+    "primevideo": "https://app.primevideo.com",
+    "com.amazon.amazonvideo.livingroom": "https://app.primevideo.com",
+    "playstore": "https://play.google.com/store",
+    "com.android.vending": "https://play.google.com/store",
+}
+
 _SAFE_PACKAGE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 
@@ -1109,19 +1123,40 @@ class ProjectorRemoteController:
         else:
             return 400, {"ok": False, "error": f"invalid app identifier: {app_input!r}"}
 
-        if self._is_paired_on_disk():
-            try:
-                sent, _err = self._run_coro(self._async_launch_app(resolved), timeout=4.0)
-            except Exception:
-                sent = False
-            if sent:
+        is_url_target = bool(_URL_SCHEME_RE.match(resolved))
+
+        if is_url_target:
+            # URL deep-links work natively via androidtvremote2 RemoteAppLinkLaunchRequest.
+            if self._is_paired_on_disk():
+                try:
+                    sent, _err = self._run_coro(self._async_launch_app(resolved), timeout=4.0)
+                except Exception:
+                    sent = False
+                if sent:
+                    return 200, {
+                        "ok": True,
+                        "app": resolved,
+                        "label": friendly_app_label(resolved),
+                        "transport": "androidtvremote2",
+                    }
+
+            adb_ok, adb_detail = self._adb_fallback_launch(app_key, resolved)
+            if adb_ok:
                 return 200, {
                     "ok": True,
-                    "app": resolved,
+                    "app": adb_detail if isinstance(adb_detail, str) and adb_detail else resolved,
                     "label": friendly_app_label(resolved),
-                    "transport": "androidtvremote2",
+                    "transport": "adb",
                 }
 
+            return 503, {
+                "ok": False,
+                "app": resolved,
+                "error": f"Failed to launch {resolved} ({adb_detail})",
+            }
+
+        # Package-name targets: androidtvremote2's RemoteAppLinkLaunchRequest only accepts URL
+        # deep-links and silently ignores Android package names, so launch via ADB first.
         adb_ok, adb_detail = self._adb_fallback_launch(app_key, resolved)
         if adb_ok:
             return 200, {
@@ -1130,6 +1165,22 @@ class ProjectorRemoteController:
                 "label": friendly_app_label(resolved),
                 "transport": "adb",
             }
+
+        # If ADB is unavailable, fall back to androidtvremote2 using a known URL deep-link.
+        deep_link = APP_DEEP_LINKS.get(app_key) or APP_DEEP_LINKS.get(resolved.lower())
+        if deep_link and self._is_paired_on_disk():
+            try:
+                sent, _err = self._run_coro(self._async_launch_app(deep_link), timeout=4.0)
+            except Exception:
+                sent = False
+            if sent:
+                return 200, {
+                    "ok": True,
+                    "app": resolved,
+                    "deepLink": deep_link,
+                    "label": friendly_app_label(resolved),
+                    "transport": "androidtvremote2",
+                }
 
         return 503, {
             "ok": False,

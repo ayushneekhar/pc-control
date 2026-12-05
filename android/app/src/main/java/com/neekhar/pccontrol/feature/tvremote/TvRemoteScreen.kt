@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -309,7 +310,7 @@ fun TvRemoteScreen(
                     Icon(
                         imageVector = Icons.Rounded.Tv,
                         contentDescription = "Switch TV",
-                        tint = if (state.connected) colors.accent else colors.textDim,
+                        tint = if (state.connected || remoteStatus?.connected == true) colors.accent else colors.textDim,
                         modifier = Modifier.size(14.dp),
                     )
                     Text(
@@ -347,6 +348,7 @@ fun TvRemoteScreen(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
+                    .imePadding()
                     .verticalScroll(rememberScrollState())
                     .padding(
                         start = horizontalPad,

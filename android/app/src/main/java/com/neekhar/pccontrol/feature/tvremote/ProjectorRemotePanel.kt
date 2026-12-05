@@ -34,8 +34,6 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.automirrored.rounded.Backspace
-import androidx.compose.material.icons.automirrored.rounded.KeyboardReturn
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
@@ -267,8 +265,6 @@ fun ProjectorRemotePanel(
                         }
                     }
                 },
-                onBackspace = { onSendKey("DEL", "SHORT") },
-                onEnter = { onSendKey("ENTER", "SHORT") },
             )
         }
 
@@ -1121,8 +1117,6 @@ private fun ProjectorKeyboardBar(
     sending: Boolean,
     onValueChange: (String) -> Unit,
     onSendText: () -> Unit,
-    onBackspace: () -> Unit,
-    onEnter: () -> Unit,
 ) {
     val colors = LocalPcColors.current
     val haptic = LocalHapticFeedback.current
@@ -1141,93 +1135,65 @@ private fun ProjectorKeyboardBar(
         contentPadding = PaddingValues(12.dp),
         modifier = Modifier.bringIntoViewRequester(bringIntoViewRequester),
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                PcCompactTextField(
-                    value = value,
-                    onValueChange = onValueChange,
-                    placeholder = "Type into TV search box…",
-                    enabled = !sending,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(
-                        onSend = {
-                            if (value.isNotEmpty()) {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onSendText()
-                            }
-                        },
-                    ),
-                    modifier = Modifier
-                        .weight(1f)
-                        .focusRequester(focusRequester)
-                        .onFocusChanged { focusState ->
-                            if (focusState.isFocused) {
-                                scope.launch {
-                                    delay(220L)
-                                    bringIntoViewRequester.bringIntoView()
-                                }
-                            }
-                        },
-                )
-                Box(
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(RoundedCornerShape(PcDimens.RadiusMd))
-                        .background(
-                            if (value.isNotEmpty() && !sending) colors.accent else colors.surfaceRaised,
-                        )
-                        .pcPointerHand()
-                        .clickable(enabled = value.isNotEmpty() && !sending, role = Role.Button) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            PcCompactTextField(
+                value = value,
+                onValueChange = onValueChange,
+                placeholder = "Type into TV search box…",
+                enabled = !sending,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(
+                    onSend = {
+                        if (value.isNotEmpty()) {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onSendText()
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (sending) {
-                        CircularProgressIndicator(
-                            color = colors.accent,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.Send,
-                            contentDescription = "Send text to projector",
-                            tint = if (value.isNotEmpty()) colors.onAccent else colors.textFaint,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        }
+                    },
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .focusRequester(focusRequester)
+                    .onFocusChanged { focusState ->
+                        if (focusState.isFocused) {
+                            scope.launch {
+                                delay(220L)
+                                bringIntoViewRequester.bringIntoView()
+                            }
+                        }
+                    },
+            )
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(PcDimens.RadiusMd))
+                    .background(
+                        if (value.isNotEmpty() && !sending) colors.accent else colors.surfaceRaised,
+                    )
+                    .pcPointerHand()
+                    .clickable(enabled = value.isNotEmpty() && !sending, role = Role.Button) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onSendText()
+                    },
+                contentAlignment = Alignment.Center,
             ) {
-                PcButton(
-                    label = "Backspace",
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onBackspace()
-                    },
-                    variant = PcButtonVariant.Subtle,
-                    icon = Icons.AutoMirrored.Rounded.Backspace,
-                    modifier = Modifier.weight(1f),
-                )
-                PcButton(
-                    label = "Enter",
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onEnter()
-                    },
-                    variant = PcButtonVariant.Subtle,
-                    icon = Icons.AutoMirrored.Rounded.KeyboardReturn,
-                    modifier = Modifier.weight(1f),
-                )
+                if (sending) {
+                    CircularProgressIndicator(
+                        color = colors.accent,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(18.dp),
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.Send,
+                        contentDescription = "Send text to projector",
+                        tint = if (value.isNotEmpty()) colors.onAccent else colors.textFaint,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
             }
         }
     }

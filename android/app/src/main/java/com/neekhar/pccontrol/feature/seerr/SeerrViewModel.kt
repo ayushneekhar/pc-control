@@ -472,12 +472,17 @@ class SeerrViewModel(
     }
 
     fun toggleSearchExpanded() {
-        val currentlyExpanded = _uiState.value.searchExpanded
-        if (currentlyExpanded) {
+        if (_uiState.value.isSearchMode) {
             clearSearch()
         } else {
             _uiState.update { it.copy(searchExpanded = true) }
         }
+    }
+
+    fun exitSearchIfActive(): Boolean {
+        if (!_uiState.value.isSearchMode) return false
+        clearSearch()
+        return true
     }
 
     fun onQueryChange(value: String) {
@@ -1085,6 +1090,7 @@ class SeerrViewModel(
         _uiState.update { it.copy(searching = true, error = null) }
         when (val res = repository.search(query)) {
             is ApiResult.Success -> {
+                if (_uiState.value.query.trim() != query) return
                 _uiState.update {
                     it.copy(
                         searching = false,
@@ -1094,6 +1100,7 @@ class SeerrViewModel(
                 }
             }
             is ApiResult.Error -> {
+                if (_uiState.value.query.trim() != query) return
                 _uiState.update {
                     it.copy(
                         searching = false,

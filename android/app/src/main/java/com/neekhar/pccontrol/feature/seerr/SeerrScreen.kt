@@ -1,5 +1,6 @@
 package com.neekhar.pccontrol.feature.seerr
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -292,6 +293,17 @@ fun SeerrScreen(
         }
     }
 
+    val isSearchActive = state.isSearchMode || state.searchResults != null || state.query.isNotBlank()
+    val exitSearch: () -> Unit = {
+        focusManager.clearFocus()
+        keyboard?.hide()
+        viewModel.clearSearch()
+    }
+
+    BackHandler(enabled = isSearchActive) {
+        exitSearch()
+    }
+
     val statusText = when {
         !state.playOnTvNotice.isNullOrBlank() -> state.playOnTvNotice
         !state.error.isNullOrBlank() -> "Offline"
@@ -318,7 +330,13 @@ fun SeerrScreen(
                 statusText = statusText,
                 statusTone = statusTone,
                 showStatusDot = statusText != null,
-                onBack = onBack,
+                onBack = {
+                    if (isSearchActive) {
+                        exitSearch()
+                    } else {
+                        onBack()
+                    }
+                },
                 actions = {
                     PcIconButton(
                         icon = if (state.isSearchMode) Icons.Rounded.Close else Icons.Rounded.Search,

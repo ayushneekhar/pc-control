@@ -73,7 +73,7 @@ object ProposedPlanParser {
         RegexOption.IGNORE_CASE,
     )
     private val PLAN_HEADING_REGEX = Regex(
-        """(?m)^(?:#{1,4}\s+|\*\*)(?:proposed\s+plan|implementation\s+plan|execution\s+plan|action\s+plan|plan\s+of\s+action|step-by-step\s+plan)(?:\*\*)?:?\s*(.*)$""",
+        """(?m)^(?:#{1,4}[ \t]+|\*\*)(?:proposed[ \t]+plan|implementation[ \t]+plan|execution[ \t]+plan|action[ \t]+plan|plan[ \t]+of[ \t]+action|step-by-step[ \t]+plan)(?:\*\*)?:?[ \t]*([^\r\n]*)$""",
         RegexOption.IGNORE_CASE,
     )
     private val NUMBERED_STEP_REGEX = Regex("""^\s*(\d+)[.)]\s+(.+)$""")

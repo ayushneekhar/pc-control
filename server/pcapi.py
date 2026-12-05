@@ -82,12 +82,15 @@ import http_pool as http_pool_mod  # noqa: E402
 import link_preview as link_preview_mod  # noqa: E402
 import projector as projector_mod  # noqa: E402
 import subtitle_offset as subtitle_offset_mod  # noqa: E402
+import t3client as t3client_mod  # noqa: E402
+import usage as usage_mod  # noqa: E402
 import watch as watch_mod  # noqa: E402
 
 CHAT = None
 WATCH = None
 SUBTITLE_OFFSETS = None
 PROJECTOR = None
+T3_OAUTH_WATCHER = None
 
 
 def _projector_controller():
@@ -1755,125 +1758,97 @@ VPN = None
 
 # ---------------------------------------------------------------- always-on PC agent switch (/pc/api/agent)
 
+AGENT_ENGINE_FILE = os.environ.get("PCAPI_AGENT_ENGINE_FILE", os.path.join(HOME, "remote-pc", "agent-engine"))
 AGENT_SWITCH = os.environ.get("PCAPI_AGENT_SWITCH", os.path.join(HOME, "remote-pc", "bin", "agent-switch"))
 AGENT_OPTIONS = (
     {"id": "claude", "label": "Claude", "model": "Opus 5.5"},
     {"id": "gemini", "label": "Gemini", "model": "Gemini 4 Neon"},
 )
 AGENT_ENGINES = frozenset(o["id"] for o in AGENT_OPTIONS)
-AGENT_SWITCH_TTL = 35.0          # s, how long switching=True stays set while waiting for the target unit
+AGENT_SWITCH_TTL = 35.0
 
 
 class AgentManager:
-    """Switch the always-on PC agent between Claude (pc-agent.service) and Gemini (gemini-agent.service)
-    via ~/remote-pc/bin/agent-switch. Switches launch detached via `systemd-run --user --collect --quiet`
-    so they outlive the request even if the calling agent itself is being stopped."""
+    """Manage active PC agent engine ('claude' or 'gemini') via atomic config flip on ~/remote-pc/agent-engine.
 
-    def __init__(self, script=None, run_fn=None, clock=time.monotonic, switch_ttl=AGENT_SWITCH_TTL):
+    Both Claude and Gemini run on persistent T3 Code threads inside pc-api, so switching engines
+    is an instant config flip with zero systemd service toggling.
+    """
+
+    def __init__(self, engine_file=None, script=None, run_fn=None, clock=time.monotonic, switch_ttl=AGENT_SWITCH_TTL):
+        self.engine_file = engine_file
         self.script = script
         self.run_fn = run_fn
         self.clock = clock
         self.switch_ttl = switch_ttl
         self.lock = threading.Lock()
-        self._switch_target = None
-        self._switch_until = 0.0
 
-    def _script_path(self):
-        p = self.script if self.script is not None else AGENT_SWITCH
+    def _engine_path(self):
+        p = self.engine_file if self.engine_file is not None else AGENT_ENGINE_FILE
         return os.path.abspath(os.path.expanduser(p))
 
-    def _is_available(self, path):
-        return os.path.isfile(path) and os.access(path, os.X_OK)
+    def _read_engine(self):
+        try:
+            with open(self._engine_path(), "r", encoding="utf-8") as f:
+                val = f.read().strip().lower()
+            if val in AGENT_ENGINES:
+                return val
+        except OSError:
+            pass
+        return "claude"
 
-    def _run(self, argv, timeout=5):
-        fn = self.run_fn or subprocess.run
-        return fn(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    def _write_engine(self, engine):
+        path = self._engine_path()
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(f"{engine}\n")
+                f.flush()
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
 
     @staticmethod
     def _options():
         return [dict(o) for o in AGENT_OPTIONS]
 
-    def _unavailable(self):
+    def _build_state(self, engine):
         return {
-            "engine": "claude",
-            "claude_active": False,
-            "gemini_active": False,
-            "available": False,
+            "engine": engine,
+            "claude_active": engine == "claude",
+            "gemini_active": engine == "gemini",
+            "available": True,
             "switching": False,
             "options": self._options(),
         }
 
     def status(self, timeout=5):
-        path = self._script_path()
-        if not self._is_available(path):
-            with self.lock:
-                self._switch_target = None
-                self._switch_until = 0.0
-            return self._unavailable()
-        try:
-            r = self._run([path, "status"], timeout=timeout)
-        except FileNotFoundError:
-            with self.lock:
-                self._switch_target = None
-                self._switch_until = 0.0
-            return self._unavailable()
-        if r.returncode != 0:
-            raise RuntimeError(clip((r.stderr or r.stdout or f"exit {r.returncode}").strip(), 200))
-        try:
-            d = json.loads(r.stdout or "{}")
-        except ValueError as e:
-            raise RuntimeError(f"bad agent-switch JSON: {e}")
-        if not isinstance(d, dict):
-            raise RuntimeError("agent-switch JSON must be an object")
-        engine = d.get("engine") if d.get("engine") in AGENT_ENGINES else "claude"
-        claude_active = bool(d.get("claude_active", False))
-        gemini_active = bool(d.get("gemini_active", False))
-        now = self.clock()
         with self.lock:
-            switching = False
-            if self._switch_target is not None:
-                target = self._switch_target
-                target_active = claude_active if target == "claude" else gemini_active
-                other_active = gemini_active if target == "claude" else claude_active
-                if (target_active and not other_active) or now >= self._switch_until:
-                    self._switch_target = None
-                    self._switch_until = 0.0
-                else:
-                    switching = True
-        return {
-            "engine": engine,
-            "claude_active": claude_active,
-            "gemini_active": gemini_active,
-            "available": True,
-            "switching": switching,
-            "options": self._options(),
-        }
+            engine = self._read_engine()
+        return self._build_state(engine)
 
     def switch(self, engine, timeout=10):
         if not isinstance(engine, str) or engine not in AGENT_ENGINES:
             return 400, {"error": "engine must be 'claude' or 'gemini'"}
-        path = self._script_path()
-        if not self._is_available(path):
-            return 503, {"error": "agent-switch is not installed"}
-        argv = ["systemd-run", "--user", "--collect", "--quiet", path, engine]
         try:
-            r = self._run(argv, timeout=timeout)
-        except Exception as e:
+            with self.lock:
+                self._write_engine(engine)
+        except OSError as e:
             return 502, {"error": clip(f"agent switch failed: {e}", 240)}
-        if r.returncode != 0:
-            detail = (r.stderr or r.stdout or f"exit {r.returncode}").strip()
-            return 502, {"error": clip(f"agent switch failed: {detail}", 240)}
-        with self.lock:
-            self._switch_target = engine
-            self._switch_until = self.clock() + self.switch_ttl
-        return 202, {
-            "engine": engine,
-            "claude_active": False,
-            "gemini_active": False,
-            "available": True,
-            "switching": True,
-            "options": self._options(),
-        }
+        if CHAT is not None:
+            try:
+                CHAT._emit("state", {"running": CHAT.is_running(), "engine": engine, "ts": int(time.time())})
+            except Exception:
+                pass
+        return 200, self._build_state(engine)
 
 
 def agent_health(timeout=None):
@@ -2017,29 +1992,11 @@ def _is_rate_limit_error(acc):
 
 
 def _list_t3_antigravity_instances(t3_settings_path=None, t3_providers_dir=None, email_map=None):
-    settings_p = os.path.expanduser(t3_settings_path if t3_settings_path is not None else T3_SETTINGS_FILE)
-    providers_p = os.path.expanduser(t3_providers_dir if t3_providers_dir is not None else T3_PROVIDERS_DIR)
-    raw = _read_json_file(settings_p)
-    providers = raw.get("providerInstances") if isinstance(raw, dict) else None
-    if not isinstance(providers, dict):
-        return []
-    out = []
-    for iid, entry in providers.items():
-        if not isinstance(entry, dict):
-            continue
-        if entry.get("driver") != "antigravity" or entry.get("enabled") is False:
-            continue
-        inst_id = str(iid)
-        label = str(entry.get("displayName") or inst_id)
-        digest = hashlib.sha256(inst_id.encode("utf-8")).hexdigest()
-        tok = os.path.join(providers_p, digest, "antigravity-acp", "antigravity-oauth-token")
-        try:
-            signed_in = os.path.isfile(tok) and os.path.getsize(tok) > 0
-        except OSError:
-            signed_in = False
-        email = (email_map or {}).get(inst_id)
-        out.append({"id": inst_id, "label": label, "signed_in": signed_in, "email": email})
-    return out
+    return t3client_mod.list_t3_antigravity_instances(
+        t3_settings_path=t3_settings_path if t3_settings_path is not None else T3_SETTINGS_FILE,
+        t3_providers_dir=t3_providers_dir if t3_providers_dir is not None else T3_PROVIDERS_DIR,
+        email_map=email_map,
+    )
 
 
 _DURATION_PART_RE = re.compile(r"(\d+)\s*([dhms])", re.IGNORECASE)
@@ -2228,12 +2185,13 @@ def _normalize_usage_report(raw, claude_config_path=None, claude_creds_path=None
 
 
 class AgentUsageManager:
-    """Query ~/remote-pc/bin/ai-usage --json with disk persistence and stale-while-revalidate."""
+    """Query usage directly via `server/usage.py` (in-process, no subprocess fork) with disk cache & SWR."""
 
-    def __init__(self, script=None, run_fn=None, clock=time.monotonic, ttl=AGENT_USAGE_CACHE_TTL,
+    def __init__(self, script=None, run_fn=None, collect_fn=None, clock=time.monotonic, ttl=AGENT_USAGE_CACHE_TTL,
                  claude_config_path=None, claude_creds_path=None, cache_path=None, on_update=None):
         self.script = script
         self.run_fn = run_fn
+        self.collect_fn = collect_fn
         self.clock = clock
         self.ttl = ttl
         self.claude_config_path = claude_config_path
@@ -2312,21 +2270,33 @@ class AgentUsageManager:
 
     def _fetch_and_store(self, timeout=45):
         with self._fetch_lock:
-            path = self._script_path()
-            if not self._is_available(path):
-                return 503, {"error": "ai-usage is not installed"}
-            try:
-                r = self._run([path, "--json"], timeout=timeout)
-            except Exception as e:
-                return 502, {"error": clip(f"ai-usage failed: {e}", 240)}
-            stdout = (r.stdout or "").strip()
-            if not stdout:
-                detail = (r.stderr or f"exit {r.returncode}").strip()
-                return 502, {"error": clip(f"ai-usage failed: {detail}", 240)}
-            try:
-                raw = json.loads(stdout)
-            except ValueError as e:
-                return 502, {"error": clip(f"bad ai-usage JSON: {e}", 240)}
+            if self.run_fn is not None or self.script is not None:
+                path = self._script_path()
+                if not self._is_available(path):
+                    return 503, {"error": "ai-usage is not installed"}
+                try:
+                    r = self._run([path, "--json"], timeout=timeout)
+                except Exception as e:
+                    return 502, {"error": clip(f"ai-usage failed: {e}", 240)}
+                stdout = (r.stdout or "").strip()
+                if not stdout:
+                    detail = (r.stderr or f"exit {r.returncode}").strip()
+                    return 502, {"error": clip(f"ai-usage failed: {detail}", 240)}
+                try:
+                    raw = json.loads(stdout)
+                except ValueError as e:
+                    return 502, {"error": clip(f"bad ai-usage JSON: {e}", 240)}
+            else:
+                collector = self.collect_fn or usage_mod.collect_all_usage
+                try:
+                    kwargs = {"timeout": min(float(timeout), 20.0)}
+                    if self.claude_config_path is not None:
+                        kwargs["claude_config"] = usage_mod.Path(os.path.expanduser(self.claude_config_path))
+                    if self.claude_creds_path is not None:
+                        kwargs["claude_creds"] = usage_mod.Path(os.path.expanduser(self.claude_creds_path))
+                    raw = collector(**kwargs)
+                except Exception as e:
+                    return 502, {"error": clip(f"usage collection failed: {e}", 240)}
             if not isinstance(raw, dict):
                 return 502, {"error": "ai-usage JSON must be an object"}
 
@@ -2456,25 +2426,25 @@ class AgentSettingsManager:
     def _claude_thread_file(self):
         if self.claude_thread_file is not None:
             return os.path.expanduser(self.claude_thread_file)
-        if self.claude_path is not None:
-            return None
-        return os.path.expanduser(chat_mod.CLAUDE_T3_THREAD_FILE)
+        return None
 
     def _gemini_thread_file(self):
         if self.gemini_thread_file is not None:
             return os.path.expanduser(self.gemini_thread_file)
-        if self.gemini_path is not None:
-            return None
-        return os.path.expanduser(chat_mod.T3_THREAD_FILE)
+        return None
 
     def _configure_t3_thread(self, engine):
         """Best-effort: apply updated model/effort settings to an active T3 Code thread."""
         tf = self._claude_thread_file() if engine == "claude" else self._gemini_thread_file()
-        if not tf:
-            return False
-        state = _read_json_file(tf)
-        thread_id = state.get("thread_id")
-        if not isinstance(thread_id, str) or not thread_id.strip():
+        thread_id = None
+        if tf:
+            state = _read_json_file(tf)
+            raw_tid = state.get("thread_id")
+            if isinstance(raw_tid, str) and raw_tid.strip():
+                thread_id = raw_tid.strip()
+        elif (engine == "claude" and self.claude_path is None) or (engine == "gemini" and self.gemini_path is None):
+            thread_id = chat_mod.read_active_thread_id(engine)
+        if not thread_id:
             return False
         model_sel = (
             chat_mod.build_claude_model_selection(self._claude_file())
@@ -2482,10 +2452,10 @@ class AgentSettingsManager:
             else chat_mod.build_gemini_model_selection(self._gemini_file())
         )
         try:
-            client = self.t3_client or chat_mod.T3Client(timeout=5.0)
+            client = self.t3_client or t3client_mod.get_shared_client()
             client.call_tool(
                 "t3_thread_configure",
-                {"threadId": thread_id.strip(), "modelSelection": model_sel},
+                {"threadId": thread_id, "modelSelection": model_sel},
             )
             return True
         except Exception:
@@ -2895,6 +2865,125 @@ class UsageAlertWatcher:
                 self.check_activity()
             except Exception as e:
                 print(f"usage-alert-watcher: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+            self.stop.wait(self.poll_interval)
+
+
+# ---------------------------------------------------------------- T3 OAuth expiry alert watcher
+
+T3_OAUTH_ALERT_STATE_FILE = os.environ.get(
+    "PCAPI_T3_OAUTH_ALERT_STATE", os.path.join(DATA_DIR, "t3-oauth-alert-state.json")
+)
+T3_OAUTH_ALERT_TIERS_HOURS = (72, 24, 4, 0)
+
+
+class T3OAuthExpiryWatcher:
+    """Monitors `~/.claude/.credentials.json` (`mcpOAuth['t3|*'].expiresAt`) and alerts at 72h / 24h / 4h."""
+
+    def __init__(
+        self,
+        notify,
+        *,
+        credentials_file=None,
+        state_file=None,
+        poll_interval=1800.0,
+        clock=time.time,
+    ):
+        self.notify = notify
+        self.credentials_file = credentials_file
+        self.state_file = state_file
+        self.poll_interval = float(poll_interval)
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self._state = self._load_state()
+
+    def _creds_path(self):
+        p = self.credentials_file if self.credentials_file is not None else t3client_mod.T3_CREDENTIALS_FILE
+        return os.path.expanduser(p)
+
+    def _state_path(self):
+        p = self.state_file if self.state_file is not None else T3_OAUTH_ALERT_STATE_FILE
+        return os.path.expanduser(p) if p else ""
+
+    def _load_state(self):
+        p = self._state_path()
+        if not p:
+            return {}
+        raw = _read_json_file(p, default={})
+        return dict(raw) if isinstance(raw, dict) else {}
+
+    def _save_state(self, state):
+        p = self._state_path()
+        if not p:
+            return
+        try:
+            _write_json_atomic(p, state, mode=0o600)
+        except OSError:
+            pass
+
+    def _send(self, title, body):
+        fn = getattr(self.notify, "send_async", None) or getattr(self.notify, "send", None)
+        if fn:
+            fn("system", title, body)
+
+    def check_once(self):
+        """Check T3 OAuth expiry once; returns list of `(tier_label, title, body)` alerts sent."""
+        exp_ms = t3client_mod.read_t3_oauth_expiry_ms(self._creds_path())
+        if exp_ms is None:
+            return []
+        now_s = float(self.clock())
+        rem_s = (exp_ms / 1000.0) - now_s
+        rem_h = rem_s / 3600.0
+        exp_dt = datetime.datetime.fromtimestamp(exp_ms / 1000.0, tz=datetime.timezone.utc)
+        exp_iso = exp_dt.strftime("%Y-%m-%d %H:%M UTC")
+
+        # Determine the most urgent crossed threshold (0h = expired, 4h, 24h, 72h).
+        crossed_tier = None
+        for tier_h in sorted(T3_OAUTH_ALERT_TIERS_HOURS):
+            if rem_h <= tier_h:
+                crossed_tier = tier_h
+                break
+        if crossed_tier is None:
+            return []
+
+        token_key = str(exp_ms)
+        tier_label = "expired" if crossed_tier == 0 else f"{crossed_tier}h"
+        with self.lock:
+            sent_for_token = self._state.get(token_key)
+            if not isinstance(sent_for_token, list):
+                # New token expiry -> prune stale keys and start fresh.
+                self._state = {token_key: []}
+                sent_for_token = self._state[token_key]
+            if tier_label in sent_for_token:
+                return []
+            # Mark this tier and any less-urgent tiers as handled for this token.
+            for t in T3_OAUTH_ALERT_TIERS_HOURS:
+                if t >= crossed_tier:
+                    lbl = "expired" if t == 0 else f"{t}h"
+                    if lbl not in sent_for_token:
+                        sent_for_token.append(lbl)
+            self._save_state(dict(self._state))
+
+        if crossed_tier == 0:
+            title = "T3 MCP OAuth token expired"
+            body = f"T3 Code MCP OAuth token expired at {exp_iso}. Re-authenticate T3 MCP to restore chat & glue."
+        else:
+            hrs_left = max(1, int(round(rem_h)))
+            title = f"T3 MCP OAuth expires in ~{hrs_left}h"
+            body = f"T3 Code MCP OAuth token expires at {exp_iso} ({tier_label} alert). Re-authenticate before expiry."
+        self._send(title, body)
+        return [(tier_label, title, body)]
+
+    def start(self):
+        threading.Thread(target=self._loop, daemon=True, name="t3-oauth-expiry-watcher").start()
+        return self
+
+    def _loop(self):
+        while not self.stop.is_set():
+            try:
+                self.check_once()
+            except Exception as e:
+                print(f"t3-oauth-expiry-watcher: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
             self.stop.wait(self.poll_interval)
 
 
@@ -8685,6 +8774,10 @@ class H(BaseHTTPRequestHandler):
 
         is_hook = method == "POST" and bool(re.fullmatch(r"/pc/api/hook/(radarr|sonarr|seerr|jellyfin)", path))
         is_chat_push = method == "POST" and path == "/pc/api/chat/push"
+        is_chat_local_ctrl = (
+            (method == "POST" and path in ("/pc/api/chat/wake", "/pc/api/chat/watch-thread"))
+            or (method == "GET" and path == "/pc/api/chat/watch-thread")
+        )
         is_ota_trigger = method == "POST" and path == "/pc/api/ota/trigger"
         is_public_config = method == "GET" and path == "/pc/api/public-config"
         is_apex = (
@@ -8713,7 +8806,7 @@ class H(BaseHTTPRequestHandler):
                         self.close_connection = True
                 return self.send_json(401, {"error": "bad or missing apex sync token"})
             auth_mode = "apex_token"
-        elif is_chat_push or is_ota_trigger:
+        elif is_chat_push or is_chat_local_ctrl or is_ota_trigger:
             if not (self._is_plain_local() and local_token_authorized(self.headers)):
                 return self.send_json(403, {"error": "local token required"})
             auth_mode = "local"
@@ -8973,6 +9066,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(*_chat_manager().handle_get_pending_requests(qs))
             if path == "/api/chat/queue":
                 return self.send_json(*_chat_manager().handle_get_queue(qs))
+            if path == "/api/chat/watch-thread":
+                return self.send_json(*_chat_manager().handle_list_watched_threads())
             m = re.fullmatch(r"/api/chat/file/([0-9a-f]{16})", path)
             if m:
                 res = _chat_manager().handle_get_file(m.group(1))
@@ -9136,6 +9231,10 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(*_chat_manager().handle_delete_queued(b))
             if path == "/api/chat/push":
                 return self.send_json(*_chat_manager().handle_push(b))
+            if path == "/api/chat/wake":
+                return self.send_json(*_chat_manager().handle_wake(b))
+            if path == "/api/chat/watch-thread":
+                return self.send_json(*_chat_manager().handle_watch_thread(b))
             if path == "/api/chat/new":
                 return self.send_json(*_chat_manager().handle_new(b))
             if path == "/api/chat/stop":
@@ -9491,7 +9590,7 @@ class Server(ThreadingHTTPServer):
 
 
 def main():
-    global HUB, PUSH, NOTIFY, DOWNLOADS, WATCHER, VPN, USAGE_ALERTS, KEYRING, CHAT
+    global HUB, PUSH, NOTIFY, DOWNLOADS, WATCHER, VPN, USAGE_ALERTS, T3_OAUTH_WATCHER, KEYRING, CHAT
     PUSH = Push()
     NOTIFY = Notify(PUSH)
     CHAT = chat_mod.ChatManager(notify=NOTIFY, watch_t3_events=True)
@@ -9500,6 +9599,7 @@ def main():
     USAGE_ALERTS = UsageAlertWatcher(NOTIFY, AGENT_USAGE, AGENT_SETTINGS)
     AGENT_USAGE.on_update = USAGE_ALERTS.evaluate
     USAGE_ALERTS.start()
+    T3_OAUTH_WATCHER = T3OAuthExpiryWatcher(NOTIFY).start()
     KEYRING = KeyringManager(NOTIFY)
     hook_secret()
     local_token()

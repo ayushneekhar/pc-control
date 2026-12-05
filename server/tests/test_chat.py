@@ -629,67 +629,6 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(wait_calls[0].get("runId"), "run-6")
             self.assertEqual(read_after_positions, [10, 14])
 
-    def test_claude_cli_adapter_continue_and_fresh(self):
-        seen_argvs = []
-
-        def fake_run(argv, **kwargs):
-            seen_argvs.append(argv)
-            return subprocess.CompletedProcess(
-                argv, 0, stdout=json.dumps({"result": "Claude says hi"}), stderr=""
-            )
-
-        with tempfile.TemporaryDirectory() as tmp:
-            cfg = os.path.join(tmp, "settings.json")
-            with open(cfg, "w", encoding="utf-8") as f:
-                json.dump({"model": "claude-opus-4-6", "effort": "high"}, f)
-            adapter = chat_mod.ClaudeCliAdapter(
-                workdir=tmp,
-                settings_file=cfg,
-                oauth_token_file=os.path.join(tmp, "missing-tok"),
-                run_fn=fake_run,
-            )
-            self.assertEqual(adapter.send("hello", fresh=False), "Claude says hi")
-            self.assertIn("--continue", seen_argvs[-1])
-            self.assertIn("--model", seen_argvs[-1])
-
-            self.assertEqual(adapter.send("reset", fresh=True), "Claude says hi")
-            self.assertNotIn("--continue", seen_argvs[-1])
-
-    def test_claude_cli_adapter_forwards_attachment_paths(self):
-        seen_argvs = []
-
-        def fake_run(argv, **kwargs):
-            seen_argvs.append(argv)
-            return subprocess.CompletedProcess(
-                argv, 0, stdout=json.dumps({"result": "Looked at file"}), stderr=""
-            )
-
-        with tempfile.TemporaryDirectory() as tmp:
-            adapter = chat_mod.ClaudeCliAdapter(
-                workdir=tmp,
-                settings_file=os.path.join(tmp, "none.json"),
-                oauth_token_file=os.path.join(tmp, "missing-tok"),
-                run_fn=fake_run,
-            )
-            reply = adapter.send(
-                "Check this",
-                fresh=False,
-                attachments=[
-                    {"path": "/tmp/a_photo.png"},
-                    {"path": "/tmp/b_notes.txt"},
-                ],
-            )
-            self.assertEqual(reply, "Looked at file")
-            prompt_arg = seen_argvs[-1][seen_argvs[-1].index("-p") + 1]
-            self.assertIn("Check this", prompt_arg)
-            self.assertIn("[attachment: /tmp/a_photo.png]", prompt_arg)
-            self.assertIn("[attachment: /tmp/b_notes.txt]", prompt_arg)
-
-            # Empty text with attachment only
-            adapter.send("", fresh=False, attachments=[{"path": "/tmp/only.png"}])
-            prompt_only = seen_argvs[-1][seen_argvs[-1].index("-p") + 1]
-            self.assertEqual(prompt_only, "[attachment: /tmp/only.png]")
-
     def test_t3_gemini_adapter_uploads_and_sends_attachments_and_falls_back(self):
         with tempfile.TemporaryDirectory() as tmp:
             tf = os.path.join(tmp, "t3-thread.json")
@@ -1220,117 +1159,6 @@ class ClaudeStreamProgressTests(unittest.TestCase):
                     hook_mod.describe_claude_tool(name, inp),
                     f"Mismatch for {name}({inp})",
                 )
-
-    def test_claude_cli_adapter_streams_real_fixture_and_isolates_app_origin(self):
-        import io
-
-        fixture = Path(__file__).resolve().parent / "fixtures" / "claude_stream_sample.jsonl"
-        lines = fixture.read_text(encoding="utf-8").splitlines(keepends=True)
-        seen = {}
-
-        class FakePopen:
-            def __init__(self, argv, **kwargs):
-                seen["argv"] = argv
-                seen["env"] = kwargs.get("env") or {}
-                self.stdout = io.StringIO("".join(lines))
-                self.stderr = io.StringIO("")
-                self.returncode = 0
-
-            def wait(self):
-                return self.returncode
-
-            def kill(self):
-                self.returncode = -9
-
-        with tempfile.TemporaryDirectory() as tmp:
-            adapter = chat_mod.ClaudeCliAdapter(
-                workdir=tmp,
-                settings_file=os.path.join(tmp, "none.json"),
-                oauth_token_file=os.path.join(tmp, "missing-tok"),
-                popen_fn=FakePopen,
-            )
-            steps = []
-            reply = adapter.send("run echo", fresh=False, on_step=lambda text, kind: steps.append((kind, text)))
-            self.assertEqual(reply, "done")
-            self.assertEqual(
-                steps,
-                [
-                    ("tool", "running `echo ok`"),
-                    ("text", "Checking the notes file next."),
-                    ("tool", "reading NOTES.md"),
-                    ("text", "done"),
-                ],
-            )
-            argv = seen["argv"]
-            self.assertIn("--output-format", argv)
-            self.assertEqual(argv[argv.index("--output-format") + 1], "stream-json")
-            self.assertIn("--verbose", argv)
-            self.assertIn("--settings", argv)
-            settings_override = json.loads(argv[argv.index("--settings") + 1])
-            self.assertIs(settings_override["enabledPlugins"]["telegram@claude-plugins-official"], False)
-            self.assertEqual(seen["env"].get("PC_CHAT_ORIGIN"), "app")
-
-    def test_claude_cli_adapter_popen_timeout_and_is_error(self):
-        import io
-
-        class HangingPopen:
-            def __init__(self, argv, **kwargs):
-                self._killed = threading.Event()
-                self.stderr = io.StringIO("")
-                self.returncode = None
-                parent = self
-
-                class BlockingStdout:
-                    def __iter__(self):
-                        parent._killed.wait(timeout=2.0)
-                        return iter([])
-
-                    def close(self):
-                        pass
-
-                self.stdout = BlockingStdout()
-
-            def kill(self):
-                self.returncode = -9
-                self._killed.set()
-
-            def wait(self):
-                self._killed.wait(timeout=2.0)
-                return self.returncode
-
-        with tempfile.TemporaryDirectory() as tmp:
-            adapter = chat_mod.ClaudeCliAdapter(
-                workdir=tmp,
-                settings_file=os.path.join(tmp, "none.json"),
-                oauth_token_file=os.path.join(tmp, "missing-tok"),
-                timeout=0.08,
-                popen_fn=HangingPopen,
-            )
-            with self.assertRaisesRegex(RuntimeError, "Timed out"):
-                adapter.send("slow", fresh=True)
-
-            class ErrorResultPopen:
-                def __init__(self, argv, **kwargs):
-                    self.stdout = io.StringIO(
-                        json.dumps({"type": "result", "is_error": True, "result": "quota exceeded"}) + "\n"
-                    )
-                    self.stderr = io.StringIO("")
-                    self.returncode = 0
-
-                def wait(self):
-                    return 0
-
-                def kill(self):
-                    pass
-
-            err_adapter = chat_mod.ClaudeCliAdapter(
-                workdir=tmp,
-                settings_file=os.path.join(tmp, "none.json"),
-                oauth_token_file=os.path.join(tmp, "missing-tok"),
-                popen_fn=ErrorResultPopen,
-            )
-            with self.assertRaisesRegex(RuntimeError, "quota exceeded"):
-                err_adapter.send("hi", fresh=True)
 
     def test_chat_manager_live_progress_throttling_and_final_summary(self):
         started_ev = threading.Event()
@@ -2442,21 +2270,20 @@ class ChatSteeringAndSseTests(unittest.TestCase):
                 json.dump({"mcpOAuth": {"t3|local": {"accessToken": "tok-1"}}}, f)
 
             client = chat_mod.T3Client(mcp_url="http://127.0.0.1:3773/mcp", credentials_file=creds)
-            client._session_id = "sid-1"
 
             wait_entered = threading.Event()
             release_wait = threading.Event()
             steer_finished = threading.Event()
 
-            def fake_post_rpc(body, *, token, sid=None):
+            def fake_post_rpc(body, *, token, method_name="tools/call", mcp_name=None):
                 name = (body.get("params") or {}).get("name")
                 if name == "t3_thread_wait":
                     wait_entered.set()
                     release_wait.wait(timeout=5.0)
-                    return {"result": {"content": [{"type": "text", "text": json.dumps({"status": "running"})}]}}, sid
+                    return {"result": {"content": [{"type": "text", "text": json.dumps({"status": "running"})}]}}
                 if name == "t3_thread_send":
-                    return {"result": {"content": [{"type": "text", "text": json.dumps({"ok": True, "steered": True})}]}}, sid
-                return {"result": {"content": []}}, sid
+                    return {"result": {"content": [{"type": "text", "text": json.dumps({"ok": True, "steered": True})}]}}
+                return {"result": {"content": []}}
 
             client._post_rpc = fake_post_rpc
 
@@ -3668,21 +3495,21 @@ class T3RunChainAndUnsolicitedDeliveryTests(unittest.TestCase):
         self.assertEqual([m["text"] for m in msgs], ["First build ready", "Second build ready"])
         self.assertEqual(len(notify2.calls), 1)
 
-    def test_gemini_shared_thread_skips_bridge_user_runs_and_respects_last_channel(self):
-        """Shared Gemini thread skips Telegram/bridge user runs and checks last-channel for provider runs."""
+    def test_unsolicited_runs_deliver_with_channel_and_fcm_gating(self):
+        """As sole T3 owner, pc-api delivers unsolicited runs (e.g. direct T3 web UI) with last-channel routing."""
         tid = "mcp:gemini-shared-thread"
         self._write_thread_file(self.gemini_thread_file, tid)
         client = _FakeEventStreamT3Client()
 
         run_items = {
-            "run-tg": [
-                {"position": 50, "runId": "run-tg", "type": "user_message", "text": "<wake>done</wake>"},
+            "run-webui": [
+                {"position": 50, "runId": "run-webui", "type": "user_message", "text": "direct web ui msg"},
                 {
                     "position": 51,
-                    "messageId": "msg-tg",
-                    "runId": "run-tg",
+                    "messageId": "msg-webui",
+                    "runId": "run-webui",
                     "type": "assistant_message",
-                    "text": "Bridge already delivered this",
+                    "text": "Direct T3 web UI reply",
                 },
             ],
             "run-prov-tg": [
@@ -3732,32 +3559,36 @@ class T3RunChainAndUnsolicitedDeliveryTests(unittest.TestCase):
         self.addCleanup(mgr.stop)
         self.assertTrue(client.stream_connected.wait(timeout=2.0))
 
-        # 1. last-channel = app, external run HAS user_message (bridge.py owns it) -> skipped.
+        # 1. last-channel = app, direct T3 web UI run -> delivered with channel='app' + FCM push!
         with open(self.last_channel_file, "w", encoding="utf-8") as f:
             json.dump({"channel": "app", "ts": 100.0}, f)
-        client.push_run_settled(tid, "run-tg", "completed")
-        time.sleep(0.06)
+        client.push_run_settled(tid, "run-webui", "completed")
+        self.assertTrue(self._wait_for(lambda: len(mgr.store.get_messages()[0]) == 1))
         self.assertTrue(mgr.wait_idle(timeout=2.0))
-        self.assertEqual(mgr.store.get_messages()[0], [])
+        self.assertEqual(len(notify.calls), 1)
 
-        # 2. last-channel = telegram, provider-initiated run (no user_message) -> skipped.
+        # 2. last-channel = telegram, provider-initiated run -> delivered with channel='telegram' (NO FCM push!).
         with open(self.last_channel_file, "w", encoding="utf-8") as f:
             json.dump({"channel": "telegram", "ts": 101.0}, f)
         client.push_run_settled(tid, "run-prov-tg", "completed")
-        time.sleep(0.06)
+        self.assertTrue(self._wait_for(lambda: len(mgr.store.get_messages()[0]) == 2))
         self.assertTrue(mgr.wait_idle(timeout=2.0))
-        self.assertEqual(mgr.store.get_messages()[0], [])
+        msgs, _ = mgr.store.get_messages()
+        self.assertEqual(msgs[1]["channel"], "telegram")
+        self.assertEqual(len(notify.calls), 1)
 
-        # 3. last-channel = app, provider-initiated run (no user_message) -> delivered!
+        # 3. last-channel = app, provider-initiated run -> delivered with channel='app' + FCM push!
         with open(self.last_channel_file, "w", encoding="utf-8") as f:
             json.dump({"channel": "app", "ts": 102.0}, f)
         client.push_run_settled(tid, "run-prov-app", "completed")
-        self.assertTrue(self._wait_for(lambda: len(mgr.store.get_messages()[0]) == 1))
+        self.assertTrue(self._wait_for(lambda: len(mgr.store.get_messages()[0]) == 3))
         self.assertTrue(mgr.wait_idle(timeout=2.0))
         msgs, _ = mgr.store.get_messages()
-        self.assertEqual(msgs[0]["engine"], "gemini")
-        self.assertEqual(msgs[0]["text"], "Provider run while App active")
-        self.assertNotIn("reply_to", msgs[0])
+        self.assertEqual(msgs[2]["engine"], "gemini")
+        self.assertEqual(msgs[2]["text"], "Provider run while App active")
+        self.assertEqual(msgs[2]["channel"], "app")
+        self.assertNotIn("reply_to", msgs[2])
+        self.assertEqual(len(notify.calls), 2)
 
     def test_t3_client_stream_events_parses_sse_and_refreshes_401(self):
         """T3Client.stream_events sends SEP-3415 headers, refreshes 401 token, and yields SSE notifications."""
@@ -5076,17 +4907,18 @@ class DroppedReplyRegressionTests(unittest.TestCase):
         client2.push_run_settled(tid, run_tg, "completed", cursor="c-51")
 
         self.assertTrue(
-            self._wait_for(lambda: any(m.get("role") == "assistant" for m in mgr2.store.get_messages()[0])),
-            "Orphaned pc-api Gemini run should be recovered after restart",
+            self._wait_for(lambda: len([m for m in mgr2.store.get_messages()[0] if m.get("role") == "assistant"]) == 2),
+            "Orphaned pc-api Gemini run and direct T3 UI run should both be recovered after restart",
         )
         time.sleep(0.06)
         self.assertTrue(mgr2.wait_idle(timeout=2.0))
 
         msgs, _ = mgr2.store.get_messages(limit=20)
         asst = [m for m in msgs if m["role"] == "assistant"]
-        self.assertEqual(len(asst), 1)
+        self.assertEqual(len(asst), 2)
         self.assertEqual(asst[0]["text"], "2.4 GHz link looks solid!")
         self.assertEqual(asst[0]["reply_to"], "u-before-restart")
+        self.assertEqual(asst[1]["text"], "Telegram reply")
 
     def test_stale_cached_position_and_newest_first_fallback_never_drops_reply(self):
         """Stale high cached_pos falls back strictly by runId and sorts newest-first items chronologically."""

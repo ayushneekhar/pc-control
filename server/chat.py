@@ -15,10 +15,9 @@ from __future__ import annotations
 import base64
 import collections
 import dataclasses
+import fcntl
 import hashlib
-import http.client
 import inspect
-import io
 import json
 import mimetypes
 import os
@@ -26,15 +25,19 @@ import queue
 import re
 import secrets
 import socket
-import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any, Callable, Iterable
+
+from t3client import (
+    T3_CREDENTIALS_FILE,
+    T3_MCP_URL,
+    T3_PROTOCOL_VERSION,
+    T3Client,
+    get_shared_client,
+)
 
 HOME = os.path.expanduser("~")
 CONF_DIR = os.path.join(HOME, ".config", "pc-control")
@@ -45,14 +48,14 @@ CHAT_DELIVERY_STATE_FILE = os.environ.get(
     "PCAPI_CHAT_DELIVERY_STATE",
     os.path.join(DATA_DIR, "chat-t3-delivery.json"),
 )
+CHAT_THREADS_FILE = os.environ.get(
+    "PCAPI_CHAT_THREADS_FILE",
+    os.path.join(DATA_DIR, "chat-threads.json"),
+)
 CHAT_UPLOADS_DIR = os.environ.get("PCAPI_CHAT_UPLOADS", os.path.join(DATA_DIR, "chat-uploads"))
 AGENT_ENGINE_FILE = os.environ.get("PCAPI_AGENT_ENGINE_FILE", os.path.join(HOME, "remote-pc", "agent-engine"))
 
-T3_MCP_URL = os.environ.get("GEMINI_AGENT_T3_URL", "http://127.0.0.1:3773/mcp")
-T3_CREDENTIALS_FILE = os.environ.get(
-    "GEMINI_AGENT_T3_CREDENTIALS_FILE",
-    os.path.join(HOME, ".claude", ".credentials.json"),
-)
+# Legacy single-engine thread state paths (migrated automatically into CHAT_THREADS_FILE).
 T3_THREAD_FILE = os.environ.get(
     "PCAPI_T3_THREAD_FILE",
     os.path.join(HOME, ".local", "state", "gemini-agent", "t3-thread.json"),
@@ -65,6 +68,10 @@ LAST_CHANNEL_FILE = os.environ.get(
     "PCAPI_LAST_CHANNEL_FILE",
     os.path.join(HOME, ".local", "state", "gemini-agent", "last-channel.json"),
 )
+WAKE_PENDING_FILE = os.environ.get(
+    "PCAPI_WAKE_PENDING_FILE",
+    os.path.join(HOME, ".local", "state", "gemini-agent", "wake-pending.jsonl"),
+)
 GEMINI_SETTINGS_FILE = os.environ.get(
     "GEMINI_AGENT_SETTINGS_FILE",
     os.path.join(HOME, ".config", "gemini-agent", "settings.json"),
@@ -73,13 +80,11 @@ CLAUDE_SETTINGS_FILE = os.environ.get(
     "CLAUDE_AGENT_SETTINGS_FILE",
     os.path.join(HOME, ".config", "claude-agent", "settings.json"),
 )
-CLAUDE_OAUTH_TOKEN_FILE = os.environ.get(
-    "CLAUDE_AGENT_OAUTH_TOKEN_FILE",
-    os.path.join(HOME, ".config", "claude-agent", "oauth-token"),
-)
 AGENT_WORKDIR = os.environ.get("PCAPI_AGENT_WORKDIR", os.path.join(HOME, "agent"))
 
 VALID_ENGINES = ("claude", "gemini")
+VALID_ORIGINS = ("app", "telegram", "wake")
+VALID_CHANNELS = ("app", "telegram")
 MAX_TEXT_LEN = 32000
 MAX_CLIENT_ID_LEN = 128
 MAX_REPLY_SNIPPET_LEN = 240
@@ -94,7 +99,7 @@ DEFAULT_KEEP_MESSAGES = 500
 DISPATCH_TIMEOUT = 900.0
 DEFAULT_T3_POLL_WAIT_MS = 2000
 DEFAULT_ACTIVITY_POLL_INTERVAL_S = 0.10
-T3_EVENTS_PROTOCOL_VERSION = "2026-07-28"
+T3_EVENTS_PROTOCOL_VERSION = T3_PROTOCOL_VERSION
 DEFAULT_CONTINUATION_GRACE_S = 0.0
 _MAX_CONTINUATION_RUNS = 10
 _DELIVERED_MSG_ID_LIMIT = 500
@@ -114,17 +119,14 @@ _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
 DEFAULT_CLAUDE_MODEL = "claude-opus-5-5"
 VALID_CLAUDE_EFFORTS = frozenset(("low", "medium", "high", "xhigh", "max", "ultrathink"))
 CLAUDE_T3_BOOTSTRAP = (
-    "[System context: You are Ayush's PC Agent in PC Control Chat (workspace ~/agent). "
+    "[System context: You are Ayush's PC Agent (workspace ~/agent). "
     "Read ~/agent/CLAUDE.md and ~/agent/NOTES.md for your rules and notes. "
-    "Keep replies concise and plain-text. Never send replies to Telegram for PC Control app turns.]"
-)
-CLAUDE_APP_SETTINGS_OVERRIDE = json.dumps(
-    {"enabledPlugins": {"telegram@claude-plugins-official": False}},
-    separators=(",", ":"),
+    "Keep replies concise and clean Markdown. Your final reply is automatically "
+    "routed to whichever channel Ayush messaged from (PC Control Chat or Telegram).]"
 )
 
 _T3_TERMINAL_STATUSES = {"completed", "failed", "cancelled", "interrupted", "rolled_back"}
-_T3_IN_PROGRESS_STATUSES = {"in_progress", "running", "pending", "queued", "starting"}
+_T3_IN_PROGRESS_STATUSES = {"in_progress", "running", "pending", "queued", "starting", "preparing"}
 _ATT_ID_RE = re.compile(r"^[0-9a-f]{16}$")
 _MIME_RE = re.compile(r"^[a-z0-9][a-z0-9.+-]*/[a-z0-9][a-z0-9.+_-]*$", re.IGNORECASE)
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
@@ -1273,469 +1275,121 @@ class T3RunCoordinator:
         return True
 
 
-# ---------------------------------------------------------------- Gemini (T3 Code MCP) adapter
+# ---------------------------------------------------------------- Unified T3 thread state & wake helpers
+
+_THREADS_FILE_LOCK = threading.Lock()
 
 
-class T3Client:
-    """Minimal stdlib MCP-over-HTTP client for T3 Code with persistent keep-alive pooling."""
+def _legacy_thread_file_for(engine: str) -> str:
+    return T3_THREAD_FILE if engine == "gemini" else CLAUDE_T3_THREAD_FILE
 
-    def __init__(
-        self,
-        mcp_url: str = T3_MCP_URL,
-        credentials_file: str = T3_CREDENTIALS_FILE,
-        timeout: float = 60.0,
-        pool_size: int = 8,
-    ) -> None:
-        self.mcp_url = mcp_url.rstrip("/")
-        self.credentials_file = credentials_file
-        self.timeout = float(timeout)
-        self._lock = threading.Lock()
-        self._session_id: str | None = None
-        self._token: str = ""
-        self._req_id = 1
-        parsed = urllib.parse.urlsplit(self.mcp_url)
-        self._scheme = (parsed.scheme or "http").lower()
-        self._host = parsed.hostname or "127.0.0.1"
-        self._port = parsed.port or (443 if self._scheme == "https" else 80)
-        path = parsed.path or "/"
-        self._rpc_path = f"{path}?{parsed.query}" if parsed.query else path
-        self._conn_pool: queue.LifoQueue[tuple[http.client.HTTPConnection, float]] = queue.LifoQueue(
-            maxsize=max(2, int(pool_size))
-        )
-        self._conn_max_idle_s = 4.0
 
-    def _new_conn(self) -> http.client.HTTPConnection:
-        if self._scheme == "https":
-            return http.client.HTTPSConnection(self._host, self._port, timeout=self.timeout)
-        return http.client.HTTPConnection(self._host, self._port, timeout=self.timeout)
-
-    def _acquire_conn(self, *, force_fresh: bool = False) -> tuple[http.client.HTTPConnection, bool]:
-        if not force_fresh:
-            now = time.monotonic()
-            while True:
-                try:
-                    conn, released_at = self._conn_pool.get_nowait()
-                except queue.Empty:
-                    break
-                if (now - released_at) <= self._conn_max_idle_s:
-                    return conn, True
-                self._close_conn(conn)
-        return self._new_conn(), False
-
-    def _release_conn(self, conn: http.client.HTTPConnection) -> None:
-        try:
-            self._conn_pool.put_nowait((conn, time.monotonic()))
-        except queue.Full:
-            self._close_conn(conn)
-
-    @staticmethod
-    def _close_conn(conn: http.client.HTTPConnection | None) -> None:
-        if conn is None:
-            return
-        try:
-            conn.close()
-        except Exception:
-            pass
-
-    @staticmethod
-    def _configure_nodelay(conn: http.client.HTTPConnection) -> None:
-        sock = getattr(conn, "sock", None)
-        if sock is not None:
-            try:
-                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except OSError:
-                pass
-
-    def _load_token(self) -> str:
-        try:
-            data = json.loads(Path(self.credentials_file).read_text(encoding="utf-8"))
-        except Exception as exc:
-            raise RuntimeError(f"Failed reading T3 credentials: {exc}") from None
-        mcp_oauth = data.get("mcpOAuth") if isinstance(data, dict) else None
-        if isinstance(mcp_oauth, dict):
-            for key, val in mcp_oauth.items():
-                if isinstance(key, str) and key.startswith("t3|") and isinstance(val, dict):
-                    tok = val.get("accessToken")
-                    if isinstance(tok, str) and tok.strip():
-                        return tok.strip()
-        raise RuntimeError("T3 OAuth accessToken not found in ~/.claude/.credentials.json")
-
-    def _get_token_locked(self, force_reload: bool = False) -> str:
-        if force_reload or not self._token:
-            self._token = self._load_token()
-        return self._token
-
-    def _next_id_locked(self) -> int:
-        self._req_id += 1
-        return self._req_id
-
-    def _post_rpc(
-        self,
-        body: dict[str, Any],
-        *,
-        token: str,
-        sid: str | None = None,
-    ) -> tuple[dict[str, Any] | None, str | None]:
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json, text/event-stream",
-            "Authorization": f"Bearer {token}",
-            "Connection": "keep-alive",
-        }
-        if sid:
-            headers["mcp-session-id"] = sid
-        encoded_body = json.dumps(body, separators=(",", ":")).encode("utf-8")
-
-        raw = ""
-        sid2: str | None = None
-        for attempt in range(2):
-            conn, reused = self._acquire_conn(force_fresh=(attempt > 0))
-            keep_alive = False
-            try:
-                if conn.sock is None:
-                    conn.connect()
-                    self._configure_nodelay(conn)
-                conn.request("POST", self._rpc_path, body=encoded_body, headers=headers)
-                resp = conn.getresponse()
-                raw_bytes = resp.read()
-                status = resp.status
-                reason = resp.reason
-                sid2 = resp.getheader("mcp-session-id")
-                conn_hdr = (resp.getheader("Connection") or "").lower()
-                keep_alive = (not resp.will_close) and ("close" not in conn_hdr)
-                if status >= 400:
-                    fp = io.BytesIO(raw_bytes)
-                    if keep_alive:
-                        self._release_conn(conn)
-                    else:
-                        self._close_conn(conn)
-                    raise urllib.error.HTTPError(
-                        self.mcp_url, status, reason, resp.headers, fp
-                    )
-                raw = raw_bytes.decode("utf-8", errors="replace")
-                if keep_alive:
-                    self._release_conn(conn)
-                else:
-                    self._close_conn(conn)
-                break
-            except urllib.error.HTTPError:
-                raise
-            except (
-                http.client.RemoteDisconnected,
-                http.client.BadStatusLine,
-                http.client.CannotSendRequest,
-                http.client.ResponseNotReady,
-                ConnectionError,
-                BrokenPipeError,
-                OSError,
-            ) as exc:
-                self._close_conn(conn)
-                if reused and attempt == 0:
-                    continue
-                raise RuntimeError(f"T3 Code unreachable: {exc}") from None
-            except TimeoutError as exc:
-                self._close_conn(conn)
-                raise RuntimeError(f"T3 Code unreachable: {exc}") from None
-
-        payload_txt = raw
-        for line in raw.splitlines():
-            if line.startswith("data: "):
-                payload_txt = line[6:]
-        if not payload_txt.strip():
-            return None, sid2
-        parsed = json.loads(payload_txt)
-        return (parsed if isinstance(parsed, dict) else {"value": parsed}), sid2
-
-    def prewarm(self) -> bool:
-        """Warm the T3 MCP session and keep-alive HTTP socket without issuing any LLM turn."""
-        try:
-            with self._lock:
-                token = self._get_token_locked()
-                if not self._session_id:
-                    self._init_session_locked(token)
-            return True
-        except Exception:
-            return False
-
-    def _init_session_locked(self, token: str) -> str:
-        _, sid = self._post_rpc(
-            {
-                "jsonrpc": "2.0",
-                "id": self._next_id_locked(),
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-06-18",
-                    "capabilities": {},
-                    "clientInfo": {"name": "pc-api-chat", "version": "1"},
-                },
-            },
-            token=token,
-        )
-        self._post_rpc(
-            {"jsonrpc": "2.0", "method": "notifications/initialized"},
-            token=token,
-            sid=sid,
-        )
-        self._session_id = sid or ""
-        return self._session_id
-
-    def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
-        args = arguments if arguments is not None else {}
-        res: dict[str, Any] | None = None
-        for attempt in range(2):
-            with self._lock:
-                token = self._get_token_locked()
-                sid = self._session_id or self._init_session_locked(token)
-                req_id = self._next_id_locked()
-            try:
-                res, new_sid = self._post_rpc(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "method": "tools/call",
-                        "params": {"name": name, "arguments": args},
-                    },
-                    token=token,
-                    sid=sid or None,
-                )
-                if new_sid:
-                    with self._lock:
-                        self._session_id = new_sid
-                break
-            except urllib.error.HTTPError as exc:
-                with self._lock:
-                    if self._session_id == sid:
-                        self._session_id = None
-                    if exc.code in (401, 403) and attempt == 0:
-                        try:
-                            self._get_token_locked(force_reload=True)
-                        except Exception:
-                            pass
-                if attempt == 0 and exc.code in (400, 401, 403, 404, 410):
-                    try:
-                        exc.close()
-                    except Exception:
-                        pass
-                    continue
-                try:
-                    err_body = exc.read().decode("utf-8", errors="replace")[:200]
-                finally:
-                    exc.close()
-                raise RuntimeError(f"T3 HTTP {exc.code} on {name}: {err_body}") from None
-
-        if not isinstance(res, dict):
-            return {}
-        if res.get("error") is not None:
-            err = res["error"]
-            msg = err.get("message") if isinstance(err, dict) else str(err)
-            raise RuntimeError(f"T3 RPC error on {name}: {msg}")
-
-        result = res.get("result")
-        if not isinstance(result, dict):
-            return {}
-
-        text_parts = [
-            item["text"]
-            for item in (result.get("content") or [])
-            if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str)
-        ]
-        combined = "\n".join(text_parts).strip()
-        if result.get("isError"):
-            raise RuntimeError(f"T3 tool error on {name}: {combined or 'unknown error'}")
-        if combined:
-            try:
-                parsed = json.loads(combined)
-                return parsed if isinstance(parsed, dict) else {"value": parsed}
-            except ValueError:
-                return {"text": combined}
-        if isinstance(result.get("structuredContent"), dict):
-            return result["structuredContent"]
+def _read_json_dict(path: str | Path) -> dict[str, Any]:
+    try:
+        raw = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
         return {}
 
-    def _base_origin(self) -> str:
-        u = urllib.parse.urlsplit(self.mcp_url)
-        return f"{u.scheme}://{u.netloc}"
 
-    def upload_attachment(
-        self,
-        file_path: str | Path,
-        *,
-        name: str | None = None,
-        mime_type: str | None = None,
-        kind: str | None = None,
-    ) -> dict[str, Any]:
-        p = Path(file_path)
-        upload_name = name or p.name
-        resolved_mime = _sanitize_mime(mime_type, upload_name)
-        att_type = "image" if (kind == "image" or _attachment_kind(resolved_mime, upload_name) == "image") else "file"
-        data = p.read_bytes()
-        size_bytes = len(data)
+def _write_json_dict_atomic(path: str | Path, data: dict[str, Any]) -> None:
+    target = Path(path).expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
 
-        prep = self.call_tool(
-            "t3_attachment_prepare_upload",
-            {
-                "upload": {
-                    "type": att_type,
-                    "name": upload_name,
-                    "mimeType": resolved_mime,
-                    "sizeBytes": size_bytes,
-                }
-            },
-        )
-        att_id = prep.get("attachmentId") or prep.get("id")
-        upload_url = prep.get("uploadUrl")
-        if not upload_url and prep.get("relativeUrl"):
-            rel = str(prep["relativeUrl"])
-            upload_url = f"{self._base_origin()}{rel if rel.startswith('/') else '/' + rel}"
-        if not att_id or not upload_url:
-            raise RuntimeError(f"t3_attachment_prepare_upload returned incomplete response: {prep}")
 
-        with self._lock:
-            token = self._get_token_locked()
-        req = urllib.request.Request(
-            str(upload_url),
-            data=data,
-            headers={
-                "Content-Type": resolved_mime,
-                "Authorization": f"Bearer {token}",
-            },
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                resp.read()
-        except urllib.error.HTTPError as exc:
-            try:
-                err_body = exc.read().decode("utf-8", errors="replace")[:200]
-            finally:
-                exc.close()
-            raise RuntimeError(f"T3 attachment upload HTTP {exc.code}: {err_body}") from None
-        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as exc:
-            raise RuntimeError(f"T3 attachment upload failed: {exc}") from None
-
-        return {
-            "type": att_type,
-            "id": str(att_id),
-            "name": upload_name,
-            "mimeType": resolved_mime,
-            "sizeBytes": size_bytes,
-        }
-
-    def stream_events(
-        self,
-        event_name: str,
-        arguments: dict[str, Any],
-        *,
-        cursor: str | None = None,
-        stop_event: threading.Event | None = None,
-        timeout: float = 90.0,
-        on_open: Callable[[Any], None] | None = None,
-    ) -> Iterator[tuple[str, dict[str, Any]]]:
-        """Subscribe to one MCP Events (SEP-3415) `events/stream` SSE stream (zero polling).
-
-        Yields `(method, params)` tuples such as `('notifications/events/active', ...)`
-        and `('notifications/events/event', ...)`. Ends cleanly on EOF, `terminated`,
-        or when `stop_event` is set.
-        """
-        meta = {
-            "io.modelcontextprotocol/protocolVersion": T3_EVENTS_PROTOCOL_VERSION,
-            "io.modelcontextprotocol/clientCapabilities": {
-                "extensions": {"io.modelcontextprotocol/events": {}}
-            },
-            "io.modelcontextprotocol/clientInfo": {"name": "pc-api-chat", "version": "1"},
-        }
-        params: dict[str, Any] = {
-            "name": event_name,
-            "arguments": dict(arguments),
-            "_meta": meta,
-        }
-        if cursor:
-            params["cursor"] = cursor
-
-        resp: Any = None
-        for attempt in range(2):
-            with self._lock:
-                token = self._get_token_locked(force_reload=(attempt > 0))
-                req_id = self._next_id_locked()
-            body = {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "method": "events/stream",
-                "params": params,
-            }
-            headers = {
-                "Content-Type": "application/json",
-                "Accept": "application/json, text/event-stream",
-                "Authorization": f"Bearer {token}",
-                "mcp-method": "events/stream",
-                "mcp-protocol-version": T3_EVENTS_PROTOCOL_VERSION,
-                "mcp-name": event_name,
-            }
-            req = urllib.request.Request(
-                self.mcp_url,
-                data=json.dumps(body).encode("utf-8"),
-                headers=headers,
-                method="POST",
-            )
-            try:
-                resp = urllib.request.urlopen(req, timeout=float(timeout))
-                break
-            except urllib.error.HTTPError as exc:
-                if exc.code in (401, 403) and attempt == 0:
-                    try:
-                        exc.close()
-                    except Exception:
-                        pass
-                    continue
+def read_engine_thread_state(
+    engine: str,
+    *,
+    threads_file: str | None = None,
+    legacy_thread_file: str | None = None,
+) -> dict[str, Any]:
+    """Read per-engine T3 thread state from unified chat-threads.json, migrating legacy files seamlessly."""
+    eng = engine if engine in VALID_ENGINES else "gemini"
+    store_path = threads_file if threads_file is not None else CHAT_THREADS_FILE
+    with _THREADS_FILE_LOCK:
+        all_state = _read_json_dict(store_path)
+        entry = all_state.get(eng)
+        if isinstance(entry, dict) and isinstance(entry.get("thread_id"), str) and entry["thread_id"].strip():
+            return dict(entry)
+        leg_path = legacy_thread_file if legacy_thread_file is not None else _legacy_thread_file_for(eng)
+        if leg_path:
+            leg = _read_json_dict(leg_path)
+            if isinstance(leg.get("thread_id"), str) and leg["thread_id"].strip():
+                all_state[eng] = dict(leg)
                 try:
-                    err_body = exc.read().decode("utf-8", errors="replace")[:200]
-                finally:
-                    exc.close()
-                raise RuntimeError(f"T3 events HTTP {exc.code} on {event_name}: {err_body}") from None
-            except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as exc:
-                raise RuntimeError(f"T3 events stream unreachable: {exc}") from None
+                    _write_json_dict_atomic(store_path, all_state)
+                except OSError:
+                    pass
+                return dict(leg)
+        return dict(entry) if isinstance(entry, dict) else {}
 
-        if resp is None:
-            return
-        if on_open is not None:
-            try:
-                on_open(resp)
-            except Exception:
-                pass
-        try:
-            while stop_event is None or not stop_event.is_set():
-                raw_line = resp.readline()
-                if not raw_line:
-                    break
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line.startswith("data:"):
-                    continue
-                payload_str = line[5:].strip()
-                if not payload_str:
-                    continue
-                try:
-                    msg = json.loads(payload_str)
-                except ValueError:
-                    continue
-                if not isinstance(msg, dict):
-                    continue
-                if msg.get("error") is not None:
-                    err = msg["error"]
-                    err_msg = err.get("message") if isinstance(err, dict) else str(err)
-                    raise RuntimeError(f"T3 events RPC error on {event_name}: {err_msg}")
-                method = msg.get("method")
-                mparams = msg.get("params")
-                if not isinstance(method, str):
-                    continue
-                yield method, (mparams if isinstance(mparams, dict) else {})
-                if method == "notifications/events/terminated":
-                    break
-        finally:
-            try:
-                resp.close()
-            except Exception:
-                pass
 
+def write_engine_thread_state(
+    engine: str,
+    data: dict[str, Any],
+    *,
+    threads_file: str | None = None,
+) -> None:
+    """Atomically persist per-engine T3 thread state into unified chat-threads.json."""
+    eng = engine if engine in VALID_ENGINES else "gemini"
+    store_path = threads_file if threads_file is not None else CHAT_THREADS_FILE
+    with _THREADS_FILE_LOCK:
+        all_state = _read_json_dict(store_path)
+        all_state[eng] = dict(data)
+        _write_json_dict_atomic(store_path, all_state)
+
+
+def read_active_thread_id(engine: str, *, threads_file: str | None = None) -> str | None:
+    state = read_engine_thread_state(engine, threads_file=threads_file)
+    tid = state.get("thread_id")
+    return tid.strip() if isinstance(tid, str) and tid.strip() else None
+
+
+def _xml_attr(value: Any) -> str:
+    return str(value).replace('"', "&quot;")
+
+
+def format_wake_event(event: dict[str, Any], *, channel: str = "app") -> str:
+    """Format a wake payload dict as a structured `<wake ...>` prompt for Gemini or Claude."""
+    norm_channel = channel if channel in VALID_CHANNELS else "app"
+    label = _xml_attr(event.get("label") or "unnamed")
+    attrs = [f'label="{label}"']
+    is_command_job = "exit_code" in event and event["exit_code"] is not None
+    is_thread_watch = bool(event.get("thread_id") or event.get("event"))
+    if is_command_job:
+        attrs.append(f'exit_code="{_xml_attr(event["exit_code"])}"')
+    if "duration_s" in event and event["duration_s"] is not None:
+        attrs.append(f'duration_s="{_xml_attr(event["duration_s"])}"')
+    if event.get("log"):
+        attrs.append(f'log="{_xml_attr(event["log"])}"')
+    if event.get("thread_id"):
+        attrs.append(f'thread_id="{_xml_attr(event["thread_id"])}"')
+    if event.get("event"):
+        attrs.append(f'event="{_xml_attr(event["event"])}"')
+    if event.get("status"):
+        attrs.append(f'status="{_xml_attr(event["status"])}"')
+    attrs.append(f'channel="{_xml_attr(norm_channel)}"')
+
+    if is_command_job:
+        body = str(event.get("output_tail") or "")
+        instruction = (
+            "A background job you started finished: tell Ayush the result (or continue the work) now."
+        )
+    elif is_thread_watch:
+        body = str(event.get("note") or event.get("output_tail") or event.get("summary") or "")
+        instruction = (
+            "A watched T3 Code thread settled (or needs input): inspect its result via t3_thread_read "
+            "and tell Ayush (or continue the work) now."
+        )
+    else:
+        body = str(event.get("note") or event.get("output_tail") or "")
+        instruction = (
+            "A scheduled check-in you set fired: tell Ayush the result (or continue the work) now."
+        )
+    return f"<wake {' '.join(attrs)}>{body}</wake>\n{instruction}"
 
 def build_gemini_model_selection(settings_file: str = GEMINI_SETTINGS_FILE) -> dict[str, Any]:
     """Build T3 modelSelection dict for Gemini from ~/.config/gemini-agent/settings.json."""
@@ -2259,6 +1913,7 @@ def _is_thread_missing_error(exc: Exception) -> bool:
     msg = str(exc).lower()
     return (
         "not found" in msg
+        or "thread_not_found" in msg
         or "does not exist" in msg
         or "unknown thread" in msg
         or "http 404" in msg
@@ -2358,16 +2013,17 @@ class T3ThreadAdapter:
 
     _WAIT_RETRY_DELAY = 0.4
     _EMPTY_REPLY_RETRIES = 3
+    engine_key: str = "gemini"
     engine_label: str = "Agent"
     thread_title: str = "PC Agent (App)"
     bootstrap_prompt: str = ""
-    shared_with_telegram: bool = False
 
     def __init__(
         self,
         *,
         client: T3Client | None = None,
-        thread_file: str = T3_THREAD_FILE,
+        thread_file: str | None = None,
+        threads_file: str | None = None,
         settings_file: str = GEMINI_SETTINGS_FILE,
         workdir: str = AGENT_WORKDIR,
         timeout: float = DISPATCH_TIMEOUT,
@@ -2379,8 +2035,9 @@ class T3ThreadAdapter:
         engine_label: str | None = None,
         bootstrap_prompt: str | None = None,
     ) -> None:
-        self.client = client or T3Client()
+        self.client = client or get_shared_client()
         self.thread_file = thread_file
+        self.threads_file = threads_file
         self.settings_file = settings_file
         self.workdir = workdir
         self.timeout = float(timeout)
@@ -2402,11 +2059,9 @@ class T3ThreadAdapter:
         self._last_known_run_id: dict[str, str] = {}
 
     def _read_thread_state(self) -> dict[str, Any]:
-        try:
-            d = json.loads(Path(self.thread_file).read_text(encoding="utf-8"))
-            return d if isinstance(d, dict) else {}
-        except Exception:
-            return {}
+        if self.thread_file is not None:
+            return _read_json_dict(self.thread_file)
+        return read_engine_thread_state(self.engine_key, threads_file=self.threads_file)
 
     def active_thread_id(self) -> str | None:
         state = self._read_thread_state()
@@ -2416,11 +2071,10 @@ class T3ThreadAdapter:
         return None
 
     def _write_thread_state(self, data: dict[str, Any]) -> None:
-        p = Path(self.thread_file)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.parent / f".t3-thread.{os.getpid()}.{threading.get_ident()}.tmp"
-        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, p)
+        if self.thread_file is not None:
+            _write_json_dict_atomic(self.thread_file, data)
+            return
+        write_engine_thread_state(self.engine_key, data, threads_file=self.threads_file)
 
     def _model_selection(self) -> dict[str, Any]:
         raise NotImplementedError
@@ -4172,18 +3826,19 @@ class T3ThreadAdapter:
 
 
 class T3GeminiAdapter(T3ThreadAdapter):
-    """Dispatches chat turns to the active persistent Gemini T3 Code thread (shared with Telegram)."""
+    """Dispatches chat turns to the active persistent Gemini T3 Code thread."""
 
+    engine_key = "gemini"
     engine_label = "Gemini"
     thread_title = "PC Agent (App)"
     bootstrap_prompt = ""
-    shared_with_telegram = True
 
     def __init__(
         self,
         *,
         client: T3Client | None = None,
-        thread_file: str = T3_THREAD_FILE,
+        thread_file: str | None = None,
+        threads_file: str | None = None,
         settings_file: str = GEMINI_SETTINGS_FILE,
         workdir: str = AGENT_WORKDIR,
         timeout: float = DISPATCH_TIMEOUT,
@@ -4195,6 +3850,7 @@ class T3GeminiAdapter(T3ThreadAdapter):
         super().__init__(
             client=client,
             thread_file=thread_file,
+            threads_file=threads_file,
             settings_file=settings_file,
             workdir=workdir,
             timeout=timeout,
@@ -4211,16 +3867,17 @@ class T3GeminiAdapter(T3ThreadAdapter):
 class T3ClaudeAdapter(T3ThreadAdapter):
     """Dispatches chat turns to a persistent Claude T3 Code thread (claudeAgent)."""
 
+    engine_key = "claude"
     engine_label = "Claude"
     thread_title = "PC Agent (Claude Chat)"
     bootstrap_prompt = CLAUDE_T3_BOOTSTRAP
-    shared_with_telegram = False
 
     def __init__(
         self,
         *,
         client: T3Client | None = None,
-        thread_file: str = CLAUDE_T3_THREAD_FILE,
+        thread_file: str | None = None,
+        threads_file: str | None = None,
         settings_file: str = CLAUDE_SETTINGS_FILE,
         workdir: str = AGENT_WORKDIR,
         timeout: float = DISPATCH_TIMEOUT,
@@ -4232,6 +3889,7 @@ class T3ClaudeAdapter(T3ThreadAdapter):
         super().__init__(
             client=client,
             thread_file=thread_file,
+            threads_file=threads_file,
             settings_file=settings_file,
             workdir=workdir,
             timeout=timeout,
@@ -4329,275 +3987,12 @@ def is_telegram_tool(tool_name: str) -> bool:
     return "telegram" in (tool_name or "").lower()
 
 
-def parse_claude_stream_line(raw_line: str) -> tuple[list[tuple[str, str]], dict[str, Any] | None]:
-    """Parse one stdout line from `claude -p --output-format stream-json --verbose`.
-
-    Returns (steps, result_event) where each step is (kind, text) with kind in ('tool', 'text').
-    Also accepts legacy single-line `--output-format json` result objects.
-    """
-    line = (raw_line or "").strip()
-    if not line:
-        return [], None
-    try:
-        ev = json.loads(line)
-    except ValueError:
-        return [], None
-    if not isinstance(ev, dict):
-        return [], None
-
-    ev_type = ev.get("type")
-    if ev_type == "result" or (ev_type is None and ("result" in ev or "is_error" in ev)):
-        return [], {
-            "is_error": bool(ev.get("is_error")),
-            "result": ev.get("result"),
-        }
-
-    steps: list[tuple[str, str]] = []
-    if ev_type == "assistant":
-        msg = ev.get("message")
-        content = msg.get("content") if isinstance(msg, dict) else None
-        if isinstance(content, list):
-            for block in content:
-                if not isinstance(block, dict):
-                    continue
-                btype = block.get("type")
-                if btype == "tool_use":
-                    tname = str(block.get("name") or "")
-                    if is_telegram_tool(tname):
-                        continue
-                    tinput = block.get("input") if isinstance(block.get("input"), dict) else {}
-                    steps.append(("tool", describe_claude_tool(tname, tinput)))
-                elif btype == "text":
-                    txt = _truncate_inline(str(block.get("text") or ""), 80)
-                    if txt:
-                        steps.append(("text", txt))
-    return steps, None
-
-
-# ---------------------------------------------------------------- Claude CLI adapter
-
-
-class ClaudeCliAdapter:
-    """Dispatches chat turns to Claude Code in headless print mode (`claude -p`) without touching pc-agent.service."""
-
-    def __init__(
-        self,
-        *,
-        claude_bin: str = "claude",
-        workdir: str = AGENT_WORKDIR,
-        settings_file: str = CLAUDE_SETTINGS_FILE,
-        oauth_token_file: str = CLAUDE_OAUTH_TOKEN_FILE,
-        timeout: float = DISPATCH_TIMEOUT,
-        run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
-        popen_fn: Callable[..., Any] | None = None,
-    ) -> None:
-        self.claude_bin = claude_bin
-        self.workdir = workdir
-        self.settings_file = settings_file
-        self.oauth_token_file = oauth_token_file
-        self.timeout = float(timeout)
-        self.run_fn = run_fn
-        self.popen_fn = popen_fn or subprocess.Popen
-
-    def _build_env(self) -> dict[str, str]:
-        env = dict(os.environ)
-        env["PATH"] = f"{HOME}/.local/bin:{HOME}/.bun/bin:{HOME}/remote-pc/bin:{env.get('PATH', '')}"
-        env["PC_CHAT_ORIGIN"] = "app"
-        try:
-            tok = Path(self.oauth_token_file).read_text(encoding="utf-8").strip()
-            if tok:
-                env["CLAUDE_CODE_OAUTH_TOKEN"] = tok
-        except OSError:
-            pass
-        return env
-
-    def _build_argv(self, text: str, *, fresh: bool) -> list[str]:
-        argv = [
-            self.claude_bin,
-            "-p",
-            text,
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--dangerously-skip-permissions",
-            "--settings",
-            CLAUDE_APP_SETTINGS_OVERRIDE,
-        ]
-        try:
-            cfg = json.loads(Path(self.settings_file).read_text(encoding="utf-8"))
-            if isinstance(cfg, dict):
-                model = cfg.get("model")
-                effort = cfg.get("effort")
-                if isinstance(model, str) and model.strip():
-                    argv.extend(["--model", model.strip()])
-                if isinstance(effort, str) and effort.strip():
-                    argv.extend(["--effort", effort.strip()])
-        except Exception:
-            pass
-        if not fresh:
-            argv.append("--continue")
-        return argv
-
-    def _finalize_stream_output(
-        self,
-        *,
-        returncode: int,
-        stderr: str,
-        raw_lines: list[str],
-        result_ev: dict[str, Any] | None,
-    ) -> str:
-        if returncode != 0:
-            err_src = stderr.strip()
-            if not err_src and result_ev and isinstance(result_ev.get("result"), str):
-                err_src = result_ev["result"].strip()
-            if not err_src:
-                err_src = "\n".join(raw_lines).strip()
-            err = err_src or f"exit {returncode}"
-            raise RuntimeError(_clip(f"Claude failed: {err}", 300))
-
-        if result_ev is not None:
-            if result_ev.get("is_error"):
-                raise RuntimeError(_clip(result_ev.get("result") or "Claude returned an error", 300))
-            val = result_ev.get("result")
-            if isinstance(val, str):
-                return val.strip() or "(no response)"
-
-        raw = "\n".join(raw_lines).strip()
-        return raw or "(no response)"
-
-    def send(
-        self,
-        text: str,
-        *,
-        fresh: bool = False,
-        attachments: list[dict[str, Any]] | None = None,
-        on_step: Callable[[str, str], None] | None = None,
-    ) -> str:
-        paths = [
-            str(a["path"])
-            for a in (attachments or [])
-            if isinstance(a, dict) and isinstance(a.get("path"), str) and a["path"]
-        ]
-        prompt = _append_attachment_paths(text, paths)
-        argv = self._build_argv(prompt, fresh=fresh)
-        cwd = self.workdir if os.path.isdir(self.workdir) else HOME
-        env = self._build_env()
-
-        if self.run_fn is not None:
-            try:
-                res = self.run_fn(
-                    argv,
-                    cwd=cwd,
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=self.timeout,
-                )
-            except FileNotFoundError:
-                raise RuntimeError("claude CLI not found on PATH") from None
-            except subprocess.TimeoutExpired:
-                raise RuntimeError("Timed out waiting for Claude reply") from None
-
-            raw_lines = (res.stdout or "").splitlines()
-            result_ev: dict[str, Any] | None = None
-            for line in raw_lines:
-                steps, ev = parse_claude_stream_line(line)
-                if on_step is not None:
-                    for kind, step_text in steps:
-                        on_step(step_text, kind)
-                if ev is not None:
-                    result_ev = ev
-            return self._finalize_stream_output(
-                returncode=res.returncode,
-                stderr=res.stderr or "",
-                raw_lines=raw_lines,
-                result_ev=result_ev,
-            )
-
-        try:
-            proc = self.popen_fn(
-                argv,
-                cwd=cwd,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                bufsize=1,
-            )
-        except FileNotFoundError:
-            raise RuntimeError("claude CLI not found on PATH") from None
-
-        timed_out = threading.Event()
-
-        def _on_timeout() -> None:
-            timed_out.set()
-            try:
-                proc.kill()
-            except Exception:
-                pass
-
-        timer = threading.Timer(self.timeout, _on_timeout)
-        timer.daemon = True
-        timer.start()
-
-        stderr_chunks: list[str] = []
-
-        def _drain_stderr() -> None:
-            try:
-                if proc.stderr is not None:
-                    stderr_chunks.append(proc.stderr.read())
-            except Exception:
-                pass
-
-        stderr_thread = threading.Thread(target=_drain_stderr, name="claude-stderr-drain", daemon=True)
-        stderr_thread.start()
-
-        raw_lines: list[str] = []
-        result_ev = None
-        try:
-            if proc.stdout is not None:
-                for raw_line in proc.stdout:
-                    line = raw_line.rstrip("\r\n")
-                    if line:
-                        raw_lines.append(line)
-                    steps, ev = parse_claude_stream_line(line)
-                    if on_step is not None:
-                        for kind, step_text in steps:
-                            try:
-                                on_step(step_text, kind)
-                            except Exception:
-                                pass
-                    if ev is not None:
-                        result_ev = ev
-            proc.wait()
-        finally:
-            timer.cancel()
-            stderr_thread.join(timeout=2.0)
-            for stream in (proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except Exception:
-                        pass
-
-        if timed_out.is_set():
-            raise RuntimeError("Timed out waiting for Claude reply")
-
-        return self._finalize_stream_output(
-            returncode=proc.returncode if proc.returncode is not None else 1,
-            stderr="".join(stderr_chunks),
-            raw_lines=raw_lines,
-            result_ev=result_ev,
-        )
-
 
 # ---------------------------------------------------------------- T3 Run Event Watcher
 
 
 class T3RunEventWatcher:
-    """Event-driven MCP `events/stream` (`thread.run_settled`) subscriber for active T3 chat threads."""
+    """Event-driven MCP `events/stream` subscriber for active T3 chat threads and external watched threads."""
 
     def __init__(
         self,
@@ -4606,6 +4001,8 @@ class T3RunEventWatcher:
         coordinator: T3RunCoordinator,
         delivery_store: T3DeliveryStateStore,
         on_unsolicited_run: Callable[[str, Any, str, str], None],
+        on_external_event: Callable[[str, str, dict[str, Any], dict[str, Any]], None] | None = None,
+        get_default_client: Callable[[], Any] | None = None,
         reconnect_base_s: float = 1.0,
         reconnect_max_s: float = 15.0,
         stream_timeout_s: float = 90.0,
@@ -4614,6 +4011,8 @@ class T3RunEventWatcher:
         self.coordinator = coordinator
         self.delivery_store = delivery_store
         self.on_unsolicited_run = on_unsolicited_run
+        self.on_external_event = on_external_event
+        self.get_default_client = get_default_client
         self.reconnect_base_s = max(0.05, float(reconnect_base_s))
         self.reconnect_max_s = max(self.reconnect_base_s, float(reconnect_max_s))
         self.stream_timeout_s = max(1.0, float(stream_timeout_s))
@@ -4623,7 +4022,12 @@ class T3RunEventWatcher:
         self._refresh_event = threading.Event()
         self._active_resps: set[Any] = set()
         self._watched_keys: tuple[str, ...] = ()
-        self._delivery_queue: queue.Queue[tuple[str, Any, str, str] | None] = queue.Queue()
+        self._external_watches: dict[str, dict[str, Any]] = {}
+        self._external_keys: tuple[str, ...] = ()
+        self._external_ready_waiters: list[tuple[set[str], threading.Event]] = []
+        self._open_settled_tids: set[str] = set()
+        self._open_needs_input_tids: set[str] = set()
+        self._delivery_queue: queue.Queue[tuple[Any, ...] | None] = queue.Queue()
         self._pending_deliveries = 0
         self._supervisor_thread: threading.Thread | None = None
         self._delivery_thread: threading.Thread | None = None
@@ -4651,6 +4055,10 @@ class T3RunEventWatcher:
     def stop(self, timeout: float = 3.0) -> None:
         self._stop_event.set()
         self._refresh_event.set()
+        with self._lock:
+            for _, evt in self._external_ready_waiters:
+                evt.set()
+            self._external_ready_waiters.clear()
         self._close_active_responses()
         try:
             self._delivery_queue.put_nowait(None)
@@ -4663,15 +4071,32 @@ class T3RunEventWatcher:
         if dlv is not None and dlv.is_alive() and dlv is not threading.current_thread():
             dlv.join(timeout=timeout)
 
+    @staticmethod
+    def _force_close_resp(resp: Any) -> None:
+        try:
+            fp = getattr(resp, "fp", None)
+            raw = getattr(fp, "raw", None) if fp is not None else None
+            sock = getattr(raw, "_sock", None) if raw is not None else None
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        except Exception:
+            pass
+        try:
+            resp.close()
+        except Exception:
+            pass
+
     def _close_active_responses(self) -> None:
         with self._lock:
             resps = list(self._active_resps)
             self._active_resps.clear()
+            self._open_settled_tids.clear()
+            self._open_needs_input_tids.clear()
         for resp in resps:
-            try:
-                resp.close()
-            except Exception:
-                pass
+            self._force_close_resp(resp)
 
     def _register_resp(self, resp: Any) -> None:
         if self._stop_event.is_set():
@@ -4687,12 +4112,88 @@ class T3RunEventWatcher:
         with self._lock:
             self._active_resps.discard(resp)
 
+    def _mark_stream_open(self, event_name: str, tids: list[str]) -> None:
+        with self._lock:
+            if event_name == "thread.run_settled":
+                self._open_settled_tids.update(tids)
+            elif event_name == "thread.needs_input":
+                self._open_needs_input_tids.update(tids)
+            remaining: list[tuple[set[str], threading.Event]] = []
+            for req_tids, evt in self._external_ready_waiters:
+                if req_tids.issubset(self._open_settled_tids) and req_tids.issubset(self._open_needs_input_tids):
+                    evt.set()
+                else:
+                    remaining.append((req_tids, evt))
+            self._external_ready_waiters = remaining
+
+    def register_external_watch(
+        self,
+        thread_id: str,
+        meta: dict[str, Any],
+        *,
+        ready_timeout: float = 5.0,
+    ) -> bool:
+        """Register an external T3 thread and wait until both SSE streams cover it (zero TOCTOU)."""
+        tid = (thread_id or "").strip()
+        if not tid:
+            return False
+        ready_evt = threading.Event()
+        need_refresh = False
+        with self._lock:
+            already_open = (
+                tid in self._external_watches
+                and tid in self._open_settled_tids
+                and tid in self._open_needs_input_tids
+            )
+            self._external_watches[tid] = dict(meta)
+            if already_open:
+                ready_evt.set()
+            else:
+                self._external_ready_waiters.append(({tid}, ready_evt))
+                need_refresh = True
+        if need_refresh:
+            self._refresh_event.set()
+            self._close_active_responses()
+        return ready_evt.wait(timeout=max(0.1, float(ready_timeout)))
+
+    def consume_external_watch(self, thread_id: str) -> dict[str, Any] | None:
+        """Atomically pop a watched external thread (guarantees exactly-once wake)."""
+        tid = (thread_id or "").strip()
+        if not tid:
+            return None
+        with self._lock:
+            meta = self._external_watches.pop(tid, None)
+        if meta is not None:
+            self._refresh_event.set()
+            self._close_active_responses()
+        return meta
+
+    def unregister_external_watch(self, thread_id: str) -> bool:
+        return self.consume_external_watch(thread_id) is not None
+
+    def list_external_watches(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return {k: dict(v) for k, v in self._external_watches.items()}
+
     def enqueue_delivery(self, engine: str, adapter: Any, thread_id: str, run_id: str) -> None:
         if self._stop_event.is_set():
             return
         with self._lock:
             self._pending_deliveries += 1
-        self._delivery_queue.put((engine, adapter, thread_id, run_id))
+        self._delivery_queue.put(("unsolicited", engine, adapter, thread_id, run_id))
+
+    def _enqueue_external_event(
+        self,
+        thread_id: str,
+        event_name: str,
+        data: dict[str, Any],
+        meta: dict[str, Any],
+    ) -> None:
+        if self._stop_event.is_set() or self.on_external_event is None:
+            return
+        with self._lock:
+            self._pending_deliveries += 1
+        self._delivery_queue.put(("external", thread_id, event_name, data, meta))
 
     def has_pending_deliveries(self) -> bool:
         with self._lock:
@@ -4705,7 +4206,8 @@ class T3RunEventWatcher:
         except Exception:
             return
         with self._lock:
-            if not self._started or current == self._watched_keys:
+            ext_keys = tuple(sorted(self._external_watches.keys()))
+            if not self._started or (current == self._watched_keys and ext_keys == self._external_keys):
                 return
         self._refresh_event.set()
         self._close_active_responses()
@@ -4715,13 +4217,17 @@ class T3RunEventWatcher:
             item = self._delivery_queue.get()
             if item is None:
                 return
-            engine, adapter, thread_id, run_id = item
             try:
                 if not self._stop_event.is_set():
-                    self.on_unsolicited_run(engine, adapter, thread_id, run_id)
+                    if item[0] == "unsolicited":
+                        _, engine, adapter, thread_id, run_id = item
+                        self.on_unsolicited_run(engine, adapter, thread_id, run_id)
+                    elif item[0] == "external" and self.on_external_event is not None:
+                        _, thread_id, event_name, data, meta = item
+                        self.on_external_event(thread_id, event_name, data, meta)
             except Exception as exc:
                 print(
-                    f"chat unsolicited delivery error ({thread_id} {run_id}): {type(exc).__name__}: {exc}",
+                    f"chat event delivery error ({item[1:]}): {type(exc).__name__}: {exc}",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -4732,13 +4238,16 @@ class T3RunEventWatcher:
     def _stream_group(
         self,
         client: Any,
-        thread_map: dict[str, tuple[str, Any]],
+        event_name: str,
+        thread_ids: list[str],
+        chat_thread_map: dict[str, tuple[str, Any]],
         local_stop: threading.Event,
     ) -> None:
-        thread_ids = sorted(thread_map.keys())
+        sorted_tids = sorted(set(thread_ids))
+        use_cursor = event_name == "thread.run_settled" and bool(chat_thread_map)
         backoff = self.reconnect_base_s
         while not self._stop_event.is_set() and not local_stop.is_set():
-            cursor = self.delivery_store.get_stream_cursor(thread_ids)
+            cursor = self.delivery_store.get_stream_cursor(sorted_tids) if use_cursor else None
             saw_active = False
             saw_terminated = False
             current_resp: list[Any] = []
@@ -4746,6 +4255,7 @@ class T3RunEventWatcher:
             def _on_open(resp: Any) -> None:
                 current_resp.append(resp)
                 self._register_resp(resp)
+                self._mark_stream_open(event_name, sorted_tids)
 
             try:
                 stream_kwargs: dict[str, Any] = {
@@ -4756,30 +4266,39 @@ class T3RunEventWatcher:
                 if ChatManager._callable_accepts_param(client.stream_events, "on_open"):
                     stream_kwargs["on_open"] = _on_open
                 for method, params in client.stream_events(
-                    "thread.run_settled",
-                    {"threadIds": thread_ids},
+                    event_name,
+                    {"threadIds": sorted_tids},
                     **stream_kwargs,
                 ):
                     if self._stop_event.is_set() or local_stop.is_set():
                         break
                     cur = params.get("cursor") if isinstance(params, dict) else None
-                    if isinstance(cur, str) and cur.strip():
-                        self.delivery_store.set_stream_cursor(thread_ids, cur.strip())
+                    if use_cursor and isinstance(cur, str) and cur.strip():
+                        self.delivery_store.set_stream_cursor(sorted_tids, cur.strip())
                     if method == "notifications/events/active":
                         saw_active = True
                         backoff = self.reconnect_base_s
+                        self._mark_stream_open(event_name, sorted_tids)
                     elif method == "notifications/events/event":
                         saw_active = True
                         backoff = self.reconnect_base_s
-                        data = params.get("data") if isinstance(params, dict) and isinstance(params.get("data"), dict) else {}
+                        data = (
+                            params.get("data")
+                            if isinstance(params, dict) and isinstance(params.get("data"), dict)
+                            else {}
+                        )
                         tid = str(data.get("threadId") or "").strip()
                         rid = str(data.get("runId") or "").strip()
                         outcome = str(data.get("outcome") or data.get("status") or "").strip().lower()
-                        if tid and rid and tid in thread_map:
+                        if tid:
+                            ext_meta = self.consume_external_watch(tid)
+                            if ext_meta is not None:
+                                self._enqueue_external_event(tid, event_name, data, ext_meta)
+                        if event_name == "thread.run_settled" and tid and rid and tid in chat_thread_map:
                             should_deliver = self.coordinator.on_run_settled(tid, rid, outcome)
                             if should_deliver:
                                 if outcome == "completed":
-                                    engine, adapter = thread_map[tid]
+                                    engine, adapter = chat_thread_map[tid]
                                     self.enqueue_delivery(engine, adapter, tid, rid)
                                 elif outcome in ("failed", "cancelled", "interrupted", "rolled_back"):
                                     self.delivery_store.clear_submitted(tid, rid)
@@ -4789,11 +4308,10 @@ class T3RunEventWatcher:
             except Exception as exc:
                 if self._stop_event.is_set() or local_stop.is_set():
                     return
-                if cursor and not saw_active:
-                    # Drop potentially expired cursor so reconnect succeeds cleanly.
-                    self.delivery_store.set_stream_cursor(thread_ids, None)
+                if use_cursor and cursor and not saw_active:
+                    self.delivery_store.set_stream_cursor(sorted_tids, None)
                 print(
-                    f"chat t3 events stream reconnecting after error: {exc}",
+                    f"chat t3 events stream ({event_name}) reconnecting after error: {exc}",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -4809,7 +4327,6 @@ class T3RunEventWatcher:
             if saw_terminated:
                 backoff = self.reconnect_base_s
                 continue
-            # Unexpected EOF: wait backoff before reconnecting to avoid tight loops.
             local_stop.wait(backoff)
             backoff = min(backoff * 2.0, self.reconnect_max_s)
 
@@ -4824,22 +4341,41 @@ class T3RunEventWatcher:
             keys = tuple(sorted(thread_map.keys()))
             with self._lock:
                 self._watched_keys = keys
+                ext_tids = sorted(self._external_watches.keys())
+                self._external_keys = tuple(ext_tids)
 
-            if not thread_map:
-                # Zero polling: sleep until a thread is created/configured or watcher stops.
+            if not thread_map and not ext_tids:
                 self._refresh_event.wait()
                 continue
 
-            # Group watched threads by distinct client instance.
-            groups: dict[int, tuple[Any, dict[str, tuple[str, Any]]]] = {}
+            # Group chat threads by distinct client instance.
+            groups: dict[int, tuple[Any, dict[str, tuple[str, Any]], list[str]]] = {}
+            default_client: Any = None
             for tid, (eng, adapter) in thread_map.items():
                 client = getattr(adapter, "client", None)
                 if client is None or not hasattr(client, "stream_events"):
                     continue
+                if default_client is None:
+                    default_client = client
                 cid = id(client)
                 if cid not in groups:
-                    groups[cid] = (client, {})
+                    groups[cid] = (client, {}, [])
                 groups[cid][1][tid] = (eng, adapter)
+                groups[cid][2].append(tid)
+
+            if ext_tids:
+                if default_client is None and self.get_default_client is not None:
+                    try:
+                        cand = self.get_default_client()
+                        if cand is not None and hasattr(cand, "stream_events"):
+                            default_client = cand
+                    except Exception:
+                        default_client = None
+                if default_client is not None:
+                    cid = id(default_client)
+                    if cid not in groups:
+                        groups[cid] = (default_client, {}, [])
+                    groups[cid][2].extend(ext_tids)
 
             if not groups:
                 self._refresh_event.wait()
@@ -4847,17 +4383,25 @@ class T3RunEventWatcher:
 
             local_stop = threading.Event()
             workers: list[threading.Thread] = []
-            for idx, (client, sub_map) in enumerate(groups.values()):
+            for idx, (client, sub_map, sub_tids) in enumerate(groups.values()):
                 wt = threading.Thread(
                     target=self._stream_group,
-                    args=(client, sub_map, local_stop),
-                    name=f"pcapi-t3-stream-{idx}",
+                    args=(client, "thread.run_settled", sub_tids, sub_map, local_stop),
+                    name=f"pcapi-t3-settled-{idx}",
                     daemon=True,
                 )
                 wt.start()
                 workers.append(wt)
+            if ext_tids and default_client is not None:
+                wt_ni = threading.Thread(
+                    target=self._stream_group,
+                    args=(default_client, "thread.needs_input", ext_tids, {}, local_stop),
+                    name="pcapi-t3-needs-input",
+                    daemon=True,
+                )
+                wt_ni.start()
+                workers.append(wt_ni)
 
-            # Sleep until stop or refresh_threads() triggers a thread-set change.
             while not self._stop_event.is_set() and not self._refresh_event.is_set():
                 if not any(w.is_alive() for w in workers):
                     break
@@ -4873,7 +4417,7 @@ class T3RunEventWatcher:
 
 
 class ChatManager:
-    """Orchestrates chat history, async engine dispatch, session resets, and FCM push notifications."""
+    """Orchestrates chat history, async engine dispatch, wake/watch routing, and FCM notifications."""
 
     def __init__(
         self,
@@ -4887,18 +4431,20 @@ class ChatManager:
         uploads_dir: str | None = None,
         last_channel_file: str | None = None,
         delivery_state_file: str | None = None,
+        wake_pending_file: str | None = None,
         progress_min_interval: float = PROGRESS_MIN_INTERVAL,
         watch_t3_events: bool = False,
     ) -> None:
         self.store = store or ChatHistoryStore()
         self.engine_fn = engine_fn or active_engine
-        shared_client = T3Client() if (gemini_adapter is None and claude_adapter is None) else None
+        shared_client = get_shared_client() if (gemini_adapter is None and claude_adapter is None) else None
         self.gemini_adapter = gemini_adapter or T3GeminiAdapter(client=shared_client)
         self.claude_adapter = claude_adapter or T3ClaudeAdapter(client=shared_client)
         self.notify = notify
         self.clock = clock or time.time
         self.uploads_dir = os.path.abspath(os.path.expanduser(uploads_dir or CHAT_UPLOADS_DIR))
         self.last_channel_file = last_channel_file
+        self.wake_pending_file = wake_pending_file
         if delivery_state_file is not None:
             resolved_delivery_path = delivery_state_file
         elif store is not None:
@@ -4931,6 +4477,7 @@ class ChatManager:
         self._worker.start()
         if watch_t3_events:
             self.start_event_watcher()
+            self.drain_pending_wakes()
 
     def _watched_t3_threads(self) -> dict[str, tuple[str, Any]]:
         out: dict[str, tuple[str, Any]] = {}
@@ -4948,6 +4495,23 @@ class ChatManager:
                 out[tid.strip()] = (eng, adapter)
         return out
 
+    def _default_t3_client(self) -> Any:
+        for adapter in (self.gemini_adapter, self.claude_adapter):
+            client = getattr(adapter, "client", None)
+            if client is not None and hasattr(client, "stream_events"):
+                return client
+        return get_shared_client()
+
+    def active_thread_id(self, engine: str | None = None) -> str | None:
+        eng = engine if engine in VALID_ENGINES else self._current_engine()
+        adapter = self.gemini_adapter if eng == "gemini" else self.claude_adapter
+        if adapter is not None and hasattr(adapter, "active_thread_id"):
+            try:
+                return adapter.active_thread_id()
+            except Exception:
+                return None
+        return read_active_thread_id(eng)
+
     def start_event_watcher(
         self,
         *,
@@ -4961,6 +4525,8 @@ class ChatManager:
                 coordinator=self.run_coordinator,
                 delivery_store=self.delivery_store,
                 on_unsolicited_run=self.deliver_unsolicited_run,
+                on_external_event=self._on_watched_thread_event,
+                get_default_client=self._default_t3_client,
                 reconnect_base_s=reconnect_base_s,
                 reconnect_max_s=reconnect_max_s,
                 stream_timeout_s=stream_timeout_s,
@@ -4987,7 +4553,7 @@ class ChatManager:
             return "app"
         if isinstance(raw, dict):
             ch = raw.get("channel")
-            if isinstance(ch, str) and ch in ("app", "telegram"):
+            if isinstance(ch, str) and ch in VALID_CHANNELS:
                 return ch
         return "app"
 
@@ -5005,8 +4571,11 @@ class ChatManager:
         reply_to: str | None = None,
         html_renders: list[dict[str, Any]] | None = None,
         suggestions: list[str] | None = None,
+        origin: str | None = None,
+        channel: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         now = self._monotonic_now()
+        eff_channel = channel if channel in VALID_CHANNELS else "app"
         rec: dict[str, Any] = {
             "id": self._new_id(),
             "role": "assistant",
@@ -5015,7 +4584,10 @@ class ChatManager:
             "created_at": now,
             "status": "done",
             "error": None,
+            "channel": eff_channel,
         }
+        if origin:
+            rec["origin"] = origin
         if reply_to:
             rec["reply_to"] = reply_to
         if progress is not None:
@@ -5041,7 +4613,7 @@ class ChatManager:
             },
         )
         label = "Gemini" if engine == "gemini" else "Claude"
-        pushed = self._push_reply(label, text, is_error=False)
+        pushed = self._push_reply(label, text, is_error=False) if eff_channel != "telegram" else False
         return pub, pushed
 
     def deliver_unsolicited_run(
@@ -5084,20 +4656,6 @@ class ChatManager:
                     if r_status in _T3_IN_PROGRESS_STATUSES:
                         return False
                     break
-
-            # On the Gemini thread shared with gemini-agent/bridge.py:
-            # - External runs with a user_message belong to bridge.py (Telegram or <wake>), which owns delivery,
-            #   UNLESS pc-api itself originated the run (e.g. orphaned by restart, failed stop, or queued race).
-            # - Provider-initiated runs (no user_message) respect last_channel.json when explicitly 'telegram'.
-            if getattr(adapter, "shared_with_telegram", False) and not is_pcapi_submitted:
-                if run_msgs.has_user_message or self._read_last_channel() == "telegram":
-                    self.delivery_store.record_consumed(
-                        tid,
-                        run_ids=[rid],
-                        message_ids=run_msgs.message_ids(),
-                        max_position=run_msgs.max_position,
-                    )
-                    return False
 
             if not run_msgs.assistant_items:
                 self.delivery_store.record_consumed(
@@ -5159,10 +4717,16 @@ class ChatManager:
                     progress_trace = None
 
             reply_to_id: str | None = None
+            target_channel = self._read_last_channel()
+            target_origin = "unsolicited"
             if is_pcapi_submitted and submitted_user_id:
                 orig_user = self.store.get_by_id(submitted_user_id)
                 if orig_user is not None:
                     reply_to_id = submitted_user_id
+                    if orig_user.get("channel") in VALID_CHANNELS:
+                        target_channel = str(orig_user["channel"])
+                    if orig_user.get("origin") in VALID_ORIGINS:
+                        target_origin = str(orig_user["origin"])
                     if orig_user.get("queued"):
                         cleared_u = self.store.update(submitted_user_id, queued=False)
                         if cleared_u is not None:
@@ -5182,6 +4746,8 @@ class ChatManager:
                 progress=progress_trace,
                 reply_to=reply_to_id,
                 html_renders=unsolicited_html_renders or None,
+                origin=target_origin,
+                channel=target_channel,
             )
             return True
 
@@ -5323,7 +4889,8 @@ class ChatManager:
             "ts": int(self.clock()),
         }
 
-    def _record_last_channel(self, ts: float) -> None:
+    def _record_last_channel(self, ts: float, *, channel: str = "app") -> None:
+        ch = channel if channel in VALID_CHANNELS else "app"
         path = self.last_channel_file or os.environ.get("PCAPI_LAST_CHANNEL_FILE") or LAST_CHANNEL_FILE
         if not path:
             return
@@ -5336,7 +4903,7 @@ class ChatManager:
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    json.dump({"channel": "app", "ts": float(ts)}, f, separators=(",", ":"))
+                    json.dump({"channel": ch, "ts": float(ts)}, f, separators=(",", ":"))
                     f.write("\n")
                     f.flush()
                 os.replace(tmp, target)
@@ -5373,7 +4940,7 @@ class ChatManager:
                 was_queued = bool(job.get("queued"))
                 job["queued"] = False
 
-            if was_queued:
+            if was_queued and job.get("user_id"):
                 updated = self.store.reposition_to_end(
                     job["user_id"],
                     created_at=float(self.clock()),
@@ -5391,7 +4958,7 @@ class ChatManager:
                     )
 
             msg_rec: dict[str, Any] | None = None
-            post_persist: tuple[dict[str, Any], str, str, bool] | None = None
+            post_persist: tuple[dict[str, Any], str, str, bool, bool] | None = None
             try:
                 msg_rec = self._execute_job(job)
                 post_persist = job.pop("_post_persist", None)
@@ -5416,12 +4983,13 @@ class ChatManager:
                         },
                     )
                 if post_persist is not None:
-                    rec_to_save, push_title, push_body, push_err = post_persist
+                    rec_to_save, push_title, push_body, push_err, should_push = post_persist
                     try:
                         self.store.persist_record(rec_to_save)
                     except Exception as exc:
                         print(f"chat store persist error: {exc}", file=sys.stderr, flush=True)
-                    self._push_reply(push_title, push_body, is_error=push_err)
+                    if should_push:
+                        self._push_reply(push_title, push_body, is_error=push_err)
                 with self._lock:
                     if self._active_job is job:
                         self._active_job = None
@@ -5457,7 +5025,9 @@ class ChatManager:
 
     def _execute_job(self, job: dict[str, Any]) -> dict[str, Any] | None:
         engine = job["engine"]
-        user_id = job["user_id"]
+        user_id: str | None = job.get("user_id")
+        origin = str(job.get("origin") or "app")
+        channel = str(job.get("channel") or ("telegram" if origin == "telegram" else "app"))
         text = job["text"]
         fresh = bool(job.get("fresh", False))
         attachments = job.get("attachments") or []
@@ -5762,8 +5332,8 @@ class ChatManager:
                 )
                 if t3_state.get("active_run_id"):
                     job["t3_active_run_id"] = str(t3_state["active_run_id"])
-                cur_msg = self.store.get_by_id(user_id)
-                if cur_msg is not None and bool(cur_msg.get("queued")) != new_queued:
+                cur_msg = self.store.get_by_id(user_id) if user_id else None
+                if cur_msg is not None and user_id and bool(cur_msg.get("queued")) != new_queued:
                     if not new_queued:
                         changed_msg = self.store.reposition_to_end(
                             user_id,
@@ -5866,8 +5436,11 @@ class ChatManager:
                     "created_at": stream_created_at if stream_created_at > 0.0 else self._monotonic_now(),
                     "status": "done",
                     "error": None,
-                    "reply_to": user_id,
+                    "origin": origin,
+                    "channel": channel,
                 }
+                if user_id:
+                    msg_rec["reply_to"] = user_id
                 if final_progress is not None:
                     msg_rec["progress"] = final_progress
                 if final_html_renders:
@@ -5875,7 +5448,7 @@ class ChatManager:
                 if suggestions:
                     msg_rec["suggestions"] = suggestions
                 self.store.append_memory(msg_rec)
-                job["_post_persist"] = (msg_rec, label, reply, False)
+                job["_post_persist"] = (msg_rec, label, reply, False, channel != "telegram")
         except Exception as exc:
             if job.get("stopped") or job.get("cancelled"):
                 msg_rec = None
@@ -5891,14 +5464,17 @@ class ChatManager:
                     "created_at": self._monotonic_now(),
                     "status": "error",
                     "error": err,
-                    "reply_to": user_id,
+                    "origin": origin,
+                    "channel": channel,
                 }
+                if user_id:
+                    msg_rec["reply_to"] = user_id
                 if final_progress is not None:
                     msg_rec["progress"] = final_progress
                 if suggestions:
                     msg_rec["suggestions"] = suggestions
                 self.store.append_memory(msg_rec)
-                job["_post_persist"] = (msg_rec, f"{label} · Error", err, True)
+                job["_post_persist"] = (msg_rec, f"{label} · Error", err, True, channel != "telegram")
         finally:
             job_finished.set()
             with progress_lock:
@@ -5914,8 +5490,8 @@ class ChatManager:
                 self._active_progress = None
                 self._active_stream = None
                 job["t3_queued_run_id"] = None
-                cur_u = self.store.get_by_id(user_id)
-                if cur_u is not None and cur_u.get("queued"):
+                cur_u = self.store.get_by_id(user_id) if user_id else None
+                if cur_u is not None and user_id and cur_u.get("queued"):
                     cleared_user = self.store.update(user_id, queued=False)
             if cleared_user is not None:
                 self._emit(
@@ -6209,6 +5785,15 @@ class ChatManager:
                 return 400, {"error": "invalid reply_to_id"}
             reply_to_id = raw_reply_id.strip() or None
 
+        raw_origin = body.get("origin")
+        if raw_origin is None:
+            origin = "app"
+        elif isinstance(raw_origin, str) and raw_origin.strip().lower() in ("app", "telegram"):
+            origin = raw_origin.strip().lower()
+        else:
+            return 400, {"error": "origin must be 'app' or 'telegram'"}
+        channel = "telegram" if origin == "telegram" else "app"
+
         with self._lock:
             if client_id:
                 existing = self.store.find_by_client_id(client_id)
@@ -6242,6 +5827,8 @@ class ChatManager:
                     "status": "done",
                     "error": None,
                     "queued": is_queued,
+                    "origin": origin,
+                    "channel": channel,
                     **({"client_id": client_id} if client_id else {}),
                     **({"attachments": resolved_atts} if resolved_atts else {}),
                     **({"reply_to": reply_to_obj} if reply_to_obj is not None else {}),
@@ -6258,12 +5845,14 @@ class ChatManager:
                     "user_id": user_id,
                     "fresh": fresh,
                     "queued": is_queued,
+                    "origin": origin,
+                    "channel": channel,
                     **({"attachments": resolved_atts} if resolved_atts else {}),
                 }
             )
             self._cond.notify()
 
-        self._record_last_channel(now)
+        self._record_last_channel(now, channel=channel)
         pub_user = _public_message(user_msg)
         self._emit(
             "message",
@@ -6794,6 +6383,260 @@ class ChatManager:
             "pushed": pushed,
         }
 
+    def handle_wake(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """POST /pc/api/chat/wake — dispatch a `<wake ...>` turn to the active engine's T3 thread."""
+        if not isinstance(body, dict):
+            return 400, {"error": "body must be a JSON object"}
+        raw_label = body.get("label")
+        raw_text = body.get("text")
+        label = raw_label.strip() if isinstance(raw_label, str) and raw_label.strip() else ""
+        if not label and not (isinstance(raw_text, str) and raw_text.strip()):
+            return 400, {"error": "label or text is required"}
+
+        raw_engine = body.get("engine")
+        if raw_engine is None:
+            engine = self._current_engine()
+        elif isinstance(raw_engine, str) and raw_engine.strip().lower() in VALID_ENGINES:
+            engine = raw_engine.strip().lower()
+        else:
+            return 400, {"error": "engine must be 'claude' or 'gemini'"}
+
+        raw_channel = body.get("channel")
+        if raw_channel is None:
+            channel = self._read_last_channel()
+        elif isinstance(raw_channel, str) and raw_channel.strip().lower() in VALID_CHANNELS:
+            channel = raw_channel.strip().lower()
+        else:
+            return 400, {"error": "channel must be 'app' or 'telegram'"}
+
+        if isinstance(raw_text, str) and raw_text.strip() and not label:
+            prompt = raw_text.strip()
+            label = "wake"
+        else:
+            prompt = format_wake_event(body, channel=channel)
+        if len(prompt) > MAX_TEXT_LEN:
+            prompt = prompt[:MAX_TEXT_LEN]
+
+        dry_run = bool(body.get("dry_run", False))
+        if dry_run:
+            return 200, {
+                "ok": True,
+                "dry_run": True,
+                "engine": engine,
+                "channel": channel,
+                "label": label,
+                "prompt": prompt,
+            }
+
+        with self._lock:
+            self._in_flight += 1
+            self._queue.append(
+                {
+                    "engine": engine,
+                    "text": prompt,
+                    "user_id": None,
+                    "fresh": False,
+                    "queued": self._in_flight > 1,
+                    "origin": "wake",
+                    "channel": channel,
+                    "wake_label": label,
+                }
+            )
+            self._cond.notify()
+
+        self._emit(
+            "state",
+            {
+                "running": True,
+                "engine": engine,
+                "ts": int(self.clock()),
+            },
+        )
+        return 202, {
+            "ok": True,
+            "engine": engine,
+            "channel": channel,
+            "label": label,
+            "running": True,
+        }
+
+    def drain_pending_wakes(self, pending_file: str | None = None) -> int:
+        """Drain any wake events spooled while pc-api was restarting."""
+        path_str = pending_file if pending_file is not None else (
+            self.wake_pending_file if self.wake_pending_file is not None else WAKE_PENDING_FILE
+        )
+        if not path_str:
+            return 0
+        p = Path(os.path.abspath(os.path.expanduser(path_str)))
+        if not p.is_file():
+            return 0
+        lines: list[str] = []
+        try:
+            with p.open("r+", encoding="utf-8") as fh:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                except OSError:
+                    pass
+                lines = fh.read().splitlines()
+                if lines:
+                    fh.seek(0)
+                    fh.truncate(0)
+                    fh.flush()
+        except OSError:
+            return 0
+        dispatched = 0
+        for line in lines:
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                ev = json.loads(s)
+            except ValueError:
+                continue
+            if isinstance(ev, dict):
+                code, _ = self.handle_wake(ev)
+                if code in (200, 202):
+                    dispatched += 1
+        return dispatched
+
+    def _on_watched_thread_event(
+        self,
+        thread_id: str,
+        event_name: str,
+        data: dict[str, Any],
+        meta: dict[str, Any],
+    ) -> None:
+        status = str(data.get("status") or data.get("outcome") or "").strip()
+        label = str(meta.get("label") or f"t3-watch-{thread_id[:24]}").strip()
+        note = str(meta.get("note") or "").strip()
+        summary = f"{event_name} thread={thread_id}" + (f" status={status}" if status else "")
+        if note:
+            summary = f"{summary}\n{note}"
+        payload: dict[str, Any] = {
+            "label": label,
+            "thread_id": thread_id,
+            "event": event_name,
+            "status": status or ("needs_input" if event_name == "thread.needs_input" else "settled"),
+            "note": summary,
+        }
+        if meta.get("channel") in VALID_CHANNELS:
+            payload["channel"] = meta["channel"]
+        if meta.get("engine") in VALID_ENGINES:
+            payload["engine"] = meta["engine"]
+        self.handle_wake(payload)
+
+    def handle_watch_thread(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """POST /pc/api/chat/watch-thread — zero-TOCTOU watch on an external T3 thread."""
+        if not isinstance(body, dict):
+            return 400, {"error": "body must be a JSON object"}
+        raw_tid = body.get("thread_id") if body.get("thread_id") is not None else body.get("threadId")
+        if not isinstance(raw_tid, str) or not raw_tid.strip() or len(raw_tid.strip()) > 200:
+            return 400, {"error": "thread_id is required"}
+        tid = raw_tid.strip()
+        if any(ch.isspace() for ch in tid):
+            return 400, {"error": "invalid thread_id"}
+
+        label = str(body.get("label") or f"t3-watch-{tid[:24]}").strip()
+        note = str(body.get("note") or "").strip()
+        raw_channel = body.get("channel")
+        channel: str | None = None
+        if raw_channel is not None:
+            if not isinstance(raw_channel, str) or raw_channel.strip().lower() not in VALID_CHANNELS:
+                return 400, {"error": "channel must be 'app' or 'telegram'"}
+            channel = raw_channel.strip().lower()
+        raw_engine = body.get("engine")
+        engine: str | None = None
+        if raw_engine is not None:
+            if not isinstance(raw_engine, str) or raw_engine.strip().lower() not in VALID_ENGINES:
+                return 400, {"error": "engine must be 'claude' or 'gemini'"}
+            engine = raw_engine.strip().lower()
+
+        client, _, _ = self._resolve_t3_context(thread_id=tid)
+        if not hasattr(client, "call_tool"):
+            return 503, {"error": "T3 client unavailable"}
+
+        watcher = self.start_event_watcher()
+        meta: dict[str, Any] = {
+            "label": label,
+            "note": note,
+            "registered_at": float(self.clock()),
+        }
+        if channel:
+            meta["channel"] = channel
+        if engine:
+            meta["engine"] = engine
+
+        # 1. Register on SSE streams BEFORE reading initial thread status (zero TOCTOU).
+        watcher.register_external_watch(tid, meta, ready_timeout=5.0)
+
+        # 2. Validate thread exists & inspect initial status.
+        try:
+            res = client.call_tool("t3_thread_read", {"threadId": tid, "limit": 1})
+        except Exception as exc:
+            watcher.unregister_external_watch(tid)
+            if _is_thread_missing_error(exc):
+                return 404, {"error": "T3 thread not found", "thread_id": tid}
+            return 502, {"error": _clip(str(exc) or "Failed to read T3 thread", 240)}
+
+        res = res if isinstance(res, dict) else {}
+        thread_obj = res.get("thread") if isinstance(res.get("thread"), dict) else {}
+        status = str(thread_obj.get("status") or res.get("status") or "").strip().lower()
+        active_run_id = thread_obj.get("activeRunId") or res.get("activeRunId")
+        pending_count = int(thread_obj.get("pendingRequestCount") or 0)
+
+        if pending_count > 0:
+            claimed = watcher.consume_external_watch(tid)
+            if claimed is not None:
+                self._on_watched_thread_event(
+                    tid,
+                    "thread.needs_input",
+                    {"threadId": tid, "status": status or "waiting", "pendingRequestCount": pending_count},
+                    claimed,
+                )
+            return 200, {
+                "ok": True,
+                "thread_id": tid,
+                "label": label,
+                "watching": False,
+                "already_settled": True,
+                "event": "thread.needs_input",
+                "status": status or "waiting",
+                "pending_requests": pending_count,
+            }
+
+        is_active = bool(active_run_id) or (status in _T3_IN_PROGRESS_STATUSES)
+        if not is_active and status:
+            claimed = watcher.consume_external_watch(tid)
+            if claimed is not None:
+                self._on_watched_thread_event(
+                    tid,
+                    "thread.run_settled",
+                    {"threadId": tid, "status": status},
+                    claimed,
+                )
+            return 200, {
+                "ok": True,
+                "thread_id": tid,
+                "label": label,
+                "watching": False,
+                "already_settled": True,
+                "event": "thread.run_settled",
+                "status": status,
+            }
+
+        return 200, {
+            "ok": True,
+            "thread_id": tid,
+            "label": label,
+            "watching": True,
+            "already_settled": False,
+            "status": status or "running",
+        }
+
+    def handle_list_watched_threads(self) -> tuple[int, dict[str, Any]]:
+        watches = self._event_watcher.list_external_watches() if self._event_watcher is not None else {}
+        return 200, {"ok": True, "watches": watches, "ts": int(self.clock())}
+
     def handle_new(self, _body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
         engine = self._current_engine()
         adapter = self.gemini_adapter if engine == "gemini" else self.claude_adapter
@@ -6997,7 +6840,7 @@ class ChatManager:
         secondary = self.claude_adapter if eng == "gemini" else self.gemini_adapter
         client = getattr(primary, "client", None) or getattr(secondary, "client", None)
         if client is None:
-            client = T3Client()
+            client = get_shared_client()
 
         tid = thread_id.strip() if isinstance(thread_id, str) and thread_id.strip() else None
         if not tid:

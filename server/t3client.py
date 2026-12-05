@@ -1,0 +1,585 @@
+"""Shared stateless MCP 2026-07-28 client and T3 Code helpers.
+
+Provides:
+- `T3Client`: keep-alive HTTP pooled MCP client using stateless `2026-07-28` `_meta`
+  calls (zero `initialize` / `mcp-session-id` handshakes), plus SEP-3415 `events/stream`
+  SSE subscription and binary attachment upload.
+- `get_shared_client()`: process-wide singleton `T3Client` shared by `chat.py` and `pcapi.py`.
+- `load_t3_token()` & `read_t3_oauth_expiry_ms()`: credentials helpers for `~/.claude/.credentials.json`.
+- `list_t3_antigravity_instances()`: shared discovery of enabled T3 Antigravity provider instances.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import http.client
+import io
+import json
+import mimetypes
+import os
+import queue
+import re
+import socket
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+HOME = os.path.expanduser("~")
+T3_MCP_URL = os.environ.get("T3_MCP_URL") or os.environ.get(
+    "GEMINI_AGENT_T3_URL", "http://127.0.0.1:3773/mcp"
+)
+T3_CREDENTIALS_FILE = os.environ.get(
+    "GEMINI_AGENT_T3_CREDENTIALS_FILE",
+    os.path.join(HOME, ".claude", ".credentials.json"),
+)
+T3_SETTINGS_FILE = os.environ.get(
+    "PCAPI_T3_SETTINGS", os.path.join(HOME, ".t3", "userdata", "settings.json")
+)
+T3_PROVIDERS_DIR = os.environ.get(
+    "PCAPI_T3_PROVIDERS_DIR", os.path.join(HOME, ".t3", "userdata", "providers", "antigravity")
+)
+T3_PROTOCOL_VERSION = "2026-07-28"
+
+_MIME_RE = re.compile(r"^[a-z0-9][a-z0-9.+-]*/[a-z0-9][a-z0-9.+_-]*$", re.IGNORECASE)
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+
+
+def _read_t3_oauth_entry(credentials_file: str | Path = T3_CREDENTIALS_FILE) -> dict[str, Any] | None:
+    try:
+        data = json.loads(Path(credentials_file).expanduser().read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    mcp_oauth = data.get("mcpOAuth") if isinstance(data, dict) else None
+    if not isinstance(mcp_oauth, dict):
+        return None
+    for key, val in mcp_oauth.items():
+        if isinstance(key, str) and key.startswith("t3|") and isinstance(val, dict):
+            return val
+    return None
+
+
+def load_t3_token(credentials_file: str | Path = T3_CREDENTIALS_FILE) -> str:
+    """Read the T3 Code OAuth accessToken from `~/.claude/.credentials.json`."""
+    try:
+        data = json.loads(Path(credentials_file).expanduser().read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise RuntimeError(f"Failed reading T3 credentials: {exc}") from None
+    mcp_oauth = data.get("mcpOAuth") if isinstance(data, dict) else None
+    if isinstance(mcp_oauth, dict):
+        for key, val in mcp_oauth.items():
+            if isinstance(key, str) and key.startswith("t3|") and isinstance(val, dict):
+                tok = val.get("accessToken")
+                if isinstance(tok, str) and tok.strip():
+                    return tok.strip()
+    raise RuntimeError("T3 OAuth accessToken not found in ~/.claude/.credentials.json")
+
+
+def read_t3_oauth_expiry_ms(credentials_file: str | Path = T3_CREDENTIALS_FILE) -> int | None:
+    """Return `mcpOAuth['t3|*'].expiresAt` in epoch milliseconds, or None if missing."""
+    entry = _read_t3_oauth_entry(credentials_file)
+    if not isinstance(entry, dict):
+        return None
+    val = entry.get("expiresAt")
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+        return int(val)
+    return None
+
+
+def list_t3_antigravity_instances(
+    t3_settings_path: str | Path | None = None,
+    t3_providers_dir: str | Path | None = None,
+    email_map: dict[str, str] | None = None,
+    *,
+    include_paths: bool = False,
+) -> list[dict[str, Any]]:
+    """List enabled T3 Code Antigravity provider instances and whether each is signed in."""
+    settings_p = Path(
+        os.path.expanduser(str(t3_settings_path if t3_settings_path is not None else T3_SETTINGS_FILE))
+    )
+    providers_p = Path(
+        os.path.expanduser(str(t3_providers_dir if t3_providers_dir is not None else T3_PROVIDERS_DIR))
+    )
+    if not settings_p.is_file():
+        return []
+    try:
+        raw = json.loads(settings_p.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    providers = raw.get("providerInstances") if isinstance(raw, dict) else None
+    if not isinstance(providers, dict):
+        return []
+
+    out: list[dict[str, Any]] = []
+    for iid, entry in providers.items():
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("driver") != "antigravity" or entry.get("enabled") is False:
+            continue
+        inst_id = str(iid)
+        label = str(entry.get("displayName") or inst_id)
+        digest = hashlib.sha256(inst_id.encode("utf-8")).hexdigest()
+        gemini_home = providers_p / digest
+        token_path = gemini_home / "antigravity-acp" / "antigravity-oauth-token"
+        try:
+            signed_in = token_path.is_file() and token_path.stat().st_size > 0
+        except OSError:
+            signed_in = False
+        row: dict[str, Any] = {
+            "id": inst_id,
+            "label": label,
+            "signed_in": signed_in,
+            "email": (email_map or {}).get(inst_id),
+        }
+        if include_paths:
+            row["instance_id"] = inst_id
+            row["display_name"] = label
+            row["gemini_home"] = gemini_home
+            row["token_path"] = token_path
+        out.append(row)
+    return out
+
+
+def _resolve_mime(raw: str | None, filename: str) -> str:
+    cand = str(raw or "").split(";", 1)[0].strip().lower()
+    if cand and _MIME_RE.match(cand):
+        return cand
+    guessed = mimetypes.guess_type(filename)[0]
+    if guessed and _MIME_RE.match(guessed):
+        return guessed.lower()
+    return "application/octet-stream"
+
+
+class T3Client:
+    """Stateless stdlib MCP 2026-07-28 client with keep-alive HTTP pooling and SEP-3415 SSE."""
+
+    def __init__(
+        self,
+        mcp_url: str = T3_MCP_URL,
+        credentials_file: str = T3_CREDENTIALS_FILE,
+        timeout: float = 60.0,
+        pool_size: int = 8,
+        client_name: str = "pc-api-chat",
+    ) -> None:
+        self.mcp_url = mcp_url.rstrip("/")
+        self.credentials_file = credentials_file
+        self.timeout = float(timeout)
+        self.client_name = client_name
+        self._lock = threading.Lock()
+        self._token: str = ""
+        self._req_id = 1
+        parsed = urllib.parse.urlsplit(self.mcp_url)
+        self._scheme = (parsed.scheme or "http").lower()
+        self._host = parsed.hostname or "127.0.0.1"
+        self._port = parsed.port or (443 if self._scheme == "https" else 80)
+        path = parsed.path or "/"
+        self._rpc_path = f"{path}?{parsed.query}" if parsed.query else path
+        self._conn_pool: queue.LifoQueue[tuple[http.client.HTTPConnection, float]] = queue.LifoQueue(
+            maxsize=max(2, int(pool_size))
+        )
+        self._conn_max_idle_s = 4.0
+
+    def _meta(self, *, events: bool = False) -> dict[str, Any]:
+        caps: dict[str, Any] = {"extensions": {"io.modelcontextprotocol/events": {}}} if events else {}
+        return {
+            "io.modelcontextprotocol/protocolVersion": T3_PROTOCOL_VERSION,
+            "io.modelcontextprotocol/clientCapabilities": caps,
+            "io.modelcontextprotocol/clientInfo": {"name": self.client_name, "version": "1"},
+        }
+
+    def _new_conn(self) -> http.client.HTTPConnection:
+        if self._scheme == "https":
+            return http.client.HTTPSConnection(self._host, self._port, timeout=self.timeout)
+        return http.client.HTTPConnection(self._host, self._port, timeout=self.timeout)
+
+    def _acquire_conn(self, *, force_fresh: bool = False) -> tuple[http.client.HTTPConnection, bool]:
+        if not force_fresh:
+            now = time.monotonic()
+            while True:
+                try:
+                    conn, released_at = self._conn_pool.get_nowait()
+                except queue.Empty:
+                    break
+                if (now - released_at) <= self._conn_max_idle_s:
+                    return conn, True
+                self._close_conn(conn)
+        return self._new_conn(), False
+
+    def _release_conn(self, conn: http.client.HTTPConnection) -> None:
+        try:
+            self._conn_pool.put_nowait((conn, time.monotonic()))
+        except queue.Full:
+            self._close_conn(conn)
+
+    @staticmethod
+    def _close_conn(conn: http.client.HTTPConnection | None) -> None:
+        if conn is None:
+            return
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _configure_nodelay(conn: http.client.HTTPConnection) -> None:
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
+    def _load_token(self) -> str:
+        return load_t3_token(self.credentials_file)
+
+    def _get_token_locked(self, force_reload: bool = False) -> str:
+        if force_reload or not self._token:
+            self._token = self._load_token()
+        return self._token
+
+    def _next_id_locked(self) -> int:
+        self._req_id += 1
+        return self._req_id
+
+    def _post_rpc(
+        self,
+        body: dict[str, Any],
+        *,
+        token: str,
+        method_name: str,
+        mcp_name: str | None = None,
+    ) -> dict[str, Any] | None:
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "Authorization": f"Bearer {token}",
+            "Connection": "keep-alive",
+            "mcp-method": method_name,
+            "mcp-protocol-version": T3_PROTOCOL_VERSION,
+        }
+        if mcp_name:
+            headers["mcp-name"] = mcp_name
+        encoded_body = json.dumps(body, separators=(",", ":")).encode("utf-8")
+
+        raw = ""
+        for attempt in range(2):
+            conn, reused = self._acquire_conn(force_fresh=(attempt > 0))
+            try:
+                if conn.sock is None:
+                    conn.connect()
+                    self._configure_nodelay(conn)
+                conn.request("POST", self._rpc_path, body=encoded_body, headers=headers)
+                resp = conn.getresponse()
+                raw_bytes = resp.read()
+                status = resp.status
+                reason = resp.reason
+                conn_hdr = (resp.getheader("Connection") or "").lower()
+                keep_alive = (not resp.will_close) and ("close" not in conn_hdr)
+                if status >= 400:
+                    fp = io.BytesIO(raw_bytes)
+                    if keep_alive:
+                        self._release_conn(conn)
+                    else:
+                        self._close_conn(conn)
+                    raise urllib.error.HTTPError(self.mcp_url, status, reason, resp.headers, fp)
+                raw = raw_bytes.decode("utf-8", errors="replace")
+                if keep_alive:
+                    self._release_conn(conn)
+                else:
+                    self._close_conn(conn)
+                break
+            except urllib.error.HTTPError:
+                raise
+            except (
+                http.client.RemoteDisconnected,
+                http.client.BadStatusLine,
+                http.client.CannotSendRequest,
+                http.client.ResponseNotReady,
+                ConnectionError,
+                BrokenPipeError,
+                OSError,
+            ) as exc:
+                self._close_conn(conn)
+                if reused and attempt == 0:
+                    continue
+                raise RuntimeError(f"T3 Code unreachable: {exc}") from None
+            except TimeoutError as exc:
+                self._close_conn(conn)
+                raise RuntimeError(f"T3 Code unreachable: {exc}") from None
+
+        payload_txt = raw
+        for line in raw.splitlines():
+            if line.startswith("data: "):
+                payload_txt = line[6:]
+        if not payload_txt.strip():
+            return None
+        parsed = json.loads(payload_txt)
+        return parsed if isinstance(parsed, dict) else {"value": parsed}
+
+    def prewarm(self) -> bool:
+        """Warm the T3 OAuth token cache and keep-alive TCP socket without any handshake."""
+        try:
+            with self._lock:
+                self._get_token_locked()
+            conn, reused = self._acquire_conn()
+            if not reused:
+                conn.connect()
+                self._configure_nodelay(conn)
+            self._release_conn(conn)
+            return True
+        except Exception:
+            return False
+
+    def _rpc_with_retry(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        mcp_name: str | None = None,
+    ) -> dict[str, Any]:
+        res: dict[str, Any] | None = None
+        for attempt in range(2):
+            with self._lock:
+                token = self._get_token_locked(force_reload=(attempt > 0))
+                req_id = self._next_id_locked()
+            try:
+                res = self._post_rpc(
+                    {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params},
+                    token=token,
+                    method_name=method,
+                    mcp_name=mcp_name,
+                )
+                break
+            except urllib.error.HTTPError as exc:
+                if exc.code in (401, 403) and attempt == 0:
+                    try:
+                        exc.close()
+                    except Exception:
+                        pass
+                    continue
+                try:
+                    err_body = exc.read().decode("utf-8", errors="replace")[:200]
+                finally:
+                    exc.close()
+                raise RuntimeError(f"T3 HTTP {exc.code} on {mcp_name or method}: {err_body}") from None
+
+        if not isinstance(res, dict):
+            return {}
+        if res.get("error") is not None:
+            err = res["error"]
+            msg = err.get("message") if isinstance(err, dict) else str(err)
+            raise RuntimeError(f"T3 RPC error on {mcp_name or method}: {msg}")
+        result = res.get("result")
+        return result if isinstance(result, dict) else {}
+
+    def list_tools(self) -> list[dict[str, Any]]:
+        """List all MCP tools exposed by T3 Code (stateless 2026-07-28)."""
+        result = self._rpc_with_retry("tools/list", {"_meta": self._meta()})
+        tools = result.get("tools")
+        return [t for t in tools if isinstance(t, dict)] if isinstance(tools, list) else []
+
+    def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Invoke a T3 Code MCP tool via stateless 2026-07-28 `tools/call`."""
+        result = self._rpc_with_retry(
+            "tools/call",
+            {"name": name, "arguments": arguments if arguments is not None else {}, "_meta": self._meta()},
+            mcp_name=name,
+        )
+        text_parts = [
+            item["text"]
+            for item in (result.get("content") or [])
+            if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str)
+        ]
+        combined = "\n".join(text_parts).strip()
+        if result.get("isError"):
+            raise RuntimeError(f"T3 tool error on {name}: {combined or 'unknown error'}")
+        if combined:
+            try:
+                parsed = json.loads(combined)
+                return parsed if isinstance(parsed, dict) else {"value": parsed}
+            except ValueError:
+                return {"text": combined}
+        if isinstance(result.get("structuredContent"), dict):
+            return result["structuredContent"]
+        return {}
+
+    def _base_origin(self) -> str:
+        u = urllib.parse.urlsplit(self.mcp_url)
+        return f"{u.scheme}://{u.netloc}"
+
+    def upload_attachment(
+        self,
+        file_path: str | Path,
+        *,
+        name: str | None = None,
+        mime_type: str | None = None,
+        kind: str | None = None,
+    ) -> dict[str, Any]:
+        p = Path(file_path)
+        upload_name = name or p.name
+        resolved_mime = _resolve_mime(mime_type, upload_name)
+        is_image = kind == "image" or (
+            (resolved_mime.startswith("image/") and resolved_mime != "image/svg+xml")
+            or os.path.splitext(upload_name)[1].lower() in _IMAGE_EXTS
+        )
+        att_type = "image" if is_image else "file"
+        data = p.read_bytes()
+        size_bytes = len(data)
+
+        prep = self.call_tool(
+            "t3_attachment_prepare_upload",
+            {
+                "upload": {
+                    "type": att_type,
+                    "name": upload_name,
+                    "mimeType": resolved_mime,
+                    "sizeBytes": size_bytes,
+                }
+            },
+        )
+        att_id = prep.get("attachmentId") or prep.get("id")
+        upload_url = prep.get("uploadUrl")
+        if not upload_url and prep.get("relativeUrl"):
+            rel = str(prep["relativeUrl"])
+            upload_url = f"{self._base_origin()}{rel if rel.startswith('/') else '/' + rel}"
+        if not att_id or not upload_url:
+            raise RuntimeError(f"t3_attachment_prepare_upload returned incomplete response: {prep}")
+
+        with self._lock:
+            token = self._get_token_locked()
+        req = urllib.request.Request(
+            str(upload_url),
+            data=data,
+            headers={"Content-Type": resolved_mime, "Authorization": f"Bearer {token}"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                resp.read()
+        except urllib.error.HTTPError as exc:
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")[:200]
+            finally:
+                exc.close()
+            raise RuntimeError(f"T3 attachment upload HTTP {exc.code}: {err_body}") from None
+        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as exc:
+            raise RuntimeError(f"T3 attachment upload failed: {exc}") from None
+
+        return {
+            "type": att_type,
+            "id": str(att_id),
+            "name": upload_name,
+            "mimeType": resolved_mime,
+            "sizeBytes": size_bytes,
+        }
+
+    def stream_events(
+        self,
+        event_name: str,
+        arguments: dict[str, Any],
+        *,
+        cursor: str | None = None,
+        stop_event: threading.Event | None = None,
+        timeout: float = 90.0,
+        on_open: Callable[[Any], None] | None = None,
+    ) -> Iterator[tuple[str, dict[str, Any]]]:
+        """Subscribe to one MCP Events (SEP-3415) `events/stream` SSE stream."""
+        params: dict[str, Any] = {
+            "name": event_name,
+            "arguments": dict(arguments),
+            "_meta": self._meta(events=True),
+        }
+        if cursor:
+            params["cursor"] = cursor
+
+        resp: Any = None
+        for attempt in range(2):
+            with self._lock:
+                token = self._get_token_locked(force_reload=(attempt > 0))
+                req_id = self._next_id_locked()
+            body = {"jsonrpc": "2.0", "id": req_id, "method": "events/stream", "params": params}
+            headers = {
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "Authorization": f"Bearer {token}",
+                "mcp-method": "events/stream",
+                "mcp-protocol-version": T3_PROTOCOL_VERSION,
+                "mcp-name": event_name,
+            }
+            req = urllib.request.Request(
+                self.mcp_url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST"
+            )
+            try:
+                resp = urllib.request.urlopen(req, timeout=float(timeout))
+                break
+            except urllib.error.HTTPError as exc:
+                if exc.code in (401, 403) and attempt == 0:
+                    try:
+                        exc.close()
+                    except Exception:
+                        pass
+                    continue
+                try:
+                    err_body = exc.read().decode("utf-8", errors="replace")[:200]
+                finally:
+                    exc.close()
+                raise RuntimeError(f"T3 events HTTP {exc.code} on {event_name}: {err_body}") from None
+            except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as exc:
+                raise RuntimeError(f"T3 events stream unreachable: {exc}") from None
+
+        if resp is None:
+            return
+        if on_open is not None:
+            try:
+                on_open(resp)
+            except Exception:
+                pass
+        try:
+            while stop_event is None or not stop_event.is_set():
+                raw_line = resp.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                payload_str = line[5:].strip()
+                if not payload_str:
+                    continue
+                try:
+                    msg = json.loads(payload_str)
+                except ValueError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                if msg.get("error") is not None:
+                    err = msg["error"]
+                    err_msg = err.get("message") if isinstance(err, dict) else str(err)
+                    raise RuntimeError(f"T3 events RPC error on {event_name}: {err_msg}")
+                method = msg.get("method")
+                mparams = msg.get("params")
+                if not isinstance(method, str):
+                    continue
+                yield method, (mparams if isinstance(mparams, dict) else {})
+                if method == "notifications/events/terminated":
+                    break
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+
+_SHARED_LOCK = threading.Lock()
+_SHARED_CLIENT: T3Client | None = None
+
+
+def get_shared_client() -> T3Client:
+    """Return the process-wide shared stateless T3Client instance."""
+    global _SHARED_CLIENT
+    with _SHARED_LOCK:
+        if _SHARED_CLIENT is None:
+            _SHARED_CLIENT = T3Client()
+        return _SHARED_CLIENT

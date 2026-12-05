@@ -1177,97 +1177,47 @@ class AgentTests(unittest.TestCase):
         os.chmod(p, 0o755)
         return p
 
-    def test_missing_script_reports_unavailable_claude_and_rejects_switch(self):
-        missing = os.path.join(tempfile.mkdtemp(), "agent-switch")
-        calls = []
-
-        def fake_run(argv, **kw):
-            calls.append(argv)
-            return pcapi.subprocess.CompletedProcess(argv, 0, "", "")
-
-        mgr = pcapi.AgentManager(script=missing, run_fn=fake_run)
+    def test_missing_engine_file_defaults_to_claude_and_config_flip_switch(self):
+        ef = os.path.join(tempfile.mkdtemp(), "agent-engine")
+        mgr = pcapi.AgentManager(engine_file=ef)
         st = mgr.status()
         self.assertEqual(st["engine"], "claude")
-        self.assertFalse(st["claude_active"])
+        self.assertTrue(st["claude_active"])
         self.assertFalse(st["gemini_active"])
-        self.assertFalse(st["available"])
+        self.assertTrue(st["available"])
         self.assertFalse(st["switching"])
         self.assertEqual(st["options"], [
             {"id": "claude", "label": "Claude", "model": "Opus 5.5"},
             {"id": "gemini", "label": "Gemini", "model": "Gemini 4 Neon"},
         ])
-        code, body = mgr.switch("gemini")
-        self.assertEqual(code, 503)
-        self.assertIn("error", body)
-        self.assertEqual(calls, [])
-
-    def test_status_and_detached_switch_lifecycle(self):
-        script = self._make_script()
-        now = [100.0]
-        state = {"engine": "claude", "claude_active": True, "gemini_active": False}
-        calls = []
-
-        def fake_run(argv, **kw):
-            calls.append((argv, kw))
-            if argv[-1] == "status":
-                return pcapi.subprocess.CompletedProcess(argv, 0, json.dumps(state), "")
-            return pcapi.subprocess.CompletedProcess(argv, 0, "", "")
-
-        mgr = pcapi.AgentManager(script=script, run_fn=fake_run, clock=lambda: now[0], switch_ttl=30.0)
-        st = mgr.status()
-        self.assertEqual((st["engine"], st["claude_active"], st["gemini_active"], st["available"], st["switching"]),
-                         ("claude", True, False, True, False))
-        self.assertEqual(calls[-1][0], [os.path.abspath(script), "status"])
 
         code, res = mgr.switch("gemini")
-        self.assertEqual(code, 202)
-        self.assertEqual((res["engine"], res["available"], res["switching"]), ("gemini", True, True))
-        self.assertEqual(calls[-1][0], ["systemd-run", "--user", "--collect", "--quiet", os.path.abspath(script), "gemini"])
+        self.assertEqual(code, 200)
+        self.assertEqual((res["engine"], res["claude_active"], res["gemini_active"], res["available"], res["switching"]),
+                         ("gemini", False, True, True, False))
+        self.assertEqual(open(ef, encoding="utf-8").read().strip(), "gemini")
 
-        # Still transitioning: target unit not active yet
-        self.assertTrue(mgr.status()["switching"])
-
-        # Target unit active and old unit stopped -> switching clears
-        state.update({"engine": "gemini", "claude_active": False, "gemini_active": True})
-        done = mgr.status()
-        self.assertEqual((done["engine"], done["claude_active"], done["gemini_active"], done["switching"]),
+        st2 = mgr.status()
+        self.assertEqual((st2["engine"], st2["claude_active"], st2["gemini_active"], st2["switching"]),
                          ("gemini", False, True, False))
 
-        # Switching flag expires after TTL even if unit never flips
-        code, _ = mgr.switch("claude")
-        self.assertEqual(code, 202)
-        self.assertTrue(mgr.status()["switching"])
-        now[0] += 31.0
-        self.assertFalse(mgr.status()["switching"])
+        code3, res3 = mgr.switch("claude")
+        self.assertEqual(code3, 200)
+        self.assertEqual((res3["engine"], res3["claude_active"], res3["gemini_active"]), ("claude", True, False))
 
-    def test_rejects_unknown_engines_and_reports_subprocess_errors(self):
-        script = self._make_script()
-        calls = []
-
-        def fake_run(argv, **kw):
-            calls.append(argv)
-            return pcapi.subprocess.CompletedProcess(argv, 1, "", "systemd bus down")
-
-        mgr = pcapi.AgentManager(script=script, run_fn=fake_run)
+    def test_rejects_unknown_engines(self):
+        ef = os.path.join(tempfile.mkdtemp(), "agent-engine")
+        mgr = pcapi.AgentManager(engine_file=ef)
         for bad in ("gpt", "", None, 42, ["claude"]):
             code, body = mgr.switch(bad)
             self.assertEqual(code, 400)
             self.assertIn("error", body)
-        self.assertEqual(calls, [])
-
-        code, body = mgr.switch("claude")
-        self.assertEqual(code, 502)
-        self.assertIn("systemd bus down", body["error"])
-        with self.assertRaises(RuntimeError):
-            mgr.status()
 
     def test_health_includes_agent_section(self):
-        script = self._make_script()
-        mgr = pcapi.AgentManager(
-            script=script,
-            run_fn=lambda argv, **kw: pcapi.subprocess.CompletedProcess(
-                argv, 0, json.dumps({"engine": "gemini", "claude_active": False, "gemini_active": True}), ""),
-        )
+        ef = os.path.join(tempfile.mkdtemp(), "agent-engine")
+        with open(ef, "w", encoding="utf-8") as f:
+            f.write("gemini\n")
+        mgr = pcapi.AgentManager(engine_file=ef)
         saved, pcapi.AGENT = pcapi.AGENT, mgr
         try:
             sources = HealthTests().sources()
@@ -1279,31 +1229,6 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(r["agent"]["engine"], "gemini")
         self.assertTrue(r["agent"]["gemini_active"])
         self.assertFalse(any(p["title"] == "Agent unavailable" for p in r["problems"]))
-
-        # Missing script should not raise a health problem
-        missing = os.path.join(tempfile.mkdtemp(), "agent-switch")
-        saved, pcapi.AGENT = pcapi.AGENT, pcapi.AgentManager(script=missing)
-        try:
-            sources = HealthTests().sources()
-            sources["agent"] = pcapi.agent_health
-            r2 = pcapi.health_report(sources=sources, timeout=1)
-        finally:
-            pcapi.AGENT = saved
-        self.assertFalse(r2["agent"]["available"])
-        self.assertEqual(r2["agent"]["engine"], "claude")
-        self.assertFalse(any(p["title"] == "Agent unavailable" for p in r2["problems"]))
-
-    def test_uses_subprocess_run_with_detached_systemd_run_args(self):
-        script = self._make_script()
-        mgr = pcapi.AgentManager(script=script)
-        with mock.patch.object(pcapi.subprocess, "run") as mrun:
-            mrun.return_value = pcapi.subprocess.CompletedProcess([], 0, "", "")
-            code, res = mgr.switch("claude")
-        self.assertEqual((code, res["engine"], res["switching"]), (202, "claude", True))
-        mrun.assert_called_once_with(
-            ["systemd-run", "--user", "--collect", "--quiet", os.path.abspath(script), "claude"],
-            stdin=pcapi.subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
-        )
 
 
 class AgentHttpTests(unittest.TestCase):
@@ -1323,20 +1248,10 @@ class AgentHttpTests(unittest.TestCase):
 
     def setUp(self):
         d = tempfile.mkdtemp()
-        self.script = os.path.join(d, "agent-switch")
-        with open(self.script, "w") as f:
-            f.write("#!/bin/sh\nexit 0\n")
-        os.chmod(self.script, 0o755)
-        self.calls = []
-        self.state = {"engine": "claude", "claude_active": True, "gemini_active": False}
-
-        def fake_run(argv, **kw):
-            self.calls.append(argv)
-            if argv[-1] == "status":
-                return pcapi.subprocess.CompletedProcess(argv, 0, json.dumps(self.state), "")
-            return pcapi.subprocess.CompletedProcess(argv, 0, "", "")
-
-        pcapi.AGENT = pcapi.AgentManager(script=self.script, run_fn=fake_run)
+        self.engine_file = os.path.join(d, "agent-engine")
+        with open(self.engine_file, "w", encoding="utf-8") as f:
+            f.write("claude\n")
+        pcapi.AGENT = pcapi.AgentManager(engine_file=self.engine_file)
 
     def call(self, method, path, body=None, headers=None):
         import urllib.request, urllib.error
@@ -1348,7 +1263,7 @@ class AgentHttpTests(unittest.TestCase):
         except urllib.error.HTTPError as e:
             return e.code, json.load(e)
 
-    def test_get_and_post_auth_validation_and_detached_switch(self):
+    def test_get_and_post_auth_validation_and_instant_config_flip(self):
         # Auth checks mirror /pc/api/vpn
         self.assertEqual(self.call("GET", "/pc/api/agent", headers={"Tailscale-User-Login": "x@evil.com"})[0], 403)
         self.assertEqual(self.call("POST", "/pc/api/agent", {"engine": "gemini"},
@@ -1367,17 +1282,12 @@ class AgentHttpTests(unittest.TestCase):
         self.assertEqual(self.call("POST", "/pc/api/agent", {"engine": "unknown"})[0], 400)
         self.assertEqual(self.call("POST", "/pc/api/agent", {})[0], 400)
 
-        # Valid POST returns 202 and invokes detached systemd-run
+        # Valid POST flips config atomically and returns 200 immediately (no systemd bouncing)
         code, r = self.call("POST", "/pc/api/agent", {"engine": "gemini"})
-        self.assertEqual(code, 202)
-        self.assertEqual((r["engine"], r["switching"], r["available"]), ("gemini", True, True))
-        self.assertEqual(self.calls[-1],
-                         ["systemd-run", "--user", "--collect", "--quiet", os.path.abspath(self.script), "gemini"])
+        self.assertEqual(code, 200)
+        self.assertEqual((r["engine"], r["gemini_active"], r["switching"], r["available"]), ("gemini", True, False, True))
 
-        # Subsequent GET reflects switching until gemini_active flips True
-        code, r = self.call("GET", "/pc/api/agent")
-        self.assertEqual((code, r["switching"]), (200, True))
-        self.state.update({"engine": "gemini", "claude_active": False, "gemini_active": True})
+        # Subsequent GET reflects new active engine immediately
         code, r = self.call("GET", "/pc/api/agent")
         self.assertEqual((code, r["engine"], r["gemini_active"], r["switching"]), (200, "gemini", True, False))
 

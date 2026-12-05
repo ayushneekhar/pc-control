@@ -219,16 +219,14 @@ object QuotaStatusResolver {
  */
 @Composable
 fun ComposerQuotaPill(
-    modelChipLabel: String,
     quota: ActiveQuotaStatus?,
-    onClickModel: () -> Unit,
     onClickQuota: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
 
-    if (modelChipLabel.isBlank() && quota == null) return
+    if (quota == null) return
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -237,95 +235,71 @@ fun ComposerQuotaPill(
             .fillMaxWidth()
             .padding(horizontal = 4.dp),
     ) {
-        if (modelChipLabel.isNotBlank()) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(colors.surface.copy(alpha = 0.85f))
-                    .border(0.5.dp, colors.hairline, RoundedCornerShape(999.dp))
-                    .pcHoverHighlight()
-                    .clickable(onClick = onClickModel)
-                    .padding(horizontal = 9.dp, vertical = 4.dp),
-            ) {
-                Text(
-                    text = modelChipLabel,
-                    color = colors.textDim,
-                    style = type.micro,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
+        val toneColor = when {
+            quota.isAtLimit -> colors.bad
+            quota.isNearLimit -> colors.bad
+            quota.usedPct >= 75 -> colors.warn
+            else -> colors.accent
+        }
+        val pillBg = when {
+            quota.isNearLimit -> colors.badSoft
+            quota.usedPct >= 75 -> colors.warnSoft
+            else -> colors.surface.copy(alpha = 0.85f)
+        }
+        val pillBorder = when {
+            quota.isNearLimit -> colors.bad.copy(alpha = 0.45f)
+            quota.usedPct >= 75 -> colors.warn.copy(alpha = 0.4f)
+            else -> colors.hairline
         }
 
-        if (quota != null) {
-            val toneColor = when {
-                quota.isAtLimit -> colors.bad
-                quota.isNearLimit -> colors.bad
-                quota.usedPct >= 75 -> colors.warn
-                else -> colors.accent
-            }
-            val pillBg = when {
-                quota.isNearLimit -> colors.badSoft
-                quota.usedPct >= 75 -> colors.warnSoft
-                else -> colors.surface.copy(alpha = 0.85f)
-            }
-            val pillBorder = when {
-                quota.isNearLimit -> colors.bad.copy(alpha = 0.45f)
-                quota.usedPct >= 75 -> colors.warn.copy(alpha = 0.4f)
-                else -> colors.hairline
-            }
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(pillBg)
+                .border(0.5.dp, pillBorder, RoundedCornerShape(999.dp))
+                .pcHoverHighlight()
+                .clickable(onClick = onClickQuota)
+                .padding(horizontal = 9.dp, vertical = 4.dp),
+        ) {
+            Box(
                 modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(toneColor),
+            )
+            // Mini meter track (4px height per docs/DESIGN.md)
+            Box(
+                modifier = Modifier
+                    .width(24.dp)
+                    .height(4.dp)
                     .clip(RoundedCornerShape(999.dp))
-                    .background(pillBg)
-                    .border(0.5.dp, pillBorder, RoundedCornerShape(999.dp))
-                    .pcHoverHighlight()
-                    .clickable(onClick = onClickQuota)
-                    .padding(horizontal = 9.dp, vertical = 4.dp),
+                    .background(colors.meterTrack),
             ) {
+                val fillFrac = (quota.remainingPct / 100f).coerceIn(0f, 1f)
                 Box(
                     modifier = Modifier
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(toneColor),
-                )
-                // Mini meter track (4px height per docs/DESIGN.md)
-                Box(
-                    modifier = Modifier
-                        .width(24.dp)
+                        .fillMaxWidth(fillFrac)
                         .height(4.dp)
                         .clip(RoundedCornerShape(999.dp))
-                        .background(colors.meterTrack),
-                ) {
-                    val fillFrac = (quota.remainingPct / 100f).coerceIn(0f, 1f)
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(fillFrac)
-                            .height(4.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(toneColor),
-                    )
-                }
-                val labelText = buildString {
-                    append("${quota.remainingPct}% left")
-                    append(" · ${quota.windowShortLabel}")
-                    if (!quota.resetsIn.isNullOrBlank() && quota.usedPct >= 75) {
-                        append(" · ${quota.resetsIn}")
-                    }
-                }
-                Text(
-                    text = labelText,
-                    color = if (quota.isNearLimit) colors.bad else colors.textDim,
-                    style = type.micro.tabular(),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                        .background(toneColor),
                 )
             }
+            val labelText = buildString {
+                append("${quota.remainingPct}% left")
+                append(" · ${quota.windowShortLabel}")
+                if (!quota.resetsIn.isNullOrBlank() && quota.usedPct >= 75) {
+                    append(" · ${quota.resetsIn}")
+                }
+            }
+            Text(
+                text = labelText,
+                color = if (quota.isNearLimit) colors.bad else colors.textDim,
+                style = type.micro.tabular(),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

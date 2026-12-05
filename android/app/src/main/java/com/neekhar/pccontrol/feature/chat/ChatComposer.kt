@@ -581,7 +581,7 @@ fun ChatComposer(
             }
         }
 
-        // Compact model + inline quota strip with 1-tap draft Stash pill when draft is non-empty
+        // Compact inline quota pill with 1-tap draft Stash pill when draft is non-empty
         if (activeQuota != null || draft.isNotBlank()) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -591,9 +591,7 @@ fun ChatComposer(
                 Box(modifier = Modifier.weight(1f)) {
                     if (activeQuota != null) {
                         ComposerQuotaPill(
-                            modelChipLabel = modelChipLabel,
                             quota = activeQuota,
-                            onClickModel = onOpenModelPicker,
                             onClickQuota = onOpenQuotaDetails,
                         )
                     }

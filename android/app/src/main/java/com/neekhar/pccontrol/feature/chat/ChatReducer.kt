@@ -64,10 +64,28 @@ data class ChatUiState(
             activeProgress = activeProgress,
             queuedIds = queuedIds,
         )
-        if (redactedSecretClientIds.isEmpty()) {
-            rawItems
+        // Suppress queued user messages from the timeline while they are already shown in
+        // QueuedRunsBar above the composer so follow-ups never appear twice on screen.
+        val deduped = if (running && displayQueuedRuns.isNotEmpty()) {
+            val queuedRunIds = displayQueuedRuns.mapTo(HashSet()) { it.id }
+            val queuedRunTexts = displayQueuedRuns.mapNotNullTo(HashSet()) { q ->
+                q.text.trim().takeIf { it.isNotEmpty() }
+            }
+            rawItems.filterNot { item ->
+                item.isUser && (
+                    item.queued ||
+                        item.id in queuedIds ||
+                        item.id in queuedRunIds ||
+                        (item.optimistic && item.text.trim() in queuedRunTexts)
+                    )
+            }
         } else {
-            rawItems.map { item ->
+            rawItems
+        }
+        if (redactedSecretClientIds.isEmpty()) {
+            deduped
+        } else {
+            deduped.map { item ->
                 if (item.isUser && item.clientId != null && item.clientId in redactedSecretClientIds) {
                     item.copy(text = "•••••••• (submitted securely)")
                 } else {
@@ -125,7 +143,7 @@ data class ChatUiState(
             val coveredIds = t3QueuedRuns.mapTo(HashSet()) { it.id }
             if (running && queuedIds.isNotEmpty()) {
                 for (msg in messages) {
-                    if (msg.isUser && !msg.optimistic && (msg.queued || msg.id in queuedIds)) {
+                    if (msg.isUser && (msg.queued || msg.id in queuedIds)) {
                         if (msg.id !in coveredIds && (msg.text.trim().isEmpty() || msg.text.trim() !in coveredTexts)) {
                             combined.add(
                                 QueuedRunItem(

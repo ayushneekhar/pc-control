@@ -257,4 +257,41 @@ class ChatWave2Test {
         assertFalse(rendered.text.contains("super-secret-token-123"))
         assertTrue(rendered.text.contains("submitted securely"))
     }
+
+    @Test
+    fun chatUiState_deduplicatesQueuedMessagesBetweenTimelineAndQueuedRunsBar() {
+        val earlierUser = ChatMessage(
+            id = "u-earlier",
+            role = ChatRoles.USER,
+            text = "Check logs",
+            createdAt = 10.0,
+            queued = false,
+        )
+        val queuedLocal = ChatMessage(
+            id = "u-queued-1",
+            role = ChatRoles.USER,
+            text = "Check logs",
+            createdAt = 20.0,
+            queued = true,
+        )
+        val queuedOptimistic = ChatMessage(
+            id = "opt-queued-2",
+            role = ChatRoles.USER,
+            text = "Also restart service",
+            createdAt = 21.0,
+            queued = true,
+            optimistic = true,
+        )
+        val state = ChatUiState(
+            messages = listOf(earlierUser, queuedLocal, queuedOptimistic),
+            queuedIds = setOf("u-queued-1", "opt-queued-2"),
+            running = true,
+            loadingInitial = false,
+        )
+
+        // Queued follow-ups appear in QueuedRunsBar (displayQueuedRuns) only, never duplicated in timeline
+        assertEquals(listOf("u-queued-1", "opt-queued-2"), state.displayQueuedRuns.map { it.id })
+        // Earlier non-queued message with identical text remains visible in timeline
+        assertEquals(listOf("u-earlier", THINKING_INDICATOR_ID), state.listItems.map { it.id })
+    }
 }

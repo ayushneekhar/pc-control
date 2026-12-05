@@ -113,7 +113,7 @@ fun QueuedRunsBar(
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 items.forEachIndexed { idx, item ->
-                    val isBusy = item.id in busyIds
+                    val isBusy = item.id in busyIds || item.localMessage?.optimistic == true
                     val isInlineEditing = editingId == item.id && item.source == QueuedRunSource.T3_QUEUE
                     HorizontalDivider(thickness = 0.5.dp, color = colors.hairline)
 

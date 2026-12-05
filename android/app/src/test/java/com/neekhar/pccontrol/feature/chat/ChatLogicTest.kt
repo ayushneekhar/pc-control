@@ -779,9 +779,10 @@ class ChatLogicTest {
             loadingInitial = false,
         )
 
-        // 1. User taps "Send now" on U3
+        // 1. User taps "Send now" on U3; U2 stays queued in QueuedRunsBar (suppressed from timeline)
         val s1 = ChatReducer.onOptimisticSteer(s0, "u3")
-        assertEquals(listOf("u1", "u3", THINKING_INDICATOR_ID, "u2"), s1.listItems.map { it.id })
+        assertEquals(listOf("u1", "u3", THINKING_INDICATOR_ID), s1.listItems.map { it.id })
+        assertEquals(listOf("u2"), s1.displayQueuedRuns.map { it.id })
 
         // 2. Server confirms steer with repositioned timestamp
         val s2 = ChatReducer.onSteerSuccess(
@@ -794,7 +795,8 @@ class ChatLogicTest {
                 running = true,
             ),
         )
-        assertEquals(listOf("u1", "u3", THINKING_INDICATOR_ID, "u2"), s2.listItems.map { it.id })
+        assertEquals(listOf("u1", "u3", THINKING_INDICATOR_ID), s2.listItems.map { it.id })
+        assertEquals(listOf("u2"), s2.displayQueuedRuns.map { it.id })
 
         // 3. A1 arrives for U1+U3 while U2 is still queued
         val a1 = ChatMessage(id = "a1", role = ChatRoles.ASSISTANT, text = "A1", createdAt = 15.0)
@@ -811,9 +813,10 @@ class ChatLogicTest {
                 ts = 15L,
             ),
         )
-        assertEquals(listOf("u1", "u3", "a1", THINKING_INDICATOR_ID, "u2"), s3.listItems.map { it.id })
+        assertEquals(listOf("u1", "u3", "a1", THINKING_INDICATOR_ID), s3.listItems.map { it.id })
+        assertEquals(listOf("u2"), s3.displayQueuedRuns.map { it.id })
 
-        // 4. Server dequeues U2 with repositioned timestamp after A1
+        // 4. Server dequeues U2 with repositioned timestamp after A1 -> appears in timeline, leaves queue bar
         val s4 = ChatReducer.onSseEvent(
             state = s3,
             event = ChatSseEvent.Message(
@@ -828,6 +831,7 @@ class ChatLogicTest {
             ),
         )
         assertEquals(listOf("u1", "u3", "a1", "u2", THINKING_INDICATOR_ID), s4.listItems.map { it.id })
+        assertTrue(s4.displayQueuedRuns.isEmpty())
 
         // 5. A2 arrives for U2 and run settles
         val a2 = ChatMessage(id = "a2", role = ChatRoles.ASSISTANT, text = "A2", createdAt = 20.0)

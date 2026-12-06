@@ -500,4 +500,55 @@ class WatchPlayerHelpersTest {
         assertEquals(0L, WatchPlayerHelpers.computeHoverScrubPositionMs(100f, 0f, 120_000L))
         assertEquals(0L, WatchPlayerHelpers.computeHoverScrubPositionMs(100f, 400f, 0L))
     }
+
+    @Test
+    fun `subtitle sync helpers format ms offsets and compute heard-it-now delta`() {
+        assertEquals("0.0s (0 ms)", WatchPlayerHelpers.formatSubtitleOffsetMs(0L))
+        assertEquals("+1.50s (+1500 ms)", WatchPlayerHelpers.formatSubtitleOffsetMs(1_500L))
+        assertEquals("-0.35s (-350 ms)", WatchPlayerHelpers.formatSubtitleOffsetMs(-350L))
+        assertEquals("0.0s", WatchPlayerHelpers.formatSubtitleOffsetShort(0L))
+        assertEquals("+1.5s", WatchPlayerHelpers.formatSubtitleOffsetShort(1_500L))
+        assertEquals("-0.35s", WatchPlayerHelpers.formatSubtitleOffsetShort(-350L))
+
+        // Dialogue heard at 10s, subtitle appeared at 13.5s -> shift -3500ms earlier
+        assertEquals(-3_500L, WatchPlayerHelpers.computeHeardItNowOffsetMs(10_000L, 13_500L))
+        // Dialogue heard at 15s, subtitle appeared at 12s -> shift +3000ms later
+        assertEquals(3_000L, WatchPlayerHelpers.computeHeardItNowOffsetMs(15_000L, 12_000L))
+    }
+
+    @Test
+    fun `withSubtitleQueryParams appends and replaces offsetMs and cacheBust cleanly`() {
+        val base = "https://host/pc/api/watch/subtitles/item1/ms1/3.vtt"
+        assertEquals(base, WatchPlayerHelpers.withSubtitleQueryParams(base, 0L, 0L))
+        assertEquals(
+            "$base?offsetMs=-1200&v=99",
+            WatchPlayerHelpers.withSubtitleQueryParams(base, -1200L, 99L),
+        )
+        assertEquals(
+            "$base?offsetMs=500&v=101",
+            WatchPlayerHelpers.withSubtitleQueryParams("$base?offsetMs=-1200&v=99", 500L, 101L),
+        )
+        assertEquals(
+            "file:///offline/sub.vtt",
+            WatchPlayerHelpers.withSubtitleQueryParams("file:///offline/sub.vtt", 500L, 101L),
+        )
+    }
+
+    @Test
+    fun `subtitlesToAttach force-attaches selected embedded track when live offset is active`() {
+        val tracks = listOf(
+            PlayerSubtitleEntry(id = "sub:2", label = "English Embedded", language = "eng", uri = "https://host/sub/2.vtt", isExternal = false),
+            PlayerSubtitleEntry(id = "sub:3", label = "English External", language = "eng", uri = "https://host/sub/3.vtt", isExternal = true),
+        )
+        val normalDirect = WatchPlayerHelpers.subtitlesToAttach(tracks, isHls = false, hlsAttachedSubtitleId = null)
+        assertEquals(listOf("sub:3"), normalDirect.map { it.id })
+
+        val offsetDirect = WatchPlayerHelpers.subtitlesToAttach(
+            tracks = tracks,
+            isHls = false,
+            hlsAttachedSubtitleId = null,
+            forceAttachSubtitleId = "sub:2",
+        )
+        assertEquals(listOf("sub:2", "sub:3"), offsetDirect.map { it.id })
+    }
 }

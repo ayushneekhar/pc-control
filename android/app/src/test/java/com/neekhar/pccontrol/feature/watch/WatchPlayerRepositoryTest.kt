@@ -226,4 +226,68 @@ class WatchPlayerRepositoryTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun `subtitle sync endpoints parse cues, auto-sync, shift, and restore responses`() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val seenPaths = mutableListOf<String>()
+            val okHttp = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    val path = req.url.encodedPath
+                    seenPaths.add("${req.method} $path")
+                    when {
+                        path.endsWith("/subtitles/cues") -> jsonResponse(
+                            chain,
+                            200,
+                            """{"ok":true,"itemId":"item1","subtitleIndex":3,"positionMs":10000,"windowMs":20000,"isExternal":true,"canWrite":true,"hasBackup":false,"cues":[{"index":1,"startMs":9500,"endMs":11500,"text":"Hello there"}]}""",
+                        )
+                        path.endsWith("/subtitles/auto-sync") -> jsonResponse(
+                            chain,
+                            200,
+                            """{"ok":true,"itemId":"item1","subtitleIndex":3,"offsetMs":1420,"offsetSeconds":1.42,"framerateScale":1.0,"hasBackup":true,"subtitleTracks":[]}""",
+                        )
+                        path.endsWith("/subtitles/shift") -> jsonResponse(
+                            chain,
+                            200,
+                            """{"ok":true,"itemId":"item1","subtitleIndex":3,"offsetMs":-500,"cuesShifted":42,"hasBackup":true,"subtitleTracks":[]}""",
+                        )
+                        path.endsWith("/subtitles/restore") -> jsonResponse(
+                            chain,
+                            200,
+                            """{"ok":true,"itemId":"item1","subtitleIndex":3,"restored":true,"hasBackup":false,"subtitleTracks":[]}""",
+                        )
+                        else -> jsonResponse(chain, 404, """{"error":"unexpected"}""")
+                    }
+                }
+                .build()
+            val prefs = AppPrefs(dataStore = FakePreferencesDataStore(), scope = scope)
+            val api = PcApiClient(prefs = prefs, okHttpClient = okHttp, getRetryBackoffMs = 0L)
+            val repo = WatchPlayerRepository(api = api)
+
+            val cuesRes = repo.getSubtitleCues("item1", 3, 10_000L)
+            assertTrue(cuesRes is ApiResult.Success)
+            assertEquals(1, (cuesRes as ApiResult.Success).data.cues.size)
+            assertEquals("Hello there", cuesRes.data.cues[0].text)
+
+            val autoRes = repo.autoSyncSubtitle("item1", 3)
+            assertTrue(autoRes is ApiResult.Success)
+            assertEquals(1420L, (autoRes as ApiResult.Success).data.offsetMs)
+            assertTrue(autoRes.data.hasBackup)
+
+            val shiftRes = repo.shiftSubtitleFile("item1", 3, -500L)
+            assertTrue(shiftRes is ApiResult.Success)
+            assertEquals(-500L, (shiftRes as ApiResult.Success).data.offsetMs)
+            assertEquals(42, shiftRes.data.cuesShifted)
+
+            val restoreRes = repo.restoreSubtitleFile("item1", 3)
+            assertTrue(restoreRes is ApiResult.Success)
+            assertTrue((restoreRes as ApiResult.Success).data.restored)
+
+            assertEquals(4, seenPaths.size)
+        } finally {
+            scope.cancel()
+        }
+    }
 }

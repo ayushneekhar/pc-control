@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodically auto-sync newly downloaded Jellyfin subtitles
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

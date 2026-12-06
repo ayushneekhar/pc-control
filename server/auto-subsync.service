@@ -1,0 +1,9 @@
+[Unit]
+Description=Auto-sync newly downloaded Jellyfin external subtitles via ffsubsync
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/remote-pc/bin/auto-subsync.py
+Nice=19
+IOSchedulingClass=idle

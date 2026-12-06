@@ -82,6 +82,7 @@ import http_pool as http_pool_mod  # noqa: E402
 import link_preview as link_preview_mod  # noqa: E402
 import projector as projector_mod  # noqa: E402
 import projector_remote as projector_remote_mod  # noqa: E402
+import subsync as subsync_mod  # noqa: E402
 import subtitle_offset as subtitle_offset_mod  # noqa: E402
 import t3client as t3client_mod  # noqa: E402
 import usage as usage_mod  # noqa: E402
@@ -6127,6 +6128,295 @@ def watch_player_subtitle_offset(body):
     }
 
 
+def _subsync_build_player_tracks(ws, uid, item_dict):
+    if not isinstance(item_dict, dict):
+        return []
+    ref_ms_list = item_dict.get("MediaSources") if isinstance(item_dict.get("MediaSources"), list) else []
+    ref_ms = ref_ms_list[0] if ref_ms_list and isinstance(ref_ms_list[0], dict) else {}
+    try:
+        ctx = ws._extract_item_media_context(uid, item_dict, ref_ms)
+        return ctx.get("subtitleTracks") or []
+    except Exception:
+        return []
+
+
+def _subsync_clear_offset_sidecar(item_id):
+    """Remove any temporary `.offset.srt` copy & store entry after baking/syncing/restoring the real file."""
+    store = _subtitle_offset_store()
+    entry = store.get(item_id)
+    if entry:
+        shifted_path = entry.get("shiftedPath")
+        if shifted_path and subtitle_offset_mod.is_offset_subtitle_path(shifted_path):
+            subtitle_offset_mod.remove_offset_subtitle_file(shifted_path)
+        store.delete(item_id)
+
+
+def watch_subtitles_cues(qs):
+    """GET /pc/api/watch/subtitles/cues?itemId=...&subtitleIndex=...&positionMs=...[&windowMs=...]"""
+    item_id = watch_mod.normalize_jf_id(
+        (qs.get("itemId") or qs.get("jellyfinItemId") or [None])[0]
+    )
+    if not item_id:
+        return 400, {"ok": False, "error": "Valid itemId is required"}
+
+    raw_sub_idx = (qs.get("subtitleIndex") or qs.get("subtitleStreamIndex") or [None])[0]
+    raw_pos_ms = (qs.get("positionMs") or ["0"])[0]
+    raw_win_ms = (qs.get("windowMs") or [str(subsync_mod.DEFAULT_CUES_WINDOW_MS)])[0]
+    media_source_id = (qs.get("mediaSourceId") or [None])[0]
+
+    try:
+        pos_ms = max(0, int(float(raw_pos_ms)))
+    except (TypeError, ValueError):
+        return 400, {"ok": False, "error": "positionMs must be a non-negative integer"}
+    try:
+        win_ms = max(1_000, min(subsync_mod.MAX_CUES_WINDOW_MS, int(float(raw_win_ms))))
+    except (TypeError, ValueError):
+        win_ms = subsync_mod.DEFAULT_CUES_WINDOW_MS
+
+    try:
+        key = _jellyfin_api_key()
+        ws = _watch_service()
+        uid = ws._jf_user_id(timeout=5)
+        resolved = subsync_mod.resolve_jellyfin_subtitle(
+            jf_get=ws._jf_get,
+            uid=uid,
+            item_id=item_id,
+            subtitle_index=raw_sub_idx,
+            media_source_id=media_source_id,
+        )
+        sub_path = resolved["subPath"]
+        ext = os.path.splitext(sub_path)[1].lower() if sub_path else ""
+        if resolved["isExternal"] and sub_path and ext in subsync_mod.SHIFT_SUPPORTED_EXTS and os.path.isfile(sub_path):
+            cues = subsync_mod.list_subtitle_cues(
+                sub_path=sub_path,
+                position_ms=pos_ms,
+                window_ms=win_ms,
+            )
+        else:
+            raw_srt = _extract_subtitle_srt_text(
+                key,
+                item_id,
+                resolved["mediaSourceId"],
+                resolved["videoPath"],
+                resolved["stream"],
+            )
+            cues = subsync_mod.list_subtitle_cues(
+                sub_path=None,
+                position_ms=pos_ms,
+                window_ms=win_ms,
+                raw_text=raw_srt,
+                fmt="srt",
+            )
+    except subsync_mod.SubsyncError as e:
+        return e.status, {"ok": False, "error": e.message}
+    except ValueError as e:
+        return 422, {"ok": False, "error": str(e)}
+    except Exception as e:
+        return 502, {"ok": False, "error": clip(f"Failed to load subtitle cues: {e}", 240)}
+
+    return 200, {
+        "ok": True,
+        "itemId": item_id,
+        "subtitleIndex": resolved["subtitleIndex"],
+        "positionMs": pos_ms,
+        "windowMs": win_ms,
+        "isExternal": resolved["isExternal"],
+        "canWrite": resolved["canWrite"],
+        "hasBackup": resolved["hasBackup"],
+        "cues": cues,
+    }
+
+
+def watch_subtitles_auto_sync(body):
+    """POST /pc/api/watch/subtitles/auto-sync — ffsubsync audio alignment on an external subtitle."""
+    if not isinstance(body, dict):
+        return 400, {"ok": False, "error": "JSON object required"}
+    item_id = watch_mod.normalize_jf_id(body.get("itemId") or body.get("jellyfinItemId"))
+    if not item_id:
+        return 400, {"ok": False, "error": "Valid itemId is required"}
+    sub_idx = body.get("subtitleIndex")
+    if sub_idx is None:
+        sub_idx = body.get("subtitleStreamIndex")
+    media_source_id = body.get("mediaSourceId")
+
+    try:
+        ws = _watch_service()
+        uid = ws._jf_user_id(timeout=5)
+        resolved = subsync_mod.resolve_jellyfin_subtitle(
+            jf_get=ws._jf_get,
+            uid=uid,
+            item_id=item_id,
+            subtitle_index=sub_idx,
+            media_source_id=media_source_id,
+        )
+        if not resolved["isExternal"] or not resolved["subPath"]:
+            return 422, {
+                "ok": False,
+                "error": "Auto-sync requires an external subtitle file (.srt/.vtt/.ass). Download an online subtitle first.",
+            }
+
+        refreshed_box = [resolved["item"]]
+
+        def _refresh():
+            _subsync_clear_offset_sidecar(item_id)
+            ref = ws.refresh_item_and_wait(
+                item_id,
+                uid=uid,
+                timeout=4.0,
+                fields="MediaStreams,MediaSources,Path,SeriesId,ParentBackdropItemId,ImageTags,ProviderIds",
+            )
+            if isinstance(ref, dict) and ref.get("Id"):
+                refreshed_box[0] = ref
+
+        result = subsync_mod.auto_sync_subtitle(
+            video_path=resolved["videoPath"],
+            sub_path=resolved["subPath"],
+            trigger_refresh=_refresh,
+        )
+    except subsync_mod.SubsyncError as e:
+        return e.status, {"ok": False, "error": e.message}
+    except Exception as e:
+        return 500, {"ok": False, "error": clip(f"Auto-sync failed: {e}", 240)}
+
+    if _TV_SESSION_HUB is not None:
+        _TV_SESSION_HUB.notify_activity()
+
+    tracks = _subsync_build_player_tracks(ws, uid, refreshed_box[0])
+    return 200, {
+        **result,
+        "itemId": item_id,
+        "subtitleIndex": resolved["subtitleIndex"],
+        "subtitleTracks": tracks,
+    }
+
+
+def watch_subtitles_shift(body):
+    """POST /pc/api/watch/subtitles/shift — permanently shift an external .srt/.vtt file by offsetMs."""
+    if not isinstance(body, dict):
+        return 400, {"ok": False, "error": "JSON object required"}
+    item_id = watch_mod.normalize_jf_id(body.get("itemId") or body.get("jellyfinItemId"))
+    if not item_id:
+        return 400, {"ok": False, "error": "Valid itemId is required"}
+    sub_idx = body.get("subtitleIndex")
+    if sub_idx is None:
+        sub_idx = body.get("subtitleStreamIndex")
+    offset_ms = body.get("offsetMs")
+    media_source_id = body.get("mediaSourceId")
+
+    try:
+        subsync_mod.parse_offset_ms(offset_ms)
+        ws = _watch_service()
+        uid = ws._jf_user_id(timeout=5)
+        resolved = subsync_mod.resolve_jellyfin_subtitle(
+            jf_get=ws._jf_get,
+            uid=uid,
+            item_id=item_id,
+            subtitle_index=sub_idx,
+            media_source_id=media_source_id,
+        )
+        if not resolved["isExternal"] or not resolved["subPath"]:
+            return 422, {
+                "ok": False,
+                "error": "Saving to .srt requires an external subtitle file.",
+            }
+
+        refreshed_box = [resolved["item"]]
+
+        def _refresh():
+            _subsync_clear_offset_sidecar(item_id)
+            ref = ws.refresh_item_and_wait(
+                item_id,
+                uid=uid,
+                timeout=4.0,
+                fields="MediaStreams,MediaSources,Path,SeriesId,ParentBackdropItemId,ImageTags,ProviderIds",
+            )
+            if isinstance(ref, dict) and ref.get("Id"):
+                refreshed_box[0] = ref
+
+        result = subsync_mod.shift_subtitle(
+            sub_path=resolved["subPath"],
+            offset_ms=offset_ms,
+            trigger_refresh=_refresh,
+        )
+    except subsync_mod.SubsyncError as e:
+        return e.status, {"ok": False, "error": e.message}
+    except Exception as e:
+        return 500, {"ok": False, "error": clip(f"Subtitle shift failed: {e}", 240)}
+
+    if _TV_SESSION_HUB is not None:
+        _TV_SESSION_HUB.notify_activity()
+
+    tracks = _subsync_build_player_tracks(ws, uid, refreshed_box[0])
+    return 200, {
+        **result,
+        "itemId": item_id,
+        "subtitleIndex": resolved["subtitleIndex"],
+        "subtitleTracks": tracks,
+    }
+
+
+def watch_subtitles_restore(body):
+    """POST /pc/api/watch/subtitles/restore — restore `<sub_path>.orig` backup."""
+    if not isinstance(body, dict):
+        return 400, {"ok": False, "error": "JSON object required"}
+    item_id = watch_mod.normalize_jf_id(body.get("itemId") or body.get("jellyfinItemId"))
+    if not item_id:
+        return 400, {"ok": False, "error": "Valid itemId is required"}
+    sub_idx = body.get("subtitleIndex")
+    if sub_idx is None:
+        sub_idx = body.get("subtitleStreamIndex")
+    media_source_id = body.get("mediaSourceId")
+
+    try:
+        ws = _watch_service()
+        uid = ws._jf_user_id(timeout=5)
+        resolved = subsync_mod.resolve_jellyfin_subtitle(
+            jf_get=ws._jf_get,
+            uid=uid,
+            item_id=item_id,
+            subtitle_index=sub_idx,
+            media_source_id=media_source_id,
+        )
+        if not resolved["isExternal"] or not resolved["subPath"]:
+            return 422, {
+                "ok": False,
+                "error": "Restore requires an external subtitle file.",
+            }
+
+        refreshed_box = [resolved["item"]]
+
+        def _refresh():
+            _subsync_clear_offset_sidecar(item_id)
+            ref = ws.refresh_item_and_wait(
+                item_id,
+                uid=uid,
+                timeout=4.0,
+                fields="MediaStreams,MediaSources,Path,SeriesId,ParentBackdropItemId,ImageTags,ProviderIds",
+            )
+            if isinstance(ref, dict) and ref.get("Id"):
+                refreshed_box[0] = ref
+
+        result = subsync_mod.restore_subtitle(
+            sub_path=resolved["subPath"],
+            trigger_refresh=_refresh,
+        )
+    except subsync_mod.SubsyncError as e:
+        return e.status, {"ok": False, "error": e.message}
+    except Exception as e:
+        return 500, {"ok": False, "error": clip(f"Subtitle restore failed: {e}", 240)}
+
+    if _TV_SESSION_HUB is not None:
+        _TV_SESSION_HUB.notify_activity()
+
+    tracks = _subsync_build_player_tracks(ws, uid, refreshed_box[0])
+    return 200, {
+        **result,
+        "itemId": item_id,
+        "subtitleIndex": resolved["subtitleIndex"],
+        "subtitleTracks": tracks,
+    }
+
+
 _WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
@@ -8316,6 +8606,8 @@ def route_round4_get(path, qs):
             jellyfin_item_id_raw=(qs.get("jellyfinItemId") or [None])[0],
             language_raw=(qs.get("language") or ["eng"])[0],
         )
+    if path == "/api/watch/subtitles/cues":
+        return watch_subtitles_cues(qs)
     if path == "/api/watch/syncplay/groups":
         return _watch_service().syncplay_groups()
     return None
@@ -8391,6 +8683,12 @@ def route_round4_post(path, b):
         return code, res
     if path == "/api/watch/subtitles/offset":
         return watch_player_subtitle_offset(b)
+    if path == "/api/watch/subtitles/auto-sync":
+        return watch_subtitles_auto_sync(b)
+    if path == "/api/watch/subtitles/shift":
+        return watch_subtitles_shift(b)
+    if path == "/api/watch/subtitles/restore":
+        return watch_subtitles_restore(b)
     if path == "/api/watch/transcode":
         return _watch_service().transcoder_start_job(b)
     if path == "/api/watch/syncplay/session":
@@ -8409,6 +8707,10 @@ def _is_watch_tailscale_only_path(path):
         "/pc/api/watch/subtitles/search",
         "/pc/api/watch/subtitles/download",
         "/pc/api/watch/subtitles/offset",
+        "/pc/api/watch/subtitles/cues",
+        "/pc/api/watch/subtitles/auto-sync",
+        "/pc/api/watch/subtitles/shift",
+        "/pc/api/watch/subtitles/restore",
     ):
         return False
     return (
@@ -8597,6 +8899,8 @@ class H(BaseHTTPRequestHandler):
         upstream_url,
         head_only=False,
         sanitize_playlist=False,
+        subtitle_shift_ms=0,
+        subtitle_fmt=None,
         content_type_override=None,
         cache_control="no-store",
         timeout=60,
@@ -8607,15 +8911,17 @@ class H(BaseHTTPRequestHandler):
         except (OSError, ValueError) as e:
             return self.send_json(502, {"error": clip(f"Jellyfin auth error: {e}", 240)})
 
-        for hdr in ("Range", "If-Range", "Accept"):
-            val = self.headers.get(hdr)
-            if val:
-                fwd_headers[hdr] = val
+        needs_full_body = bool(sanitize_playlist or subtitle_shift_ms)
+        if not needs_full_body:
+            for hdr in ("Range", "If-Range", "Accept"):
+                val = self.headers.get(hdr)
+                if val:
+                    fwd_headers[hdr] = val
 
         req = urllib.request.Request(
             upstream_url,
             headers=fwd_headers,
-            method="HEAD" if (head_only and not sanitize_playlist) else "GET",
+            method="HEAD" if (head_only and not needs_full_body) else "GET",
         )
 
         resp = None
@@ -8647,6 +8953,21 @@ class H(BaseHTTPRequestHandler):
                 self.end_headers()
                 if not head_only:
                     self.wfile.write(cleaned)
+                return
+
+            if subtitle_shift_ms and status == 200:
+                raw_bytes = resp.read(16 * 1024 * 1024)
+                text = subsync_mod.decode_subtitle_bytes(raw_bytes)
+                shifted_text, cue_count = subsync_mod.shift_subtitle_text(text, subtitle_shift_ms, fmt=subtitle_fmt)
+                out_bytes = (shifted_text if cue_count > 0 else ("WEBVTT\n\n" if subtitle_fmt == "vtt" else "")).encode("utf-8")
+                ct = content_type_override or "text/vtt; charset=utf-8"
+                self.send_response(200)
+                self.send_header("Content-Type", ct)
+                self.send_header("Content-Length", str(len(out_bytes)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                if not head_only:
+                    self.wfile.write(out_bytes)
                 return
 
             ct = (
@@ -8930,12 +9251,22 @@ class H(BaseHTTPRequestHandler):
                 upstream = _watch_service().build_subtitle_upstream_url(m.group(1), m.group(2), m.group(3), ext)
                 if not upstream:
                     return self.send_json(400, {"error": "invalid subtitle target"})
+                shift_ms = 0
+                raw_offset_ms = (qs.get("offsetMs") or [None])[0]
+                if raw_offset_ms is not None and str(raw_offset_ms).strip() != "":
+                    try:
+                        shift_ms = subsync_mod.parse_offset_ms(raw_offset_ms)
+                    except subsync_mod.SubsyncError as e:
+                        return self.send_json(e.status, {"error": e.message})
+                has_cache_bust = bool((qs.get("v") or [None])[0])
                 ctype = "text/vtt; charset=utf-8" if ext == "vtt" else "application/x-subrip; charset=utf-8"
                 return self._proxy_jellyfin_media(
                     upstream,
                     head_only=head_only,
+                    subtitle_shift_ms=shift_ms,
+                    subtitle_fmt=ext,
                     content_type_override=ctype,
-                    cache_control="private, max-age=3600",
+                    cache_control="no-store" if (shift_ms or has_cache_bust) else "private, max-age=3600",
                     timeout=30,
                 )
             m = re.fullmatch(r"/api/watch/trickplay/([^/]+)/(\d+)/(\d+)\.jpg", path, re.IGNORECASE)

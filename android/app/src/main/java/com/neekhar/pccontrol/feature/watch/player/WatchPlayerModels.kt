@@ -120,6 +120,87 @@ data class WatchSubtitleOffsetResponse(
     val error: String? = null,
 )
 
+@Serializable
+data class WatchSubtitleCue(
+    val index: Int = 0,
+    val startMs: Long = 0L,
+    val endMs: Long = 0L,
+    val text: String = "",
+)
+
+@Serializable
+data class WatchSubtitleCuesResponse(
+    val ok: Boolean = false,
+    val itemId: String = "",
+    val subtitleIndex: Int = -1,
+    val positionMs: Long = 0L,
+    val windowMs: Long = 20_000L,
+    val isExternal: Boolean = false,
+    val canWrite: Boolean = false,
+    val hasBackup: Boolean = false,
+    val cues: List<WatchSubtitleCue> = emptyList(),
+    val error: String? = null,
+)
+
+@Serializable
+data class WatchSubtitleAutoSyncRequest(
+    val itemId: String,
+    val subtitleIndex: Int,
+    val mediaSourceId: String? = null,
+)
+
+@Serializable
+data class WatchSubtitleAutoSyncResponse(
+    val ok: Boolean = false,
+    val itemId: String = "",
+    val subtitleIndex: Int = -1,
+    val offsetMs: Long = 0L,
+    val offsetSeconds: Double = 0.0,
+    val framerateScale: Double? = null,
+    val score: Double? = null,
+    val hasBackup: Boolean = false,
+    val subtitleTracks: List<WatchSubtitleTrack> = emptyList(),
+    val error: String? = null,
+)
+
+@Serializable
+data class WatchSubtitleShiftRequest(
+    val itemId: String,
+    val subtitleIndex: Int,
+    val offsetMs: Long,
+    val mediaSourceId: String? = null,
+)
+
+@Serializable
+data class WatchSubtitleShiftResponse(
+    val ok: Boolean = false,
+    val itemId: String = "",
+    val subtitleIndex: Int = -1,
+    val offsetMs: Long = 0L,
+    val cuesShifted: Int = 0,
+    val hasBackup: Boolean = false,
+    val subtitleTracks: List<WatchSubtitleTrack> = emptyList(),
+    val error: String? = null,
+)
+
+@Serializable
+data class WatchSubtitleRestoreRequest(
+    val itemId: String,
+    val subtitleIndex: Int,
+    val mediaSourceId: String? = null,
+)
+
+@Serializable
+data class WatchSubtitleRestoreResponse(
+    val ok: Boolean = false,
+    val itemId: String = "",
+    val subtitleIndex: Int = -1,
+    val restored: Boolean = false,
+    val hasBackup: Boolean = false,
+    val subtitleTracks: List<WatchSubtitleTrack> = emptyList(),
+    val error: String? = null,
+)
+
 enum class PlayerAspectMode(val label: String) {
     FIT("Fit"),
     FILL("Fill"),
@@ -282,6 +363,59 @@ object WatchPlayerHelpers {
             else -> String.format(Locale.US, "%.1fs", rounded)
         }
     }
+
+    const val SUBTITLE_OFFSET_MIN_MS = -300_000L
+    const val SUBTITLE_OFFSET_MAX_MS = 300_000L
+
+    fun formatSubtitleOffsetMs(offsetMs: Long): String {
+        if (offsetMs == 0L) return "0.0s (0 ms)"
+        val sign = if (offsetMs > 0L) "+" else "-"
+        val absMs = kotlin.math.abs(offsetMs)
+        val secs = absMs / 1000.0
+        return String.format(Locale.US, "%s%.2fs (%s%d ms)", sign, secs, sign, absMs)
+    }
+
+    fun formatSubtitleOffsetShort(offsetMs: Long): String {
+        if (offsetMs == 0L) return "0.0s"
+        val sign = if (offsetMs > 0L) "+" else "-"
+        val absMs = kotlin.math.abs(offsetMs)
+        return if (absMs % 100L == 0L) {
+            String.format(Locale.US, "%s%.1fs", sign, absMs / 1000.0)
+        } else {
+            String.format(Locale.US, "%s%.2fs", sign, absMs / 1000.0)
+        }
+    }
+
+    fun computeHeardItNowOffsetMs(currentPlaybackMs: Long, cueStartMs: Long): Long {
+        return (currentPlaybackMs - cueStartMs).coerceIn(SUBTITLE_OFFSET_MIN_MS, SUBTITLE_OFFSET_MAX_MS)
+    }
+
+    fun withSubtitleQueryParams(
+        url: String,
+        offsetMs: Long = 0L,
+        cacheBust: Long = 0L,
+    ): String {
+        if (url.isBlank() || url.startsWith("file://", ignoreCase = true)) return url
+        val qIdx = url.indexOf('?')
+        val base = if (qIdx >= 0) url.substring(0, qIdx) else url
+        val existingParams = if (qIdx >= 0) {
+            url.substring(qIdx + 1)
+                .split('&')
+                .filter { part ->
+                    part.isNotBlank() &&
+                        !part.startsWith("offsetMs=", ignoreCase = true) &&
+                        !part.startsWith("v=", ignoreCase = true)
+                }
+        } else {
+            emptyList()
+        }
+        val params = buildList {
+            addAll(existingParams)
+            if (offsetMs != 0L) add("offsetMs=$offsetMs")
+            if (cacheBust > 0L) add("v=$cacheBust")
+        }
+        return if (params.isEmpty()) base else "$base?${params.joinToString("&")}"
+    }
     val SUBTITLE_LANGUAGES: List<Pair<String, String>> = listOf(
         "eng" to "English",
         "hin" to "Hindi",
@@ -334,10 +468,13 @@ object WatchPlayerHelpers {
         tracks: List<PlayerSubtitleEntry>,
         isHls: Boolean,
         hlsAttachedSubtitleId: String?,
+        forceAttachSubtitleId: String? = null,
     ): List<PlayerSubtitleEntry> {
         return tracks.filter { sub ->
             if (sub.uri.isBlank()) return@filter false
             if (sub.isExternal || sub.uri.startsWith("file://", ignoreCase = true)) {
+                true
+            } else if (forceAttachSubtitleId != null && sub.id == forceAttachSubtitleId) {
                 true
             } else {
                 isHls && hlsAttachedSubtitleId != null && sub.id == hlsAttachedSubtitleId

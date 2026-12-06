@@ -265,6 +265,75 @@ class WatchPlayerRepository(
         )
     }
 
+    suspend fun getSubtitleCues(
+        itemId: String,
+        subtitleIndex: Int,
+        positionMs: Long,
+        windowMs: Long = 20_000L,
+        mediaSourceId: String? = null,
+    ): ApiResult<WatchSubtitleCuesResponse> {
+        val encId = URLEncoder.encode(itemId.trim(), "UTF-8")
+        val safePos = positionMs.coerceAtLeast(0L)
+        val safeWin = windowMs.coerceIn(1_000L, 120_000L)
+        val msPart = mediaSourceId?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            "&mediaSourceId=${URLEncoder.encode(it, "UTF-8")}"
+        }.orEmpty()
+        return api.getJson<WatchSubtitleCuesResponse>(
+            pathOrUrl = "/pc/api/watch/subtitles/cues?itemId=$encId&subtitleIndex=$subtitleIndex&positionMs=$safePos&windowMs=$safeWin$msPart",
+            timeoutMs = 15_000L,
+        )
+    }
+
+    suspend fun autoSyncSubtitle(
+        itemId: String,
+        subtitleIndex: Int,
+        mediaSourceId: String? = null,
+    ): ApiResult<WatchSubtitleAutoSyncResponse> {
+        return api.postJson<WatchSubtitleAutoSyncRequest, WatchSubtitleAutoSyncResponse>(
+            pathOrUrl = "/pc/api/watch/subtitles/auto-sync",
+            body = WatchSubtitleAutoSyncRequest(
+                itemId = itemId.trim(),
+                subtitleIndex = subtitleIndex,
+                mediaSourceId = mediaSourceId?.trim()?.takeIf { it.isNotEmpty() },
+            ),
+            timeoutMs = 300_000L,
+        )
+    }
+
+    suspend fun shiftSubtitleFile(
+        itemId: String,
+        subtitleIndex: Int,
+        offsetMs: Long,
+        mediaSourceId: String? = null,
+    ): ApiResult<WatchSubtitleShiftResponse> {
+        return api.postJson<WatchSubtitleShiftRequest, WatchSubtitleShiftResponse>(
+            pathOrUrl = "/pc/api/watch/subtitles/shift",
+            body = WatchSubtitleShiftRequest(
+                itemId = itemId.trim(),
+                subtitleIndex = subtitleIndex,
+                offsetMs = offsetMs,
+                mediaSourceId = mediaSourceId?.trim()?.takeIf { it.isNotEmpty() },
+            ),
+            timeoutMs = 30_000L,
+        )
+    }
+
+    suspend fun restoreSubtitleFile(
+        itemId: String,
+        subtitleIndex: Int,
+        mediaSourceId: String? = null,
+    ): ApiResult<WatchSubtitleRestoreResponse> {
+        return api.postJson<WatchSubtitleRestoreRequest, WatchSubtitleRestoreResponse>(
+            pathOrUrl = "/pc/api/watch/subtitles/restore",
+            body = WatchSubtitleRestoreRequest(
+                itemId = itemId.trim(),
+                subtitleIndex = subtitleIndex,
+                mediaSourceId = mediaSourceId?.trim()?.takeIf { it.isNotEmpty() },
+            ),
+            timeoutMs = 30_000L,
+        )
+    }
+
     fun okHttpClient(): OkHttpClient = api.okHttpClient
 
     suspend fun bootstrapSyncPlaySession(

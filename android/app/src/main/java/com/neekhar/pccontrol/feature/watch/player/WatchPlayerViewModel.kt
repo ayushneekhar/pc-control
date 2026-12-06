@@ -120,7 +120,19 @@ data class WatchPlayerUiState(
     val sleepTimerPreset: SleepTimerPreset = SleepTimerPreset.OFF,
     val sleepTimerRemainingSec: Int? = null,
     val subtitleOffsetSeconds: Double = 0.0,
+    val subtitleOffsetMs: Long = 0L,
+    val subtitleCacheBust: Long = 0L,
     val subtitleOffsetBusy: Boolean = false,
+    val subtitleSyncOpen: Boolean = false,
+    val subtitleAutoSyncBusy: Boolean = false,
+    val subtitleAutoSyncResultText: String? = null,
+    val subtitleSaveBusy: Boolean = false,
+    val subtitleRestoreBusy: Boolean = false,
+    val subtitleHasBackup: Boolean = false,
+    val subtitleCanWriteFile: Boolean = false,
+    val subtitleCuesLoading: Boolean = false,
+    val subtitleCuesError: String? = null,
+    val subtitleCues: List<WatchSubtitleCue> = emptyList(),
     val subtitleFontSize: String = "medium",
     val subtitleBgOpacity: Int = 170,
 ) {
@@ -192,6 +204,10 @@ class WatchPlayerViewModel(
     private var toastClearJob: Job? = null
     private var subtitleSearchJob: Job? = null
     private var subtitleOffsetJob: Job? = null
+    private var subtitleCuesJob: Job? = null
+    private var subtitleAutoSyncJob: Job? = null
+    private var subtitleSaveJob: Job? = null
+    private var subtitleRestoreJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var offlineSubtitleSyncJob: Job? = null
     private var lastNonNullSubtitleId: String? = null
@@ -288,6 +304,11 @@ class WatchPlayerViewModel(
         seekDebounceJob?.cancel()
         nextEpCountdownJob?.cancel()
         offlineSubtitleSyncJob?.cancel()
+        subtitleOffsetJob?.cancel()
+        subtitleCuesJob?.cancel()
+        subtitleAutoSyncJob?.cancel()
+        subtitleSaveJob?.cancel()
+        subtitleRestoreJob?.cancel()
         offlineSidecarTracks = emptyList()
         offlineEmbeddedTracks = emptyList()
         attachedOfflineSidecarIds = emptySet()
@@ -663,7 +684,19 @@ class WatchPlayerViewModel(
                 subtitleTracks = subEntries,
                 selectedSubtitleId = defaultSubId,
                 subtitleOffsetSeconds = info.subtitleOffsetSeconds,
+                subtitleOffsetMs = kotlin.math.round(info.subtitleOffsetSeconds * 1000.0).toLong(),
+                subtitleCacheBust = 0L,
                 subtitleOffsetBusy = false,
+                subtitleSyncOpen = false,
+                subtitleAutoSyncBusy = false,
+                subtitleAutoSyncResultText = null,
+                subtitleSaveBusy = false,
+                subtitleRestoreBusy = false,
+                subtitleHasBackup = false,
+                subtitleCanWriteFile = false,
+                subtitleCuesLoading = false,
+                subtitleCuesError = null,
+                subtitleCues = emptyList(),
                 hlsAttachedSubtitleId = null,
                 chapters = resolvedChapters,
                 segments = info.segments,
@@ -992,6 +1025,11 @@ class WatchPlayerViewModel(
             it.copy(
                 selectedSubtitleId = subtitleId,
                 activeSheet = WatchPlayerSheet.NONE,
+                subtitleOffsetMs = if (subtitleId != it.selectedSubtitleId) 0L else it.subtitleOffsetMs,
+                subtitleOffsetSeconds = if (subtitleId != it.selectedSubtitleId) 0.0 else it.subtitleOffsetSeconds,
+                subtitleAutoSyncResultText = if (subtitleId != it.selectedSubtitleId) null else it.subtitleAutoSyncResultText,
+                subtitleCues = if (subtitleId != it.selectedSubtitleId) emptyList() else it.subtitleCues,
+                subtitleHasBackup = if (subtitleId != it.selectedSubtitleId) false else it.subtitleHasBackup,
             )
         }
     }
@@ -1124,69 +1162,342 @@ class WatchPlayerViewModel(
         )
     }
 
+    private fun activeSubtitleIndexOrNull(st: WatchPlayerUiState = _uiState.value): Int? {
+        return st.selectedSubtitleId?.removePrefix("sub:")?.toIntOrNull()
+    }
+
+    private fun mapServerSubtitleTracks(tracks: List<WatchSubtitleTrack>): List<PlayerSubtitleEntry> {
+        return tracks.map { sub ->
+            PlayerSubtitleEntry(
+                id = "sub:${sub.index}",
+                label = sub.displayTitle.ifBlank { sub.language.uppercase().ifBlank { "Subtitle ${sub.index}" } },
+                language = sub.language,
+                uri = playerRepo.resolveTailscaleUrl(sub.deliveryUrl),
+                format = "vtt",
+                isExternal = sub.isExternal,
+                isDefault = sub.isDefault,
+                isForced = sub.isForced,
+            )
+        }
+    }
+
     fun adjustSubtitleOffset(deltaSeconds: Double) {
-        val cur = _uiState.value
-        val next = ((cur.subtitleOffsetSeconds + deltaSeconds) * 10.0).let { kotlin.math.round(it) / 10.0 }
-            .coerceIn(-60.0, 60.0)
-        applySubtitleOffsetValue(next)
+        val deltaMs = kotlin.math.round(deltaSeconds * 1000.0).toLong()
+        nudgeSubtitleOffsetMs(deltaMs)
     }
 
-    fun resetSubtitleOffset() {
-        applySubtitleOffsetValue(0.0)
-    }
-
-    private fun applySubtitleOffsetValue(targetOffsetSec: Double) {
+    fun nudgeSubtitleOffsetMs(deltaMs: Long) {
         val st = _uiState.value
         if (st.isOffline) {
             showToast("Subtitle sync requires online playback")
             return
         }
-        val itemId = st.jellyfinItemId.trim()
-        if (itemId.isEmpty() || st.subtitleOffsetBusy) return
-        val activeIdx = st.selectedSubtitleId?.removePrefix("sub:")?.toIntOrNull()
+        if (st.selectedSubtitleId == null) {
+            showToast("Select a subtitle track first")
+            return
+        }
+        val nextMs = (st.subtitleOffsetMs + deltaMs).coerceIn(
+            WatchPlayerHelpers.SUBTITLE_OFFSET_MIN_MS,
+            WatchPlayerHelpers.SUBTITLE_OFFSET_MAX_MS,
+        )
+        scheduleLiveSubtitleOffsetMs(nextMs, debounceMs = 250L, showToastOnApply = true)
+    }
+
+    fun resetSubtitleOffset() {
+        val st = _uiState.value
+        if (st.isOffline) {
+            showToast("Subtitle sync requires online playback")
+            return
+        }
+        scheduleLiveSubtitleOffsetMs(0L, debounceMs = 0L, showToastOnApply = true)
+    }
+
+    fun applyHeardItNowCue(cue: WatchSubtitleCue) {
+        val st = _uiState.value
+        if (st.isOffline) {
+            showToast("Subtitle sync requires online playback")
+            return
+        }
+        val curPosMs = latestPositionMs.coerceAtLeast(0L)
+        val targetMs = WatchPlayerHelpers.computeHeardItNowOffsetMs(
+            currentPlaybackMs = curPosMs,
+            cueStartMs = cue.startMs,
+        )
+        scheduleLiveSubtitleOffsetMs(targetMs, debounceMs = 0L, showToastOnApply = true)
+    }
+
+    private fun scheduleLiveSubtitleOffsetMs(
+        targetMs: Long,
+        debounceMs: Long,
+        showToastOnApply: Boolean,
+    ) {
+        val clamped = targetMs.coerceIn(
+            WatchPlayerHelpers.SUBTITLE_OFFSET_MIN_MS,
+            WatchPlayerHelpers.SUBTITLE_OFFSET_MAX_MS,
+        )
+        _uiState.update { cur ->
+            cur.copy(
+                subtitleOffsetMs = clamped,
+                subtitleOffsetSeconds = clamped / 1000.0,
+            )
+        }
         subtitleOffsetJob?.cancel()
         subtitleOffsetJob = viewModelScope.launch {
-            _uiState.update { it.copy(subtitleOffsetBusy = true) }
+            if (debounceMs > 0L) {
+                delay(debounceMs)
+            }
+            val curPosMs = latestPositionMs.coerceAtLeast(0L)
+            val bust = System.currentTimeMillis()
+            _uiState.update { cur ->
+                cur.copy(
+                    subtitleOffsetMs = clamped,
+                    subtitleOffsetSeconds = clamped / 1000.0,
+                    subtitleCacheBust = bust,
+                    startPositionMs = curPosMs,
+                    autoPlayOnLoad = cur.isPlaying || cur.autoPlayOnLoad,
+                    streamVersion = cur.streamVersion + 1,
+                    isBuffering = true,
+                )
+            }
+            if (showToastOnApply) {
+                showToast("Subtitle sync: ${WatchPlayerHelpers.formatSubtitleOffsetShort(clamped)}")
+            }
+        }
+    }
+
+    fun openSubtitleSync() {
+        val st = _uiState.value
+        if (st.isOffline || st.jellyfinItemId.isBlank() || st.selectedSubtitleId == null) return
+        val selectedEntry = st.subtitleTracks.firstOrNull { it.id == st.selectedSubtitleId }
+        _uiState.update {
+            it.copy(
+                activeSheet = WatchPlayerSheet.TRACKS,
+                subtitleSearchOpen = false,
+                subtitleSyncOpen = true,
+                subtitleCanWriteFile = selectedEntry?.isExternal == true,
+            )
+        }
+        refreshSubtitleCues()
+    }
+
+    fun closeSubtitleSync() {
+        subtitleCuesJob?.cancel()
+        _uiState.update {
+            it.copy(
+                subtitleSyncOpen = false,
+                subtitleCuesLoading = false,
+            )
+        }
+    }
+
+    fun refreshSubtitleCues() {
+        val st = _uiState.value
+        val itemId = st.jellyfinItemId.trim()
+        val subIdx = activeSubtitleIndexOrNull(st)
+        if (st.isOffline || itemId.isEmpty() || subIdx == null) return
+
+        // Center the cue window around the file-time corresponding to current playback position
+        val curPosMs = latestPositionMs.coerceAtLeast(0L)
+        val queryPosMs = (curPosMs - st.subtitleOffsetMs).coerceAtLeast(0L)
+
+        subtitleCuesJob?.cancel()
+        _uiState.update {
+            it.copy(
+                subtitleCuesLoading = true,
+                subtitleCuesError = null,
+            )
+        }
+        subtitleCuesJob = viewModelScope.launch {
             when (
-                val res = playerRepo.applySubtitleOffset(
-                    jellyfinItemId = itemId,
-                    subtitleStreamIndex = activeIdx,
-                    offsetSeconds = targetOffsetSec,
+                val res = playerRepo.getSubtitleCues(
+                    itemId = itemId,
+                    subtitleIndex = subIdx,
+                    positionMs = queryPosMs,
+                    windowMs = 20_000L,
+                    mediaSourceId = st.mediaSourceId.takeIf { it.isNotBlank() },
                 )
             ) {
                 is ApiResult.Success -> {
                     val data = res.data
-                    val newEntries = data.subtitleTracks.map { sub ->
-                        PlayerSubtitleEntry(
-                            id = "sub:${sub.index}",
-                            label = sub.displayTitle.ifBlank { sub.language.uppercase().ifBlank { "Subtitle ${sub.index}" } },
-                            language = sub.language,
-                            uri = playerRepo.resolveTailscaleUrl(sub.deliveryUrl),
-                            format = "vtt",
-                            isExternal = sub.isExternal,
-                            isDefault = sub.isDefault,
-                            isForced = sub.isForced,
+                    _uiState.update { cur ->
+                        cur.copy(
+                            subtitleCuesLoading = false,
+                            subtitleCuesError = null,
+                            subtitleCues = data.cues.take(7),
+                            subtitleHasBackup = data.hasBackup,
+                            subtitleCanWriteFile = data.canWrite,
                         )
                     }
-                    val chosenSubId = data.subtitleStreamIndex?.let { "sub:$it" }
-                        ?.takeIf { id -> newEntries.any { it.id == id } }
-                        ?: st.selectedSubtitleId?.takeIf { id -> newEntries.any { it.id == id } }
+                }
+                is ApiResult.Error -> {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            subtitleCuesLoading = false,
+                            subtitleCuesError = res.message,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun autoSyncCurrentSubtitle() {
+        val st = _uiState.value
+        val itemId = st.jellyfinItemId.trim()
+        val subIdx = activeSubtitleIndexOrNull(st)
+        if (st.isOffline || itemId.isEmpty() || subIdx == null || st.subtitleAutoSyncBusy) return
+
+        subtitleAutoSyncJob?.cancel()
+        subtitleAutoSyncJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    subtitleAutoSyncBusy = true,
+                    subtitleAutoSyncResultText = null,
+                )
+            }
+            when (
+                val res = playerRepo.autoSyncSubtitle(
+                    itemId = itemId,
+                    subtitleIndex = subIdx,
+                    mediaSourceId = st.mediaSourceId.takeIf { it.isNotBlank() },
+                )
+            ) {
+                is ApiResult.Success -> {
+                    val data = res.data
+                    val newEntries = mapServerSubtitleTracks(data.subtitleTracks)
                     val curPosMs = latestPositionMs.coerceAtLeast(0L)
+                    val bust = System.currentTimeMillis()
+                    val summary = buildString {
+                        append("Synced · ")
+                        append(WatchPlayerHelpers.formatSubtitleOffsetMs(data.offsetMs))
+                        data.framerateScale?.let { scale ->
+                            if (kotlin.math.abs(scale - 1.0) >= 0.0005) {
+                                append(String.format(java.util.Locale.US, " · %.3fx", scale))
+                            }
+                        }
+                    }
                     _uiState.update { cur ->
                         cur.copy(
                             subtitleTracks = if (newEntries.isNotEmpty()) newEntries else cur.subtitleTracks,
-                            selectedSubtitleId = chosenSubId,
-                            subtitleOffsetSeconds = data.offsetSeconds,
-                            subtitleOffsetBusy = false,
+                            subtitleAutoSyncBusy = false,
+                            subtitleAutoSyncResultText = summary,
+                            subtitleOffsetMs = 0L,
+                            subtitleOffsetSeconds = 0.0,
+                            subtitleHasBackup = data.hasBackup,
+                            subtitleCacheBust = bust,
                             startPositionMs = curPosMs,
+                            autoPlayOnLoad = cur.isPlaying || cur.autoPlayOnLoad,
                             streamVersion = cur.streamVersion + 1,
                             isBuffering = true,
                         )
                     }
-                    showToast("Subtitle sync: ${WatchPlayerHelpers.formatSubtitleOffset(data.offsetSeconds)}")
+                    showToast(summary)
+                    if (_uiState.value.subtitleSyncOpen) {
+                        refreshSubtitleCues()
+                    }
                 }
                 is ApiResult.Error -> {
-                    _uiState.update { it.copy(subtitleOffsetBusy = false) }
+                    _uiState.update { it.copy(subtitleAutoSyncBusy = false) }
+                    showToast(res.message)
+                }
+            }
+        }
+    }
+
+    fun saveSubtitleOffsetToFile() {
+        val st = _uiState.value
+        val itemId = st.jellyfinItemId.trim()
+        val subIdx = activeSubtitleIndexOrNull(st)
+        val offsetMs = st.subtitleOffsetMs
+        if (st.isOffline || itemId.isEmpty() || subIdx == null || offsetMs == 0L || st.subtitleSaveBusy) return
+
+        subtitleSaveJob?.cancel()
+        subtitleSaveJob = viewModelScope.launch {
+            _uiState.update { it.copy(subtitleSaveBusy = true) }
+            when (
+                val res = playerRepo.shiftSubtitleFile(
+                    itemId = itemId,
+                    subtitleIndex = subIdx,
+                    offsetMs = offsetMs,
+                    mediaSourceId = st.mediaSourceId.takeIf { it.isNotBlank() },
+                )
+            ) {
+                is ApiResult.Success -> {
+                    val data = res.data
+                    val newEntries = mapServerSubtitleTracks(data.subtitleTracks)
+                    val curPosMs = latestPositionMs.coerceAtLeast(0L)
+                    val bust = System.currentTimeMillis()
+                    _uiState.update { cur ->
+                        cur.copy(
+                            subtitleTracks = if (newEntries.isNotEmpty()) newEntries else cur.subtitleTracks,
+                            subtitleSaveBusy = false,
+                            subtitleOffsetMs = 0L,
+                            subtitleOffsetSeconds = 0.0,
+                            subtitleHasBackup = data.hasBackup,
+                            subtitleAutoSyncResultText = "Saved ${WatchPlayerHelpers.formatSubtitleOffsetMs(data.offsetMs)} to file",
+                            subtitleCacheBust = bust,
+                            startPositionMs = curPosMs,
+                            autoPlayOnLoad = cur.isPlaying || cur.autoPlayOnLoad,
+                            streamVersion = cur.streamVersion + 1,
+                            isBuffering = true,
+                        )
+                    }
+                    showToast("Saved ${WatchPlayerHelpers.formatSubtitleOffsetShort(data.offsetMs)} to .srt")
+                    if (_uiState.value.subtitleSyncOpen) {
+                        refreshSubtitleCues()
+                    }
+                }
+                is ApiResult.Error -> {
+                    _uiState.update { it.copy(subtitleSaveBusy = false) }
+                    showToast(res.message)
+                }
+            }
+        }
+    }
+
+    fun restoreSubtitleBackup() {
+        val st = _uiState.value
+        val itemId = st.jellyfinItemId.trim()
+        val subIdx = activeSubtitleIndexOrNull(st)
+        if (st.isOffline || itemId.isEmpty() || subIdx == null || st.subtitleRestoreBusy) return
+
+        subtitleRestoreJob?.cancel()
+        subtitleRestoreJob = viewModelScope.launch {
+            _uiState.update { it.copy(subtitleRestoreBusy = true) }
+            when (
+                val res = playerRepo.restoreSubtitleFile(
+                    itemId = itemId,
+                    subtitleIndex = subIdx,
+                    mediaSourceId = st.mediaSourceId.takeIf { it.isNotBlank() },
+                )
+            ) {
+                is ApiResult.Success -> {
+                    val data = res.data
+                    val newEntries = mapServerSubtitleTracks(data.subtitleTracks)
+                    val curPosMs = latestPositionMs.coerceAtLeast(0L)
+                    val bust = System.currentTimeMillis()
+                    _uiState.update { cur ->
+                        cur.copy(
+                            subtitleTracks = if (newEntries.isNotEmpty()) newEntries else cur.subtitleTracks,
+                            subtitleRestoreBusy = false,
+                            subtitleOffsetMs = 0L,
+                            subtitleOffsetSeconds = 0.0,
+                            subtitleHasBackup = data.hasBackup,
+                            subtitleAutoSyncResultText = "Restored original (.orig)",
+                            subtitleCacheBust = bust,
+                            startPositionMs = curPosMs,
+                            autoPlayOnLoad = cur.isPlaying || cur.autoPlayOnLoad,
+                            streamVersion = cur.streamVersion + 1,
+                            isBuffering = true,
+                        )
+                    }
+                    showToast("Restored original subtitle (.orig)")
+                    if (_uiState.value.subtitleSyncOpen) {
+                        refreshSubtitleCues()
+                    }
+                }
+                is ApiResult.Error -> {
+                    _uiState.update { it.copy(subtitleRestoreBusy = false) }
                     showToast(res.message)
                 }
             }
@@ -1218,6 +1529,7 @@ class WatchPlayerViewModel(
                 activeSheet = sheet,
                 controlsVisible = true,
                 subtitleSearchOpen = if (sheet == WatchPlayerSheet.TRACKS) it.subtitleSearchOpen else false,
+                subtitleSyncOpen = if (sheet == WatchPlayerSheet.TRACKS) it.subtitleSyncOpen else false,
             )
         }
         if (sheet == WatchPlayerSheet.SYNCPLAY && !syncPlayState.value.joined) {
@@ -1227,11 +1539,14 @@ class WatchPlayerViewModel(
 
     fun closeSheet() {
         subtitleSearchJob?.cancel()
+        subtitleCuesJob?.cancel()
         _uiState.update {
             it.copy(
                 activeSheet = WatchPlayerSheet.NONE,
                 subtitleSearchOpen = false,
                 subtitleSearchLoading = false,
+                subtitleSyncOpen = false,
+                subtitleCuesLoading = false,
             )
         }
     }
@@ -1620,6 +1935,11 @@ class WatchPlayerViewModel(
         seekDebounceJob?.cancel()
         nextEpCountdownJob?.cancel()
         offlineSubtitleSyncJob?.cancel()
+        subtitleOffsetJob?.cancel()
+        subtitleCuesJob?.cancel()
+        subtitleAutoSyncJob?.cancel()
+        subtitleSaveJob?.cancel()
+        subtitleRestoreJob?.cancel()
         super.onCleared()
     }
 }

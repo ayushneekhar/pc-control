@@ -1189,6 +1189,141 @@ def _jellyfin_num(val):
     return None
 
 
+def _jellyfin_extract_item_path(p):
+    """Extract a filesystem path from a Jellyfin webhook payload if present."""
+    if not isinstance(p, dict):
+        return None
+    for key in ("Path", "ItemPath", "MediaPath", "FilePath", "path", "itemPath", "mediaPath", "filePath"):
+        raw = p.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    item = p.get("Item")
+    if isinstance(item, dict):
+        for key in ("Path", "path"):
+            raw = item.get(key)
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+    return None
+
+
+def _jellyfin_resolve_item_path(item_id):
+    """Best-effort lookup of a Jellyfin item's media path via the local Jellyfin API."""
+    norm_id = watch_mod.normalize_jf_id(item_id)
+    if not norm_id:
+        return None
+    try:
+        ws = _watch_service()
+    except Exception:
+        return None
+
+    def _path_from_item(obj):
+        if not isinstance(obj, dict):
+            return None
+        raw = obj.get("Path")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+        sources = obj.get("MediaSources")
+        if isinstance(sources, list):
+            for src in sources:
+                if isinstance(src, dict):
+                    sp = src.get("Path")
+                    if isinstance(sp, str) and sp.strip():
+                        return sp.strip()
+        return None
+
+    try:
+        res = ws._jf_get(
+            f"/Items?{urllib.parse.urlencode({'Ids': norm_id, 'Fields': 'Path,MediaSources'})}",
+            timeout=3,
+        )
+        if isinstance(res, dict):
+            items = res.get("Items")
+            if isinstance(items, list) and items:
+                found = _path_from_item(items[0])
+                if found:
+                    return found
+            found = _path_from_item(res)
+            if found:
+                return found
+    except Exception as e:
+        if hasattr(e, "close"):
+            try:
+                e.close()
+            except Exception:
+                pass
+        return None
+
+    try:
+        uid = ws._jf_user_id(timeout=2)
+        item = ws._jf_get(
+            f"/Users/{uid}/Items/{norm_id}?{urllib.parse.urlencode({'Fields': 'Path,MediaSources'})}",
+            timeout=3,
+        )
+        return _path_from_item(item)
+    except Exception as e:
+        if hasattr(e, "close"):
+            try:
+                e.close()
+            except Exception:
+                pass
+        return None
+
+
+def _jellyfin_item_added_suppression_reason(
+    p,
+    *,
+    item_type,
+    item_id="",
+    tmdb_id=None,
+    name="",
+    series_name="",
+    season_number=None,
+    year=None,
+):
+    """Return suppression reason ('offloaded_gdrive' | 'space_transfer') or None for ItemAdded."""
+    item_path = _jellyfin_extract_item_path(p)
+    if not item_path and item_id:
+        item_path = _jellyfin_resolve_item_path(item_id)
+
+    mgr = None
+    try:
+        mgr = _gdrive_offload_manager()
+    except Exception:
+        mgr = None
+
+    if item_path:
+        try:
+            if mgr is not None and hasattr(mgr, "is_gdrive_path"):
+                if mgr.is_gdrive_path(item_path):
+                    return "offloaded_gdrive"
+            else:
+                here = os.path.dirname(os.path.abspath(__file__))
+                if here not in sys.path:
+                    sys.path.insert(0, here)
+                import gdrive_offload as _gdrive_mod
+                if _gdrive_mod.is_gdrive_media_path(item_path):
+                    return "offloaded_gdrive"
+        except Exception:
+            pass
+
+    if mgr is not None and hasattr(mgr, "matches_recent_transfer"):
+        try:
+            if mgr.matches_recent_transfer(
+                item_type=item_type,
+                tmdb_id=tmdb_id,
+                title=name,
+                series_name=series_name,
+                season_number=season_number,
+                year=year,
+                path=item_path,
+            ):
+                return "space_transfer"
+        except Exception:
+            pass
+
+    return None
+
+
 def _jellyfin_dedup_check(key, now=None):
     """Return True if key was seen within JELLYFIN_ADDED_DEDUP_SEC; otherwise record it and return False."""
     ts = time.monotonic() if now is None else float(now)
@@ -1242,6 +1377,16 @@ def _handle_jellyfin_hook(p):
         if item_type == "movie":
             if not name:
                 return 200, {"ok": True, "action": "cache_invalidated"}
+            suppressed = _jellyfin_item_added_suppression_reason(
+                p,
+                item_type=item_type,
+                item_id=item_id,
+                tmdb_id=tmdb_id,
+                name=name,
+                year=year,
+            )
+            if suppressed:
+                return 200, {"ok": True, "action": "cache_invalidated", "suppressed": suppressed}
             dedup_key = f"movie:{tmdb_id or item_id or name.lower()}"
             if _jellyfin_dedup_check(dedup_key):
                 return 200, {"ok": True, "action": "cache_invalidated", "deduped": True}
@@ -1259,6 +1404,18 @@ def _handle_jellyfin_hook(p):
 
             if not series_name and not name:
                 return 200, {"ok": True, "action": "cache_invalidated"}
+            suppressed = _jellyfin_item_added_suppression_reason(
+                p,
+                item_type=item_type,
+                item_id=item_id,
+                tmdb_id=tmdb_id,
+                name=name,
+                series_name=series_name,
+                season_number=s_num,
+                year=year,
+            )
+            if suppressed:
+                return 200, {"ok": True, "action": "cache_invalidated", "suppressed": suppressed}
             dedup_key = f"series:{series_id or series_name.lower() or item_id or name.lower()}"
             if _jellyfin_dedup_check(dedup_key):
                 return 200, {"ok": True, "action": "cache_invalidated", "deduped": True}

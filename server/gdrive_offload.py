@@ -47,6 +47,7 @@ ITEMS_TTL = 30.0
 RESTORE_FREE_MARGIN_BYTES = 5 * 1024 ** 3
 MAX_BATCH_ITEMS = 50
 MAX_JOB_HISTORY = 30
+RECENT_TRANSFER_SUPPRESS_SEC = 900  # 15 minutes
 ACTIVE_STATUSES = {"queued", "copying", "verifying", "cleaning"}
 TERMINAL_STATUSES = {"done", "failed", "cancelled"}
 VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".m4v", ".mov", ".ts", ".webm", ".wmv", ".mpg", ".mpeg"}
@@ -130,6 +131,42 @@ def _parse_folder_title_year(folder_name):
     if m:
         return m.group(1).strip(), int(m.group(2))
     return folder_name.strip(), None
+
+
+def _norm_title(s):
+    if not isinstance(s, str):
+        return ""
+    return re.sub(r"[^a-z0-9]+", " ", s.strip().lower()).strip()
+
+
+def _path_within(path, root):
+    """Return True if absolute `path` is equal to or strictly inside `root` (lexical or realpath)."""
+    if not isinstance(path, (str, os.PathLike)) or not isinstance(root, (str, os.PathLike)):
+        return False
+    raw_path = os.path.expanduser(str(path).strip())
+    raw_root = os.path.expanduser(str(root).strip())
+    if not raw_path or not raw_root or not os.path.isabs(raw_path) or not os.path.isabs(raw_root):
+        return False
+    norm_p = os.path.normpath(raw_path)
+    norm_r = os.path.normpath(raw_root)
+    prefix_r = norm_r if norm_r == os.sep else norm_r + os.sep
+    if norm_p == norm_r or norm_p.startswith(prefix_r):
+        return True
+    try:
+        real_p = os.path.realpath(raw_path)
+        real_r = os.path.realpath(raw_root)
+        real_prefix = real_r if real_r == os.sep else real_r + os.sep
+        if real_p == real_r or real_p.startswith(real_prefix):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def is_gdrive_media_path(path, mount_point=None):
+    """Return True if `path` resides inside the rclone Google Drive media mount."""
+    root = mount_point or os.environ.get("PCAPI_GDRIVE_MOUNT") or DEFAULT_MOUNT_POINT
+    return _path_within(path, root)
 
 
 def _parse_season_number(season_folder):
@@ -644,6 +681,156 @@ class GDriveOffloadManager:
             ],
             "activeJobs": active_jobs,
         }
+
+    def is_gdrive_path(self, path):
+        """Return True if `path` resides inside this manager's gdrive-media mount."""
+        return is_gdrive_media_path(path, mount_point=self.mount_point)
+
+    def matches_recent_transfer(
+        self,
+        *,
+        item_type=None,
+        tmdb_id=None,
+        title=None,
+        series_name=None,
+        season_number=None,
+        year=None,
+        path=None,
+        window_sec=RECENT_TRANSFER_SUPPRESS_SEC,
+        now=None,
+    ):
+        """Return True if a Jellyfin ItemAdded item matches an active or recently completed
+        Space offload/restore job (within `window_sec`, default 15 minutes).
+        """
+        now_ts = time.time() if now is None else float(now)
+        norm_type = str(item_type or "").strip().lower()
+        if norm_type == "movie":
+            want_kind = "movie"
+        elif norm_type in ("episode", "season", "series", "tv"):
+            want_kind = "season"
+        else:
+            want_kind = None
+
+        want_tmdb = None
+        if tmdb_id is not None and not isinstance(tmdb_id, bool):
+            try:
+                parsed = int(str(tmdb_id).strip())
+                if parsed > 0:
+                    want_tmdb = parsed
+            except (TypeError, ValueError):
+                want_tmdb = None
+
+        want_season = None
+        if season_number is not None and not isinstance(season_number, bool):
+            try:
+                parsed_sn = int(str(season_number).strip())
+                if parsed_sn >= 0:
+                    want_season = parsed_sn
+            except (TypeError, ValueError):
+                want_season = None
+
+        want_year = None
+        if year is not None and not isinstance(year, bool):
+            try:
+                want_year = int(str(year).strip())
+            except (TypeError, ValueError):
+                want_year = None
+
+        if want_kind == "season":
+            want_title = _norm_title(series_name or title)
+        elif want_kind == "movie":
+            want_title = _norm_title(title)
+        else:
+            want_title = _norm_title(series_name or title)
+
+        raw_path = os.path.expanduser(str(path).strip()) if isinstance(path, (str, os.PathLike)) else ""
+        norm_posix_path = os.path.normpath(raw_path).replace(os.sep, "/") if raw_path else ""
+
+        with self._lock:
+            jobs = [dict(j) for j in self._jobs.values()]
+
+        for job in jobs:
+            if job.get("op") not in ("offload", "restore"):
+                continue
+            status = str(job.get("status") or "").strip().lower()
+            is_active = status in ACTIVE_STATUSES or status == "running"
+            is_recent_done = False
+            if not is_active and status == "done":
+                fin = job.get("finished_at")
+                if fin is not None:
+                    try:
+                        is_recent_done = (now_ts - float(fin)) <= float(window_sec)
+                    except (TypeError, ValueError):
+                        is_recent_done = False
+            if not (is_active or is_recent_done):
+                continue
+
+            job_kind = str(job.get("kind") or "").strip().lower()
+            if want_kind and job_kind and job_kind != want_kind:
+                continue
+
+            rel = str(job.get("rel_path") or "").strip("/")
+            rel_parts = rel.split("/") if rel else []
+
+            job_season = job.get("season_number")
+            if job_season is None and job_kind == "season" and len(rel_parts) > 2:
+                job_season = _parse_season_number(rel_parts[2])
+
+            if want_kind == "season" and want_season is not None and job_season is not None:
+                try:
+                    if int(want_season) != int(job_season):
+                        continue
+                except (TypeError, ValueError):
+                    pass
+
+            if raw_path:
+                local_dir = job.get("local_dir")
+                if local_dir and _path_within(raw_path, local_dir):
+                    return True
+                if rel:
+                    if _path_within(raw_path, os.path.join(self.hdd_mnt, "Media", *rel_parts)):
+                        return True
+                    if _path_within(raw_path, os.path.join(self.mount_point, *rel_parts)):
+                        return True
+                    if f"/{rel}/" in norm_posix_path or norm_posix_path.endswith(f"/{rel}"):
+                        return True
+
+            job_tmdb = job.get("tmdb_id")
+            if want_tmdb is not None and job_tmdb is not None and not isinstance(job_tmdb, bool):
+                try:
+                    if int(job_tmdb) == want_tmdb:
+                        return True
+                    if want_kind == "movie":
+                        continue
+                except (TypeError, ValueError):
+                    pass
+
+            if want_title:
+                job_titles = set()
+                if job.get("title"):
+                    raw_t = str(job["title"])
+                    t = _norm_title(raw_t)
+                    if t:
+                        job_titles.add(t)
+                    parsed_t, _ = _parse_folder_title_year(raw_t)
+                    pt = _norm_title(parsed_t)
+                    if pt:
+                        job_titles.add(pt)
+                if len(rel_parts) >= 2:
+                    folder_title, _ = _parse_folder_title_year(rel_parts[1])
+                    ft = _norm_title(folder_title)
+                    if ft:
+                        job_titles.add(ft)
+                if want_title in job_titles:
+                    if want_kind == "movie" and want_year is not None and job.get("year") is not None:
+                        try:
+                            if abs(want_year - int(job["year"])) > 1:
+                                continue
+                        except (TypeError, ValueError):
+                            pass
+                    return True
+
+        return False
 
     # ---- VFS & Jellyfin / Arr refresh helpers ----
 

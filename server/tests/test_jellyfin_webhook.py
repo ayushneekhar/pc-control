@@ -6,11 +6,13 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import ThreadingHTTPServer
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import gdrive_offload  # noqa: E402
 import pcapi  # noqa: E402
 import watch as watch_mod  # noqa: E402
 
@@ -30,6 +32,14 @@ class FakeNotify:
             "link": link,
         })
         return 200, {"ok": True, "category": cat, "id": "deadbeef12345678", "app": "queued", "telegram": "off"}
+
+
+class FakeSeerr:
+    def __init__(self):
+        self.cleared = 0
+
+    def clear_details_cache(self):
+        self.cleared += 1
 
 
 class WatchInvalidateCachesTest(unittest.TestCase):
@@ -69,6 +79,7 @@ class JellyfinWebhookEndpointTest(unittest.TestCase):
         cls._orig_secret_file = pcapi.HOOK_SECRET_FILE
         cls._orig_notify = pcapi.NOTIFY
         cls._orig_watch = pcapi.WATCH
+        cls._orig_seerr = pcapi.SEERR
         cls._orig_allow_local = pcapi.ALLOW_UNAUTH_LOCAL
 
         cls.tmp_dir = tempfile.TemporaryDirectory()
@@ -91,11 +102,14 @@ class JellyfinWebhookEndpointTest(unittest.TestCase):
         pcapi.HOOK_SECRET_FILE = cls._orig_secret_file
         pcapi.NOTIFY = cls._orig_notify
         pcapi.WATCH = cls._orig_watch
+        pcapi.SEERR = cls._orig_seerr
         pcapi.ALLOW_UNAUTH_LOCAL = cls._orig_allow_local
 
     def setUp(self):
         self.notify = FakeNotify()
         pcapi.NOTIFY = self.notify
+        self.seerr = FakeSeerr()
+        pcapi.SEERR = self.seerr
         self.watch = watch_mod.WatchService(
             seerr_client_fn=lambda: None,
             jellyfin_url_fn=lambda: "http://127.0.0.1:8096",
@@ -103,6 +117,20 @@ class JellyfinWebhookEndpointTest(unittest.TestCase):
             arr_config_fn=lambda: {},
         )
         pcapi.WATCH = self.watch
+        self.gdrive_mount = os.path.join(self.tmp_dir.name, "gdrive-media")
+        self.hdd_mnt = "/run/media/ayushlive/New Volume"
+        self.gdrive_mgr = gdrive_offload.GDriveOffloadManager(
+            mount_point=self.gdrive_mount,
+            hdd_mnt=self.hdd_mnt,
+            metadata_file=os.path.join(self.tmp_dir.name, "gdrive-offload.json"),
+            start_worker=False,
+        )
+        self._p_gdrive = mock.patch.object(pcapi, "_gdrive_offload_manager", return_value=self.gdrive_mgr)
+        self._p_gdrive.start()
+        self.addCleanup(self._p_gdrive.stop)
+        self._p_jf_get = mock.patch.object(self.watch, "_jf_get", return_value=None)
+        self._p_jf_get.start()
+        self.addCleanup(self._p_jf_get.stop)
         self._seed_caches()
         with pcapi._JELLYFIN_ADDED_LOCK:
             pcapi._JELLYFIN_ADDED_SEEN.clear()
@@ -260,6 +288,208 @@ class JellyfinWebhookEndpointTest(unittest.TestCase):
         self.assertEqual(data, {"ok": True, "ignored": True})
         self.assertIsNotNone(self.watch._home_cache[1])
         self.assertEqual(self.notify.sent, [])
+
+    def test_item_added_on_gdrive_media_path_suppresses_notification_but_invalidates_caches(self):
+        # Payload provides Path / ItemPath / MediaPath inside gdrive-media mount
+        for key in ("Path", "ItemPath", "MediaPath"):
+            self._seed_caches()
+            seerr_before = self.seerr.cleared
+            payload = {
+                "NotificationType": "ItemAdded",
+                "ItemType": "Movie",
+                "Name": "Inception",
+                "Year": 2010,
+                "ItemId": "aaaa1111bbbb2222cccc3333dddd4444",
+                "Provider_tmdb": "27205",
+                key: os.path.join(self.gdrive_mount, "Movies", "Inception (2010)", "Inception (2010).mkv"),
+            }
+            code, data = self._post(payload, {"X-Hook-Secret": TEST_SECRET})
+            self.assertEqual(code, 200)
+            self.assertEqual(
+                data,
+                {"ok": True, "action": "cache_invalidated", "suppressed": "offloaded_gdrive"},
+            )
+            self.assertEqual(self.watch._home_cache, (0.0, None))
+            self.assertEqual(self.watch._library_index_cache, (0.0, None))
+            self.assertEqual(self.seerr.cleared, seerr_before + 1)
+        self.assertEqual(self.notify.sent, [])
+
+    def test_item_added_resolves_gdrive_path_from_jellyfin_api_when_missing_in_payload(self):
+        self._seed_caches()
+        gdrive_ep_path = os.path.join(
+            self.gdrive_mount, "Shows", "Mob Psycho 100", "Season 1", "Mob Psycho 100 - S01E01.mkv"
+        )
+        with mock.patch.object(
+            self.watch,
+            "_jf_get",
+            return_value={"Items": [{"Id": "11112222333344445555666677778888", "Path": gdrive_ep_path}]},
+        ) as mock_jf_get:
+            payload = {
+                "NotificationType": "ItemAdded",
+                "ItemType": "Episode",
+                "SeriesName": "Mob Psycho 100",
+                "SeasonNumber00": "01",
+                "EpisodeNumber00": "01",
+                "Name": "Self-Proclaimed Psychic: Reigen Arataka",
+                "ItemId": "11112222333344445555666677778888",
+            }
+            code, data = self._post(payload, {"X-Hook-Secret": TEST_SECRET})
+            self.assertEqual(code, 200)
+            self.assertEqual(
+                data,
+                {"ok": True, "action": "cache_invalidated", "suppressed": "offloaded_gdrive"},
+            )
+            self.assertTrue(mock_jf_get.called)
+        self.assertEqual(self.watch._home_cache, (0.0, None))
+        self.assertEqual(self.watch._library_index_cache, (0.0, None))
+        self.assertEqual(self.seerr.cleared, 1)
+        self.assertEqual(self.notify.sent, [])
+
+    def test_item_added_matching_recent_space_restore_or_offload_job_is_suppressed(self):
+        now = int(time.time())
+        self.gdrive_mgr._jobs["restore-movie-1"] = {
+            "id": "restore-movie-1",
+            "op": "restore",
+            "item_id": "drive:Movies/Inception (2010)",
+            "kind": "movie",
+            "tmdb_id": 27205,
+            "title": "Inception",
+            "year": 2010,
+            "local_dir": os.path.join(self.hdd_mnt, "Media", "Movies", "Inception (2010)"),
+            "rel_path": "Movies/Inception (2010)",
+            "status": "done",
+            "finished_at": now - 120,
+        }
+        self.gdrive_mgr._jobs["offload-season-1"] = {
+            "id": "offload-season-1",
+            "op": "offload",
+            "item_id": "season:4:1",
+            "kind": "season",
+            "series_id": 4,
+            "season_number": 1,
+            "tmdb_id": 67075,
+            "title": "Mob Psycho 100",
+            "year": 2016,
+            "local_dir": os.path.join(self.hdd_mnt, "Media", "Shows", "Mob Psycho 100", "Season 1"),
+            "rel_path": "Shows/Mob Psycho 100/Season 1",
+            "status": "cleaning",
+            "finished_at": None,
+        }
+
+        # 1. Restored movie appears on local HDD -> suppressed as space_transfer
+        self._seed_caches()
+        code, data = self._post(
+            {
+                "NotificationType": "ItemAdded",
+                "ItemType": "Movie",
+                "Name": "Inception",
+                "Year": 2010,
+                "ItemId": "22223333444455556666777788889999",
+                "Provider_tmdb": "27205",
+                "Path": os.path.join(
+                    self.hdd_mnt, "Media", "Movies", "Inception (2010)", "Inception (2010).mkv"
+                ),
+            },
+            {"X-Hook-Secret": TEST_SECRET},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(
+            data,
+            {"ok": True, "action": "cache_invalidated", "suppressed": "space_transfer"},
+        )
+        self.assertEqual(self.watch._library_index_cache, (0.0, None))
+        self.assertEqual(self.seerr.cleared, 1)
+        self.assertEqual(self.notify.sent, [])
+
+        # 2. Active offload season episode (even with episode-level TMDB ID != series TMDB ID and no Path)
+        self._seed_caches()
+        with mock.patch.object(self.watch, "_jf_get", side_effect=OSError("jf unavailable")):
+            code2, data2 = self._post(
+                {
+                    "NotificationType": "ItemAdded",
+                    "ItemType": "Episode",
+                    "SeriesName": "Mob Psycho 100",
+                    "SeasonNumber00": "01",
+                    "EpisodeNumber00": "04",
+                    "Name": "Idiot Only Event ~Kin~",
+                    "ItemId": "33334444555566667777888899990000",
+                    "Provider_tmdb": "9999999",  # episode TMDB ID differs from series TMDB 67075
+                },
+                {"X-Hook-Secret": TEST_SECRET},
+            )
+        self.assertEqual(code2, 200)
+        self.assertEqual(
+            data2,
+            {"ok": True, "action": "cache_invalidated", "suppressed": "space_transfer"},
+        )
+        self.assertEqual(self.watch._library_index_cache, (0.0, None))
+        self.assertEqual(self.seerr.cleared, 2)
+        self.assertEqual(self.notify.sent, [])
+
+        # 3. Brand new Season 2 episode of the same show on local HDD must NOT be suppressed
+        self._seed_caches()
+        code3, data3 = self._post(
+            {
+                "NotificationType": "ItemAdded",
+                "ItemType": "Episode",
+                "SeriesName": "Mob Psycho 100",
+                "SeasonNumber00": "02",
+                "EpisodeNumber00": "01",
+                "Name": "Ripped Apart ~Someone Is Watching~",
+                "ItemId": "44445555666677778888999900001111",
+                "Provider_tmdb": "67075",
+                "Path": os.path.join(
+                    self.hdd_mnt, "Media", "Shows", "Mob Psycho 100", "Season 2", "S02E01.mkv"
+                ),
+            },
+            {"X-Hook-Secret": TEST_SECRET},
+        )
+        self.assertEqual(code3, 200)
+        self.assertNotIn("suppressed", data3)
+        self.assertEqual(len(self.notify.sent), 1)
+        self.assertEqual(self.notify.sent[0]["title"], "🍿 Ready to watch")
+        self.assertIn("Mob Psycho 100 · S02E01", self.notify.sent[0]["body"])
+
+    def test_item_added_local_hdd_movie_and_expired_job_still_notify(self):
+        now = int(time.time())
+        # Completed restore from > 15 minutes ago should not suppress a new download
+        self.gdrive_mgr._jobs["old-restore"] = {
+            "id": "old-restore",
+            "op": "restore",
+            "item_id": "drive:Movies/Oppenheimer (2023)",
+            "kind": "movie",
+            "tmdb_id": 872585,
+            "title": "Oppenheimer",
+            "year": 2023,
+            "local_dir": os.path.join(self.hdd_mnt, "Media", "Movies", "Oppenheimer (2023)"),
+            "rel_path": "Movies/Oppenheimer (2023)",
+            "status": "done",
+            "finished_at": now - 1200,
+        }
+
+        local_path = os.path.join(
+            self.hdd_mnt, "Media", "Movies", "Oppenheimer (2023)", "Oppenheimer (2023).mkv"
+        )
+        code, data = self._post(
+            {
+                "NotificationType": "ItemAdded",
+                "ItemType": "Movie",
+                "Name": "Oppenheimer",
+                "Year": 2023,
+                "ItemId": "55556666777788889999000011112222",
+                "Provider_tmdb": "872585",
+                "Path": local_path,
+            },
+            {"X-Hook-Secret": TEST_SECRET},
+        )
+        self.assertEqual(code, 200)
+        self.assertNotIn("suppressed", data)
+        self.assertEqual(data["action"], "cache_invalidated")
+        self.assertEqual(len(self.notify.sent), 1)
+        self.assertEqual(self.notify.sent[0]["category"], "available")
+        self.assertEqual(self.notify.sent[0]["title"], "🍿 Ready to watch")
+        self.assertEqual(self.notify.sent[0]["body"], "Oppenheimer (2023)")
+        self.assertEqual(self.notify.sent[0]["link"], "pccontrol://watch/movie/872585")
 
 
 if __name__ == "__main__":

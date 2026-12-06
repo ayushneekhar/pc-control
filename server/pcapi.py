@@ -279,12 +279,90 @@ def save_config(updates, path=None):
 def tailnet_owner():
     try:
         d = json.loads(subprocess.run(["tailscale", "status", "--json"], capture_output=True, timeout=10).stdout)
-        return d["User"][str(d["Self"]["UserID"])]["LoginName"]
+        login = d["User"][str(d["Self"]["UserID"])]["LoginName"]
+        return login.strip() if isinstance(login, str) and login.strip() else None
     except Exception:
         return None
 
 
-ALLOWED_LOGINS = set(CONFIG.get("allowed_logins") or filter(None, [tailnet_owner()]))
+_ALLOWED_LOGINS_LOCK = threading.Lock()
+_ALLOWED_LOGINS_RETRY_INTERVAL = 5.0
+_ALLOWED_LOGINS_LAST_ATTEMPT = None
+
+
+def _configured_allowed_logins():
+    """Return explicitly configured allowed logins (env or pcapi.json), or None if auto-discovery applies."""
+    env_val = os.environ.get("PCAPI_ALLOWED_LOGINS")
+    if env_val is not None:
+        return {s.strip() for s in env_val.split(",") if s.strip()}
+    cfg_val = CONFIG.get("allowed_logins")
+    if cfg_val:
+        if isinstance(cfg_val, str):
+            return {s.strip() for s in cfg_val.split(",") if s.strip()}
+        return {str(s).strip() for s in cfg_val if str(s).strip()}
+    return None
+
+
+def _init_allowed_logins():
+    configured = _configured_allowed_logins()
+    if configured is not None:
+        return configured
+    owner = tailnet_owner()
+    return {owner} if owner else set()
+
+
+def get_allowed_logins():
+    """Return allowed tailnet logins, lazily retrying tailnet discovery if startup raced tailscaled."""
+    global ALLOWED_LOGINS, _ALLOWED_LOGINS_LAST_ATTEMPT
+    logins = ALLOWED_LOGINS
+    if logins:
+        return logins
+    configured = _configured_allowed_logins()
+    if configured is not None:
+        if configured:
+            ALLOWED_LOGINS = configured
+        return configured
+    with _ALLOWED_LOGINS_LOCK:
+        logins = ALLOWED_LOGINS
+        if logins:
+            return logins
+        now = time.monotonic()
+        if (_ALLOWED_LOGINS_LAST_ATTEMPT is not None
+                and (now - _ALLOWED_LOGINS_LAST_ATTEMPT) < _ALLOWED_LOGINS_RETRY_INTERVAL):
+            return logins
+        try:
+            owner = tailnet_owner()
+        finally:
+            _ALLOWED_LOGINS_LAST_ATTEMPT = time.monotonic()
+        if owner:
+            ALLOWED_LOGINS = {owner}
+            print(f"pc-api discovered allowed tailnet logins: {sorted(ALLOWED_LOGINS)}", flush=True)
+            return ALLOWED_LOGINS
+        return logins
+
+
+def _start_allowed_logins_retry(stop_event, intervals=None):
+    """Lightweight startup retry loop when initial tailscale discovery raced tailscaled at boot."""
+    if ALLOWED_LOGINS or _configured_allowed_logins() is not None:
+        return None
+    if intervals is None:
+        intervals = (2.0,) + (_ALLOWED_LOGINS_RETRY_INTERVAL + 0.25,) * 12
+
+    def _run():
+        for delay in intervals:
+            if stop_event.wait(delay):
+                return
+            if ALLOWED_LOGINS or _configured_allowed_logins() is not None:
+                return
+            if get_allowed_logins():
+                return
+
+    t = threading.Thread(target=_run, name="pcapi-tailnet-discover", daemon=True)
+    t.start()
+    return t
+
+
+ALLOWED_LOGINS = _init_allowed_logins()
 ALLOW_UNAUTH_LOCAL = os.environ.get("PCAPI_ALLOW_LOCAL", "1") == "1"
 LOCAL_TOKEN_FILE = os.environ.get("PCAPI_LOCAL_TOKEN", os.path.join(CONF_DIR, "local-token"))
 API_TOKEN_FILE = os.path.join(CONF_DIR, "api-token")
@@ -9184,7 +9262,7 @@ class H(BaseHTTPRequestHandler):
         if login:
             if is_hook:
                 return False
-            return login in ALLOWED_LOGINS
+            return login in get_allowed_logins()
         # No tailnet identity: only plain local requests (never proxied ones from tagged/shared nodes).
         if not (ALLOW_UNAUTH_LOCAL and not self.headers.get("X-Forwarded-For") and
                 self.client_address[0] in ("127.0.0.1", "::1")):
@@ -9568,7 +9646,7 @@ class H(BaseHTTPRequestHandler):
             auth_mode = "local"
         elif is_public_config:
             login = self.headers.get("Tailscale-User-Login")
-            if login and login in ALLOWED_LOGINS:
+            if login and login in get_allowed_logins():
                 auth_mode = "tailscale"
             elif self._is_plain_local() and local_token_authorized(self.headers):
                 auth_mode = "local"
@@ -9579,7 +9657,7 @@ class H(BaseHTTPRequestHandler):
             if _is_public_api_request(self.headers):
                 return self.send_json(403, TAILSCALE_REQUIRED_ERROR)
             login = self.headers.get("Tailscale-User-Login")
-            if login and login in ALLOWED_LOGINS:
+            if login and login in get_allowed_logins():
                 auth_mode = "tailscale"
             elif self._is_plain_local() and local_token_authorized(self.headers):
                 auth_mode = "local"
@@ -9588,7 +9666,7 @@ class H(BaseHTTPRequestHandler):
         else:
             login = self.headers.get("Tailscale-User-Login")
             if login:
-                if login in ALLOWED_LOGINS:
+                if login in get_allowed_logins():
                     auth_mode = "tailscale"
             elif self._is_plain_local() and local_token_authorized(self.headers):
                 auth_mode = "local"
@@ -9715,7 +9793,7 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(200, PUSH.status(qs.get("token", [""])[0]))
             if path == "/api/whoami":
                 if auth_mode == "api_token":
-                    owner = next(iter(sorted(ALLOWED_LOGINS)), None) or "api-token"
+                    owner = next(iter(sorted(get_allowed_logins())), None) or "api-token"
                     who_login, who_name = owner, "API Token"
                 elif auth_mode == "chat_token":
                     who_login, who_name = "chat-token", "Chat Token"
@@ -10469,9 +10547,12 @@ def main():
 
     print(f"pc-api on 127.0.0.1:{PORT}, allowed tailnet logins: {sorted(ALLOWED_LOGINS) or 'NONE'}, "
           f"FCM {'configured' if PUSH.configured() else 'NOT configured'}, {len(PUSH.tokens)} push token(s)", flush=True)
+    allowed_logins_stop = threading.Event()
+    _start_allowed_logins_retry(allowed_logins_stop)
     try:
         srv.serve_forever()
     finally:
+        allowed_logins_stop.set()
         hub = _TV_SESSION_HUB
         if hub is not None:
             hub.stop(timeout=2.0)

@@ -2586,4 +2586,156 @@ class LocalTokenTests(unittest.TestCase):
                 srv.server_close()
 
 
+class TailnetLoginDiscoveryTests(unittest.TestCase):
+    """Boot-order race: if tailscaled isn't ready when pc-api starts, ALLOWED_LOGINS
+    must lazily re-discover the tailnet owner (throttled) instead of staying empty forever."""
+
+    def _start_server(self):
+        srv = pcapi.Server(("127.0.0.1", 0), pcapi.H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+        def req(path, headers=None):
+            r = urllib.request.Request(base + path, headers=headers or {}, method="GET")
+            try:
+                with urllib.request.urlopen(r, timeout=5) as resp:
+                    return resp.status, json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read())
+
+        return srv, req
+
+    def test_lazy_rediscovery_populates_cache_and_rejects_unknown_identity(self):
+        srv, req = self._start_server()
+        stdout_buf = io.StringIO()
+        env_clean = {k: v for k, v in os.environ.items() if k != "PCAPI_ALLOWED_LOGINS"}
+        try:
+            with mock.patch.dict(os.environ, env_clean, clear=True), \
+                 mock.patch.object(pcapi, "CONFIG", {}), \
+                 mock.patch.object(pcapi, "ALLOWED_LOGINS", set()), \
+                 mock.patch.object(pcapi, "_ALLOWED_LOGINS_LAST_ATTEMPT", None), \
+                 mock.patch.object(pcapi, "tailnet_owner", return_value="ayush@example.com") as owner_mock, \
+                 mock.patch.object(sys, "stdout", stdout_buf):
+                # First request after empty boot triggers lazy discovery and succeeds
+                code, body = req("/pc/api/whoami", headers={"Tailscale-User-Login": "ayush@example.com"})
+                self.assertEqual(code, 200)
+                self.assertEqual(body.get("auth"), "tailscale")
+                self.assertEqual(body.get("login"), "ayush@example.com")
+                self.assertEqual(pcapi.ALLOWED_LOGINS, {"ayush@example.com"})
+                self.assertEqual(owner_mock.call_count, 1)
+                self.assertIn("pc-api discovered allowed tailnet logins: ['ayush@example.com']",
+                              stdout_buf.getvalue())
+
+                # Subsequent valid request uses cached ALLOWED_LOGINS without calling tailnet_owner again
+                code, body = req("/pc/api/whoami", headers={"Tailscale-User-Login": "ayush@example.com"})
+                self.assertEqual(code, 200)
+                self.assertEqual(owner_mock.call_count, 1)
+
+                # Unknown tailnet identity is rejected with 403 and does not re-query tailscale
+                code, body = req("/pc/api/whoami", headers={"Tailscale-User-Login": "evil@example.com"})
+                self.assertEqual(code, 403)
+                self.assertEqual(body, {"error": "not allowed for this tailnet identity"})
+                self.assertEqual(owner_mock.call_count, 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_rediscovery_is_throttled_while_tailscale_status_still_fails(self):
+        srv, req = self._start_server()
+        now = [100.0]
+        owner_result = [None]
+        calls = [0]
+
+        def fake_owner():
+            calls[0] += 1
+            return owner_result[0]
+
+        env_clean = {k: v for k, v in os.environ.items() if k != "PCAPI_ALLOWED_LOGINS"}
+        try:
+            with mock.patch.dict(os.environ, env_clean, clear=True), \
+                 mock.patch.object(pcapi, "CONFIG", {}), \
+                 mock.patch.object(pcapi, "ALLOWED_LOGINS", set()), \
+                 mock.patch.object(pcapi, "_ALLOWED_LOGINS_LAST_ATTEMPT", None), \
+                 mock.patch.object(pcapi, "_ALLOWED_LOGINS_RETRY_INTERVAL", 5.0), \
+                 mock.patch.object(pcapi.time, "monotonic", side_effect=lambda: now[0]), \
+                 mock.patch.object(pcapi, "tailnet_owner", side_effect=fake_owner):
+                # t=100.0: tailscaled still not ready -> 1 attempt, 403
+                code, _ = req("/pc/api/whoami", headers={"Tailscale-User-Login": "ayush@example.com"})
+                self.assertEqual(code, 403)
+                self.assertEqual(calls[0], 1)
+
+                # t=102.0 and t=104.9: within 5s throttle window -> no extra tailnet_owner calls
+                now[0] = 102.0
+                code, _ = req("/pc/api/whoami", headers={"Tailscale-User-Login": "ayush@example.com"})
+                self.assertEqual(code, 403)
+                self.assertEqual(calls[0], 1)
+
+                now[0] = 104.9
+                code, _ = req("/pc/api/whoami", headers={"Tailscale-User-Login": "ayush@example.com"})
+                self.assertEqual(code, 403)
+                self.assertEqual(calls[0], 1)
+
+                # t=105.5: past throttle window, tailscaled now ready -> discovers & allows 200
+                now[0] = 105.5
+                owner_result[0] = "ayush@example.com"
+                code, body = req("/pc/api/whoami", headers={"Tailscale-User-Login": "ayush@example.com"})
+                self.assertEqual(code, 200)
+                self.assertEqual(body.get("login"), "ayush@example.com")
+                self.assertEqual(calls[0], 2)
+
+                # t=200.0: cached, no further tailnet_owner calls
+                now[0] = 200.0
+                code, _ = req("/pc/api/whoami", headers={"Tailscale-User-Login": "ayush@example.com"})
+                self.assertEqual(code, 200)
+                self.assertEqual(calls[0], 2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_explicit_env_and_config_overrides_untouched(self):
+        # Explicit PCAPI_ALLOWED_LOGINS env override skips tailnet_owner
+        with mock.patch.dict(os.environ, {"PCAPI_ALLOWED_LOGINS": "alice@example.com, bob@example.com"}), \
+             mock.patch.object(pcapi, "CONFIG", {}), \
+             mock.patch.object(pcapi, "tailnet_owner", side_effect=AssertionError("should not probe tailscale")):
+            self.assertEqual(pcapi._init_allowed_logins(), {"alice@example.com", "bob@example.com"})
+
+        # Explicit empty PCAPI_ALLOWED_LOGINS="" disables lazy discovery
+        with mock.patch.dict(os.environ, {"PCAPI_ALLOWED_LOGINS": ""}), \
+             mock.patch.object(pcapi, "CONFIG", {}), \
+             mock.patch.object(pcapi, "ALLOWED_LOGINS", set()), \
+             mock.patch.object(pcapi, "_ALLOWED_LOGINS_LAST_ATTEMPT", None), \
+             mock.patch.object(pcapi, "tailnet_owner", side_effect=AssertionError("should not probe tailscale")):
+            self.assertEqual(pcapi.get_allowed_logins(), set())
+
+        # Explicit pcapi.json allowed_logins skips tailnet_owner
+        env_clean = {k: v for k, v in os.environ.items() if k != "PCAPI_ALLOWED_LOGINS"}
+        with mock.patch.dict(os.environ, env_clean, clear=True), \
+             mock.patch.object(pcapi, "CONFIG", {"allowed_logins": ["cfg@example.com"]}), \
+             mock.patch.object(pcapi, "tailnet_owner", side_effect=AssertionError("should not probe tailscale")):
+            self.assertEqual(pcapi._init_allowed_logins(), {"cfg@example.com"})
+
+    def test_startup_retry_loop_discovers_and_stops(self):
+        attempts = [0]
+
+        def flaky_owner():
+            attempts[0] += 1
+            return "ayush@example.com" if attempts[0] >= 2 else None
+
+        env_clean = {k: v for k, v in os.environ.items() if k != "PCAPI_ALLOWED_LOGINS"}
+        stop = threading.Event()
+        with mock.patch.dict(os.environ, env_clean, clear=True), \
+             mock.patch.object(pcapi, "CONFIG", {}), \
+             mock.patch.object(pcapi, "ALLOWED_LOGINS", set()), \
+             mock.patch.object(pcapi, "_ALLOWED_LOGINS_LAST_ATTEMPT", None), \
+             mock.patch.object(pcapi, "_ALLOWED_LOGINS_RETRY_INTERVAL", 0.01), \
+             mock.patch.object(pcapi, "tailnet_owner", side_effect=flaky_owner):
+            t = pcapi._start_allowed_logins_retry(stop, intervals=(0.01, 0.02, 0.02, 0.02))
+            self.assertIsNotNone(t)
+            t.join(timeout=2.0)
+            self.assertFalse(t.is_alive())
+            self.assertEqual(pcapi.ALLOWED_LOGINS, {"ayush@example.com"})
+            self.assertEqual(attempts[0], 2)
+
+
+
 

@@ -642,6 +642,11 @@ object TvRemoteFormatters {
         return if (tenths == 0) 0.0 else tenths / 10.0
     }
 
+    fun computeHeardItNowOffsetSeconds(currentPlaybackMs: Long, cueStartMs: Long): Double {
+        val deltaSec = (currentPlaybackMs - cueStartMs) / 1000.0
+        return stepSubtitleOffset(0.0, deltaSec)
+    }
+
     private fun stripReleaseStem(rawName: String?): String {
         val trimmed = rawName?.trim()?.substringAfterLast('/')?.substringAfterLast('\\').orEmpty()
         if (trimmed.isEmpty()) return ""

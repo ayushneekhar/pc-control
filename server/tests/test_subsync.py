@@ -288,8 +288,11 @@ class SubsyncPureUnitTests(unittest.TestCase):
 class FakeJellyfinSubsyncServer:
     def __init__(self):
         self.items = {}
+        self.sessions = []
         self.extracted_srts = {}
         self.refresh_calls = []
+        self.session_post_calls = []
+        self.on_refresh = None
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -307,6 +310,8 @@ class FakeJellyfinSubsyncServer:
             def do_GET(self):
                 parsed = urllib.parse.urlsplit(self.path)
                 parts = parsed.path.strip("/").split("/")
+                if parsed.path == "/Sessions":
+                    return self._send_json(200, outer.sessions)
                 if parsed.path == "/Users":
                     return self._send_json(200, [{"Id": USER_ID, "Name": "ayush"}])
                 if len(parts) == 4 and parts[0] == "Users" and parts[2] == "Items":
@@ -328,11 +333,23 @@ class FakeJellyfinSubsyncServer:
                 return self._send_json(404, {"error": "not found"})
 
             def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(n) if n > 0 else b""
+                body = json.loads(raw.decode("utf-8")) if raw else None
                 parsed = urllib.parse.urlsplit(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
                 parts = parsed.path.strip("/").split("/")
                 if len(parts) == 3 and parts[0] == "Items" and parts[2] == "Refresh":
                     outer.refresh_calls.append(parts[1])
+                    if callable(outer.on_refresh):
+                        outer.on_refresh(parts[1])
                     pcapi._watch_service().notify_item_updated(parts[1])
+                    self.send_response(204)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if len(parts) >= 3 and parts[0] == "Sessions":
+                    outer.session_post_calls.append({"path": parsed.path, "query": qs, "body": body})
                     self.send_response(204)
                     self.send_header("Content-Length", "0")
                     self.end_headers()
@@ -537,6 +554,155 @@ class SubsyncApiEndpointTests(unittest.TestCase):
         self.assertEqual(count, 2)
         self.assertIn("00:00:03.000 --> 00:00:05.500", shifted)
         self.assertIn("00:00:16.750 --> 00:00:20.250", shifted)
+
+    def test_tv_projector_reload_and_offset_sidecar_unwrapping(self):
+        # Simulate an active `.offset.srt` sidecar (stream index 5) on the projector
+        offset_path = os.path.join(self.media_root, "Movies", "Arrival.2016.eng.offset.srt")
+        with open(offset_path, "w", encoding="utf-8") as f:
+            f.write(SAMPLE_SRT)
+
+        offset_stream = {
+            "Type": "Subtitle",
+            "Index": 5,
+            "Codec": "subrip",
+            "Language": "eng",
+            "DisplayTitle": "English Offset",
+            "IsExternal": True,
+            "Path": offset_path,
+        }
+        self.jf.items[MOVIE_ID]["MediaSources"][0]["MediaStreams"].append(offset_stream)
+        self.jf.items[MOVIE_ID]["MediaStreams"].append(offset_stream)
+        pcapi._subtitle_offset_store().set(MOVIE_ID, {
+            "offsetSeconds": 1.2,
+            "language": "eng",
+            "sourceIndex": 3,
+            "sourcePath": self.srt_path,
+            "sourceIsExternal": True,
+            "shiftedPath": offset_path,
+            "shiftedIndex": 5,
+        })
+
+        # Seed active Lumio Arc 7 projector session playing Arrival at 42.5s
+        self.jf.sessions = [
+            {
+                "Id": "sess-lumio-1",
+                "DeviceName": "Lumio Arc 7",
+                "Client": "Jellyfin Projector TV",
+                "UserId": USER_ID,
+                "SupportsRemoteControl": True,
+                "NowPlayingItem": {
+                    "Id": MOVIE_ID,
+                    "Type": "Movie",
+                    "Name": "Arrival",
+                    "MediaStreams": list(self.jf.items[MOVIE_ID]["MediaStreams"]),
+                },
+                "PlayState": {
+                    "PositionTicks": 425_000_000,
+                    "AudioStreamIndex": 1,
+                    "SubtitleStreamIndex": 5,
+                    "IsPaused": False,
+                },
+            }
+        ]
+
+        # Simulate Jellyfin removing the deleted `.offset.srt` stream upon refresh
+        def _on_refresh(iid):
+            if iid == MOVIE_ID and not os.path.exists(offset_path):
+                for key_name in ("MediaStreams",):
+                    self.jf.items[MOVIE_ID][key_name] = [
+                        st for st in self.jf.items[MOVIE_ID][key_name]
+                        if st.get("Path") != offset_path
+                    ]
+                self.jf.items[MOVIE_ID]["MediaSources"][0]["MediaStreams"] = list(
+                    self.jf.items[MOVIE_ID]["MediaStreams"]
+                )
+
+        self.jf.on_refresh = _on_refresh
+
+        # 1. Cues requested using `.offset.srt` index 5 transparently unwrap to real external index 3
+        code_c, cues_body = pcapi.route_round4_get("/api/watch/subtitles/cues", {
+            "itemId": [MOVIE_ID],
+            "subtitleIndex": ["5"],
+            "positionMs": ["10000"],
+        })
+        self.assertEqual(code_c, 200)
+        self.assertEqual(cues_body["subtitleIndex"], 3)
+        self.assertTrue(cues_body["canWrite"])
+        self.assertFalse(cues_body["hasBackup"])
+
+        # 2. Save to .srt (shift) using `.offset.srt` index 5 with reloadTv=True:
+        #    bakes into real srt_path, removes `.offset.srt`, reloads projector at exact position with index 3
+        code_s, sh_body = pcapi.route_round4_post("/api/watch/subtitles/shift", {
+            "itemId": MOVIE_ID,
+            "subtitleIndex": 5,
+            "offsetMs": 1200,
+            "reloadTv": True,
+            "sessionId": "sess-lumio-1",
+        })
+        self.assertEqual(code_s, 200)
+        self.assertTrue(sh_body["ok"])
+        self.assertTrue(sh_body["tvReloaded"])
+        self.assertEqual(sh_body["subtitleIndex"], 3)
+        self.assertTrue(sh_body["hasBackup"])
+        self.assertFalse(os.path.exists(offset_path))
+        self.assertIsNone(pcapi._subtitle_offset_store().get(MOVIE_ID))
+        self.assertTrue(any(t["index"] == 3 for t in sh_body["tvSubtitleTracks"]))
+        self.assertFalse(any(t["index"] == 5 for t in sh_body["tvSubtitleTracks"]))
+        with open(self.srt_path, "r", encoding="utf-8") as f:
+            self.assertIn("00:00:02,700 --> 00:00:05,200", f.read())
+
+        self.assertEqual(len(self.jf.session_post_calls), 1)
+        call = self.jf.session_post_calls[0]
+        self.assertEqual(call["path"], "/Sessions/sess-lumio-1/Playing")
+        self.assertEqual(call["query"]["itemIds"], [MOVIE_ID])
+        self.assertEqual(call["query"]["playCommand"], ["PlayNow"])
+        self.assertEqual(call["query"]["startPositionTicks"], ["425000000"])
+        self.assertEqual(call["query"]["subtitleStreamIndex"], ["3"])
+        self.assertEqual(call["query"]["audioStreamIndex"], ["1"])
+
+        # 3. Auto-sync with reloadTv=True reloads projector cleanly at current position
+        self.jf.session_post_calls.clear()
+        code_a, as_body = pcapi.route_round4_post("/api/watch/subtitles/auto-sync", {
+            "itemId": MOVIE_ID,
+            "subtitleIndex": 3,
+            "reloadTv": True,
+            "sessionId": "sess-lumio-1",
+        })
+        self.assertEqual(code_a, 200)
+        self.assertTrue(as_body["tvReloaded"])
+        self.assertEqual(as_body["subtitleIndex"], 3)
+        self.assertEqual(len(self.jf.session_post_calls), 1)
+        self.assertEqual(self.jf.session_post_calls[0]["query"]["startPositionTicks"], ["425000000"])
+
+        # 4. Restore (.orig) with reloadTv=True reloads projector and removes backup
+        self.jf.session_post_calls.clear()
+        code_r, r_body = pcapi.route_round4_post("/api/watch/subtitles/restore", {
+            "itemId": MOVIE_ID,
+            "subtitleIndex": 3,
+            "reloadTv": True,
+            "sessionId": "sess-lumio-1",
+        })
+        self.assertEqual(code_r, 200)
+        self.assertTrue(r_body["restored"])
+        self.assertTrue(r_body["tvReloaded"])
+        self.assertFalse(r_body["hasBackup"])
+        self.assertEqual(len(self.jf.session_post_calls), 1)
+        with open(self.srt_path, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), SAMPLE_SRT)
+
+        # 5. If TV session is playing a DIFFERENT item, reloadTv does NOT hijack playback
+        self.jf.session_post_calls.clear()
+        self.jf.sessions[0]["NowPlayingItem"]["Id"] = "99999999999999999999999999999999"
+        code_other, other_body = pcapi.route_round4_post("/api/watch/subtitles/shift", {
+            "itemId": MOVIE_ID,
+            "subtitleIndex": 3,
+            "offsetMs": 500,
+            "reloadTv": True,
+            "sessionId": "sess-lumio-1",
+        })
+        self.assertEqual(code_other, 200)
+        self.assertFalse(other_body["tvReloaded"])
+        self.assertEqual(self.jf.session_post_calls, [])
 
 
 class AutoSubsyncScannerTests(unittest.TestCase):

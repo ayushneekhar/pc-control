@@ -246,17 +246,17 @@ class WatchPlayerRepositoryTest {
                         path.endsWith("/subtitles/auto-sync") -> jsonResponse(
                             chain,
                             200,
-                            """{"ok":true,"itemId":"item1","subtitleIndex":3,"offsetMs":1420,"offsetSeconds":1.42,"framerateScale":1.0,"hasBackup":true,"subtitleTracks":[]}""",
+                            """{"ok":true,"itemId":"item1","subtitleIndex":3,"offsetMs":1420,"offsetSeconds":1.42,"framerateScale":1.0,"hasBackup":true,"subtitleTracks":[],"tvReloaded":true,"tvSubtitleTracks":[{"index":3,"displayTitle":"English SRT","language":"eng","codec":"subrip","isExternal":true,"isDefault":false}]}""",
                         )
                         path.endsWith("/subtitles/shift") -> jsonResponse(
                             chain,
                             200,
-                            """{"ok":true,"itemId":"item1","subtitleIndex":3,"offsetMs":-500,"cuesShifted":42,"hasBackup":true,"subtitleTracks":[]}""",
+                            """{"ok":true,"itemId":"item1","subtitleIndex":3,"offsetMs":-500,"cuesShifted":42,"hasBackup":true,"subtitleTracks":[],"tvReloaded":true,"tvSubtitleTracks":[]}""",
                         )
                         path.endsWith("/subtitles/restore") -> jsonResponse(
                             chain,
                             200,
-                            """{"ok":true,"itemId":"item1","subtitleIndex":3,"restored":true,"hasBackup":false,"subtitleTracks":[]}""",
+                            """{"ok":true,"itemId":"item1","subtitleIndex":3,"restored":true,"hasBackup":false,"subtitleTracks":[],"tvReloaded":true,"tvSubtitleTracks":[]}""",
                         )
                         else -> jsonResponse(chain, 404, """{"error":"unexpected"}""")
                     }
@@ -271,19 +271,23 @@ class WatchPlayerRepositoryTest {
             assertEquals(1, (cuesRes as ApiResult.Success).data.cues.size)
             assertEquals("Hello there", cuesRes.data.cues[0].text)
 
-            val autoRes = repo.autoSyncSubtitle("item1", 3)
+            val autoRes = repo.autoSyncSubtitle("item1", 3, reloadTv = true, sessionId = "sess-lumio")
             assertTrue(autoRes is ApiResult.Success)
             assertEquals(1420L, (autoRes as ApiResult.Success).data.offsetMs)
             assertTrue(autoRes.data.hasBackup)
+            assertTrue(autoRes.data.tvReloaded)
+            assertEquals(1, autoRes.data.tvSubtitleTracks.size)
 
-            val shiftRes = repo.shiftSubtitleFile("item1", 3, -500L)
+            val shiftRes = repo.shiftSubtitleFile("item1", 3, -500L, reloadTv = true, sessionId = "sess-lumio")
             assertTrue(shiftRes is ApiResult.Success)
             assertEquals(-500L, (shiftRes as ApiResult.Success).data.offsetMs)
             assertEquals(42, shiftRes.data.cuesShifted)
+            assertTrue(shiftRes.data.tvReloaded)
 
-            val restoreRes = repo.restoreSubtitleFile("item1", 3)
+            val restoreRes = repo.restoreSubtitleFile("item1", 3, reloadTv = true, sessionId = "sess-lumio")
             assertTrue(restoreRes is ApiResult.Success)
             assertTrue((restoreRes as ApiResult.Success).data.restored)
+            assertTrue(restoreRes.data.tvReloaded)
 
             assertEquals(4, seenPaths.size)
         } finally {

@@ -432,5 +432,15 @@ class TvRemoteFormattersTest {
         // Clamping to [-60.0, 60.0]
         assertEquals(60.0, TvRemoteFormatters.stepSubtitleOffset(59.8, 0.5), 0.0001)
         assertEquals(-60.0, TvRemoteFormatters.stepSubtitleOffset(-59.8, -0.5), 0.0001)
+
+        // Coarse ±5.0s nudges
+        assertEquals(5.0, TvRemoteFormatters.stepSubtitleOffset(0.0, 5.0), 0.0001)
+        assertEquals(-4.5, TvRemoteFormatters.stepSubtitleOffset(0.5, -5.0), 0.0001)
+
+        // "Heard it now" cue sync computation
+        assertEquals(2.5, TvRemoteFormatters.computeHeardItNowOffsetSeconds(12_500L, 10_000L), 0.0001)
+        assertEquals(-1.3, TvRemoteFormatters.computeHeardItNowOffsetSeconds(8_740L, 10_000L), 0.0001)
+        assertEquals(60.0, TvRemoteFormatters.computeHeardItNowOffsetSeconds(200_000L, 10_000L), 0.0001)
+        assertEquals(-60.0, TvRemoteFormatters.computeHeardItNowOffsetSeconds(10_000L, 200_000L), 0.0001)
     }
 }

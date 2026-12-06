@@ -288,6 +288,9 @@ class WatchPlayerRepository(
         itemId: String,
         subtitleIndex: Int,
         mediaSourceId: String? = null,
+        reloadTv: Boolean? = null,
+        sessionId: String? = null,
+        deviceName: String? = null,
     ): ApiResult<WatchSubtitleAutoSyncResponse> {
         return api.postJson<WatchSubtitleAutoSyncRequest, WatchSubtitleAutoSyncResponse>(
             pathOrUrl = "/pc/api/watch/subtitles/auto-sync",
@@ -295,6 +298,9 @@ class WatchPlayerRepository(
                 itemId = itemId.trim(),
                 subtitleIndex = subtitleIndex,
                 mediaSourceId = mediaSourceId?.trim()?.takeIf { it.isNotEmpty() },
+                reloadTv = reloadTv,
+                sessionId = sessionId?.trim()?.takeIf { it.isNotEmpty() },
+                deviceName = deviceName?.trim()?.takeIf { it.isNotEmpty() },
             ),
             timeoutMs = 300_000L,
         )
@@ -305,6 +311,9 @@ class WatchPlayerRepository(
         subtitleIndex: Int,
         offsetMs: Long,
         mediaSourceId: String? = null,
+        reloadTv: Boolean? = null,
+        sessionId: String? = null,
+        deviceName: String? = null,
     ): ApiResult<WatchSubtitleShiftResponse> {
         return api.postJson<WatchSubtitleShiftRequest, WatchSubtitleShiftResponse>(
             pathOrUrl = "/pc/api/watch/subtitles/shift",
@@ -313,6 +322,9 @@ class WatchPlayerRepository(
                 subtitleIndex = subtitleIndex,
                 offsetMs = offsetMs,
                 mediaSourceId = mediaSourceId?.trim()?.takeIf { it.isNotEmpty() },
+                reloadTv = reloadTv,
+                sessionId = sessionId?.trim()?.takeIf { it.isNotEmpty() },
+                deviceName = deviceName?.trim()?.takeIf { it.isNotEmpty() },
             ),
             timeoutMs = 30_000L,
         )
@@ -322,6 +334,9 @@ class WatchPlayerRepository(
         itemId: String,
         subtitleIndex: Int,
         mediaSourceId: String? = null,
+        reloadTv: Boolean? = null,
+        sessionId: String? = null,
+        deviceName: String? = null,
     ): ApiResult<WatchSubtitleRestoreResponse> {
         return api.postJson<WatchSubtitleRestoreRequest, WatchSubtitleRestoreResponse>(
             pathOrUrl = "/pc/api/watch/subtitles/restore",
@@ -329,6 +344,9 @@ class WatchPlayerRepository(
                 itemId = itemId.trim(),
                 subtitleIndex = subtitleIndex,
                 mediaSourceId = mediaSourceId?.trim()?.takeIf { it.isNotEmpty() },
+                reloadTv = reloadTv,
+                sessionId = sessionId?.trim()?.takeIf { it.isNotEmpty() },
+                deviceName = deviceName?.trim()?.takeIf { it.isNotEmpty() },
             ),
             timeoutMs = 30_000L,
         )

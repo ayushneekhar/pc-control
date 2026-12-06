@@ -1,6 +1,7 @@
 package com.neekhar.pccontrol.feature.watch.player
 
 import com.neekhar.pccontrol.feature.seerr.WatchMediaSourceOption
+import com.neekhar.pccontrol.feature.tvremote.TvSubtitleTrack
 import com.neekhar.pccontrol.feature.watch.downloads.WatchOfflineHelpers
 import kotlinx.serialization.Serializable
 import java.util.Locale
@@ -147,6 +148,9 @@ data class WatchSubtitleAutoSyncRequest(
     val itemId: String,
     val subtitleIndex: Int,
     val mediaSourceId: String? = null,
+    val reloadTv: Boolean? = null,
+    val sessionId: String? = null,
+    val deviceName: String? = null,
 )
 
 @Serializable
@@ -160,6 +164,8 @@ data class WatchSubtitleAutoSyncResponse(
     val score: Double? = null,
     val hasBackup: Boolean = false,
     val subtitleTracks: List<WatchSubtitleTrack> = emptyList(),
+    val tvReloaded: Boolean = false,
+    val tvSubtitleTracks: List<TvSubtitleTrack> = emptyList(),
     val error: String? = null,
 )
 
@@ -169,6 +175,9 @@ data class WatchSubtitleShiftRequest(
     val subtitleIndex: Int,
     val offsetMs: Long,
     val mediaSourceId: String? = null,
+    val reloadTv: Boolean? = null,
+    val sessionId: String? = null,
+    val deviceName: String? = null,
 )
 
 @Serializable
@@ -180,6 +189,8 @@ data class WatchSubtitleShiftResponse(
     val cuesShifted: Int = 0,
     val hasBackup: Boolean = false,
     val subtitleTracks: List<WatchSubtitleTrack> = emptyList(),
+    val tvReloaded: Boolean = false,
+    val tvSubtitleTracks: List<TvSubtitleTrack> = emptyList(),
     val error: String? = null,
 )
 
@@ -188,6 +199,9 @@ data class WatchSubtitleRestoreRequest(
     val itemId: String,
     val subtitleIndex: Int,
     val mediaSourceId: String? = null,
+    val reloadTv: Boolean? = null,
+    val sessionId: String? = null,
+    val deviceName: String? = null,
 )
 
 @Serializable
@@ -198,6 +212,8 @@ data class WatchSubtitleRestoreResponse(
     val restored: Boolean = false,
     val hasBackup: Boolean = false,
     val subtitleTracks: List<WatchSubtitleTrack> = emptyList(),
+    val tvReloaded: Boolean = false,
+    val tvSubtitleTracks: List<TvSubtitleTrack> = emptyList(),
     val error: String? = null,
 )
 

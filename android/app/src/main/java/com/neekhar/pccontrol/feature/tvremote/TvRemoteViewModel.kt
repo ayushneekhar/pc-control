@@ -12,7 +12,9 @@ import com.neekhar.pccontrol.feature.watch.player.WatchMediaSegment
 import com.neekhar.pccontrol.feature.watch.player.WatchPlayerHelpers
 import com.neekhar.pccontrol.feature.watch.player.WatchPlayerRepository
 import com.neekhar.pccontrol.feature.watch.player.WatchRemoteSubtitle
+import com.neekhar.pccontrol.feature.watch.player.WatchSubtitleCue
 import com.neekhar.pccontrol.feature.watch.player.WatchTrickplayInfo
+import kotlin.math.roundToLong
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -54,6 +56,16 @@ data class TvRemoteUiState(
     val subtitleOffsetSeconds: Double = 0.0,
     val subtitleOffsetApplying: Boolean = false,
     val subtitleOffsetError: String? = null,
+    val subtitleSyncOpen: Boolean = false,
+    val subtitleAutoSyncBusy: Boolean = false,
+    val subtitleAutoSyncResultText: String? = null,
+    val subtitleSaveBusy: Boolean = false,
+    val subtitleRestoreBusy: Boolean = false,
+    val subtitleHasBackup: Boolean = false,
+    val subtitleCanWriteFile: Boolean = false,
+    val subtitleCuesLoading: Boolean = false,
+    val subtitleCuesError: String? = null,
+    val subtitleCues: List<WatchSubtitleCue> = emptyList(),
     val projectorPowerState: ProjectorPowerStatus = ProjectorPowerStatus.UNKNOWN,
     val projectorName: String = "Lumio Arc 7",
     val projectorPowerLoading: Boolean = false,
@@ -173,6 +185,10 @@ class TvRemoteViewModel(
     private var clearCommandErrorJob: Job? = null
     private var subtitleSearchJob: Job? = null
     private var subtitleOffsetDebounceJob: Job? = null
+    private var subtitleCuesJob: Job? = null
+    private var subtitleAutoSyncJob: Job? = null
+    private var subtitleSaveJob: Job? = null
+    private var subtitleRestoreJob: Job? = null
     private var projectorPowerJob: Job? = null
     private var clearProjectorErrorJob: Job? = null
     private var postWakeRefreshJob: Job? = null
@@ -819,10 +835,19 @@ class TvRemoteViewModel(
 
     fun setSubtitleStream(index: Int, reload: Boolean = false) {
         val cur = _uiState.value.session ?: return
+        val trackChanged = cur.subtitleStreamIndex != index
+        if (trackChanged) {
+            subtitleCuesJob?.cancel()
+        }
         _uiState.update {
             it.copy(
                 session = cur.copy(subtitleStreamIndex = index),
                 subtitleOffsetError = null,
+                subtitleSyncOpen = if (index < 0) false else it.subtitleSyncOpen,
+                subtitleAutoSyncResultText = if (trackChanged) null else it.subtitleAutoSyncResultText,
+                subtitleCues = if (trackChanged) emptyList() else it.subtitleCues,
+                subtitleCuesError = if (trackChanged) null else it.subtitleCuesError,
+                subtitleHasBackup = if (trackChanged) false else it.subtitleHasBackup,
             )
         }
         sendCommand(
@@ -901,6 +926,317 @@ class TvRemoteViewModel(
         scheduleSubtitleOffsetApply(itemId = itemId, targetOffsetSeconds = 0.0, debounceMs = 150L)
     }
 
+    fun openSubtitleSync() {
+        val st = _uiState.value
+        val curSession = st.session ?: return
+        val itemId = curSession.nowPlaying?.itemId?.trim().orEmpty()
+        val subIdx = curSession.subtitleStreamIndex
+        if (watchPlayerRepository == null || itemId.isEmpty() || subIdx == null || subIdx < 0) return
+        val activeTrack = curSession.subtitleTracks.firstOrNull { it.index == subIdx }
+        _uiState.update {
+            it.copy(
+                subtitleSearchOpen = false,
+                subtitleSyncOpen = true,
+                subtitleOffsetError = null,
+                subtitleCanWriteFile = activeTrack?.isExternal == true,
+            )
+        }
+        refreshSubtitleCues()
+    }
+
+    fun closeSubtitleSync() {
+        subtitleCuesJob?.cancel()
+        _uiState.update {
+            it.copy(
+                subtitleSyncOpen = false,
+                subtitleCuesLoading = false,
+            )
+        }
+    }
+
+    fun refreshSubtitleCues() {
+        val repo = watchPlayerRepository ?: return
+        val st = _uiState.value
+        val curSession = st.session ?: return
+        val itemId = curSession.nowPlaying?.itemId?.trim().orEmpty()
+        val subIdx = curSession.subtitleStreamIndex
+        if (itemId.isEmpty() || subIdx == null || subIdx < 0) return
+
+        val offsetMs = (st.subtitleOffsetSeconds * 1_000.0).roundToLong()
+        val queryPosMs = (st.displayedPositionMs - offsetMs).coerceAtLeast(0L)
+
+        subtitleCuesJob?.cancel()
+        _uiState.update {
+            it.copy(
+                subtitleCuesLoading = true,
+                subtitleCuesError = null,
+            )
+        }
+        subtitleCuesJob = viewModelScope.launch {
+            when (
+                val res = repo.getSubtitleCues(
+                    itemId = itemId,
+                    subtitleIndex = subIdx,
+                    positionMs = queryPosMs,
+                    windowMs = 20_000L,
+                )
+            ) {
+                is ApiResult.Success -> {
+                    val data = res.data
+                    _uiState.update { cur ->
+                        cur.copy(
+                            subtitleCuesLoading = false,
+                            subtitleCuesError = null,
+                            subtitleCues = data.cues,
+                            subtitleCanWriteFile = data.canWrite,
+                            subtitleHasBackup = data.hasBackup,
+                        )
+                    }
+                }
+                is ApiResult.Error -> {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            subtitleCuesLoading = false,
+                            subtitleCuesError = res.message,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun applyHeardItNowCue(cue: WatchSubtitleCue) {
+        val st = _uiState.value
+        val curSession = st.session ?: return
+        val itemId = curSession.nowPlaying?.itemId?.trim().orEmpty()
+        if (itemId.isEmpty()) return
+        val targetOffsetSec = TvRemoteFormatters.computeHeardItNowOffsetSeconds(
+            currentPlaybackMs = st.displayedPositionMs,
+            cueStartMs = cue.startMs,
+        )
+        scheduleSubtitleOffsetApply(
+            itemId = itemId,
+            targetOffsetSeconds = targetOffsetSec,
+            debounceMs = 0L,
+        )
+    }
+
+    fun autoSyncSubtitle() {
+        val repo = watchPlayerRepository ?: return
+        val st = _uiState.value
+        val curSession = st.session ?: return
+        val itemId = curSession.nowPlaying?.itemId?.trim().orEmpty()
+        val subIdx = curSession.subtitleStreamIndex
+        if (itemId.isEmpty() || subIdx == null || subIdx < 0) return
+        if (st.subtitleAutoSyncBusy || st.subtitleSaveBusy || st.subtitleRestoreBusy) return
+
+        subtitleOffsetDebounceJob?.cancel()
+        subtitleAutoSyncJob?.cancel()
+        _uiState.update {
+            it.copy(
+                subtitleAutoSyncBusy = true,
+                subtitleAutoSyncResultText = null,
+                subtitleOffsetError = null,
+            )
+        }
+        subtitleAutoSyncJob = viewModelScope.launch {
+            when (
+                val res = repo.autoSyncSubtitle(
+                    itemId = itemId,
+                    subtitleIndex = subIdx,
+                    reloadTv = true,
+                    sessionId = curSession.sessionId ?: st.selectedSessionId,
+                    deviceName = st.selectedDeviceName,
+                )
+            ) {
+                is ApiResult.Success -> {
+                    val data = res.data
+                    repo.clearPlaybackCache()
+                    if (data.tvSubtitleTracks.isNotEmpty()) {
+                        pinnedDownloadedTracks = null
+                    }
+                    val offsetLabel = WatchPlayerHelpers.formatSubtitleOffsetShort(data.offsetMs)
+                    val reloadedNote = if (data.tvReloaded) "Projector reloaded" else "Backup saved"
+                    val summary = "Synced $offsetLabel · $reloadedNote"
+                    _uiState.update { cur ->
+                        val updatedSession = cur.session?.let { s ->
+                            s.copy(
+                                subtitleOffsetSeconds = 0.0,
+                                subtitleStreamIndex = if (data.subtitleIndex >= 0) data.subtitleIndex else s.subtitleStreamIndex,
+                                subtitleTracks = if (data.tvSubtitleTracks.isNotEmpty()) {
+                                    data.tvSubtitleTracks
+                                } else {
+                                    s.subtitleTracks
+                                },
+                            )
+                        }
+                        cur.copy(
+                            session = updatedSession,
+                            subtitleOffsetSeconds = 0.0,
+                            subtitleAutoSyncBusy = false,
+                            subtitleAutoSyncResultText = summary,
+                            subtitleHasBackup = data.hasBackup,
+                            subtitleOffsetError = null,
+                        )
+                    }
+                    scheduleResync(delayMs = 900L)
+                    refreshSubtitleCues()
+                }
+                is ApiResult.Error -> {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            subtitleAutoSyncBusy = false,
+                            subtitleOffsetError = res.message,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun saveSubtitleOffsetToFile() {
+        val repo = watchPlayerRepository ?: return
+        val st = _uiState.value
+        val curSession = st.session ?: return
+        val itemId = curSession.nowPlaying?.itemId?.trim().orEmpty()
+        val subIdx = curSession.subtitleStreamIndex
+        val offsetMs = (st.subtitleOffsetSeconds * 1_000.0).roundToLong()
+        if (itemId.isEmpty() || subIdx == null || subIdx < 0 || offsetMs == 0L) return
+        if (st.subtitleAutoSyncBusy || st.subtitleSaveBusy || st.subtitleRestoreBusy) return
+
+        subtitleOffsetDebounceJob?.cancel()
+        subtitleSaveJob?.cancel()
+        _uiState.update {
+            it.copy(
+                subtitleSaveBusy = true,
+                subtitleOffsetError = null,
+            )
+        }
+        subtitleSaveJob = viewModelScope.launch {
+            when (
+                val res = repo.shiftSubtitleFile(
+                    itemId = itemId,
+                    subtitleIndex = subIdx,
+                    offsetMs = offsetMs,
+                    reloadTv = true,
+                    sessionId = curSession.sessionId ?: st.selectedSessionId,
+                    deviceName = st.selectedDeviceName,
+                )
+            ) {
+                is ApiResult.Success -> {
+                    val data = res.data
+                    repo.clearPlaybackCache()
+                    if (data.tvSubtitleTracks.isNotEmpty()) {
+                        pinnedDownloadedTracks = null
+                    }
+                    val offsetLabel = WatchPlayerHelpers.formatSubtitleOffsetShort(data.offsetMs)
+                    val reloadedNote = if (data.tvReloaded) "Projector reloaded" else "Saved to .srt"
+                    _uiState.update { cur ->
+                        val updatedSession = cur.session?.let { s ->
+                            s.copy(
+                                subtitleOffsetSeconds = 0.0,
+                                subtitleStreamIndex = if (data.subtitleIndex >= 0) data.subtitleIndex else s.subtitleStreamIndex,
+                                subtitleTracks = if (data.tvSubtitleTracks.isNotEmpty()) {
+                                    data.tvSubtitleTracks
+                                } else {
+                                    s.subtitleTracks
+                                },
+                            )
+                        }
+                        cur.copy(
+                            session = updatedSession,
+                            subtitleOffsetSeconds = 0.0,
+                            subtitleSaveBusy = false,
+                            subtitleAutoSyncResultText = "Saved $offsetLabel to .srt · $reloadedNote",
+                            subtitleHasBackup = data.hasBackup,
+                            subtitleOffsetError = null,
+                        )
+                    }
+                    scheduleResync(delayMs = 900L)
+                    refreshSubtitleCues()
+                }
+                is ApiResult.Error -> {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            subtitleSaveBusy = false,
+                            subtitleOffsetError = res.message,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun restoreSubtitleBackup() {
+        val repo = watchPlayerRepository ?: return
+        val st = _uiState.value
+        val curSession = st.session ?: return
+        val itemId = curSession.nowPlaying?.itemId?.trim().orEmpty()
+        val subIdx = curSession.subtitleStreamIndex
+        if (itemId.isEmpty() || subIdx == null || subIdx < 0) return
+        if (st.subtitleAutoSyncBusy || st.subtitleSaveBusy || st.subtitleRestoreBusy) return
+
+        subtitleOffsetDebounceJob?.cancel()
+        subtitleRestoreJob?.cancel()
+        _uiState.update {
+            it.copy(
+                subtitleRestoreBusy = true,
+                subtitleOffsetError = null,
+            )
+        }
+        subtitleRestoreJob = viewModelScope.launch {
+            when (
+                val res = repo.restoreSubtitleFile(
+                    itemId = itemId,
+                    subtitleIndex = subIdx,
+                    reloadTv = true,
+                    sessionId = curSession.sessionId ?: st.selectedSessionId,
+                    deviceName = st.selectedDeviceName,
+                )
+            ) {
+                is ApiResult.Success -> {
+                    val data = res.data
+                    repo.clearPlaybackCache()
+                    if (data.tvSubtitleTracks.isNotEmpty()) {
+                        pinnedDownloadedTracks = null
+                    }
+                    val reloadedNote = if (data.tvReloaded) "Projector reloaded" else "Original restored"
+                    _uiState.update { cur ->
+                        val updatedSession = cur.session?.let { s ->
+                            s.copy(
+                                subtitleOffsetSeconds = 0.0,
+                                subtitleStreamIndex = if (data.subtitleIndex >= 0) data.subtitleIndex else s.subtitleStreamIndex,
+                                subtitleTracks = if (data.tvSubtitleTracks.isNotEmpty()) {
+                                    data.tvSubtitleTracks
+                                } else {
+                                    s.subtitleTracks
+                                },
+                            )
+                        }
+                        cur.copy(
+                            session = updatedSession,
+                            subtitleOffsetSeconds = 0.0,
+                            subtitleRestoreBusy = false,
+                            subtitleAutoSyncResultText = "Restored original (.orig) · $reloadedNote",
+                            subtitleHasBackup = data.hasBackup,
+                            subtitleOffsetError = null,
+                        )
+                    }
+                    scheduleResync(delayMs = 900L)
+                    refreshSubtitleCues()
+                }
+                is ApiResult.Error -> {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            subtitleRestoreBusy = false,
+                            subtitleOffsetError = res.message,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     private fun scheduleSubtitleOffsetApply(
         itemId: String,
         targetOffsetSeconds: Double,
@@ -977,6 +1313,7 @@ class TvRemoteViewModel(
         subtitleSearchJob?.cancel()
         _uiState.update {
             it.copy(
+                subtitleSyncOpen = false,
                 subtitleSearchOpen = true,
                 subtitleSearchLanguage = lang,
                 subtitleSearchLoading = true,
@@ -1287,6 +1624,10 @@ class TvRemoteViewModel(
             if (itemChanged) {
                 pinnedDownloadedTracks = null
                 subtitleOffsetDebounceJob?.cancel()
+                subtitleCuesJob?.cancel()
+                subtitleAutoSyncJob?.cancel()
+                subtitleSaveJob?.cancel()
+                subtitleRestoreJob?.cancel()
             }
 
             val pinned = pinnedDownloadedTracks
@@ -1336,6 +1677,16 @@ class TvRemoteViewModel(
                 subtitleOffsetSeconds = nextOffset,
                 subtitleOffsetApplying = if (itemChanged) false else cur.subtitleOffsetApplying,
                 subtitleOffsetError = if (itemChanged) null else cur.subtitleOffsetError,
+                subtitleSyncOpen = if (itemChanged) false else cur.subtitleSyncOpen,
+                subtitleAutoSyncBusy = if (itemChanged) false else cur.subtitleAutoSyncBusy,
+                subtitleAutoSyncResultText = if (itemChanged) null else cur.subtitleAutoSyncResultText,
+                subtitleSaveBusy = if (itemChanged) false else cur.subtitleSaveBusy,
+                subtitleRestoreBusy = if (itemChanged) false else cur.subtitleRestoreBusy,
+                subtitleHasBackup = if (itemChanged) false else cur.subtitleHasBackup,
+                subtitleCanWriteFile = if (itemChanged) false else cur.subtitleCanWriteFile,
+                subtitleCuesLoading = if (itemChanged) false else cur.subtitleCuesLoading,
+                subtitleCuesError = if (itemChanged) null else cur.subtitleCuesError,
+                subtitleCues = if (itemChanged) emptyList() else cur.subtitleCues,
             )
         }
         if (!fromMediaService) {
@@ -1384,6 +1735,10 @@ class TvRemoteViewModel(
         clearCommandErrorJob?.cancel()
         subtitleSearchJob?.cancel()
         subtitleOffsetDebounceJob?.cancel()
+        subtitleCuesJob?.cancel()
+        subtitleAutoSyncJob?.cancel()
+        subtitleSaveJob?.cancel()
+        subtitleRestoreJob?.cancel()
         projectorPowerJob?.cancel()
         clearProjectorErrorJob?.cancel()
         postWakeRefreshJob?.cancel()

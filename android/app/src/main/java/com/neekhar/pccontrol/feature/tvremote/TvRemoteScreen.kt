@@ -46,10 +46,12 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Audiotrack
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.Forward30
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -139,6 +141,7 @@ import com.neekhar.pccontrol.feature.watch.player.WatchChapter
 import com.neekhar.pccontrol.feature.watch.player.WatchMediaSegment
 import com.neekhar.pccontrol.feature.watch.player.WatchPlayerHelpers
 import com.neekhar.pccontrol.feature.watch.player.WatchRemoteSubtitle
+import com.neekhar.pccontrol.feature.watch.player.WatchSubtitleCue
 import com.neekhar.pccontrol.feature.watch.player.WatchTrickplayInfo
 import okhttp3.OkHttpClient
 import kotlin.math.roundToInt
@@ -659,6 +662,7 @@ fun TvRemoteScreen(
                                         onOpenAudio = { activePicker = ActiveTrackPicker.AUDIO },
                                         onOpenSubtitles = {
                                             viewModel.closeSubtitleSearch()
+                                            viewModel.closeSubtitleSync()
                                             activePicker = ActiveTrackPicker.SUBTITLE
                                         },
                                     )
@@ -728,6 +732,7 @@ fun TvRemoteScreen(
                                 onOpenAudio = { activePicker = ActiveTrackPicker.AUDIO },
                                 onOpenSubtitles = {
                                     viewModel.closeSubtitleSearch()
+                                    viewModel.closeSubtitleSync()
                                     activePicker = ActiveTrackPicker.SUBTITLE
                                 },
                             )
@@ -786,9 +791,11 @@ fun TvRemoteScreen(
                     }
                 }
                 val selectedSub = currentSession.subtitleStreamIndex?.takeIf { it >= 0 } ?: -1
+                val activeSubLabel = options.firstOrNull { it.index == selectedSub }?.title ?: "Active subtitle"
                 TvSubtitlePickerDialog(
                     options = options,
                     selectedIndex = selectedSub,
+                    activeTrackLabel = activeSubLabel,
                     newlyDownloadedIndex = state.newlyDownloadedSubtitleIndex,
                     subtitleOffsetSeconds = state.subtitleOffsetSeconds,
                     subtitleOffsetApplying = state.subtitleOffsetApplying,
@@ -801,13 +808,31 @@ fun TvRemoteScreen(
                     searchError = state.subtitleSearchError,
                     searchResults = state.subtitleSearchResults,
                     downloadingSubtitleId = state.downloadingSubtitleId,
+                    syncOpen = state.subtitleSyncOpen,
+                    syncAutoBusy = state.subtitleAutoSyncBusy,
+                    syncResultText = state.subtitleAutoSyncResultText,
+                    syncSaveBusy = state.subtitleSaveBusy,
+                    syncRestoreBusy = state.subtitleRestoreBusy,
+                    syncHasBackup = state.subtitleHasBackup,
+                    syncCanWriteFile = state.subtitleCanWriteFile,
+                    syncCuesLoading = state.subtitleCuesLoading,
+                    syncCuesError = state.subtitleCuesError,
+                    syncCues = state.subtitleCues,
                     onSelectTrack = { idx ->
                         viewModel.closeSubtitleSearch()
+                        viewModel.closeSubtitleSync()
                         activePicker = null
                         viewModel.setSubtitleStream(idx)
                     },
                     onAdjustSubtitleOffset = viewModel::adjustSubtitleOffset,
                     onResetSubtitleOffset = viewModel::resetSubtitleOffset,
+                    onOpenSync = viewModel::openSubtitleSync,
+                    onCloseSync = viewModel::closeSubtitleSync,
+                    onAutoSync = viewModel::autoSyncSubtitle,
+                    onSaveOffsetToFile = viewModel::saveSubtitleOffsetToFile,
+                    onRestoreBackup = viewModel::restoreSubtitleBackup,
+                    onRefreshCues = viewModel::refreshSubtitleCues,
+                    onTapHeardItNowCue = viewModel::applyHeardItNowCue,
                     onOpenSearch = { lang -> viewModel.openSubtitleSearch(lang) },
                     onCloseSearch = { viewModel.closeSubtitleSearch() },
                     onDownloadSubtitle = { sub ->
@@ -817,6 +842,7 @@ fun TvRemoteScreen(
                     },
                     onDismiss = {
                         viewModel.closeSubtitleSearch()
+                        viewModel.closeSubtitleSync()
                         activePicker = null
                     },
                 )
@@ -1914,6 +1940,7 @@ private fun TvTrackPickerDialog(
 private fun TvSubtitlePickerDialog(
     options: List<TrackPickerOption>,
     selectedIndex: Int,
+    activeTrackLabel: String,
     newlyDownloadedIndex: Int?,
     subtitleOffsetSeconds: Double,
     subtitleOffsetApplying: Boolean,
@@ -1925,9 +1952,26 @@ private fun TvSubtitlePickerDialog(
     searchError: String?,
     searchResults: List<WatchRemoteSubtitle>,
     downloadingSubtitleId: String?,
+    syncOpen: Boolean,
+    syncAutoBusy: Boolean,
+    syncResultText: String?,
+    syncSaveBusy: Boolean,
+    syncRestoreBusy: Boolean,
+    syncHasBackup: Boolean,
+    syncCanWriteFile: Boolean,
+    syncCuesLoading: Boolean,
+    syncCuesError: String?,
+    syncCues: List<WatchSubtitleCue>,
     onSelectTrack: (Int) -> Unit,
     onAdjustSubtitleOffset: (Double) -> Unit,
     onResetSubtitleOffset: () -> Unit,
+    onOpenSync: () -> Unit,
+    onCloseSync: () -> Unit,
+    onAutoSync: () -> Unit,
+    onSaveOffsetToFile: () -> Unit,
+    onRestoreBackup: () -> Unit,
+    onRefreshCues: () -> Unit,
+    onTapHeardItNowCue: (WatchSubtitleCue) -> Unit,
     onOpenSearch: (String) -> Unit,
     onCloseSearch: () -> Unit,
     onDownloadSubtitle: (WatchRemoteSubtitle) -> Unit,
@@ -1935,6 +1979,7 @@ private fun TvSubtitlePickerDialog(
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val inSubView = searchOpen || syncOpen
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -1951,22 +1996,29 @@ private fun TvSubtitlePickerDialog(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = if (searchOpen) 12.dp else 20.dp),
+                    .padding(horizontal = if (inSubView) 12.dp else 20.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (searchOpen) {
+                if (inSubView) {
                     PcIconButton(
                         icon = Icons.AutoMirrored.Rounded.ArrowBack,
                         contentDescription = "Back to subtitles",
-                        onClick = onCloseSearch,
+                        onClick = {
+                            if (searchOpen) onCloseSearch()
+                            if (syncOpen) onCloseSync()
+                        },
                         tint = colors.text,
                         iconSize = 20.dp,
                         visualSize = 36.dp,
                     )
                 }
                 Text(
-                    text = if (searchOpen) "Search & download subtitles" else "Subtitles",
+                    text = when {
+                        searchOpen -> "Search & download subtitles"
+                        syncOpen -> "Subtitle sync"
+                        else -> "Subtitles"
+                    },
                     color = colors.text,
                     fontSize = 17.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -1978,7 +2030,34 @@ private fun TvSubtitlePickerDialog(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            if (searchOpen) {
+            if (syncOpen) {
+                TvSubtitleSyncContent(
+                    activeTrackLabel = activeTrackLabel,
+                    offsetSeconds = subtitleOffsetSeconds,
+                    applyingOffset = subtitleOffsetApplying,
+                    offsetError = subtitleOffsetError,
+                    autoSyncBusy = syncAutoBusy,
+                    resultText = syncResultText,
+                    saveBusy = syncSaveBusy,
+                    restoreBusy = syncRestoreBusy,
+                    hasBackup = syncHasBackup,
+                    canWriteFile = syncCanWriteFile,
+                    cuesLoading = syncCuesLoading,
+                    cuesError = syncCuesError,
+                    cues = syncCues,
+                    onAdjustOffset = onAdjustSubtitleOffset,
+                    onResetOffset = onResetSubtitleOffset,
+                    onAutoSync = onAutoSync,
+                    onSaveToFile = onSaveOffsetToFile,
+                    onRestoreBackup = onRestoreBackup,
+                    onRefreshCues = onRefreshCues,
+                    onTapHeardItNowCue = onTapHeardItNowCue,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 460.dp)
+                        .padding(horizontal = 16.dp),
+                )
+            } else if (searchOpen) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2295,15 +2374,17 @@ private fun TvSubtitlePickerDialog(
                     }
                 }
 
-                // Subtitle delay control
+                // Subtitle delay & sync tools control
                 Spacer(modifier = Modifier.height(10.dp))
                 TvSubtitleDelayPanel(
                     offsetSeconds = subtitleOffsetSeconds,
-                    applying = subtitleOffsetApplying,
+                    applying = subtitleOffsetApplying || syncAutoBusy || syncSaveBusy || syncRestoreBusy,
                     error = subtitleOffsetError,
                     enabled = selectedIndex >= 0,
+                    canOpenSyncTools = canSearchOnline && selectedIndex >= 0,
                     onAdjust = onAdjustSubtitleOffset,
                     onReset = onResetSubtitleOffset,
+                    onOpenSyncTools = onOpenSync,
                     modifier = Modifier.padding(horizontal = 16.dp),
                 )
 
@@ -2350,8 +2431,10 @@ private fun TvSubtitleDelayPanel(
     applying: Boolean,
     error: String?,
     enabled: Boolean,
+    canOpenSyncTools: Boolean,
     onAdjust: (Double) -> Unit,
     onReset: () -> Unit,
+    onOpenSyncTools: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalPcColors.current
@@ -2372,16 +2455,16 @@ private fun TvSubtitleDelayPanel(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text(
-                text = "Subtitle delay",
-                color = colors.textDim,
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.Medium,
-            )
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                Text(
+                    text = "Subtitle sync",
+                    color = colors.textDim,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                )
                 if (applying) {
                     CircularProgressIndicator(
                         color = colors.accent,
@@ -2398,13 +2481,51 @@ private fun TvSubtitleDelayPanel(
                     ),
                 )
             }
+            if (canOpenSyncTools) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.accentSoft)
+                        .border(0.5.dp, colors.accent.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                        .pcPointerHand()
+                        .clickable(onClick = onOpenSyncTools)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.GraphicEq,
+                        contentDescription = null,
+                        tint = colors.accent,
+                        modifier = Modifier.size(13.dp),
+                    )
+                    Text(
+                        text = "Sync tools",
+                        color = colors.accent,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Icon(
+                        imageVector = Icons.Rounded.ChevronRight,
+                        contentDescription = "Open subtitle sync tools",
+                        tint = colors.accent,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+            }
         }
 
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            TvDelayStepChip(
+                label = "−5s",
+                enabled = enabled,
+                onClick = { onAdjust(-5.0) },
+                modifier = Modifier.weight(1f),
+            )
             TvDelayStepChip(
                 label = "−0.5",
                 enabled = enabled,
@@ -2422,7 +2543,7 @@ private fun TvSubtitleDelayPanel(
                 enabled = enabled && hasOffset,
                 accent = hasOffset,
                 onClick = onReset,
-                modifier = Modifier.weight(1.05f),
+                modifier = Modifier.weight(1.1f),
             )
             TvDelayStepChip(
                 label = "+0.1",
@@ -2436,11 +2557,17 @@ private fun TvSubtitleDelayPanel(
                 onClick = { onAdjust(0.5) },
                 modifier = Modifier.weight(1f),
             )
+            TvDelayStepChip(
+                label = "+5s",
+                enabled = enabled,
+                onClick = { onAdjust(5.0) },
+                modifier = Modifier.weight(1f),
+            )
         }
 
         if (!enabled) {
             Text(
-                text = "Select a subtitle track to adjust delay",
+                text = "Select a subtitle track to adjust sync",
                 color = colors.textFaint,
                 fontSize = 11.5.sp,
             )
@@ -2452,6 +2579,436 @@ private fun TvSubtitleDelayPanel(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+    }
+}
+
+@Composable
+private fun TvSubtitleSyncContent(
+    activeTrackLabel: String,
+    offsetSeconds: Double,
+    applyingOffset: Boolean,
+    offsetError: String?,
+    autoSyncBusy: Boolean,
+    resultText: String?,
+    saveBusy: Boolean,
+    restoreBusy: Boolean,
+    hasBackup: Boolean,
+    canWriteFile: Boolean,
+    cuesLoading: Boolean,
+    cuesError: String?,
+    cues: List<WatchSubtitleCue>,
+    onAdjustOffset: (Double) -> Unit,
+    onResetOffset: () -> Unit,
+    onAutoSync: () -> Unit,
+    onSaveToFile: () -> Unit,
+    onRestoreBackup: () -> Unit,
+    onRefreshCues: () -> Unit,
+    onTapHeardItNowCue: (WatchSubtitleCue) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalPcColors.current
+    val anyFileOpBusy = autoSyncBusy || saveBusy || restoreBusy
+    val offsetMs = (offsetSeconds * 1_000.0).roundToLong()
+    val hasOffset = kotlin.math.abs(offsetSeconds) >= 0.05
+
+    LazyColumn(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        // 1. Auto-Sync with Audio (ffsubsync on server + live projector reload)
+        item(key = "tv_sync_auto_card") {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.bg)
+                    .border(0.5.dp, colors.hairline, RoundedCornerShape(12.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = activeTrackLabel,
+                        color = colors.text,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (canWriteFile) "External file" else "Live preview",
+                        color = colors.textFaint,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+
+                val canRunAutoSync = canWriteFile && !anyFileOpBusy
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(42.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(
+                            when {
+                                autoSyncBusy -> colors.accentSoft
+                                canRunAutoSync -> colors.accent
+                                else -> colors.surfaceRaised
+                            },
+                        )
+                        .pcPointerHand(enabled = canRunAutoSync)
+                        .clickable(enabled = canRunAutoSync, onClick = onAutoSync)
+                        .padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    if (autoSyncBusy) {
+                        CircularProgressIndicator(
+                            color = colors.accent,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Syncing with audio…",
+                            color = colors.accent,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.GraphicEq,
+                            contentDescription = null,
+                            tint = if (canRunAutoSync) colors.onAccent else colors.textFaint,
+                            modifier = Modifier.size(17.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Auto-Sync with Audio",
+                            color = if (canRunAutoSync) colors.onAccent else colors.textFaint,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+
+                if (!canWriteFile) {
+                    Text(
+                        text = "Auto-sync and Save to .srt apply to external subtitle files on local HDD.",
+                        color = colors.textFaint,
+                        fontSize = 11.5.sp,
+                    )
+                }
+
+                resultText?.takeIf { it.isNotBlank() }?.let { txt ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Check,
+                            contentDescription = null,
+                            tint = colors.accent,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Text(
+                            text = txt,
+                            color = colors.accent,
+                            style = TabularNumStyle.copy(
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            ),
+                        )
+                    }
+                }
+
+                if (!offsetError.isNullOrBlank()) {
+                    Text(
+                        text = offsetError,
+                        color = colors.bad,
+                        fontSize = 12.sp,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
+        // 2. Coarse + Fine nudges + Save to .srt / Undo (.orig)
+        item(key = "tv_sync_nudge_card") {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.bg)
+                    .border(0.5.dp, colors.hairline, RoundedCornerShape(12.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "Projector offset",
+                        color = colors.textDim,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (applyingOffset) {
+                            CircularProgressIndicator(
+                                color = colors.accent,
+                                strokeWidth = 1.8.dp,
+                                modifier = Modifier.size(13.dp),
+                            )
+                        }
+                        Text(
+                            text = WatchPlayerHelpers.formatSubtitleOffsetMs(offsetMs),
+                            color = if (hasOffset) colors.accent else colors.text,
+                            style = TabularNumStyle.copy(
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val steps = listOf(
+                        "−5s" to -5.0,
+                        "−0.5" to -0.5,
+                        "−0.1" to -0.1,
+                        "Reset" to 0.0,
+                        "+0.1" to 0.1,
+                        "+0.5" to 0.5,
+                        "+5s" to 5.0,
+                    )
+                    steps.forEach { (label, deltaSec) ->
+                        val isReset = deltaSec == 0.0
+                        TvDelayStepChip(
+                            label = label,
+                            enabled = !anyFileOpBusy && (!isReset || hasOffset),
+                            accent = isReset && hasOffset,
+                            onClick = { if (isReset) onResetOffset() else onAdjustOffset(deltaSec) },
+                            modifier = Modifier.weight(if (isReset) 1.1f else 1f),
+                        )
+                    }
+                }
+
+                if (canWriteFile || hasBackup) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (canWriteFile) {
+                            val canSave = hasOffset && !anyFileOpBusy
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(38.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (canSave) colors.accentSoft else colors.surfaceRaised)
+                                    .border(
+                                        0.5.dp,
+                                        if (canSave) colors.accent.copy(alpha = 0.5f) else colors.hairline,
+                                        RoundedCornerShape(10.dp),
+                                    )
+                                    .pcPointerHand(enabled = canSave)
+                                    .clickable(enabled = canSave, onClick = onSaveToFile)
+                                    .padding(horizontal = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center,
+                            ) {
+                                if (saveBusy) {
+                                    CircularProgressIndicator(
+                                        color = colors.accent,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                }
+                                Text(
+                                    text = if (saveBusy) "Saving…" else "Save to .srt",
+                                    color = if (canSave || saveBusy) colors.accent else colors.textFaint,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
+
+                        if (hasBackup) {
+                            val canRestore = !anyFileOpBusy
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(38.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(colors.warnSoft)
+                                    .border(
+                                        0.5.dp,
+                                        colors.warn.copy(alpha = 0.45f),
+                                        RoundedCornerShape(10.dp),
+                                    )
+                                    .pcPointerHand(enabled = canRestore)
+                                    .clickable(enabled = canRestore, onClick = onRestoreBackup)
+                                    .padding(horizontal = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center,
+                            ) {
+                                if (restoreBusy) {
+                                    CircularProgressIndicator(
+                                        color = colors.warn,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                }
+                                Text(
+                                    text = if (restoreBusy) "Restoring…" else "Undo (.orig)",
+                                    color = colors.warn,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. "Heard it now" 1-tap cue picker
+        item(key = "tv_sync_heard_header") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = "Heard it now",
+                        color = colors.textDim,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = "Tap the spoken line to sync live on projector",
+                        color = colors.textFaint,
+                        fontSize = 11.5.sp,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .background(colors.surfaceRaised)
+                        .pcPointerHand(enabled = !cuesLoading)
+                        .clickable(enabled = !cuesLoading, onClick = onRefreshCues),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (cuesLoading) {
+                        CircularProgressIndicator(
+                            color = colors.accent,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "Refresh nearby lines",
+                            tint = colors.textDim,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        if (cuesError != null) {
+            item(key = "tv_sync_cues_error") {
+                Text(
+                    text = cuesError,
+                    color = colors.bad,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(vertical = 4.dp),
+                )
+            }
+        } else if (!cuesLoading && cues.isEmpty()) {
+            item(key = "tv_sync_cues_empty") {
+                Text(
+                    text = "No nearby dialogue lines found around this timestamp.",
+                    color = colors.textFaint,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(vertical = 4.dp),
+                )
+            }
+        } else {
+            items(cues, key = { "tv_cue:${it.index}:${it.startMs}" }) { cue ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.bg)
+                        .border(0.5.dp, colors.hairline, RoundedCornerShape(10.dp))
+                        .pcPointerHand(enabled = !anyFileOpBusy)
+                        .clickable(enabled = !anyFileOpBusy) { onTapHeardItNowCue(cue) }
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(colors.surfaceRaised)
+                            .padding(horizontal = 6.dp, vertical = 3.dp),
+                    ) {
+                        Text(
+                            text = WatchPlayerHelpers.formatTimeMs(cue.startMs),
+                            color = colors.textDim,
+                            style = TabularNumStyle.copy(
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                            ),
+                        )
+                    }
+                    Text(
+                        text = cue.text,
+                        color = colors.text,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Normal,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = "Sync",
+                        color = colors.accent,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
         }
     }
 }
@@ -2497,7 +3054,7 @@ private fun TvDelayStepChip(
             text = label,
             color = fg,
             style = TabularNumStyle.copy(
-                fontSize = 12.sp,
+                fontSize = 11.sp,
                 fontWeight = FontWeight.Medium,
             ),
             maxLines = 1,

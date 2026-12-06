@@ -28,5 +28,9 @@ __pycache__/
 .pytest_cache/
 .venv/
 
+# Web SPA dependencies & build outputs
+web/node_modules/
+web/dist/
+
 # Misc
 .artifacts/

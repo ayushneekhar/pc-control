@@ -69,7 +69,7 @@ pc-api is NOT a security boundary for root: it runs as the agent's user, so it i
 by rootd. Only the phone's signature releases a command. The tailnet identity check below just keeps
 other tailnet nodes/users away from the service controls.
 """
-import base64, collections, concurrent.futures, datetime, glob, gzip, hashlib, hmac, ipaddress, json, math, os, queue, secrets, re, signal, socket, sqlite3, stat, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, zlib
+import base64, collections, concurrent.futures, datetime, glob, gzip, hashlib, hmac, ipaddress, json, math, mimetypes, os, queue, secrets, re, signal, socket, sqlite3, stat, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, zlib
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -465,6 +465,55 @@ def _has_path_traversal(raw_path):
         if any(seg == ".." for seg in candidate.split("/")):
             return True
     return False
+
+
+# ---------------------------------------------------------------- Watch Web SPA (/pc/watch/)
+
+DEFAULT_WATCH_WEB_DIST_DIR = os.path.realpath(os.path.join(os.path.dirname(_SERVER_DIR), "web", "dist"))
+
+WATCH_WEB_MIME_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".webmanifest": "application/manifest+json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".txt": "text/plain; charset=utf-8",
+    ".map": "application/json; charset=utf-8",
+    ".wasm": "application/wasm",
+}
+
+_WATCH_WEB_STATIC_EXTS = frozenset(WATCH_WEB_MIME_TYPES.keys()) - {".html"}
+_WATCH_WEB_COMPRESSIBLE_PREFIXES = (
+    "text/",
+    "application/javascript",
+    "application/json",
+    "application/manifest+json",
+    "image/svg+xml",
+)
+
+
+def _watch_web_dist_dir():
+    override = (os.environ.get("PCAPI_WATCH_WEB_DIST") or "").strip()
+    if override:
+        return os.path.realpath(override)
+    return DEFAULT_WATCH_WEB_DIST_DIR
+
+
+def _watch_web_mime_type(file_path):
+    ext = os.path.splitext(file_path)[1].lower()
+    if ext in WATCH_WEB_MIME_TYPES:
+        return WATCH_WEB_MIME_TYPES[ext]
+    guessed, _ = mimetypes.guess_type(file_path)
+    return guessed or "application/octet-stream"
 
 
 # ---------------------------------------------------------------- rootd client
@@ -9312,6 +9361,12 @@ class H(BaseHTTPRequestHandler):
         path, qs = raw_path.rstrip("/"), urllib.parse.parse_qs(u.query)
         has_traversal = _has_path_traversal(raw_path)
 
+        # Static Watch + Projector Remote Web SPA shell (/pc/watch and /pc/watch/*).
+        # Served directly without API auth so the shell loads on both Tailscale and Cloudflare;
+        # all /pc/api/* endpoints keep full Tailscale / Bearer token enforcement.
+        if method in ("GET", "HEAD") and (raw_path == "/pc/watch" or raw_path.startswith("/pc/watch/")):
+            return self.send_watch_web(raw_path, query=u.query, head_only=(method == "HEAD"))
+
         is_hook = method == "POST" and bool(re.fullmatch(r"/pc/api/hook/(radarr|sonarr|seerr|jellyfin)", path))
         is_chat_push = method == "POST" and path == "/pc/api/chat/push"
         is_chat_local_ctrl = (
@@ -9815,7 +9870,93 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", cache_control)
         for k, v in extra: self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(data)
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def send_watch_web(self, raw_path, query="", head_only=False):
+        """Serve the built Watch + Projector Remote SPA from web/dist/ with SPA fallback."""
+        if _has_path_traversal(raw_path):
+            return self.send_json(400, {"error": "invalid watch web path"})
+
+        if raw_path == "/pc/watch":
+            loc = "/pc/watch/" + (f"?{query}" if query else "")
+            self.send_response(301)
+            self.send_header("Location", loc)
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        dist_root = _watch_web_dist_dir()
+        rel_raw = raw_path[len("/pc/watch/"):]
+        rel = urllib.parse.unquote(rel_raw).lstrip("/")
+        if "\\" in rel or "\x00" in rel or any(seg == ".." for seg in rel.split("/")):
+            return self.send_json(400, {"error": "invalid watch web path"})
+
+        index_path = os.path.realpath(os.path.join(dist_root, "index.html"))
+        target_path = None
+        cache_control = "no-cache"
+
+        if not rel or rel == "index.html":
+            target_path = index_path
+            cache_control = "no-cache"
+        else:
+            cand = os.path.realpath(os.path.join(dist_root, rel))
+            try:
+                within = os.path.commonpath([cand, dist_root]) == dist_root
+            except ValueError:
+                within = False
+            if not within:
+                return self.send_json(403, {"error": "forbidden watch web path"})
+
+            if os.path.isfile(cand):
+                target_path = cand
+                if rel.startswith("assets/"):
+                    cache_control = "public, max-age=31536000, immutable"
+                else:
+                    cache_control = "public, max-age=3600"
+            else:
+                ext = os.path.splitext(rel)[1].lower()
+                if rel.startswith("assets/") or ext in _WATCH_WEB_STATIC_EXTS:
+                    return self.send_json(404, {"error": "watch web asset not found"})
+                # Client-side SPA route fallback
+                target_path = index_path
+                cache_control = "no-cache"
+
+        try:
+            within_final = os.path.commonpath([target_path, dist_root]) == dist_root
+        except ValueError:
+            within_final = False
+        if not within_final or not os.path.isfile(target_path):
+            return self.send_json(503, {"error": "Watch web app is not built yet"})
+
+        try:
+            with open(target_path, "rb") as f:
+                data = f.read()
+        except OSError:
+            return self.send_json(500, {"error": "failed to read watch web asset"})
+
+        ctype = _watch_web_mime_type(target_path)
+        compressible = any(ctype.startswith(p) for p in _WATCH_WEB_COMPRESSIBLE_PREFIXES)
+        use_gzip = (
+            compressible
+            and len(data) >= 512
+            and _accepts_gzip(self.headers.get("Accept-Encoding") or "")
+        )
+        if use_gzip:
+            data = gzip.compress(data, compresslevel=5)
+
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", cache_control)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(data)
 
     def apex_sync(self):
         """Accept raw SQLite DB snapshot upload from the Apex fitness app."""

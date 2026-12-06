@@ -1998,10 +1998,10 @@ private fun MarkdownImageCard(
 ) {
     val colors = LocalPcColors.current
     val context = LocalContext.current
-    val source = remember(url) { resolveAttachmentSource(url) }
+    var retryNonce by remember(url) { mutableIntStateOf(0) }
+    val source = remember(url, retryNonce) { resolveAttachmentSource(url) }
     val displayName = remember(alt, url) { ChatLogic.deriveImageDisplayName(alt, url) }
 
-    var retryNonce by remember(url) { mutableIntStateOf(0) }
     var naturalW by remember(url) { mutableIntStateOf(0) }
     var naturalH by remember(url) { mutableIntStateOf(0) }
     var isLoading by remember(url, retryNonce) { mutableStateOf(true) }

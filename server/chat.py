@@ -25,9 +25,11 @@ import queue
 import re
 import secrets
 import socket
+import stat
 import sys
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -91,6 +93,7 @@ MAX_REPLY_SNIPPET_LEN = 240
 MAX_REPLY_PROMPT_LEN = 1200
 MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024
 MAX_ATTACHMENTS_PER_MSG = 4
+MAX_ASSISTANT_ATTACHMENTS = 16
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 200
 DEFAULT_MAX_LINES = 1000
@@ -138,6 +141,284 @@ _UNSAFE_SERVE_MIMES = {
     "text/javascript",
     "application/x-javascript",
 }
+_SEND_FILE_LINE_RE = re.compile(r"^[ \t]*SEND_FILE:[ \t]*(.+?)[ \t]*$")
+_STREAM_SEND_FILE_LINE_RE = re.compile(r"^[ \t]*SEND_FILE:(?:[ \t].*)?$")
+_MD_FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
+_SERVER_ROUTE_PREFIXES = ("/pc/api/", "/api/", "/rec/")
+_SNIFFED_MIME_EXTS = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+}
+
+
+def _sniff_image_mime(data: bytes) -> str:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return ""
+
+
+def _parse_local_file_path(raw: str) -> str | None:
+    """Return an absolute POSIX filesystem path from `/abs/path` or `file:///abs/path`, else None."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == "<" and s[-1] == ">":
+        s = s[1:-1].strip()
+    if not s or "\x00" in s or "\n" in s or "\r" in s:
+        return None
+    if s.lower().startswith("file://"):
+        parsed = urllib.parse.urlparse(s)
+        if parsed.netloc not in ("", "localhost"):
+            return None
+        path = urllib.parse.unquote(parsed.path)
+        if not path.startswith("/") or path.startswith("//") or "\x00" in path:
+            return None
+        return path
+    if not s.startswith("/") or s.startswith("//"):
+        return None
+    if s == "/pc/api" or s.startswith(_SERVER_ROUTE_PREFIXES):
+        return None
+    return s
+
+
+def _parse_md_image_span(line: str, bang_idx: int) -> tuple[str, str, str, int] | None:
+    """Parse `![alt](dest[ title])` starting at `bang_idx`.
+
+    Returns `(alt_raw, dest_raw, tail_inside_paren, end_idx)` or None.
+    """
+    n = len(line)
+    if bang_idx + 1 >= n or line[bang_idx] != "!" or line[bang_idx + 1] != "[":
+        return None
+    i = bang_idx + 2
+    depth = 0
+    while i < n:
+        ch = line[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            if depth == 0:
+                break
+            depth -= 1
+        i += 1
+    if i + 1 >= n or line[i] != "]" or line[i + 1] != "(":
+        return None
+    alt_raw = line[bang_idx + 2 : i]
+    j = i + 2
+    while j < n and line[j] in (" ", "\t"):
+        j += 1
+    if j >= n:
+        return None
+    if line[j] == "<":
+        dest_start = j
+        j += 1
+        while j < n and line[j] != ">":
+            j += 2 if (line[j] == "\\" and j + 1 < n) else 1
+        if j >= n or line[j] != ">":
+            return None
+        j += 1
+        dest_raw = line[dest_start:j]
+    else:
+        dest_start = j
+        pdepth = 0
+        while j < n:
+            ch = line[j]
+            if ch == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if ch == "(":
+                pdepth += 1
+            elif ch == ")":
+                if pdepth == 0:
+                    break
+                pdepth -= 1
+            elif ch in (" ", "\t"):
+                break
+            j += 1
+        dest_raw = line[dest_start:j]
+    if not dest_raw:
+        return None
+    tail_start = j
+    while j < n and line[j] in (" ", "\t"):
+        j += 1
+    if j < n and line[j] in ('"', "'", "("):
+        close_ch = ")" if line[j] == "(" else line[j]
+        j += 1
+        while j < n and line[j] != close_ch:
+            j += 2 if (line[j] == "\\" and j + 1 < n) else 1
+        if j >= n or line[j] != close_ch:
+            return None
+        j += 1
+        while j < n and line[j] in (" ", "\t"):
+            j += 1
+    if j >= n or line[j] != ")":
+        return None
+    tail_inside_paren = line[tail_start:j]
+    return alt_raw, dest_raw, tail_inside_paren, j + 1
+
+
+def _rewrite_inline_local_images(
+    line: str,
+    register_file: Callable[[str], dict[str, Any] | None],
+    inline_att_ids: set[str],
+) -> str:
+    """Rewrite local-path `![alt](/abs/path)` images on a single non-code line to `/pc/api/chat/file/<id>`."""
+    if "![" not in line:
+        return line
+    out: list[str] = []
+    n = len(line)
+    i = 0
+    while i < n:
+        ch = line[i]
+        if ch == "\\" and i + 1 < n:
+            out.append(line[i : i + 2])
+            i += 2
+            continue
+        if ch == "`":
+            tick_end = i
+            while tick_end < n and line[tick_end] == "`":
+                tick_end += 1
+            tick_len = tick_end - i
+            k = tick_end
+            close_end = -1
+            while k < n:
+                if line[k] == "`":
+                    run_end = k
+                    while run_end < n and line[run_end] == "`":
+                        run_end += 1
+                    if run_end - k == tick_len:
+                        close_end = run_end
+                        break
+                    k = run_end
+                else:
+                    k += 1
+            if close_end != -1:
+                out.append(line[i:close_end])
+                i = close_end
+            else:
+                out.append(line[i:tick_end])
+                i = tick_end
+            continue
+        if ch == "!" and i + 1 < n and line[i + 1] == "[":
+            parsed = _parse_md_image_span(line, i)
+            if parsed is not None:
+                alt_raw, dest_raw, tail_inside_paren, end_idx = parsed
+                local_path = _parse_local_file_path(dest_raw)
+                if local_path is not None:
+                    info = register_file(local_path)
+                    if info is not None and info.get("url"):
+                        inline_att_ids.add(str(info["id"]))
+                        out.append(f"![{alt_raw}]({info['url']}{tail_inside_paren})")
+                        i = end_idx
+                        continue
+                out.append(line[i:end_idx])
+                i = end_idx
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _process_assistant_media_text(
+    text: str,
+    register_file: Callable[[str], dict[str, Any] | None],
+    *,
+    streaming: bool = False,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Rewrite local-path Markdown images to `/pc/api/chat/file/<id>` and convert `SEND_FILE:` lines.
+
+    Respects fenced code blocks and inline code spans. Deduplicates files referenced by both
+    inline Markdown images and `SEND_FILE:` lines so inline images are not duplicated in
+    `attachments`.
+    """
+    if not text:
+        return "", []
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    kept_lines: list[str] = []
+    inline_att_ids: set[str] = set()
+    send_file_infos: list[dict[str, Any]] = []
+    stripped_send_file = False
+    prev_stripped = False
+    fence_char = ""
+    fence_len = 0
+
+    for line in lines:
+        if fence_char:
+            prev_stripped = False
+            kept_lines.append(line)
+            stripped = line.lstrip(" \t")
+            if len(line) - len(stripped) <= 3 and stripped.startswith(fence_char * fence_len):
+                rest = stripped.lstrip(fence_char)
+                if not rest.strip():
+                    fence_char = ""
+                    fence_len = 0
+            continue
+
+        fm = _MD_FENCE_OPEN_RE.match(line)
+        if fm:
+            marker = fm.group(1)
+            # Backtick info strings cannot contain backticks in CommonMark.
+            after_marker = line[fm.end() :]
+            if marker[0] != "`" or "`" not in after_marker:
+                prev_stripped = False
+                fence_char = marker[0]
+                fence_len = len(marker)
+                kept_lines.append(line)
+                continue
+
+        if streaming and _STREAM_SEND_FILE_LINE_RE.match(line):
+            stripped_send_file = True
+            prev_stripped = True
+            continue
+
+        sfm = _SEND_FILE_LINE_RE.match(line)
+        if sfm:
+            raw_target = sfm.group(1)
+            local_path = _parse_local_file_path(raw_target)
+            if local_path is not None:
+                stripped_send_file = True
+                prev_stripped = True
+                if not streaming:
+                    info = register_file(local_path)
+                    if info is not None:
+                        send_file_infos.append(info)
+                continue
+
+        if prev_stripped and not line.strip() and (not kept_lines or not kept_lines[-1].strip()):
+            continue
+        prev_stripped = False
+        kept_lines.append(_rewrite_inline_local_images(line, register_file, inline_att_ids))
+
+    if stripped_send_file or not streaming:
+        while kept_lines and not kept_lines[-1].strip():
+            kept_lines.pop()
+        while kept_lines and not kept_lines[0].strip():
+            kept_lines.pop(0)
+    result_text = "\n".join(kept_lines)
+    if not streaming:
+        result_text = result_text.strip()
+
+    attachments: list[dict[str, Any]] = []
+    if not streaming:
+        seen_att_ids = set(inline_att_ids)
+        for info in send_file_infos:
+            att_id = str(info.get("id") or "")
+            if not att_id or att_id in seen_att_ids:
+                continue
+            seen_att_ids.add(att_id)
+            attachments.append(info)
+
+    return result_text, attachments
 
 
 def _clip(text: Any, limit: int = 240) -> str:
@@ -4618,16 +4899,19 @@ class ChatManager:
     ) -> tuple[dict[str, Any], bool]:
         now = self._monotonic_now()
         eff_channel = channel if channel in VALID_CHANNELS else "app"
+        clean_text, media_attachments = self._prepare_assistant_media(text, streaming=False)
         rec: dict[str, Any] = {
             "id": self._new_id(),
             "role": "assistant",
             "engine": engine,
-            "text": text,
+            "text": clean_text,
             "created_at": now,
             "status": "done",
             "error": None,
             "channel": eff_channel,
         }
+        if media_attachments:
+            rec["attachments"] = media_attachments
         if origin:
             rec["origin"] = origin
         if reply_to:
@@ -4648,7 +4932,8 @@ class ChatManager:
             },
         )
         label = "Gemini" if engine == "gemini" else "Claude"
-        pushed = self._push_reply(label, text, is_error=False) if eff_channel != "telegram" else False
+        push_preview = clean_text or _attachment_summary(media_attachments)
+        pushed = self._push_reply(label, push_preview, is_error=False) if eff_channel != "telegram" else False
         return pub, pushed
 
     def deliver_unsolicited_run(
@@ -5248,6 +5533,8 @@ class ChatManager:
         last_publish = 0.0
         flush_timer: list[threading.Timer | None] = [None]
         delta_lock = threading.Lock()
+        media_lock = threading.Lock()
+        media_cache: dict[str, dict[str, Any]] = {}
         last_delta_publish = 0.0
         last_delta_text = ""
         pending_delta_text = ""
@@ -5263,18 +5550,27 @@ class ChatManager:
             renders_snap = _snapshot_html_renders()
             if job_finished.is_set() or job.get("stopped"):
                 return
-            if not text_val and not (force_emit and renders_snap):
+            if text_val:
+                with media_lock:
+                    display_text, _ = self._prepare_assistant_media(
+                        text_val,
+                        cache=media_cache,
+                        streaming=True,
+                    )
+            else:
+                display_text = ""
+            if not display_text and not (force_emit and renders_snap):
                 return
             if stream_created_at <= 0.0:
                 stream_created_at = self._monotonic_now()
             prev = last_delta_text
-            delta_suffix = text_val[len(prev):] if prev and text_val.startswith(prev) else None
-            last_delta_text = text_val
+            delta_suffix = display_text[len(prev):] if prev and display_text.startswith(prev) else None
+            last_delta_text = display_text
             stream_snap: dict[str, Any] = {
                 "id": assistant_msg_id,
                 "role": "assistant",
                 "engine": engine,
-                "text": text_val,
+                "text": display_text,
                 "created_at": stream_created_at,
                 "status": "streaming",
                 "reply_to": user_id,
@@ -5289,7 +5585,7 @@ class ChatManager:
                 "id": assistant_msg_id,
                 "reply_to": user_id,
                 "engine": engine,
-                "text": text_val,
+                "text": display_text,
                 "delta": delta_suffix,
                 "created_at": stream_created_at,
                 "running": True,
@@ -5622,7 +5918,18 @@ class ChatManager:
             if job.get("cancelled") or job.get("stopped"):
                 msg_rec = None
             else:
-                reply = str(raw_reply or "").strip() or "(no response)"
+                raw_clean = str(raw_reply or "").strip()
+                if raw_clean:
+                    with media_lock:
+                        reply, reply_attachments = self._prepare_assistant_media(
+                            raw_clean,
+                            cache=media_cache,
+                            streaming=False,
+                        )
+                else:
+                    reply, reply_attachments = "", []
+                if not reply and not reply_attachments:
+                    reply = "(no response)"
                 final_progress = _build_final_progress(is_error_turn=False)
                 final_html_renders = _snapshot_html_renders()
                 msg_rec = {
@@ -5636,6 +5943,8 @@ class ChatManager:
                     "origin": origin,
                     "channel": channel,
                 }
+                if reply_attachments:
+                    msg_rec["attachments"] = reply_attachments
                 if user_id:
                     msg_rec["reply_to"] = user_id
                 if final_progress is not None:
@@ -5643,7 +5952,8 @@ class ChatManager:
                 if final_html_renders:
                     msg_rec["htmlRenders"] = final_html_renders
                 self.store.append_memory(msg_rec)
-                job["_post_persist"] = (msg_rec, label, reply, False, channel != "telegram")
+                push_preview = reply or _attachment_summary(reply_attachments) or "(no response)"
+                job["_post_persist"] = (msg_rec, label, push_preview, False, channel != "telegram")
         except Exception as exc:
             if job.get("stopped") or job.get("cancelled"):
                 msg_rec = None
@@ -5790,6 +6100,81 @@ class ChatManager:
             "kind": kind,
             "url": f"/pc/api/chat/file/{att_id}",
         }
+
+    def _register_local_file(
+        self,
+        raw_path: str,
+        *,
+        cache: dict[str, dict[str, Any]] | None = None,
+        max_files: int = MAX_ASSISTANT_ATTACHMENTS,
+    ) -> dict[str, Any] | None:
+        """Safely copy an existing local regular file into `uploads_dir` as a chat attachment."""
+        local_path = _parse_local_file_path(raw_path)
+        if not local_path:
+            return None
+        if not os.path.exists(local_path) and "%" in local_path:
+            unquoted = urllib.parse.unquote(local_path)
+            if unquoted.startswith("/") and not unquoted.startswith("//") and "\x00" not in unquoted:
+                if os.path.exists(unquoted):
+                    local_path = unquoted
+        try:
+            real_path = os.path.realpath(local_path)
+        except OSError:
+            return None
+        if cache is not None and real_path in cache:
+            return dict(cache[real_path])
+        if cache is not None and len(cache) >= max_files:
+            return None
+        try:
+            st = os.stat(real_path)
+        except OSError:
+            return None
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if st.st_size <= 0 or st.st_size > MAX_ATTACHMENT_BYTES:
+            return None
+        try:
+            with open(real_path, "rb") as f:
+                data = f.read(MAX_ATTACHMENT_BYTES + 1)
+        except OSError:
+            return None
+        if not data or len(data) > MAX_ATTACHMENT_BYTES:
+            return None
+
+        raw_name = os.path.basename(real_path)
+        guessed_mime = mimetypes.guess_type(raw_name)[0] or ""
+        raw_mime = guessed_mime or _sniff_image_mime(data)
+        if raw_mime in _SNIFFED_MIME_EXTS and not os.path.splitext(raw_name)[1]:
+            raw_name = f"{raw_name}{_SNIFFED_MIME_EXTS[raw_mime]}"
+
+        try:
+            code, info = self._save_uploaded_bytes(data, raw_name=raw_name, raw_mime=raw_mime)
+        except OSError:
+            return None
+        if code != 200:
+            return None
+        stored = dict(info)
+        stored["path"] = os.path.join(self.uploads_dir, f"{info['id']}_{info['name']}")
+        if cache is not None:
+            cache[real_path] = dict(stored)
+        return stored
+
+    def _prepare_assistant_media(
+        self,
+        text: str,
+        *,
+        cache: dict[str, dict[str, Any]] | None = None,
+        streaming: bool = False,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """Register local files from inline Markdown images and `SEND_FILE:` lines in assistant text."""
+        if not text or ("![" not in text and "SEND_FILE:" not in text):
+            return (text if streaming else text.strip()), []
+        eff_cache = cache if cache is not None else {}
+        return _process_assistant_media_text(
+            text,
+            lambda p: self._register_local_file(p, cache=eff_cache),
+            streaming=streaming,
+        )
 
     def handle_upload_binary(
         self,

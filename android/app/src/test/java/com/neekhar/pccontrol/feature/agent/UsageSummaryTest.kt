@@ -23,6 +23,7 @@ class UsageSummaryTest {
         error: String? = null,
         fiveHour: AgentUsageWindow? = null,
         weekly: AgentUsageWindow? = null,
+        groups: List<AgentUsageGroup>? = null,
     ) = AgentUsageAccount(
         id = id,
         harness = harness,
@@ -33,6 +34,7 @@ class UsageSummaryTest {
         error = error,
         fiveHour = fiveHour,
         weekly = weekly,
+        groups = groups,
     )
 
     @Test
@@ -295,5 +297,81 @@ class UsageSummaryTest {
             now,
         ).rows.first()
         assertEquals("Error", UsageSummary.formatSingleAccountWindowMeta(errRow))
+    }
+
+    @Test
+    fun extractModelGroupPoolsAndDetailHandleGeminiAndClaudeGptGroups() {
+        val now = Instant.parse("2026-12-07T16:45:00Z")
+        fun inHours(h: Long) = now.plusSeconds(h * 3600L).toString()
+
+        val acc1 = makeAcc(
+            id = "antigravity",
+            label = "Antigravity 1",
+            fiveHour = AgentUsageWindow(remainingPct = 100.0, usedPct = 0.0, status = "Quota available"),
+            weekly = AgentUsageWindow(remainingPct = 99.0, usedPct = 1.0, resetsAt = inHours(131)),
+            groups = listOf(
+                AgentUsageGroup(
+                    id = "gemini",
+                    label = "Gemini Models",
+                    fiveHour = AgentUsageWindow(remainingPct = 100.0, usedPct = 0.0, status = "Quota available"),
+                    weekly = AgentUsageWindow(remainingPct = 99.0, usedPct = 1.0, resetsAt = inHours(131)),
+                ),
+                AgentUsageGroup(
+                    id = "claude_gpt",
+                    label = "Claude and GPT models",
+                    fiveHour = AgentUsageWindow(remainingPct = 75.0, usedPct = 25.0, resetsAt = inHours(3)),
+                    weekly = AgentUsageWindow(remainingPct = 90.0, usedPct = 10.0, resetsAt = inHours(120)),
+                ),
+            ),
+        )
+        val acc2 = makeAcc(
+            id = "antigravity-2",
+            label = "Antigravity 2",
+            fiveHour = AgentUsageWindow(remainingPct = 80.0, usedPct = 20.0, resetsAt = inHours(4)),
+            weekly = AgentUsageWindow(remainingPct = 95.0, usedPct = 5.0, resetsAt = inHours(125)),
+            groups = listOf(
+                AgentUsageGroup(
+                    id = "gemini",
+                    label = "Gemini Models",
+                    fiveHour = AgentUsageWindow(remainingPct = 80.0, usedPct = 20.0, resetsAt = inHours(4)),
+                    weekly = AgentUsageWindow(remainingPct = 95.0, usedPct = 5.0, resetsAt = inHours(125)),
+                ),
+                AgentUsageGroup(
+                    id = "claude_gpt",
+                    label = "Claude and GPT models",
+                    fiveHour = AgentUsageWindow(remainingPct = 100.0, usedPct = 0.0, status = "Quota available"),
+                    weekly = AgentUsageWindow(remainingPct = 100.0, usedPct = 0.0, status = "Quota available"),
+                ),
+            ),
+        )
+
+        val pools = UsageSummary.extractModelGroupPools(listOf(acc1, acc2))
+        assertEquals(2, pools.size)
+        assertEquals("gemini", pools[0].id)
+        assertEquals("Gemini", pools[0].label)
+        assertEquals("claude_gpt", pools[1].id)
+        assertEquals("Claude & GPT", pools[1].label)
+
+        val claude5h = UsageSummary.summarizeWindowGroup(pools[1].accounts, UsageWindowKey.FIVE_HOUR, now)
+        assertEquals(88, claude5h.aggregateRemainingPct)
+        assertEquals("3h", claude5h.rows[0].countdownLabel)
+        assertNull(claude5h.rows[1].countdownLabel)
+
+        val detail = UsageSummary.getAccountDetailSummary(listOf(acc1, acc2), "antigravity", now, utc)
+        assertNotNull(detail)
+        assertEquals(2, detail!!.modelGroups.size)
+        assertEquals("Gemini · 5-hour", detail.modelGroups[0].fiveHour.headerTitle)
+        assertEquals("Gemini · Weekly", detail.modelGroups[0].weekly.headerTitle)
+        assertEquals("Claude & GPT · 5-hour", detail.modelGroups[1].fiveHour.headerTitle)
+        assertEquals("Claude & GPT · Weekly", detail.modelGroups[1].weekly.headerTitle)
+        assertEquals(75.0, detail.modelGroups[1].fiveHour.remainingPct!!, 0.01)
+
+        // Single-group accounts keep extractModelGroupPools empty for compact rendering
+        val singleGroupOnly = makeAcc(
+            id = "claude",
+            harness = "claude",
+            fiveHour = AgentUsageWindow(remainingPct = 90.0, usedPct = 10.0),
+        )
+        assertTrue(UsageSummary.extractModelGroupPools(listOf(singleGroupOnly)).isEmpty())
     }
 }

@@ -262,9 +262,14 @@ fun GroupedUsageSection(
     }
 }
 
+private data class LabeledWindowSummary(
+    val displayTitle: String,
+    val summary: WindowGroupSummary,
+)
+
 /**
- * Unified single-account usage card (e.g. Claude):
- * Combines 5-hour and Weekly windows into one PcListCard using the shared quota row layout.
+ * Unified single-account usage card (e.g. Claude or single Antigravity account):
+ * Combines 5-hour and Weekly windows (per model group when multiple exist) into one PcListCard.
  */
 @Composable
 private fun SingleAccountUsageCard(
@@ -273,12 +278,28 @@ private fun SingleAccountUsageCard(
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
-    val fiveHourSummary = UsageSummary.summarizeWindowGroup(listOf(account), UsageWindowKey.FIVE_HOUR)
-    val weeklySummary = UsageSummary.summarizeWindowGroup(listOf(account), UsageWindowKey.WEEKLY)
-    val windows = listOf(fiveHourSummary, weeklySummary)
+    val modelPools = UsageSummary.extractModelGroupPools(listOf(account))
+    val windows = if (modelPools.isNotEmpty()) {
+        modelPools.flatMap { pool ->
+            val five = UsageSummary.summarizeWindowGroup(pool.accounts, UsageWindowKey.FIVE_HOUR)
+            val week = UsageSummary.summarizeWindowGroup(pool.accounts, UsageWindowKey.WEEKLY)
+            listOf(
+                LabeledWindowSummary("${pool.label} · ${five.title}", five),
+                LabeledWindowSummary("${pool.label} · ${week.title}", week),
+            )
+        }
+    } else {
+        val fiveHourSummary = UsageSummary.summarizeWindowGroup(listOf(account), UsageWindowKey.FIVE_HOUR)
+        val weeklySummary = UsageSummary.summarizeWindowGroup(listOf(account), UsageWindowKey.WEEKLY)
+        listOf(
+            LabeledWindowSummary(fiveHourSummary.title, fiveHourSummary),
+            LabeledWindowSummary(weeklySummary.title, weeklySummary),
+        )
+    }
 
     PcListCard {
-        windows.forEachIndexed { idx, summary ->
+        windows.forEachIndexed { idx, entry ->
+            val summary = entry.summary
             if (idx > 0) {
                 HorizontalDivider(
                     modifier = Modifier.padding(start = 16.dp),
@@ -325,20 +346,28 @@ private fun SingleAccountUsageCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Text(
-                        text = summary.title,
-                        color = colors.text,
-                        style = type.cardTitle,
-                    )
-                    if (summary.paceStatus == PaceStatus.AHEAD_OF_PACE) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
                         Text(
-                            text = "· ${summary.paceStatus.label}",
-                            color = colors.warn,
-                            style = type.micro,
+                            text = entry.displayTitle,
+                            color = colors.text,
+                            style = type.cardTitle,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
+                        if (summary.paceStatus == PaceStatus.AHEAD_OF_PACE) {
+                            Text(
+                                text = "· ${summary.paceStatus.label}",
+                                color = colors.warn,
+                                style = type.micro,
+                                maxLines = 1,
+                            )
+                        }
                     }
-                    Spacer(modifier = Modifier.weight(1f))
                     Text(
                         text = metaAnnotated,
                         style = type.caption.tabular(),
@@ -394,11 +423,27 @@ private fun UnifiedMultiAccountUsageCard(
     val type = LocalPcType.current
     val fiveHourSummary = UsageSummary.summarizeWindowGroup(accounts, UsageWindowKey.FIVE_HOUR)
     val weeklySummary = UsageSummary.summarizeWindowGroup(accounts, UsageWindowKey.WEEKLY)
-    val windows = listOf(fiveHourSummary, weeklySummary)
+    val modelPools = UsageSummary.extractModelGroupPools(accounts)
+    val windows = if (modelPools.isNotEmpty()) {
+        modelPools.flatMap { pool ->
+            val five = UsageSummary.summarizeWindowGroup(pool.accounts, UsageWindowKey.FIVE_HOUR)
+            val week = UsageSummary.summarizeWindowGroup(pool.accounts, UsageWindowKey.WEEKLY)
+            listOf(
+                LabeledWindowSummary("${pool.label} · ${five.title}", five),
+                LabeledWindowSummary("${pool.label} · ${week.title}", week),
+            )
+        }
+    } else {
+        listOf(
+            LabeledWindowSummary(fiveHourSummary.title, fiveHourSummary),
+            LabeledWindowSummary(weeklySummary.title, weeklySummary),
+        )
+    }
     val errorAccounts = accounts.filter { !it.error.isNullOrBlank() }
 
     PcListCard {
-        windows.forEachIndexed { idx, summary ->
+        windows.forEachIndexed { idx, entry ->
+            val summary = entry.summary
             if (idx > 0) {
                 HorizontalDivider(
                     modifier = Modifier.padding(start = 16.dp),
@@ -434,20 +479,28 @@ private fun UnifiedMultiAccountUsageCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Text(
-                        text = summary.title,
-                        color = colors.text,
-                        style = type.cardTitle,
-                    )
-                    if (summary.paceStatus == PaceStatus.AHEAD_OF_PACE) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
                         Text(
-                            text = "· ${summary.paceStatus.label}",
-                            color = colors.warn,
-                            style = type.micro,
+                            text = entry.displayTitle,
+                            color = colors.text,
+                            style = type.cardTitle,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
+                        if (summary.paceStatus == PaceStatus.AHEAD_OF_PACE) {
+                            Text(
+                                text = "· ${summary.paceStatus.label}",
+                                color = colors.warn,
+                                style = type.micro,
+                                maxLines = 1,
+                            )
+                        }
                     }
-                    Spacer(modifier = Modifier.weight(1f))
                     Text(
                         text = metaAnnotated,
                         style = type.caption.tabular(),

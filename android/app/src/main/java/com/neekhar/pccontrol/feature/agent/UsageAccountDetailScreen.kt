@@ -97,9 +97,25 @@ fun UsageAccountDetailScreen(
     }
 
     val windows = remember(summary, initialWindow) {
-        if (summary == null) emptyList()
-        else if (initialWindow == UsageWindowKey.WEEKLY) listOf(summary.weekly, summary.fiveHour)
-        else listOf(summary.fiveHour, summary.weekly)
+        if (summary == null) {
+            emptyList()
+        } else if (summary.modelGroups.isNotEmpty()) {
+            summary.modelGroups.flatMap { group ->
+                val pair = if (initialWindow == UsageWindowKey.WEEKLY) {
+                    listOf(group.weekly, group.fiveHour)
+                } else {
+                    listOf(group.fiveHour, group.weekly)
+                }
+                pair.map { detail -> "${group.id}_${detail.windowKey.wireValue}" to detail }
+            }
+        } else {
+            val pair = if (initialWindow == UsageWindowKey.WEEKLY) {
+                listOf(summary.weekly, summary.fiveHour)
+            } else {
+                listOf(summary.fiveHour, summary.weekly)
+            }
+            pair.map { detail -> detail.windowKey.wireValue to detail }
+        }
     }
 
     val listState = rememberLazyListState()
@@ -217,8 +233,8 @@ fun UsageAccountDetailScreen(
                             }
                         }
 
-                        items(count = windows.size, key = { "win_${windows[it].windowKey.wireValue}" }) { idx ->
-                            WindowDetailCard(detail = windows[idx])
+                        items(count = windows.size, key = { "win_${windows[it].first}" }) { idx ->
+                            WindowDetailCard(detail = windows[idx].second)
                         }
 
                         item(key = "sec_info") {

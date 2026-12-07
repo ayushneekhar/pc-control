@@ -283,6 +283,6 @@ class AgentSettingsViewModel(
         private const val AGENT_POLL_MAX_ATTEMPTS = 15
         private const val STALE_REPOLL_MS = 2_500L
         private const val STALE_REPOLL_MAX = 18
-        private const val USAGE_TIMEOUT_MS = 25_000L
+        private const val USAGE_TIMEOUT_MS = 35_000L
     }
 }

@@ -50,6 +50,15 @@ data class AgentUsageZen(
 )
 
 @Serializable
+data class AgentUsageGroup(
+    val id: String,
+    val label: String,
+    val models: List<String> = emptyList(),
+    @SerialName("five_hour") val fiveHour: AgentUsageWindow? = null,
+    val weekly: AgentUsageWindow? = null,
+)
+
+@Serializable
 data class AgentUsageAccount(
     val id: String,
     val harness: String, // "claude" | "gemini" | "opencode"
@@ -60,6 +69,7 @@ data class AgentUsageAccount(
     val error: String? = null,
     @SerialName("five_hour") val fiveHour: AgentUsageWindow? = null,
     val weekly: AgentUsageWindow? = null,
+    val groups: List<AgentUsageGroup>? = null,
     val deepseek: AgentUsageDeepSeek? = null,
     val zen: AgentUsageZen? = null,
 )
@@ -115,6 +125,19 @@ data class UsageProviderGroup(
     val key: UsageProviderKey,
     val name: String,
     val accounts: List<AgentUsageAccount>,
+)
+
+data class UsageModelGroupPool(
+    val id: String,
+    val label: String,
+    val accounts: List<AgentUsageAccount>,
+)
+
+data class AccountModelGroupDetail(
+    val id: String,
+    val label: String,
+    val fiveHour: AccountWindowDetail,
+    val weekly: AccountWindowDetail,
 )
 
 data class AccountWindowState(
@@ -197,6 +220,7 @@ data class AccountDetailSummary(
     val poolSize: Int,
     val fiveHour: AccountWindowDetail,
     val weekly: AccountWindowDetail,
+    val modelGroups: List<AccountModelGroupDetail> = emptyList(),
 )
 
 /**
@@ -208,8 +232,61 @@ object UsageSummary {
     private const val MIN_PROJECTION_ELAPSED_FRACTION = 0.05
     private val MONTHS = arrayOf("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
     private val PROVIDER_ORDER = listOf(UsageProviderKey.CLAUDE, UsageProviderKey.GEMINI, UsageProviderKey.OPENCODE)
+    private val MODEL_GROUP_ORDER = listOf("gemini", "claude_gpt", "argon")
 
     private fun clamp(v: Double, min: Double, max: Double): Double = v.coerceIn(min, max)
+
+    fun shortGroupLabel(groupId: String, rawLabel: String?): String = when (groupId) {
+        "gemini" -> "Gemini"
+        "claude_gpt" -> "Claude & GPT"
+        "argon" -> "Argon"
+        else -> rawLabel?.trim()?.takeIf { it.isNotEmpty() } ?: groupId
+    }
+
+    /**
+     * When a provider pool (e.g. Antigravity) exposes multiple distinct model quota groups
+     * (such as Gemini Models and Claude & GPT), project the account list per model group so
+     * every group's 5-hour and Weekly windows can be aggregated and rendered cleanly.
+     * Returns empty when <= 1 model group is present so single-group cards stay compact.
+     */
+    fun extractModelGroupPools(accounts: List<AgentUsageAccount>): List<UsageModelGroupPool> {
+        val rawLabels = linkedMapOf<String, String>()
+        for (acc in accounts) {
+            val groups = acc.groups ?: continue
+            for (g in groups) {
+                if (g.fiveHour == null && g.weekly == null) continue
+                if (g.id.isNotBlank() && !rawLabels.containsKey(g.id)) {
+                    rawLabels[g.id] = g.label
+                }
+            }
+        }
+        if (rawLabels.size <= 1) return emptyList()
+
+        val orderedIds = buildList {
+            for (id in MODEL_GROUP_ORDER) {
+                if (rawLabels.containsKey(id)) add(id)
+            }
+            for (id in rawLabels.keys) {
+                if (id !in this) add(id)
+            }
+        }
+
+        return orderedIds.map { gid ->
+            val projected = accounts.map { acc ->
+                val match = acc.groups?.firstOrNull { it.id == gid }
+                if (match != null) {
+                    acc.copy(fiveHour = match.fiveHour, weekly = match.weekly)
+                } else {
+                    acc.copy(fiveHour = null, weekly = null)
+                }
+            }
+            UsageModelGroupPool(
+                id = gid,
+                label = shortGroupLabel(gid, rawLabels[gid]),
+                accounts = projected,
+            )
+        }
+    }
 
     fun groupAccountsByProvider(accounts: List<AgentUsageAccount>): List<UsageProviderGroup> {
         val byKey = mutableMapOf<UsageProviderKey, MutableList<AgentUsageAccount>>()
@@ -433,13 +510,15 @@ object UsageSummary {
         windowKey: UsageWindowKey,
         now: Instant = Instant.now(),
         zone: ZoneId = ZoneId.systemDefault(),
+        headerPrefix: String? = null,
     ): AccountWindowDetail? {
         val groupSummary = summarizeWindowGroup(poolAccounts, windowKey, now)
         val row = groupSummary.rows.find { it.account.id == accountId } ?: return null
 
         val providerKey = UsageProviderKey.forHarness(row.account.harness)
         val windowTitle = windowKey.title
-        val headerTitle = "${providerKey.windowLabel} · $windowTitle"
+        val prefix = headerPrefix?.trim()?.takeIf { it.isNotEmpty() } ?: providerKey.windowLabel
+        val headerTitle = "$prefix · $windowTitle"
         val activeRows = groupSummary.rows.filter { it.state == AccountWindowRowState.OK && it.remainingPct != null }
         val poolSize = poolAccounts.size
         val activePoolSize = activeRows.size
@@ -554,6 +633,34 @@ object UsageSummary {
                 val fiveHour = summarizeAccountWindowDetail(group.accounts, accountId, UsageWindowKey.FIVE_HOUR, now, zone)
                 val weekly = summarizeAccountWindowDetail(group.accounts, accountId, UsageWindowKey.WEEKLY, now, zone)
                 if (fiveHour == null || weekly == null) return null
+                val modelGroupDetails = extractModelGroupPools(group.accounts).mapNotNull { pool ->
+                    val g5 = summarizeAccountWindowDetail(
+                        poolAccounts = pool.accounts,
+                        accountId = accountId,
+                        windowKey = UsageWindowKey.FIVE_HOUR,
+                        now = now,
+                        zone = zone,
+                        headerPrefix = pool.label,
+                    )
+                    val g7 = summarizeAccountWindowDetail(
+                        poolAccounts = pool.accounts,
+                        accountId = accountId,
+                        windowKey = UsageWindowKey.WEEKLY,
+                        now = now,
+                        zone = zone,
+                        headerPrefix = pool.label,
+                    )
+                    if (g5 != null && g7 != null) {
+                        AccountModelGroupDetail(
+                            id = pool.id,
+                            label = pool.label,
+                            fiveHour = g5,
+                            weekly = g7,
+                        )
+                    } else {
+                        null
+                    }
+                }
                 return AccountDetailSummary(
                     account = account,
                     providerKey = group.key,
@@ -563,6 +670,7 @@ object UsageSummary {
                     poolSize = group.accounts.size,
                     fiveHour = fiveHour,
                     weekly = weekly,
+                    modelGroups = modelGroupDetails,
                 )
             }
         }

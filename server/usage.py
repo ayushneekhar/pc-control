@@ -1,8 +1,9 @@
-"""Direct-API AI quota & usage collector (Antigravity, Claude Code, OpenCode / DeepSeek).
+"""AI quota & usage collector (Antigravity official CLI probe, Claude Code, OpenCode / DeepSeek).
 
-Consolidates `ai-usage` into an importable stdlib module for `pc-api` (no subprocess fork)
-and the thin `~/remote-pc/bin/ai-usage` CLI wrapper. Uses fast direct APIs only — zero tmux
-screen scraping — and shares T3 Antigravity instance discovery from `t3client.py`.
+Consolidates `ai-usage` into an importable stdlib module for `pc-api` and the thin
+`~/remote-pc/bin/ai-usage` CLI wrapper. Uses the official DeepMind Antigravity CLI probe
+(`antigravity usage --json`), direct Anthropic OAuth usage API, and DeepSeek/OpenCode APIs
+— zero tmux screen scraping — and shares T3 Antigravity instance discovery from `t3client.py`.
 """
 
 from __future__ import annotations
@@ -14,10 +15,12 @@ import email.utils
 import json
 import math
 import os
+import platform
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -42,6 +45,11 @@ AGY_SECTION_HEADERS: dict[str, tuple[str, str]] = {
     "GEMINI 4 ARGON": ("argon", "Argon"),
 }
 AGY_SECTION_ORDER = ("gemini", "claude_gpt", "argon")
+AGY_CANONICAL_GROUP_NAMES: dict[str, str] = {
+    "gemini": "Gemini Models",
+    "claude_gpt": "Claude and GPT models",
+    "argon": "Gemini 4 Argon",
+}
 
 DEFAULT_ANTHROPIC_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 DEFAULT_ANTHROPIC_TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
@@ -49,31 +57,32 @@ DEFAULT_ANTHROPIC_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 DEFAULT_CLAUDE_RETRY_AFTER_S = 300
 MAX_CLAUDE_RETRY_AFTER_S = 7200
 
-DEFAULT_AGY_QUOTA_URL = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
-DEFAULT_AGY_QUOTA_FALLBACK_URL = "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
-DEFAULT_AGY_USER_AGENT = "antigravity/hub/2.24.0 (aidev_client; os_type=linux; arch=x64; cl=963137146)"
-DEFAULT_GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
-AGY_OAUTH_CONFIG_FILE = os.environ.get(
-    "PCAPI_AGY_OAUTH_CONFIG",
-    os.path.join(os.path.expanduser("~"), ".config", "pc-control", "agy-oauth.json"),
+T3_TOOLS_DIR = os.environ.get(
+    "PCAPI_T3_TOOLS_DIR",
+    os.path.join(os.path.expanduser("~"), ".t3", "tools"),
 )
+DEFAULT_AGY_PROBE_TIMEOUT_S = 30.0
+AGY_REMOVED_ENV_KEYS = frozenset({
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "GOOGLE_CLOUD_QUOTA_PROJECT",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "GCLOUD_PROJECT",
+    "CLOUDSDK_CORE_PROJECT",
+    "AGY_ACP_CCPA_PROJECT",
+    "AGY_ACP_ENABLE_OAUTH",
+    "GEMINI_HOME",
+    "AGY_ACP_FORCE_FILE_STORAGE",
+    "AGY_CLI_DISABLE_AUTO_UPDATE",
+    "BROWSER",
+    "PYTHONUNBUFFERED",
+    "ELECTRON_RUN_AS_NODE",
+    "CHROME_CRASHPAD_PIPE_NAME",
+})
 DEFAULT_DEEPSEEK_BALANCE_URL = "https://api.deepseek.com/user/balance"
-
-
-def _load_agy_oauth_client(config_file: str | Path | None = None) -> tuple[str, str]:
-    cid = os.environ.get("AI_USAGE_AGY_CLIENT_ID", "").strip()
-    csec = os.environ.get("AI_USAGE_AGY_CLIENT_SECRET", "").strip()
-    if cid and csec:
-        return cid, csec
-    p = Path(os.path.expanduser(str(config_file if config_file is not None else AGY_OAUTH_CONFIG_FILE)))
-    try:
-        raw = json.loads(p.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            cid = cid or str(raw.get("client_id") or "").strip()
-            csec = csec or str(raw.get("client_secret") or "").strip()
-    except Exception:
-        pass
-    return cid, csec
 
 
 def strip_ansi(text: str) -> str:
@@ -153,8 +162,130 @@ def _limit_has_data(limit: dict[str, Any] | None) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# 1. Antigravity / Google AI Pro (direct Cloud Code API)
+# 1. Antigravity / Google AI Pro (official DeepMind CLI probe: `antigravity usage --json`)
 # ---------------------------------------------------------------------------
+
+
+def _agy_platform_target() -> tuple[str, str]:
+    sys_name = sys.platform
+    if sys_name.startswith("linux"):
+        plat = "linux"
+    elif sys_name == "darwin":
+        plat = "darwin"
+    elif sys_name in ("win32", "cygwin"):
+        plat = "win32"
+    else:
+        plat = sys_name
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64"):
+        arch = "x64"
+    elif machine in ("aarch64", "arm64"):
+        arch = "arm64"
+    else:
+        arch = machine or "x64"
+    exe = "agy.exe" if plat == "win32" else "antigravity"
+    return f"{plat}-{arch}", exe
+
+
+def resolve_antigravity_bin(
+    antigravity_bin: str | Path | None = None,
+    t3_tools_dir: str | Path | None = None,
+) -> str | None:
+    """Locate the managed Antigravity CLI executable (`antigravity usage --json`)."""
+    explicit = antigravity_bin if antigravity_bin is not None else os.environ.get("AI_USAGE_ANTIGRAVITY_BIN")
+    if explicit:
+        p = Path(os.path.expanduser(str(explicit)))
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+        found = shutil.which(str(explicit))
+        if found:
+            return found
+
+    tools_root = Path(
+        os.path.expanduser(
+            str(
+                t3_tools_dir
+                if t3_tools_dir is not None
+                else os.environ.get("AI_USAGE_T3_TOOLS_DIR", T3_TOOLS_DIR)
+            )
+        )
+    )
+    target, exe_name = _agy_platform_target()
+    managed_dir = tools_root / "antigravity-acp" / target
+    versions_dir = managed_dir / "versions"
+
+    active_file = managed_dir / "active.json"
+    if active_file.is_file():
+        try:
+            active_data = json.loads(active_file.read_text(encoding="utf-8"))
+            release_id = str(active_data.get("releaseId") or "").strip() if isinstance(active_data, dict) else ""
+            if release_id:
+                cand = versions_dir / release_id / exe_name
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    return str(cand)
+        except Exception:
+            pass
+
+    if versions_dir.is_dir():
+        candidates: list[tuple[float, Path]] = []
+        try:
+            for entry in versions_dir.iterdir():
+                if not entry.is_dir():
+                    continue
+                cand = entry / exe_name
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    try:
+                        mtime = cand.stat().st_mtime
+                    except OSError:
+                        mtime = 0.0
+                    candidates.append((mtime, cand))
+        except OSError:
+            pass
+        if candidates:
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            return str(candidates[0][1])
+
+    for cmd in ("antigravity", "agy"):
+        found = shutil.which(cmd)
+        if found:
+            return found
+    return None
+
+
+def _resolve_ca_bundle(base_env: dict[str, str] | None = None) -> str | None:
+    if not sys.platform.startswith("linux"):
+        return None
+    env = base_env if base_env is not None else os.environ
+    for candidate in (
+        env.get("NIX_SSL_CERT_FILE"),
+        "/etc/ssl/certs/ca-bundle.crt",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/cert.pem",
+    ):
+        if candidate and os.path.isabs(candidate) and os.path.exists(candidate):
+            return candidate
+    return None
+
+
+def _build_agy_usage_env(
+    usage_home: str | Path,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Build sanitized isolated HOME environment matching T3 Code's official Antigravity probe."""
+    src_env = dict(base_env) if base_env is not None else dict(os.environ)
+    env = {k: v for k, v in src_env.items() if k.upper() not in AGY_REMOVED_ENV_KEYS}
+    if "SSL_CERT_FILE" not in src_env and "SSL_CERT_DIR" not in src_env:
+        ca_bundle = _resolve_ca_bundle(src_env)
+        if ca_bundle:
+            env["SSL_CERT_FILE"] = ca_bundle
+    home_str = str(usage_home)
+    env["HOME"] = home_str
+    env["USERPROFILE"] = home_str
+    env["SSH_CONNECTION"] = src_env.get("SSH_CONNECTION") or "127.0.0.1 0 127.0.0.1 0"
+    env["AGY_ACP_FORCE_FILE_STORAGE"] = "1"
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+    return env
 
 
 def _classify_agy_group(display_name: str) -> tuple[str, str] | None:
@@ -170,13 +301,169 @@ def _classify_agy_group(display_name: str) -> tuple[str, str] | None:
     return None
 
 
+def _parse_agy_bucket(
+    *,
+    limit_key: str,
+    frac: Any,
+    reset_time: Any,
+    description: Any,
+    now: datetime.datetime | None = None,
+) -> dict[str, Any] | None:
+    if frac is None or isinstance(frac, bool):
+        return None
+    try:
+        frac_f = float(frac)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(frac_f):
+        return None
+
+    rem = round(max(0.0, min(100.0, frac_f * 100.0)), 2)
+    used = round(max(0.0, 100.0 - rem), 2)
+
+    resets_at: str | None = None
+    reset_dt: datetime.datetime | None = None
+    if isinstance(reset_time, str) and reset_time.strip():
+        cand = reset_time.strip()
+        parsed_dt = _parse_iso_utc(cand)
+        # Official CLI returns epoch 0 ("1970-01-01T00:00:00Z") when a bucket has no active reset.
+        if parsed_dt is not None and parsed_dt.timestamp() > 0:
+            resets_at = cand
+            reset_dt = parsed_dt
+
+    refreshes_in = format_duration_until(resets_at, now=now) if resets_at else None
+    desc_str = str(description or "").strip()
+
+    is_rolling_full = False
+    if rem >= 100.0:
+        if not resets_at or not desc_str:
+            is_rolling_full = True
+        elif reset_dt is not None:
+            ref_now = now or datetime.datetime.now(datetime.timezone.utc)
+            if ref_now.tzinfo is None:
+                ref_now = ref_now.replace(tzinfo=datetime.timezone.utc)
+            expected_window_s = 5 * 3600 if limit_key == "five_hour" else 7 * 86400
+            if abs((reset_dt - ref_now).total_seconds() - expected_window_s) <= 60:
+                is_rolling_full = True
+
+    if is_rolling_full:
+        status = "Quota available"
+        ref_out = None
+        resets_at_out = None
+    else:
+        status = f"Refreshes in {refreshes_in}" if refreshes_in else (desc_str or "Quota available")
+        ref_out = refreshes_in
+        resets_at_out = resets_at
+
+    return {
+        "remaining_pct": rem,
+        "used_pct": used,
+        "status": status,
+        "refreshes_in": ref_out,
+        "resets_at": resets_at_out,
+    }
+
+
+def parse_agy_usage_cli_output(
+    data: dict[str, Any] | str,
+    now: datetime.datetime | None = None,
+) -> dict[str, Any]:
+    """Parse official `antigravity usage --json` probe output."""
+    if isinstance(data, str):
+        try:
+            data = json.loads(data.strip())
+        except ValueError as exc:
+            raise ValueError(f"invalid Antigravity usage JSON: {exc}") from None
+    if not isinstance(data, dict):
+        raise ValueError("unexpected Antigravity usage response shape")
+    status = str(data.get("status") or "").strip().upper()
+    if status != "SUCCESS":
+        raise ValueError(f"Antigravity usage probe status={status or 'unknown'}")
+    cmd = data.get("command")
+    if not isinstance(cmd, dict) or cmd.get("name") != "usage":
+        raise ValueError("unexpected Antigravity usage command payload")
+    cmd_data = cmd.get("data")
+    groups = cmd_data.get("groups") if isinstance(cmd_data, dict) else None
+    if not isinstance(groups, list):
+        raise ValueError("no command.data.groups in Antigravity usage output")
+
+    sections: dict[str, dict[str, Any]] = {}
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        display_name = str(group.get("name") or "").strip()
+        classified = _classify_agy_group(display_name)
+        if classified is None:
+            if not display_name:
+                continue
+            slug = re.sub(r"[^a-z0-9]+", "_", display_name.lower()).strip("_") or "other"
+            classified = (slug, display_name)
+        key, label = classified
+        models: list[str] = []
+        desc = str(group.get("description") or "").strip()
+        m_models = MODELS_RE.match(desc)
+        if m_models:
+            models = [part.strip() for part in m_models.group(1).split(",") if part.strip()]
+
+        sec = sections.setdefault(
+            key,
+            {
+                "name": display_name or AGY_CANONICAL_GROUP_NAMES.get(key, label),
+                "title": (display_name or label).upper(),
+                "label": label,
+                "models": models,
+                "weekly": None,
+                "five_hour": None,
+            },
+        )
+        if models and not sec["models"]:
+            sec["models"] = models
+
+        buckets = group.get("buckets")
+        if not isinstance(buckets, list):
+            continue
+        for bucket in buckets:
+            if not isinstance(bucket, dict):
+                continue
+            win = str(bucket.get("window") or "").strip().lower()
+            if win == "weekly":
+                limit_key = "weekly"
+            elif win == "5h":
+                limit_key = "five_hour"
+            else:
+                win_hint = " ".join(str(bucket.get(k) or "") for k in ("id", "name", "window")).lower()
+                if "weekly" in win_hint:
+                    limit_key = "weekly"
+                elif "5h" in win_hint or "five hour" in win_hint or "5-hour" in win_hint:
+                    limit_key = "five_hour"
+                else:
+                    continue
+
+            parsed_bucket = _parse_agy_bucket(
+                limit_key=limit_key,
+                frac=bucket.get("remaining_fraction"),
+                reset_time=bucket.get("reset_time"),
+                description=bucket.get("description"),
+                now=now,
+            )
+            if parsed_bucket is not None:
+                sec[limit_key] = parsed_bucket
+
+    if not sections:
+        raise ValueError("no recognized quota groups in Antigravity usage output")
+
+    return {"source": "cli_probe", "account": None, "sections": sections}
+
+
 def parse_agy_quota_status(
     data: dict[str, Any],
     now: datetime.datetime | None = None,
 ) -> dict[str, Any]:
-    """Parse Antigravity retrieveUserQuotaSummary / fetchQuotaStatus JSON."""
+    """Parse legacy retrieveUserQuotaSummary / fetchQuotaStatus JSON (kept for compatibility)."""
     if not isinstance(data, dict):
         raise ValueError("unexpected Antigravity quota response shape")
+    if isinstance(data.get("command"), dict) and data.get("command", {}).get("name") == "usage":
+        return parse_agy_usage_cli_output(data, now=now)
     summary = data.get("quotaSummary")
     groups = summary.get("groups") if isinstance(summary, dict) else data.get("groups")
     if not isinstance(groups, list):
@@ -200,6 +487,7 @@ def parse_agy_quota_status(
         sec = sections.setdefault(
             key,
             {
+                "name": display_name or AGY_CANONICAL_GROUP_NAMES.get(key, label),
                 "title": display_name.upper(),
                 "label": label,
                 "models": models,
@@ -227,45 +515,15 @@ def parse_agy_quota_status(
             else:
                 continue
 
-            frac = bucket.get("remainingFraction")
-            if frac is None:
-                continue
-            rem = round(max(0.0, min(100.0, float(frac) * 100.0)), 2)
-            used = round(max(0.0, 100.0 - rem), 2)
-            reset_time = bucket.get("resetTime")
-            resets_at = str(reset_time).strip() if isinstance(reset_time, str) and reset_time.strip() else None
-            refreshes_in = format_duration_until(resets_at, now=now) if resets_at else None
-
-            is_rolling_full = False
-            if rem >= 100.0:
-                if not resets_at or not bucket.get("description"):
-                    is_rolling_full = True
-                else:
-                    reset_dt = _parse_iso_utc(resets_at)
-                    if reset_dt is not None:
-                        ref_now = now or datetime.datetime.now(datetime.timezone.utc)
-                        if ref_now.tzinfo is None:
-                            ref_now = ref_now.replace(tzinfo=datetime.timezone.utc)
-                        expected_window_s = 5 * 3600 if limit_key == "five_hour" else 7 * 86400
-                        if abs((reset_dt - ref_now).total_seconds() - expected_window_s) <= 60:
-                            is_rolling_full = True
-
-            if is_rolling_full:
-                status = "Quota available"
-                ref_out = None
-            else:
-                status = f"Refreshes in {refreshes_in}" if refreshes_in else (
-                    str(bucket.get("description") or "").strip() or "Quota available"
-                )
-                ref_out = refreshes_in
-
-            sec[limit_key] = {
-                "remaining_pct": rem,
-                "used_pct": used,
-                "status": status,
-                "refreshes_in": ref_out,
-                "resets_at": resets_at,
-            }
+            parsed_bucket = _parse_agy_bucket(
+                limit_key=limit_key,
+                frac=bucket.get("remainingFraction"),
+                reset_time=bucket.get("resetTime"),
+                description=bucket.get("description"),
+                now=now,
+            )
+            if parsed_bucket is not None:
+                sec[limit_key] = parsed_bucket
 
     if not sections:
         raise ValueError("no recognized quota groups in Antigravity response")
@@ -273,183 +531,86 @@ def parse_agy_quota_status(
     return {"source": "api", "account": None, "sections": sections}
 
 
-def _refresh_google_oauth_token_in_memory(
-    refresh_token: str,
-    *,
-    token_url: str = DEFAULT_GOOGLE_TOKEN_URL,
-    client_id: str | None = None,
-    client_secret: str | None = None,
-    timeout: float = 10.0,
-) -> str:
-    """Refresh Google OAuth access token in memory without modifying any files on disk."""
-    cfg_cid, cfg_csec = _load_agy_oauth_client()
-    eff_cid = client_id if client_id is not None else cfg_cid
-    eff_csec = client_secret if client_secret is not None else cfg_csec
-    if not eff_cid or not eff_csec:
-        raise RuntimeError(f"Antigravity OAuth client credentials missing ({AGY_OAUTH_CONFIG_FILE})")
-    form = urllib.parse.urlencode(
-        {
-            "client_id": eff_cid,
-            "client_secret": eff_csec,
-            "refresh_token": refresh_token,
-            "grant_type": "refresh_token",
-        }
-    ).encode("utf-8")
-    req = urllib.request.Request(
-        token_url,
-        data=form,
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-        method="POST",
-    )
+class _AgyNotSignedInError(RuntimeError):
+    """Raised when the official Antigravity CLI probe reports the account is not signed in."""
+
+
+def _read_agy_token_email(token_path: Path) -> str | None:
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")[:200]
-        raise RuntimeError(
-            redact(f"Google token refresh HTTP {exc.code}: {err_body}", refresh_token, eff_csec)
-        ) from None
-    except Exception as exc:
-        raise RuntimeError(
-            redact(f"Google token refresh failed: {exc}", refresh_token, eff_csec)
-        ) from None
-    new_access = str(data.get("access_token") or "").strip() if isinstance(data, dict) else ""
-    if not new_access:
-        raise RuntimeError("Google token refresh returned no access_token")
-    return new_access
+        raw = json.loads(token_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            email = raw.get("id_token_email")
+            if isinstance(email, str) and email.strip():
+                return email.strip()
+    except Exception:
+        pass
+    return None
 
 
-def _fetch_agy_api(
+def _fetch_agy_cli_probe(
     token_path: Path,
     *,
-    quota_url: str = DEFAULT_AGY_QUOTA_URL,
-    quota_fallback_url: str | None = None,
-    google_token_url: str = DEFAULT_GOOGLE_TOKEN_URL,
-    client_id: str | None = None,
-    client_secret: str | None = None,
-    timeout: float = 10.0,
+    antigravity_bin: str | None = None,
+    t3_tools_dir: str | Path | None = None,
+    timeout: float = DEFAULT_AGY_PROBE_TIMEOUT_S,
     now: datetime.datetime | None = None,
+    run_fn: Any = None,
 ) -> dict[str, Any]:
-    """Fetch Antigravity quota directly via Cloud Code API without writing to disk."""
+    """Run the official `antigravity usage --json` probe in an isolated HOME without mutating T3 state."""
     if not token_path.is_file():
         raise FileNotFoundError(f"Antigravity token file not found: {token_path}")
-    raw = json.loads(token_path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError("unexpected Antigravity token file format")
-    tok = raw.get("token") if isinstance(raw.get("token"), dict) else raw
-    access_token = str(tok.get("access_token") or "").strip()
-    refresh_token = str(tok.get("refresh_token") or "").strip()
-    email = raw.get("id_token_email")
-    email_str = str(email).strip() if isinstance(email, str) and email.strip() else None
-    project_id = str(raw.get("project_id") or tok.get("project_id") or "").strip() or None
 
-    if not access_token and not refresh_token:
-        raise RuntimeError("Antigravity token file has no access_token or refresh_token")
+    resolved_bin = resolve_antigravity_bin(antigravity_bin, t3_tools_dir=t3_tools_dir)
+    if not resolved_bin:
+        raise RuntimeError("Antigravity CLI binary not found (install Antigravity >= 1.5.22)")
 
-    ref_now = now or datetime.datetime.now(datetime.timezone.utc)
-    if ref_now.tzinfo is None:
-        ref_now = ref_now.replace(tzinfo=datetime.timezone.utc)
-    expiry_dt = _parse_iso_utc(tok.get("expiry"))
-    refreshed = False
+    email_str = _read_agy_token_email(token_path)
+    runner = run_fn or subprocess.run
 
-    if (
-        not access_token or (expiry_dt is not None and expiry_dt <= ref_now + datetime.timedelta(seconds=60))
-    ) and refresh_token:
-        access_token = _refresh_google_oauth_token_in_memory(
-            refresh_token,
-            token_url=google_token_url,
-            client_id=client_id,
-            client_secret=client_secret,
-            timeout=timeout,
-        )
-        refreshed = True
-
-    resolved_fallback = quota_fallback_url
-    if resolved_fallback is None and quota_url == DEFAULT_AGY_QUOTA_URL:
-        resolved_fallback = DEFAULT_AGY_QUOTA_FALLBACK_URL
-    urls = [quota_url]
-    if resolved_fallback and resolved_fallback != quota_url:
-        urls.append(resolved_fallback)
-
-    def _call_quota(url: str, bearer: str) -> dict[str, Any]:
-        if ":fetchQuotaStatus" in url:
-            req = urllib.request.Request(
-                url,
-                headers={
-                    "Authorization": f"Bearer {bearer}",
-                    "Accept": "application/json",
-                    "User-Agent": "antigravity/1.5.14 linux/amd64",
-                },
-                method="GET",
-            )
-        else:
-            payload = {"project": project_id} if project_id else {}
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(payload).encode("utf-8"),
-                headers={
-                    "Authorization": f"Bearer {bearer}",
-                    "Content-Type": "application/json",
-                    "Accept": "application/json",
-                    "User-Agent": DEFAULT_AGY_USER_AGENT,
-                },
-                method="POST",
-            )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
-
-    last_err: str | None = None
-    for url in urls:
+    with tempfile.TemporaryDirectory(prefix="pc-agy-usage-") as usage_home:
+        dst_token = Path(usage_home) / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        dst_token.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        shutil.copyfile(token_path, dst_token)
         try:
-            try:
-                data = _call_quota(url, access_token)
-            except urllib.error.HTTPError as exc:
-                if exc.code == 401 and not refreshed and refresh_token:
-                    access_token = _refresh_google_oauth_token_in_memory(
-                        refresh_token,
-                        token_url=google_token_url,
-                        client_id=client_id,
-                        client_secret=client_secret,
-                        timeout=timeout,
-                    )
-                    refreshed = True
-                    data = _call_quota(url, access_token)
-                else:
-                    raise
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")[:200]
-            last_err = redact(
-                f"Antigravity quota HTTP {exc.code}: {err_body}",
-                access_token,
-                refresh_token,
-                client_secret,
-            )
-            continue
-        except Exception as exc:
-            last_err = redact(
-                f"Antigravity quota request failed: {exc}",
-                access_token,
-                refresh_token,
-                client_secret,
-            )
-            continue
+            os.chmod(dst_token, 0o600)
+        except OSError:
+            pass
 
+        env = _build_agy_usage_env(usage_home)
         try:
-            parsed = parse_agy_quota_status(data, now=now)
-        except Exception as exc:
-            last_err = redact(
-                f"Antigravity quota parse failed: {exc}",
-                access_token,
-                refresh_token,
-                client_secret,
+            res = runner(
+                [resolved_bin, "usage", "--json"],
+                cwd=usage_home,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
             )
-            continue
+        except FileNotFoundError:
+            raise RuntimeError(f"Antigravity CLI binary not found: {resolved_bin}") from None
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"Antigravity usage probe timed out after {timeout:.0f}s") from None
+        except Exception as exc:
+            raise RuntimeError(f"Antigravity usage probe failed: {exc}") from None
 
-        if email_str:
-            parsed["account"] = email_str
-        return parsed
+    stdout = (res.stdout or "").strip()
+    stderr = (res.stderr or "").strip()
+    if res.returncode != 0:
+        if re.search(r"please sign in", stderr, re.IGNORECASE):
+            raise _AgyNotSignedInError("Sign in with Google to see Antigravity limits")
+        if 'unexpected argument "usage"' in stderr:
+            raise RuntimeError("Antigravity CLI too old (requires >= 1.5.22 for 'usage')")
+        detail = stderr or stdout or f"exit {res.returncode}"
+        raise RuntimeError(f"Antigravity usage probe failed: {detail[:200]}")
 
-    raise RuntimeError(last_err or "Antigravity quota request failed")
+    if not stdout:
+        raise RuntimeError("Antigravity usage probe returned empty output")
+
+    parsed = parse_agy_usage_cli_output(stdout, now=now)
+    if email_str:
+        parsed["account"] = email_str
+    return parsed
 
 
 def discover_t3_antigravity_instances(
@@ -467,12 +628,13 @@ def discover_t3_antigravity_instances(
 def fetch_t3_antigravity_instance_usage(
     instance: dict[str, Any],
     *,
-    timeout: float = 12.0,
-    agy_quota_url: str = DEFAULT_AGY_QUOTA_URL,
-    agy_quota_fallback_url: str | None = None,
-    google_token_url: str = DEFAULT_GOOGLE_TOKEN_URL,
+    timeout: float = DEFAULT_AGY_PROBE_TIMEOUT_S,
+    antigravity_bin: str | None = None,
+    t3_tools_dir: str | Path | None = None,
+    now: datetime.datetime | None = None,
+    run_fn: Any = None,
 ) -> dict[str, Any]:
-    """Fetch usage for one T3 Antigravity instance via direct Cloud Code API."""
+    """Fetch usage for one T3 Antigravity instance via the official `antigravity usage --json` probe."""
     instance_id = str(instance.get("instance_id") or instance.get("id") or "antigravity")
     display_name = str(instance.get("display_name") or instance.get("label") or instance_id)
     token_path = Path(instance["token_path"])
@@ -493,29 +655,41 @@ def fetch_t3_antigravity_instance_usage(
             "sections": {},
         }
 
+    email_str = _read_agy_token_email(token_path)
     try:
-        parsed_api = _fetch_agy_api(
+        parsed = _fetch_agy_cli_probe(
             token_path,
-            quota_url=agy_quota_url,
-            quota_fallback_url=agy_quota_fallback_url,
-            google_token_url=google_token_url,
-            timeout=min(timeout, 12.0),
+            antigravity_bin=antigravity_bin,
+            t3_tools_dir=t3_tools_dir,
+            timeout=min(float(timeout), DEFAULT_AGY_PROBE_TIMEOUT_S),
+            now=now,
+            run_fn=run_fn,
         )
         return {
             "instance_id": instance_id,
             "display_name": display_name,
             "signed_in": True,
-            "source": "api",
-            "account": parsed_api.get("account"),
-            "sections": parsed_api.get("sections") or {},
+            "source": parsed.get("source") or "cli_probe",
+            "account": parsed.get("account") or email_str,
+            "sections": parsed.get("sections") or {},
+        }
+    except _AgyNotSignedInError as exc:
+        return {
+            "instance_id": instance_id,
+            "display_name": display_name,
+            "signed_in": False,
+            "source": "cli_probe",
+            "status": str(exc),
+            "account": email_str,
+            "sections": {},
         }
     except Exception as exc:
         return {
             "instance_id": instance_id,
             "display_name": display_name,
             "signed_in": True,
-            "source": "api",
-            "account": None,
+            "source": "cli_probe",
+            "account": email_str,
             "sections": {},
             "error": str(exc),
         }
@@ -1187,19 +1361,19 @@ def _default_bin(env_name: str, cmd_name: str, fallback: Path) -> str:
 def collect_all_usage(
     *,
     opencode_bin: str | None = None,
+    antigravity_bin: str | None = None,
+    t3_tools_dir: Path | str | None = None,
     claude_creds: Path | None = None,
     anthropic_url: str | None = None,
     anthropic_token_url: str | None = None,
-    agy_quota_url: str | None = None,
-    agy_quota_fallback_url: str | None = None,
-    google_token_url: str | None = None,
     deepseek_key: Path | None = None,
     deepseek_url: str | None = None,
-    timeout: float = 15.0,
+    timeout: float = 25.0,
     t3_settings: Path | str | None = None,
     t3_providers_dir: Path | str | None = None,
     claude_config: Path | None = None,
     claude_state: Path | None = None,
+    agy_run_fn: Any = None,
 ) -> dict[str, Any]:
     home = Path.home()
     resolved_opencode = (
@@ -1207,6 +1381,7 @@ def collect_all_usage(
         if opencode_bin is not None
         else _default_bin("AI_USAGE_OPENCODE", "opencode", home / ".bun/bin/opencode")
     )
+    resolved_agy_bin = resolve_antigravity_bin(antigravity_bin, t3_tools_dir=t3_tools_dir)
     resolved_claude_creds = (
         claude_creds
         if claude_creds is not None
@@ -1249,13 +1424,6 @@ def collect_all_usage(
     eff_anthropic_tok_url = anthropic_token_url or os.environ.get(
         "AI_USAGE_ANTHROPIC_TOKEN_URL", DEFAULT_ANTHROPIC_TOKEN_URL
     )
-    eff_agy_url = agy_quota_url or os.environ.get("AI_USAGE_AGY_QUOTA_URL", DEFAULT_AGY_QUOTA_URL)
-    eff_agy_fb = (
-        agy_quota_fallback_url
-        if agy_quota_fallback_url is not None
-        else (os.environ.get("AI_USAGE_AGY_QUOTA_FALLBACK_URL") or None)
-    )
-    eff_google_tok_url = google_token_url or os.environ.get("AI_USAGE_GOOGLE_TOKEN_URL", DEFAULT_GOOGLE_TOKEN_URL)
     eff_deepseek_url = deepseek_url or os.environ.get("AI_USAGE_DEEPSEEK_URL", DEFAULT_DEEPSEEK_BALANCE_URL)
 
     t3_instances = discover_t3_antigravity_instances(resolved_t3_settings, resolved_t3_providers)
@@ -1264,9 +1432,9 @@ def collect_all_usage(
         return fetch_t3_antigravity_instance_usage(
             inst,
             timeout=timeout,
-            agy_quota_url=eff_agy_url,
-            agy_quota_fallback_url=eff_agy_fb,
-            google_token_url=eff_google_tok_url,
+            antigravity_bin=resolved_agy_bin,
+            t3_tools_dir=t3_tools_dir,
+            run_fn=agy_run_fn,
         )
 
     def _run_claude() -> dict[str, Any]:
@@ -1374,11 +1542,12 @@ def _fmt_claude_line(label: str, entry: dict[str, Any] | None) -> str | None:
 def _format_agy_sections_lines(agy: dict[str, Any], indent: str = "  ") -> list[str]:
     sections = agy.get("sections") or {}
     lines: list[str] = []
-    for key in AGY_SECTION_ORDER:
+    ordered_keys = list(AGY_SECTION_ORDER) + [k for k in sections if k not in AGY_SECTION_ORDER]
+    for key in ordered_keys:
         sec = sections.get(key)
         if not isinstance(sec, dict):
             continue
-        label = sec.get("label") or key
+        label = sec.get("label") or sec.get("name") or key
         parts: list[str] = []
         five = _fmt_agy_inline(sec.get("five_hour"))
         wk = _fmt_agy_inline(sec.get("weekly"))
@@ -1517,8 +1686,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--timeout",
         type=float,
-        default=float(os.environ.get("AI_USAGE_TIMEOUT", "15")),
-        help="Per-provider timeout in seconds (default: 15).",
+        default=float(os.environ.get("AI_USAGE_TIMEOUT", "25")),
+        help="Per-provider timeout in seconds (default: 25).",
+    )
+    parser.add_argument(
+        "--antigravity-bin",
+        default=os.environ.get("AI_USAGE_ANTIGRAVITY_BIN"),
+        help="Path to the Antigravity CLI executable (defaults to T3 managed binary).",
     )
     parser.add_argument(
         "--opencode",
@@ -1556,6 +1730,7 @@ def main(argv: list[str] | None = None) -> int:
 
     report = collect_all_usage(
         opencode_bin=args.opencode,
+        antigravity_bin=args.antigravity_bin,
         claude_creds=Path(args.claude_creds).expanduser(),
         deepseek_key=Path(args.deepseek_key).expanduser(),
         timeout=args.timeout,

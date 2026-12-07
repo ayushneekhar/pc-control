@@ -2341,6 +2341,44 @@ def _normalize_usage_window(win):
     }
 
 
+_AGY_GROUP_ORDER = ("gemini", "claude_gpt", "argon")
+_AGY_GROUP_LABELS = {
+    "gemini": "Gemini Models",
+    "claude_gpt": "Claude and GPT models",
+    "argon": "Gemini 4 Argon",
+}
+
+
+def _normalize_agy_groups(sections):
+    if not isinstance(sections, dict):
+        return []
+    ordered_keys = list(_AGY_GROUP_ORDER) + [k for k in sections if k not in _AGY_GROUP_ORDER]
+    groups = []
+    for key in ordered_keys:
+        sec = sections.get(key)
+        if not isinstance(sec, dict):
+            continue
+        fh = _normalize_usage_window(sec.get("five_hour"))
+        wk = _normalize_usage_window(sec.get("weekly"))
+        if fh is None and wk is None:
+            continue
+        raw_name = sec.get("name")
+        if isinstance(raw_name, str) and raw_name.strip():
+            label = raw_name.strip()
+        else:
+            label = _AGY_GROUP_LABELS.get(key) or str(sec.get("label") or key)
+        models_raw = sec.get("models")
+        models = [str(m).strip() for m in models_raw if str(m).strip()] if isinstance(models_raw, list) else []
+        groups.append({
+            "id": str(key),
+            "label": label,
+            "models": models,
+            "five_hour": fh,
+            "weekly": wk,
+        })
+    return groups
+
+
 def _normalize_usage_report(raw, claude_config_path=None, claude_creds_path=None):
     accounts = []
     emails = {}
@@ -2355,8 +2393,9 @@ def _normalize_usage_report(raw, claude_config_path=None, claude_creds_path=None
             if isinstance(email, str) and email.strip():
                 emails[inst_id] = email.strip()
             sections = acc.get("sections") if isinstance(acc.get("sections"), dict) else {}
-            gem = sections.get("gemini") if isinstance(sections.get("gemini"), dict) else {}
-            accounts.append({
+            groups = _normalize_agy_groups(sections)
+            primary_group = next((g for g in groups if g["id"] == "gemini"), groups[0] if groups else None)
+            entry = {
                 "id": inst_id,
                 "harness": "gemini",
                 "label": label,
@@ -2364,15 +2403,19 @@ def _normalize_usage_report(raw, claude_config_path=None, claude_creds_path=None
                 "signed_in": bool(acc.get("signed_in", True)),
                 "status": acc.get("status"),
                 "error": acc.get("error"),
-                "five_hour": _normalize_usage_window(gem.get("five_hour")),
-                "weekly": _normalize_usage_window(gem.get("weekly")),
-            })
+                "five_hour": primary_group["five_hour"] if primary_group else None,
+                "weekly": primary_group["weekly"] if primary_group else None,
+            }
+            if groups:
+                entry["groups"] = groups
+            accounts.append(entry)
     else:
         agy = raw.get("antigravity")
         if isinstance(agy, dict):
             sections = agy.get("sections") if isinstance(agy.get("sections"), dict) else {}
-            gem = sections.get("gemini") if isinstance(sections.get("gemini"), dict) else {}
-            accounts.append({
+            groups = _normalize_agy_groups(sections)
+            primary_group = next((g for g in groups if g["id"] == "gemini"), groups[0] if groups else None)
+            entry = {
                 "id": "antigravity",
                 "harness": "gemini",
                 "label": "Antigravity",
@@ -2380,9 +2423,12 @@ def _normalize_usage_report(raw, claude_config_path=None, claude_creds_path=None
                 "signed_in": bool(agy.get("signed_in", not bool(agy.get("error")))),
                 "status": agy.get("status"),
                 "error": agy.get("error"),
-                "five_hour": _normalize_usage_window(gem.get("five_hour")),
-                "weekly": _normalize_usage_window(gem.get("weekly")),
-            })
+                "five_hour": primary_group["five_hour"] if primary_group else None,
+                "weekly": primary_group["weekly"] if primary_group else None,
+            }
+            if groups:
+                entry["groups"] = groups
+            accounts.append(entry)
 
     claude = raw.get("claude")
     if isinstance(claude, dict):
@@ -2585,7 +2631,7 @@ class AgentUsageManager:
             else:
                 collector = self.collect_fn or usage_mod.collect_all_usage
                 try:
-                    kwargs = {"timeout": min(float(timeout), 20.0)}
+                    kwargs = {"timeout": min(float(timeout), 30.0)}
                     if self.claude_config_path is not None:
                         kwargs["claude_config"] = usage_mod.Path(os.path.expanduser(self.claude_config_path))
                     if self.claude_creds_path is not None:

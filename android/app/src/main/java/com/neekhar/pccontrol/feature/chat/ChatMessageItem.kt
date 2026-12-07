@@ -166,6 +166,7 @@ fun ChatMessageItem(
     searchQuery: String = "",
     isActiveSearchMatch: Boolean = false,
     busyReason: String? = null,
+    busySince: Double? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalPcColors.current
@@ -185,6 +186,7 @@ fun ChatMessageItem(
             LiveStreamingActivityCard(
                 progress = msg.progress,
                 busyReason = busyReason,
+                busySince = busySince,
                 onToggleExpand = onToggleActivityExpand,
                 onCopyCommand = onCopyCode,
             )

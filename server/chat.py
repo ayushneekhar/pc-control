@@ -30,6 +30,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -1847,8 +1848,22 @@ def _clean_step_output(raw: Any, max_len: int = MAX_STEP_OUTPUT_LEN) -> str | No
 
 
 def _extract_epoch_seconds(val: Any) -> float | None:
-    if isinstance(val, (int, float)) and val > 0:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
         return float(val) / 1000.0 if val > 1e12 else float(val)
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            if s.endswith("Z"):
+                s = s[:-1] + "+00:00"
+            dt = datetime.fromisoformat(s)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            ts = dt.timestamp()
+            return ts if ts > 0 else None
+        except Exception:
+            return None
     return None
 
 
@@ -4232,20 +4247,24 @@ def is_telegram_tool(tool_name: str) -> bool:
 
 
 def _extract_t3_thread_busy_info(res: Any) -> dict[str, Any]:
-    """Parse a `t3_thread_read` payload into external T3 busy state and human reason."""
+    """Parse a `t3_thread_read` payload into external T3 busy state, reason, and start epoch."""
     if not isinstance(res, dict):
         return {
             "busy": False,
             "reason": None,
             "active_run_id": None,
+            "latest_run_id": None,
             "pending_bg_tasks": 0,
+            "busy_since": None,
         }
     thread_obj = res.get("thread") if isinstance(res.get("thread"), dict) else {}
     raw_status = str(thread_obj.get("status") or res.get("status") or "").strip().lower()
     raw_work_state = str(thread_obj.get("workState") or res.get("workState") or "").strip().lower()
     active_run_id = str(thread_obj.get("activeRunId") or res.get("activeRunId") or "").strip() or None
+    latest_run_id = str(thread_obj.get("latestRunId") or res.get("latestRunId") or "").strip() or None
 
     pending_bg_count = 0
+    pending_bg_items: list[dict[str, Any]] = []
     for cand in (
         thread_obj.get("pendingBackgroundTasks"),
         res.get("pendingBackgroundTasks"),
@@ -4254,6 +4273,8 @@ def _extract_t3_thread_busy_info(res: Any) -> dict[str, Any]:
     ):
         if isinstance(cand, list):
             pending_bg_count = max(pending_bg_count, len(cand))
+            if not pending_bg_items:
+                pending_bg_items = [x for x in cand if isinstance(x, dict)]
         elif isinstance(cand, int) and not isinstance(cand, bool) and cand > 0:
             pending_bg_count = max(pending_bg_count, cand)
 
@@ -4268,26 +4289,79 @@ def _extract_t3_thread_busy_info(res: Any) -> dict[str, Any]:
             "busy": False,
             "reason": None,
             "active_run_id": None,
+            "latest_run_id": latest_run_id,
             "pending_bg_tasks": 0,
+            "busy_since": None,
         }
 
+    recent_runs_raw = res.get("recentRuns")
+    if not isinstance(recent_runs_raw, list):
+        recent_runs_raw = thread_obj.get("recentRuns")
+    recent_runs = [r for r in recent_runs_raw if isinstance(r, dict)] if isinstance(recent_runs_raw, list) else []
+
+    def _find_run(target_id: str | None) -> dict[str, Any] | None:
+        if target_id:
+            for r in recent_runs:
+                if str(r.get("runId") or r.get("id") or "").strip() == target_id:
+                    return r
+        return recent_runs[0] if recent_runs else None
+
+    def _first_ts(obj: dict[str, Any] | None, keys: tuple[str, ...]) -> float | None:
+        if not isinstance(obj, dict):
+            return None
+        for k in keys:
+            ts = _extract_epoch_seconds(obj.get(k))
+            if ts is not None:
+                return ts
+        return None
+
+    busy_since: float | None = None
     if pending_bg_count > 0 or raw_work_state == "waiting_for_children":
         reason = (
             "Waiting on background task…"
             if pending_bg_count <= 1
             else f"Waiting on {pending_bg_count} background tasks…"
         )
+        task_starts = [
+            ts
+            for item in pending_bg_items
+            for ts in (_first_ts(item, ("startedAt", "createdAt", "requestedAt", "t")),)
+            if ts is not None
+        ]
+        if task_starts:
+            busy_since = min(task_starts)
+        else:
+            latest_run = _find_run(latest_run_id)
+            busy_since = (
+                _first_ts(latest_run, ("completedAt", "finishedAt", "updatedAt", "startedAt", "requestedAt"))
+                or _first_ts(thread_obj, ("updatedAt",))
+                or _first_ts(res, ("updatedAt",))
+            )
     elif raw_status == "waiting":
         reason = "Waiting for input…"
+        latest_run = _find_run(latest_run_id)
+        busy_since = (
+            _first_ts(latest_run, ("completedAt", "finishedAt", "updatedAt", "startedAt", "requestedAt"))
+            or _first_ts(thread_obj, ("updatedAt",))
+            or _first_ts(res, ("updatedAt",))
+        )
     else:
         reason = "Agent is working…"
+        active_run = _find_run(active_run_id)
+        busy_since = (
+            _first_ts(active_run, ("startedAt", "requestedAt", "createdAt"))
+            or _first_ts(thread_obj, ("updatedAt",))
+            or _first_ts(res, ("updatedAt",))
+        )
 
     return {
         "busy": True,
         "reason": reason,
         "active_run_id": active_run_id,
+        "latest_run_id": latest_run_id,
         "pending_bg_tasks": pending_bg_count,
         "work_state": raw_work_state,
+        "busy_since": busy_since,
     }
 
 
@@ -5203,6 +5277,7 @@ class ChatManager:
             "reason": None,
             "active_run_id": None,
             "pending_bg_tasks": 0,
+            "busy_since": None,
             "thread_id": None,
         }
         if adapter is None or not hasattr(adapter, "active_thread_id"):
@@ -5234,6 +5309,7 @@ class ChatManager:
                         "reason": cached.get("reason"),
                         "active_run_id": cached.get("active_run_id"),
                         "pending_bg_tasks": int(cached.get("pending_bg_tasks") or 0),
+                        "busy_since": cached.get("busy_since"),
                         "thread_id": tid,
                     }
 
@@ -5256,29 +5332,60 @@ class ChatManager:
                     "busy": False,
                     "reason": None,
                     "active_run_id": None,
+                    "latest_run_id": None,
                     "pending_bg_tasks": 0,
                     "work_state": "",
+                    "busy_since": None,
                 }
         except Exception:
             info = {
                 "busy": False,
                 "reason": None,
                 "active_run_id": None,
+                "latest_run_id": None,
                 "pending_bg_tasks": 0,
                 "work_state": "",
+                "busy_since": None,
             }
 
-        entry = {
-            **info,
-            "thread_id": tid,
-            "checked_at": time.monotonic(),
-        }
         should_emit = False
         queued_ids: list[str] = []
+        busy_since: float | None = None
         with self._lock:
             old = self._t3_busy_cache.get(eng)
             if old is not None:
                 prev_busy = bool(old.get("busy"))
+            if info["busy"]:
+                parsed_since = info.get("busy_since")
+                if (
+                    old is not None
+                    and bool(old.get("busy"))
+                    and old.get("thread_id") == tid
+                    and isinstance(old.get("busy_since"), (int, float))
+                    and float(old["busy_since"]) > 0.0
+                ):
+                    new_active = info.get("active_run_id")
+                    old_active = old.get("active_run_id")
+                    new_latest = info.get("latest_run_id")
+                    old_latest = old.get("latest_run_id")
+                    episode_changed = (
+                        (bool(new_active) and new_active != old_active)
+                        or (bool(new_latest) and old_latest is not None and new_latest != old_latest)
+                    )
+                    if episode_changed and isinstance(parsed_since, (int, float)) and float(parsed_since) > 0.0:
+                        busy_since = float(parsed_since)
+                    else:
+                        busy_since = float(old["busy_since"])
+                elif isinstance(parsed_since, (int, float)) and float(parsed_since) > 0.0:
+                    busy_since = float(parsed_since)
+                else:
+                    busy_since = float(self.clock())
+            entry = {
+                **info,
+                "busy_since": busy_since,
+                "thread_id": tid,
+                "checked_at": time.monotonic(),
+            }
             self._t3_busy_cache[eng] = entry
             if emit_on_change and prev_busy is not None and prev_busy != bool(info["busy"]):
                 if not self._local_running_locked():
@@ -5291,6 +5398,7 @@ class ChatManager:
                 {
                     "running": bool(info["busy"]),
                     "busy_reason": info["reason"],
+                    "busy_since": busy_since,
                     "engine": eng,
                     "queued_ids": queued_ids,
                     "ts": int(self.clock()),
@@ -5302,6 +5410,7 @@ class ChatManager:
             "reason": info["reason"],
             "active_run_id": info["active_run_id"],
             "pending_bg_tasks": int(info["pending_bg_tasks"] or 0),
+            "busy_since": busy_since,
             "thread_id": tid,
         }
 
@@ -5334,6 +5443,7 @@ class ChatManager:
                 {
                     "running": now_busy,
                     "busy_reason": probed["reason"],
+                    "busy_since": probed.get("busy_since"),
                     "engine": eng,
                     "queued_ids": queued_ids,
                     "ts": int(self.clock()),
@@ -5357,16 +5467,19 @@ class ChatManager:
             )
             streaming = self._snapshot_active_stream_locked()
         busy_reason: str | None = None
+        busy_since: float | None = None
         running = local_running
         if not local_running:
             probed = self._probe_t3_thread_busy(cur_engine, emit_on_change=False)
             if probed["busy"]:
                 running = True
                 busy_reason = probed["reason"]
+                busy_since = probed.get("busy_since")
         return {
             "engine": cur_engine,
             "running": running,
             "busy_reason": busy_reason,
+            "busy_since": busy_since,
             "progress": prog,
             "streaming": streaming,
             "queued_ids": queued_ids,
@@ -6250,11 +6363,13 @@ class ChatManager:
             event_seq = self._event_seq
         running = local_running
         busy_reason: str | None = None
+        busy_since: float | None = None
         if not local_running:
             probed = self._probe_t3_thread_busy(cur_engine, emit_on_change=True)
             if probed["busy"]:
                 running = True
                 busy_reason = probed["reason"]
+                busy_since = probed.get("busy_since")
         if compact and len(messages) > COMPACT_FULL_STEPS_TAIL:
             cutoff = len(messages) - COMPACT_FULL_STEPS_TAIL
             pub_messages = [
@@ -6268,6 +6383,7 @@ class ChatManager:
             "engine": cur_engine,
             "running": running,
             "busy_reason": busy_reason,
+            "busy_since": busy_since,
             "progress": prog,
             "streaming": streaming,
             "queued_ids": queued_ids,

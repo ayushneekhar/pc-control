@@ -706,6 +706,7 @@ fun ChatScreen(
                                         searchQuery = if (state.searchActive) state.searchQuery.trim() else "",
                                         isActiveSearchMatch = state.searchActive && state.activeSearchMessageId == item.id,
                                         busyReason = if (item.isPending) state.busyReason else null,
+                                        busySince = if (item.isPending) state.busySince else null,
                                     )
 
                                 if (contextMenuMsgId == item.id) {

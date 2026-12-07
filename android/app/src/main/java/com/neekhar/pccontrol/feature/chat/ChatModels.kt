@@ -180,6 +180,7 @@ data class ChatMessagesResponse(
     val engine: String = ChatEngines.CLAUDE,
     val running: Boolean = false,
     @SerialName("busy_reason") val busyReason: String? = null,
+    @SerialName("busy_since") val busySince: Double? = null,
     val progress: ChatProgress? = null,
     val streaming: ChatMessage? = null,
     @SerialName("queued_ids") val queuedIds: List<String> = emptyList(),
@@ -269,6 +270,7 @@ sealed interface ChatSseEvent {
         val lastEventId: Long? = null,
         val replayGap: Boolean = false,
         val busyReason: String? = null,
+        val busySince: Double? = null,
     ) : ChatSseEvent
 
     data class Message(
@@ -311,6 +313,7 @@ sealed interface ChatSseEvent {
         val queuedIds: List<String>,
         val ts: Long,
         val busyReason: String? = null,
+        val busySince: Double? = null,
     ) : ChatSseEvent
 }
 

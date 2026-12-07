@@ -10,6 +10,7 @@ data class ChatUiState(
     val hasMore: Boolean = false,
     val running: Boolean = false,
     val busyReason: String? = null,
+    val busySince: Double? = null,
     val activeProgress: ChatProgress? = null,
     val sseConnected: Boolean = false,
     val loadingInitial: Boolean = true,
@@ -239,13 +240,21 @@ object ChatReducer {
         } else {
             response.hasMore
         }
+        val nextProgress = if (response.running) ChatLogic.mergeProgress(state.activeProgress, response.progress) else null
         return state.copy(
             messages = merged,
             queuedIds = deriveQueuedIds(merged, response.running),
             engine = ChatEngines.normalize(response.engine),
             running = response.running,
             busyReason = if (response.running) response.busyReason else null,
-            activeProgress = if (response.running) ChatLogic.mergeProgress(state.activeProgress, response.progress) else null,
+            busySince = resolveNextBusySince(
+                running = response.running,
+                incomingBusySince = response.busySince,
+                incomingProgress = nextProgress,
+                prevRunning = state.running,
+                prevBusySince = state.busySince,
+            ),
+            activeProgress = nextProgress,
             hasMore = nextHasMore,
             loadingInitial = false,
             error = null,
@@ -467,6 +476,13 @@ object ChatReducer {
                 engine = ChatEngines.normalize(event.engine),
                 running = event.running,
                 busyReason = if (event.running) event.busyReason else null,
+                busySince = resolveNextBusySince(
+                    running = event.running,
+                    incomingBusySince = event.busySince,
+                    incomingProgress = mergedProgress,
+                    prevRunning = state.running,
+                    prevBusySince = state.busySince,
+                ),
                 activeProgress = mergedProgress,
                 messages = reconciled,
                 queuedIds = if (event.running) event.queuedIds.toSet() else emptySet(),
@@ -498,6 +514,8 @@ object ChatReducer {
             state.copy(
                 engine = nextEngine,
                 running = event.running,
+                busyReason = if (event.running) state.busyReason else null,
+                busySince = if (event.running) state.busySince else null,
                 activeProgress = nextProgress,
                 messages = nextMessages,
                 queuedIds = deriveQueuedIds(nextMessages, event.running),
@@ -548,6 +566,8 @@ object ChatReducer {
 
         is ChatSseEvent.Progress -> state.copy(
             running = event.running,
+            busyReason = if (event.running) state.busyReason else null,
+            busySince = if (event.running) state.busySince else null,
             activeProgress = if (event.running) {
                 ChatLogic.mergeProgress(state.activeProgress, event.progress)
             } else {
@@ -569,11 +589,19 @@ object ChatReducer {
                 running = event.running,
                 optimisticSteeredIds = optimisticSteeredIds,
             )
+            val nextProgress = if (event.running) state.activeProgress else null
             state.copy(
                 engine = event.engine?.let { ChatEngines.normalize(it) } ?: state.engine,
                 running = event.running,
                 busyReason = if (event.running) event.busyReason else null,
-                activeProgress = if (event.running) state.activeProgress else null,
+                busySince = resolveNextBusySince(
+                    running = event.running,
+                    incomingBusySince = event.busySince,
+                    incomingProgress = nextProgress,
+                    prevRunning = state.running,
+                    prevBusySince = state.busySince,
+                ),
+                activeProgress = nextProgress,
                 messages = reconciled,
                 queuedIds = if (event.running) event.queuedIds.toSet() else emptySet(),
             )
@@ -592,6 +620,8 @@ object ChatReducer {
         return state.copy(
             engine = ChatEngines.normalize(response.engine),
             running = response.running,
+            busyReason = if (response.running) state.busyReason else null,
+            busySince = if (response.running) state.busySince else null,
             activeProgress = if (response.running) state.activeProgress else null,
             messages = nextMessages,
             resetting = false,
@@ -599,5 +629,19 @@ object ChatReducer {
             unreadCount = 0,
             error = null,
         )
+    }
+
+    private fun resolveNextBusySince(
+        running: Boolean,
+        incomingBusySince: Double?,
+        incomingProgress: ChatProgress?,
+        prevRunning: Boolean,
+        prevBusySince: Double?,
+        nowSec: Double = System.currentTimeMillis() / 1000.0,
+    ): Double? {
+        if (!running) return null
+        ChatLogic.normalizeEpochSeconds(incomingBusySince)?.let { return it }
+        if (ChatLogic.normalizeEpochSeconds(incomingProgress?.started) != null) return prevBusySince
+        return if (prevRunning && prevBusySince != null) prevBusySince else nowSec
     }
 }

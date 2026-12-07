@@ -1120,4 +1120,104 @@ class ChatLogicTest {
         assertEquals("Chart", delta.htmlRenders[0].title)
         assertEquals(320, delta.htmlRenders[0].height)
     }
+
+    @Test
+    fun busySince_parsesSse_resolvesStartedSec_andPersistsInReducer() {
+        assertEquals(1700000000.0, ChatLogic.normalizeEpochSeconds(1700000000.0)!!, 0.001)
+        assertEquals(1700000000.5, ChatLogic.normalizeEpochSeconds(1700000000500.0)!!, 0.001)
+        assertEquals(null, ChatLogic.normalizeEpochSeconds(0.0))
+        assertEquals(null, ChatLogic.normalizeEpochSeconds(null))
+
+        assertEquals(
+            1700000123.5,
+            ChatLogic.resolveActivityStartedSec(progress = null, busySince = 1700000123.5),
+            0.001,
+        )
+        assertEquals(
+            1700000500.0,
+            ChatLogic.resolveActivityStartedSec(
+                progress = ChatProgress(engine = ChatEngines.GEMINI, started = 1700000500.0),
+                busySince = 1700000123.5,
+            ),
+            0.001,
+        )
+
+        val sse = """
+            id: 50
+            event: snapshot
+            data: {"engine":"gemini","running":true,"busy_reason":"Waiting on 2 background tasks…","busy_since":1765141217.523,"queued_ids":[],"ts":1765141300}
+
+            id: 51
+            event: state
+            data: {"engine":"gemini","running":true,"busy_reason":"Waiting on background task…","busy_since":1765141217.523,"queued_ids":[],"ts":1765141350}
+
+            id: 52
+            event: state
+            data: {"engine":"gemini","running":false,"busy_reason":null,"busy_since":null,"queued_ids":[],"ts":1765141400}
+
+        """.trimIndent() + "\n"
+        val parsed = ChatLogic.parseChatSseBlocks(sse)
+        assertEquals(3, parsed.events.size)
+
+        val snap = parsed.events[0] as ChatSseEvent.Snapshot
+        assertEquals("Waiting on 2 background tasks…", snap.busyReason)
+        assertEquals(1765141217.523, snap.busySince!!, 0.001)
+
+        val st1 = parsed.events[1] as ChatSseEvent.State
+        assertEquals("Waiting on background task…", st1.busyReason)
+        assertEquals(1765141217.523, st1.busySince!!, 0.001)
+
+        val st2 = parsed.events[2] as ChatSseEvent.State
+        assertFalse(st2.running)
+        assertEquals(null, st2.busySince)
+
+        var state = ChatUiState()
+        state = ChatReducer.onMessagesLoaded(
+            state = state,
+            response = ChatMessagesResponse(
+                engine = ChatEngines.GEMINI,
+                running = true,
+                busyReason = "Waiting on 2 background tasks…",
+                busySince = 1765141217.523,
+            ),
+        )
+        assertEquals(1765141217.523, state.busySince!!, 0.001)
+
+        state = ChatReducer.onSseEvent(state, snap)
+        assertEquals(1765141217.523, state.busySince!!, 0.001)
+
+        state = ChatReducer.onSseEvent(state, st1)
+        assertEquals("Waiting on background task…", state.busyReason)
+        assertEquals(1765141217.523, state.busySince!!, 0.001)
+
+        state = ChatReducer.onSseEvent(state, st2)
+        assertFalse(state.running)
+        assertEquals(null, state.busyReason)
+        assertEquals(null, state.busySince)
+
+        // Fallback when older server omits busy_since: anchors once and stays stable while running.
+        val legacy1 = ChatReducer.onMessagesLoaded(
+            state = ChatUiState(),
+            response = ChatMessagesResponse(
+                engine = ChatEngines.CLAUDE,
+                running = true,
+                busyReason = "Waiting on background task…",
+                busySince = null,
+            ),
+        )
+        assertTrue((legacy1.busySince ?: 0.0) > 0.0)
+        val legacy2 = ChatReducer.onSseEvent(
+            state = legacy1,
+            event = ChatSseEvent.Snapshot(
+                engine = ChatEngines.CLAUDE,
+                running = true,
+                progress = null,
+                queuedIds = emptyList(),
+                ts = 100L,
+                busyReason = "Waiting on background task…",
+                busySince = null,
+            ),
+        )
+        assertEquals(legacy1.busySince, legacy2.busySince)
+    }
 }

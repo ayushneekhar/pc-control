@@ -492,6 +492,22 @@ object ChatLogic {
         return next
     }
 
+    /** Normalize an epoch timestamp in seconds or milliseconds into positive epoch seconds. */
+    fun normalizeEpochSeconds(raw: Double?): Double? {
+        if (raw == null || raw <= 0.0 || raw.isNaN() || raw.isInfinite()) return null
+        return if (raw > 1e12) raw / 1000.0 else raw
+    }
+
+    /**
+     * Resolve the stable start timestamp (epoch seconds) for the live activity indicator.
+     * Prefers `progress.started` for active local runs, falling back to server `busySince`
+     * when externally busy (e.g. waiting on background tasks).
+     */
+    fun resolveActivityStartedSec(progress: ChatProgress?, busySince: Double?): Double {
+        normalizeEpochSeconds(progress?.started)?.let { return it }
+        return normalizeEpochSeconds(busySince) ?: 0.0
+    }
+
     /**
      * Merge incoming live activity/progress updates while preserving step history if an
      * incremental update arrives for the same run.
@@ -559,6 +575,7 @@ object ChatLogic {
                     val lastEvId = (obj["last_event_id"] as? JsonPrimitive)?.longOrNull
                     val replayGap = (obj["replay_gap"] as? JsonPrimitive)?.booleanOrNull ?: false
                     val busyReason = (obj["busy_reason"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+                    val busySince = normalizeEpochSeconds((obj["busy_since"] as? JsonPrimitive)?.doubleOrNull)
                     val ts = (obj["ts"] as? JsonPrimitive)?.longOrNull ?: 0L
                     events.add(
                         ChatSseEvent.Snapshot(
@@ -571,6 +588,7 @@ object ChatLogic {
                             lastEventId = lastEvId,
                             replayGap = replayGap,
                             busyReason = busyReason,
+                            busySince = busySince,
                         )
                     )
                 }
@@ -679,6 +697,7 @@ object ChatLogic {
                         ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
                         ?: emptyList()
                     val busyReason = (obj["busy_reason"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+                    val busySince = normalizeEpochSeconds((obj["busy_since"] as? JsonPrimitive)?.doubleOrNull)
                     val ts = (obj["ts"] as? JsonPrimitive)?.longOrNull ?: 0L
                     events.add(
                         ChatSseEvent.State(
@@ -687,6 +706,7 @@ object ChatLogic {
                             queuedIds = queuedIds,
                             ts = ts,
                             busyReason = busyReason,
+                            busySince = busySince,
                         )
                     )
                 }

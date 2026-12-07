@@ -122,6 +122,7 @@ fun LiveStreamingActivityCard(
     progress: ChatProgress?,
     modifier: Modifier = Modifier,
     busyReason: String? = null,
+    busySince: Double? = null,
     onToggleExpand: ((Boolean) -> Unit)? = null,
     onCopyCommand: ((String) -> Unit)? = null,
 ) {
@@ -144,8 +145,8 @@ fun LiveStreamingActivityCard(
         )
     }
 
-    // Live ticking elapsed timer (1s cadence, zero extra recompositions when started == 0)
-    val startedSec = progress?.started ?: 0.0
+    // Live ticking elapsed timer (1s cadence, anchored to server progress.started or busySince)
+    val startedSec = ChatLogic.resolveActivityStartedSec(progress, busySince)
     var elapsedSec by remember(startedSec) {
         val init = if (startedSec > 0.0) {
             ((System.currentTimeMillis() / 1000.0) - startedSec).toLong().coerceAtLeast(0L)

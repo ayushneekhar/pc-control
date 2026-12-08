@@ -1067,7 +1067,11 @@ private fun DetailsBlockCard(
 
 internal sealed interface MdBlock {
     data class Heading(val level: Int, val text: String) : MdBlock
-    data class Blockquote(val lines: List<String>) : MdBlock
+    data class Blockquote(
+        val lines: List<String>,
+        val indent: Int = 0,
+        val depth: Int = 1,
+    ) : MdBlock
     data class BulletItem(val indent: Int, val text: String) : MdBlock
     data class OrderedItem(val indent: Int, val marker: String, val text: String) : MdBlock
     data object HorizontalRule : MdBlock
@@ -1078,10 +1082,24 @@ private val mdHeadingRe = Regex("""^(#{1,6})\s+(.+)$""")
 private val mdHrRe = Regex("""^([-*_])\1{2,}\s*$""")
 private val mdBulletRe = Regex("""^([ \t]*)[-*+]\s+(.+)$""")
 private val mdOrderedRe = Regex("""^([ \t]*)(\d+[.)])\s+(.+)$""")
-private val mdQuoteRe = Regex("""^>\s?(.*)$""")
+private val mdQuoteRe = Regex("""^([ \t]*)((?:>[ \t]*)+)(.*)$""")
+
+private data class ParsedQuoteLine(
+    val indent: Int,
+    val depth: Int,
+    val content: String,
+)
+
+private fun parseQuoteLine(line: String): ParsedQuoteLine? {
+    val m = mdQuoteRe.matchEntire(line) ?: return null
+    val indent = (m.groupValues[1].replace("\t", "  ").length / 2).coerceAtMost(3)
+    val depth = m.groupValues[2].count { it == '>' }.coerceIn(1, 3)
+    val content = m.groupValues[3].trimEnd()
+    return ParsedQuoteLine(indent = indent, depth = depth, content = content)
+}
 
 internal fun parseMarkdownBlocks(raw: String): List<MdBlock> {
-    val normalized = ChatLogic.normalizeMarkdownForDisplay(raw).replace("\r\n", "\n")
+    val normalized = ChatLogic.normalizeMarkdownForDisplay(raw).replace("\r\n", "\n").replace("\r", "\n")
     val lines = normalized.split('\n')
     val blocks = mutableListOf<MdBlock>()
     val paraBuf = mutableListOf<String>()
@@ -1115,15 +1133,48 @@ internal fun parseMarkdownBlocks(raw: String): List<MdBlock> {
             i += 1
             continue
         }
-        if (mdQuoteRe.matches(line)) {
+        val quoteStart = parseQuoteLine(line)
+        if (quoteStart != null) {
             flushPara()
-            val quoteLines = mutableListOf<String>()
+            val quoteLines = mutableListOf(quoteStart.content)
+            val indent = quoteStart.indent
+            val depth = quoteStart.depth
+            i += 1
             while (i < lines.size) {
-                val qm = mdQuoteRe.matchEntire(lines[i]) ?: break
-                quoteLines.add(qm.groupValues[1])
-                i += 1
+                val nextLine = lines[i]
+                val nextTrimmed = nextLine.trim()
+                if (nextTrimmed.isEmpty()) break
+                val qm = parseQuoteLine(nextLine)
+                if (qm != null) {
+                    if (qm.indent != indent || qm.depth != depth) break
+                    quoteLines.add(qm.content)
+                    i += 1
+                    continue
+                }
+                // CommonMark lazy continuation: a non-blank text line immediately following a
+                // non-blank quote line continues the quote unless it starts a new block structure.
+                if (
+                    quoteLines.lastOrNull()?.isNotBlank() == true &&
+                    !mdHrRe.matches(nextTrimmed) &&
+                    !mdHeadingRe.matches(nextTrimmed) &&
+                    !mdBulletRe.matches(nextLine) &&
+                    !mdOrderedRe.matches(nextLine)
+                ) {
+                    quoteLines.add(nextTrimmed)
+                    i += 1
+                    continue
+                }
+                break
             }
-            blocks.add(MdBlock.Blockquote(quoteLines))
+            while (quoteLines.isNotEmpty() && quoteLines.first().isBlank()) {
+                quoteLines.removeAt(0)
+            }
+            while (quoteLines.isNotEmpty() && quoteLines.last().isBlank()) {
+                quoteLines.removeAt(quoteLines.lastIndex)
+            }
+            if (quoteLines.isNotEmpty()) {
+                blocks.add(MdBlock.Blockquote(lines = quoteLines, indent = indent, depth = depth))
+            }
             continue
         }
         val bullet = mdBulletRe.matchEntire(line)
@@ -1163,6 +1214,7 @@ private fun MarkdownTextBlock(
     val textColor = if (muted) colors.textDim else colors.text
     val bulletColor = if (muted) colors.textFaint else colors.textDim
     val inlineCodeBg = if (isUser) colors.bg else colors.surfaceRaised
+    val quoteCodeBg = if (isUser) colors.surface else colors.surfaceRaised
     val lineHeight = if (isUser) 22.sp else 23.5.sp
     val bodyStyle = type.body.copy(fontSize = 15.sp, lineHeight = lineHeight)
     val blocks = remember(text) { parseMarkdownBlocks(text) }
@@ -1174,6 +1226,7 @@ private fun MarkdownTextBlock(
         colors.textDim,
         colors.accent,
         inlineCodeBg,
+        quoteCodeBg,
         searchQuery,
         hlBg,
         hlFg,
@@ -1207,7 +1260,7 @@ private fun MarkdownTextBlock(
                             raw = block.lines.joinToString("\n"),
                             textColor = colors.textDim,
                             accentColor = colors.accent,
-                            codeBg = inlineCodeBg,
+                            codeBg = quoteCodeBg,
                             onOpenUrl = onOpenUrl,
                         ),
                         query = searchQuery,
@@ -1299,23 +1352,46 @@ private fun MarkdownTextBlock(
                 }
 
                 is MdBlock.Blockquote -> {
+                    val barColor = if (muted) colors.textFaint else colors.accent.copy(alpha = 0.65f)
+                    val nestedBarColor = if (muted) colors.textFaint.copy(alpha = 0.6f) else colors.accent.copy(alpha = 0.35f)
+                    val quoteShape = RoundedCornerShape(
+                        topStart = 3.dp,
+                        bottomStart = 3.dp,
+                        topEnd = 8.dp,
+                        bottomEnd = 8.dp,
+                    )
+                    val startPad = ((block.indent * 14) + ((block.depth - 1).coerceAtLeast(0) * 10)).dp
                     Row(
                         modifier = Modifier
                             .then(if (isUser) Modifier else Modifier.fillMaxWidth())
+                            .padding(start = startPad)
                             .height(IntrinsicSize.Min)
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(quoteShape)
                             .background(if (isUser) colors.bg else colors.surface),
                     ) {
                         Box(
                             modifier = Modifier
-                                .width(2.5.dp)
+                                .width(3.dp)
                                 .fillMaxHeight()
-                                .background(bulletColor),
+                                .background(barColor),
                         )
+                        if (block.depth > 1) {
+                            repeat((block.depth - 1).coerceAtMost(2)) {
+                                Box(
+                                    modifier = Modifier
+                                        .padding(start = 3.dp)
+                                        .width(2.dp)
+                                        .fillMaxHeight()
+                                        .background(nestedBarColor),
+                                )
+                            }
+                        }
                         Text(
                             text = annotated ?: AnnotatedString(block.lines.joinToString("\n")),
-                            style = type.body.copy(lineHeight = 21.5.sp),
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            style = type.body.copy(fontSize = 14.5.sp, lineHeight = 21.5.sp),
+                            modifier = Modifier
+                                .weight(1f, fill = !isUser)
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
                         )
                     }
                 }

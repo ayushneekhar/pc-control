@@ -520,19 +520,38 @@ private fun SelectableMarkdownContent(text: String) {
                                 }
 
                                 is MdBlock.Blockquote -> {
+                                    val quoteShape = RoundedCornerShape(
+                                        topStart = 3.dp,
+                                        bottomStart = 3.dp,
+                                        topEnd = 8.dp,
+                                        bottomEnd = 8.dp,
+                                    )
+                                    val startPad = ((block.indent * 14) + ((block.depth - 1).coerceAtLeast(0) * 10)).dp
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
+                                            .padding(start = startPad)
                                             .height(IntrinsicSize.Min)
-                                            .clip(RoundedCornerShape(8.dp))
+                                            .clip(quoteShape)
                                             .background(colors.bg),
                                     ) {
                                         Box(
                                             modifier = Modifier
-                                                .width(2.5.dp)
+                                                .width(3.dp)
                                                 .fillMaxHeight()
-                                                .background(colors.textDim),
+                                                .background(colors.accent.copy(alpha = 0.65f)),
                                         )
+                                        if (block.depth > 1) {
+                                            repeat((block.depth - 1).coerceAtMost(2)) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .padding(start = 3.dp)
+                                                        .width(2.dp)
+                                                        .fillMaxHeight()
+                                                        .background(colors.accent.copy(alpha = 0.35f)),
+                                                )
+                                            }
+                                        }
                                         Text(
                                             text = buildInlineAnnotatedString(
                                                 raw = block.lines.joinToString("\n"),
@@ -542,8 +561,10 @@ private fun SelectableMarkdownContent(text: String) {
                                                 clickableLinks = false,
                                                 onOpenUrl = {},
                                             ),
-                                            style = type.body.copy(lineHeight = 21.5.sp),
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                            style = type.body.copy(fontSize = 14.5.sp, lineHeight = 21.5.sp),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .padding(horizontal = 12.dp, vertical = 8.dp),
                                         )
                                     }
                                 }

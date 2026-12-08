@@ -1355,4 +1355,82 @@ class ChatLogicTest {
         assertTrue(afterSend.backgroundTasks.isEmpty())
         assertEquals(1765140600.0, afterSend.activeProgress?.started)
     }
+
+    @Test
+    fun parseMarkdownBlocks_parsesTopLevelIndentedMultiLineLazyAndNestedBlockquotes() {
+        val md = listOf(
+            "> Top-level **bold** quote",
+            "> with a second line and `code`",
+            ">",
+            "> And a second paragraph",
+            "",
+            "- Bengaluru shops (1–4):",
+            "  > Hi, looking for a **ThinkPad** [listing](https://example.com).",
+            "  lazy continuation line",
+            "- Next bullet",
+            "",
+            "> Outer quote",
+            ">> Nested quote",
+            "> > Spaced nested quote",
+            "> Back to outer",
+        ).joinToString("\n")
+
+        val blocks = parseMarkdownBlocks(md)
+        assertEquals(
+            listOf(
+                MdBlock.Blockquote(
+                    lines = listOf(
+                        "Top-level **bold** quote",
+                        "with a second line and `code`",
+                        "",
+                        "And a second paragraph",
+                    ),
+                    indent = 0,
+                    depth = 1,
+                ),
+                MdBlock.BulletItem(indent = 0, text = "Bengaluru shops (1–4):"),
+                MdBlock.Blockquote(
+                    lines = listOf(
+                        "Hi, looking for a **ThinkPad** [listing](https://example.com).",
+                        "lazy continuation line",
+                    ),
+                    indent = 1,
+                    depth = 1,
+                ),
+                MdBlock.BulletItem(indent = 0, text = "Next bullet"),
+                MdBlock.Blockquote(lines = listOf("Outer quote"), indent = 0, depth = 1),
+                MdBlock.Blockquote(
+                    lines = listOf("Nested quote", "Spaced nested quote"),
+                    indent = 0,
+                    depth = 2,
+                ),
+                MdBlock.Blockquote(lines = listOf("Back to outer"), indent = 0, depth = 1),
+            ),
+            blocks,
+        )
+    }
+
+    @Test
+    fun parseMarkdownBlocks_trimsEmptyQuoteLinesAndStopsLazyContinuationAtBlocks() {
+        val md = listOf(
+            ">",
+            "> First line",
+            ">",
+            "Regular paragraph after blank quote line",
+            "",
+            "> Quote before heading",
+            "## Heading",
+        ).joinToString("\n")
+
+        val blocks = parseMarkdownBlocks(md)
+        assertEquals(
+            listOf(
+                MdBlock.Blockquote(lines = listOf("First line"), indent = 0, depth = 1),
+                MdBlock.Paragraph("Regular paragraph after blank quote line"),
+                MdBlock.Blockquote(lines = listOf("Quote before heading"), indent = 0, depth = 1),
+                MdBlock.Heading(level = 2, text = "Heading"),
+            ),
+            blocks,
+        )
+    }
 }

@@ -7,3 +7,5 @@ Type=oneshot
 ExecStart=/usr/bin/python3 %h/remote-pc/bin/auto-subsync.py
 Nice=19
 IOSchedulingClass=idle
+MemoryHigh=512M
+OOMScoreAdjust=600

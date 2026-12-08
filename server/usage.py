@@ -18,6 +18,7 @@ import os
 import platform
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -1300,7 +1301,139 @@ def parse_opencode_stats_json(data: dict[str, Any], days: int = 7) -> dict[str, 
     }
 
 
-def fetch_opencode_zen(opencode_bin: str | None, timeout: float = 10.0) -> dict[str, Any]:
+DEFAULT_OPENCODE_DB = Path.home() / ".local/share/opencode/opencode.db"
+
+
+def fetch_opencode_zen_from_db(
+    db_path: Path | str | None = None,
+    *,
+    days: int = 7,
+    limit: int = 5,
+    now: datetime.datetime | None = None,
+) -> dict[str, Any] | None:
+    """Read OpenCode 7-day stats directly from SQLite (mode=ro) without spawning `opencode` CLI
+    (which starts a persistent ~150 MiB `opencode.exe serve --service` background daemon)."""
+    raw_path = db_path if db_path is not None else os.environ.get("AI_USAGE_OPENCODE_DB", str(DEFAULT_OPENCODE_DB))
+    if not raw_path:
+        return None
+    p = Path(str(raw_path)).expanduser()
+    if not p.is_file():
+        return None
+
+    cur_dt = now if now is not None else datetime.datetime.now().astimezone()
+    if cur_dt.tzinfo is None:
+        cur_dt = cur_dt.astimezone()
+    start_dt = cur_dt.replace(hour=0, minute=0, second=0, microsecond=0) - datetime.timedelta(
+        days=max(0, int(days) - 1)
+    )
+    from_ms = int(start_dt.timestamp() * 1000)
+    to_ms = int(cur_dt.timestamp() * 1000)
+
+    conn: sqlite3.Connection | None = None
+    try:
+        real_path = os.path.realpath(str(p))
+        uri = f"file:{urllib.parse.quote(real_path)}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA busy_timeout = 1000")
+        conn.execute("PRAGMA temp_store = MEMORY")
+        tables = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "session_message" in tables:
+            rows = conn.execute(
+                "SELECT session_id, type, data FROM session_message WHERE time_created >= ? AND time_created <= ?",
+                (from_ms, to_ms),
+            ).fetchall()
+            use_v2 = True
+        elif "message" in tables:
+            rows = conn.execute(
+                "SELECT session_id, NULL, data FROM message WHERE time_created >= ? AND time_created <= ?",
+                (from_ms, to_ms),
+            ).fetchall()
+            use_v2 = False
+        else:
+            return None
+    except sqlite3.Error:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    sessions: set[str] = set()
+    prompts = 0
+    steps = 0
+    total_cost = 0.0
+    model_agg: dict[tuple[str, str], dict[str, Any]] = {}
+
+    for sid, msg_type, raw_json in rows:
+        if sid:
+            sessions.add(str(sid))
+        try:
+            d = json.loads(raw_json) if isinstance(raw_json, str) else None
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        role = (str(msg_type) if (use_v2 and msg_type) else str(d.get("role") or "")).lower()
+        if role == "user":
+            prompts += 1
+            continue
+        if role != "assistant":
+            continue
+        steps += 1
+        c = float(d.get("cost") or 0.0)
+        total_cost += c
+        m_obj = d.get("model")
+        if isinstance(m_obj, dict):
+            pid = str(m_obj.get("providerID") or "").strip()
+            mid = str(m_obj.get("id") or "").strip()
+        else:
+            pid = str(d.get("providerID") or "").strip()
+            mid = str(d.get("modelID") or "").strip()
+        if pid or mid:
+            key = (pid, mid)
+            entry = model_agg.get(key)
+            if entry is None:
+                entry = {"model": {"providerID": pid, "id": mid}, "steps": 0, "cost": 0.0}
+                model_agg[key] = entry
+            entry["steps"] += 1
+            entry["cost"] += c
+
+    models_sorted = sorted(
+        model_agg.values(),
+        key=lambda e: (-e["steps"], f"{e['model']['providerID']}/{e['model']['id']}"),
+    )
+    if limit > 0:
+        models_sorted = models_sorted[:limit]
+
+    return parse_opencode_stats_json(
+        {
+            "sessions": len(sessions),
+            "prompts": prompts,
+            "steps": steps,
+            "cost": total_cost,
+            "models": models_sorted,
+        },
+        days=days,
+    )
+
+
+def fetch_opencode_zen(
+    opencode_bin: str | None,
+    timeout: float = 10.0,
+    *,
+    opencode_db: Path | str | None = None,
+) -> dict[str, Any]:
+    if opencode_bin == "" and opencode_db is None:
+        return {"status": "n/a"}
+    db_result = fetch_opencode_zen_from_db(opencode_db, days=7, limit=5)
+    if db_result is not None:
+        return db_result
     if not opencode_bin:
         return {"status": "n/a"}
     try:

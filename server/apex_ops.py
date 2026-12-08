@@ -1187,6 +1187,10 @@ class ApexOpsStore:
             conn = sqlite3.connect(path, timeout=5.0)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute("PRAGMA temp_store = MEMORY")
+            conn.execute("PRAGMA cache_size = -4000")
+            conn.execute("PRAGMA mmap_size = 33554432")
             return conn
 
         with _OPS_INIT_LOCK:
@@ -1195,7 +1199,11 @@ class ApexOpsStore:
             conn = sqlite3.connect(path, timeout=5.0)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
             conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute("PRAGMA temp_store = MEMORY")
+            conn.execute("PRAGMA cache_size = -4000")
+            conn.execute("PRAGMA mmap_size = 33554432")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS apex_ops (

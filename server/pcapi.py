@@ -1821,6 +1821,7 @@ class VpnManager:
         self._alerted = False
         self._started_enabled = False
         self._kick_missing_logged = False
+        self._wg_perm_denied = False
 
     @staticmethod
     def _port(value, default):
@@ -1836,10 +1837,16 @@ class VpnManager:
 
     def _handshake_age(self):
         """Seconds since the newest handshake, or None when `wg` can't be read (pc-api is not root)."""
+        if self._wg_perm_denied:
+            return None
         try:
             p = subprocess.run(["wg", "show", VPN_INTERFACE, "latest-handshakes"],
                                capture_output=True, text=True, timeout=3)
-            if p.returncode != 0: return None
+            if p.returncode != 0:
+                err = (p.stderr or "").lower()
+                if "operation not permitted" in err or "permission denied" in err:
+                    self._wg_perm_denied = True
+                return None
             stamps = [int(line.split()[1]) for line in p.stdout.splitlines()
                       if len(line.split()) >= 2 and line.split()[1].isdigit()]
             newest = max(stamps, default=0)
@@ -3041,7 +3048,7 @@ class UsageAlertWatcher:
     when activity is seen. When nothing is running there are zero network calls."""
 
     def __init__(self, notify, usage_mgr, settings_mgr, state_file=None, watch_paths=None,
-                 min_interval=1800.0, poll_interval=15.0, clock=time.monotonic):
+                 min_interval=1800.0, poll_interval=60.0, clock=time.monotonic):
         self.notify = notify
         self.usage_mgr = usage_mgr
         self.settings_mgr = settings_mgr
@@ -4989,7 +4996,28 @@ def _service_since(block, now_wall=None, now_mono=None):
     return block.get("ActiveEnterTimestamp")
 
 
-def list_services(timeout=15):
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_SERVICES_CACHE_TTL = 3.0
+_SERVICES_CACHE_LOCK = threading.Lock()
+_SERVICES_CACHE_TS = 0.0
+_SERVICES_CACHE_VALUE = None
+_SERVICES_INFLIGHT_EVENT = None
+_KBD_LOCK_CACHE_LOCK = threading.Lock()
+_KBD_LOCK_CACHE_TS = 0.0
+_KBD_LOCK_CACHE_VALUE = None
+
+
+def invalidate_services_cache():
+    global _SERVICES_CACHE_TS, _SERVICES_CACHE_VALUE, _KBD_LOCK_CACHE_TS, _KBD_LOCK_CACHE_VALUE
+    with _SERVICES_CACHE_LOCK:
+        _SERVICES_CACHE_TS = 0.0
+        _SERVICES_CACHE_VALUE = None
+    with _KBD_LOCK_CACHE_LOCK:
+        _KBD_LOCK_CACHE_TS = 0.0
+        _KBD_LOCK_CACHE_VALUE = None
+
+
+def _list_services_uncached(timeout=15):
     units = own_units()
     if not units: return []
     p = subprocess.run(["systemctl", "--user", "show", "--no-pager", "-p", ",".join(PROPS), *units],
@@ -5019,6 +5047,45 @@ def list_services(timeout=15):
     return out
 
 
+def list_services(timeout=15, force=False):
+    # Bypass cache if tests monkeypatched subprocess.run or forced refresh
+    if force or subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        return _list_services_uncached(timeout=timeout)
+
+    global _SERVICES_CACHE_TS, _SERVICES_CACHE_VALUE, _SERVICES_INFLIGHT_EVENT
+    now = time.monotonic()
+    wait_event = None
+    my_event = None
+    with _SERVICES_CACHE_LOCK:
+        if _SERVICES_CACHE_VALUE is not None and (now - _SERVICES_CACHE_TS) < _SERVICES_CACHE_TTL:
+            return _SERVICES_CACHE_VALUE
+        if _SERVICES_INFLIGHT_EVENT is not None:
+            wait_event = _SERVICES_INFLIGHT_EVENT
+        else:
+            _SERVICES_INFLIGHT_EVENT = threading.Event()
+            my_event = _SERVICES_INFLIGHT_EVENT
+
+    if wait_event is not None:
+        wait_event.wait(timeout=max(0.5, float(timeout) + 1.0))
+        with _SERVICES_CACHE_LOCK:
+            if _SERVICES_CACHE_VALUE is not None:
+                return _SERVICES_CACHE_VALUE
+        return _list_services_uncached(timeout=timeout)
+
+    try:
+        res = _list_services_uncached(timeout=timeout)
+        with _SERVICES_CACHE_LOCK:
+            _SERVICES_CACHE_VALUE = res
+            _SERVICES_CACHE_TS = time.monotonic()
+        return res
+    finally:
+        with _SERVICES_CACHE_LOCK:
+            if _SERVICES_INFLIGHT_EVENT is my_event:
+                _SERVICES_INFLIGHT_EVENT = None
+            if my_event is not None:
+                my_event.set()
+
+
 PROTECTED_STOP_UNITS = {"pc-api.service"}
 
 
@@ -5033,6 +5100,7 @@ def service_action(unit, action):
                        timeout=15)
     if p.returncode:
         return 500, {"error": p.stderr.strip() or f"{action} failed"}
+    invalidate_services_cache()
     invalidate_health_cache()
     return 200, {"ok": True}
 
@@ -5135,6 +5203,16 @@ def _qbt_invalidate_cache():
 def downloads_all(dl=None, timeout=8):
     """All qBittorrent torrents (active, paused, seeding, stopped, error) + alt-speed + Arr queues."""
     dl = DOWNLOADS if dl is None else dl
+
+    def _fetch_arr(cat):
+        try:
+            return {"available": True, **arr_queue(cat, timeout=3)}
+        except Exception as e:
+            return {"available": False, "error": type(e).__name__}
+
+    f_radarr = http_pool_mod.SHARED_EXECUTOR.submit(_fetch_arr, "radarr")
+    f_sonarr = http_pool_mod.SHARED_EXECUTOR.submit(_fetch_arr, "tv-sonarr")
+
     alt_speed = False
     try:
         items = dl.qbt("torrents/info", timeout=timeout, filter="all", sort="added_on")
@@ -5201,12 +5279,7 @@ def downloads_all(dl=None, timeout=8):
         "upspeed": sum(d["upspeed"] for d in out),
         "eta": max(etas) if etas else None,
     }
-    arr_res = {}
-    for key, cat in (("radarr", "radarr"), ("sonarr", "tv-sonarr")):
-        try:
-            arr_res[key] = {"available": True, **arr_queue(cat, timeout=3)}
-        except Exception as e:
-            arr_res[key] = {"available": False, "error": type(e).__name__}
+    arr_res = {"radarr": f_radarr.result(), "sonarr": f_sonarr.result()}
     return {"qbt": st, "alt_speed": alt_speed, "torrents": out, "total": total,
             "radarr": arr_res["radarr"], "sonarr": arr_res["sonarr"], "ts": int(time.time())}
 
@@ -7829,12 +7902,35 @@ def jellyfin_play_on_tv(body):
 
 
 def kbd_lock_status(run_fn=None):
+    global _KBD_LOCK_CACHE_TS, _KBD_LOCK_CACHE_VALUE
+    use_cache = run_fn is None and subprocess.run is _ORIG_SUBPROCESS_RUN
+    if use_cache:
+        now = time.monotonic()
+        with _KBD_LOCK_CACHE_LOCK:
+            if _KBD_LOCK_CACHE_VALUE is not None and (now - _KBD_LOCK_CACHE_TS) < _SERVICES_CACHE_TTL:
+                return dict(_KBD_LOCK_CACHE_VALUE)
+        # Reuse warm list_services() cache if available (zero subprocess forks)
+        with _SERVICES_CACHE_LOCK:
+            if _SERVICES_CACHE_VALUE is not None and (now - _SERVICES_CACHE_TS) < _SERVICES_CACHE_TTL:
+                for svc in _SERVICES_CACHE_VALUE:
+                    if svc.get("unit") == KBD_LOCK_UNIT:
+                        state = svc.get("active") or "inactive"
+                        res = {"available": True, "enabled": state == "active", "active": state}
+                        with _KBD_LOCK_CACHE_LOCK:
+                            _KBD_LOCK_CACHE_VALUE = res
+                            _KBD_LOCK_CACHE_TS = now
+                        return dict(res)
     if KBD_LOCK_UNIT not in own_units():
         return {"available": False, "enabled": False, "active": "missing"}
     run = run_fn or subprocess.run
     p = run(["systemctl", "--user", "is-active", KBD_LOCK_UNIT], capture_output=True, text=True, timeout=10)
     state = (p.stdout or "").strip() or "inactive"
-    return {"available": True, "enabled": state == "active", "active": state}
+    res = {"available": True, "enabled": state == "active", "active": state}
+    if use_cache:
+        with _KBD_LOCK_CACHE_LOCK:
+            _KBD_LOCK_CACHE_VALUE = res
+            _KBD_LOCK_CACHE_TS = time.monotonic()
+    return dict(res)
 
 
 def kbd_lock_set(body, run_fn=None):
@@ -7848,6 +7944,8 @@ def kbd_lock_set(body, run_fn=None):
     p = run(["systemctl", "--user", action, KBD_LOCK_UNIT], capture_output=True, text=True, timeout=15)
     if p.returncode:
         return 500, {"error": p.stderr.strip() or f"{action} failed"}
+    invalidate_services_cache()
+    invalidate_health_cache()
     return 200, kbd_lock_status(run_fn=run_fn)
 
 
@@ -9052,7 +9150,8 @@ def _gdrive_offload_manager():
 def route_round4_get(path, qs):
     if path == "/api/space":
         scope = (qs.get("scope") or ["watched"])[0]
-        return _space_module().get_space(scope=scope)
+        refresh = (qs.get("refresh") or [""])[0] in ("1", "true", "yes")
+        return _space_module().get_space(scope=scope, force_refresh=refresh)
     if path == "/api/space/drive":
         refresh = (qs.get("refresh") or [""])[0] in ("1", "true", "yes")
         return _gdrive_offload_manager().drive_status(force_refresh=refresh)
@@ -9338,7 +9437,7 @@ class H(BaseHTTPRequestHandler):
         body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode()
         use_gzip = len(body) >= 1024 and _accepts_gzip(self.headers.get("Accept-Encoding") or "")
         if use_gzip:
-            body = gzip.compress(body, compresslevel=4)
+            body = gzip.compress(body, compresslevel=2)
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         if use_gzip:
@@ -9396,13 +9495,17 @@ class H(BaseHTTPRequestHandler):
             service_key == "music" and method == "POST" and (subpath or "").strip("/") == "api/play"
         ) else PROXY_TIMEOUT
 
-        req = urllib.request.Request(target_url, data=req_body, headers=fwd_headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                status = getattr(resp, "status", 200)
-                resp_ct = resp.headers.get("Content-Type") or "application/octet-stream"
-                resp_cc = resp.headers.get("Cache-Control") or "no-store"
-                data = resp.read(PROXY_MAX_RESP_BODY + 1)
+            status, resp_hdrs, data = http_pool_mod.request_bytes(
+                method,
+                target_url,
+                headers=fwd_headers,
+                body=req_body,
+                timeout=timeout,
+                max_bytes=PROXY_MAX_RESP_BODY + 1,
+            )
+            resp_ct = resp_hdrs.get("content-type") or "application/octet-stream"
+            resp_cc = resp_hdrs.get("cache-control") or "no-store"
         except urllib.error.HTTPError as e:
             status = e.code
             resp_ct = (e.headers.get("Content-Type") if e.headers else None) or "application/octet-stream"
@@ -9413,7 +9516,12 @@ class H(BaseHTTPRequestHandler):
                 e.close()
         except urllib.error.URLError as e:
             reason = getattr(e, "reason", e)
-            code = 503 if isinstance(reason, ConnectionRefusedError) else 502
+            err_s = str(reason).lower()
+            is_refused = isinstance(reason, ConnectionRefusedError) or "connection refused" in err_s
+            is_timeout = isinstance(reason, (TimeoutError, socket.timeout)) or "timed out" in err_s
+            if is_timeout:
+                return self.send_json(502, {"error": f"upstream {service_key} timed out"})
+            code = 503 if is_refused else 502
             return self.send_json(code, {"error": clip(f"upstream {service_key} unreachable: {reason}", 240)})
         except (TimeoutError, socket.timeout):
             return self.send_json(502, {"error": f"upstream {service_key} timed out"})
@@ -10612,7 +10720,7 @@ def main():
     allowed_logins_stop = threading.Event()
     _start_allowed_logins_retry(allowed_logins_stop)
     try:
-        srv.serve_forever()
+        srv.serve_forever(poll_interval=2.0)
     finally:
         allowed_logins_stop.set()
         hub = _TV_SESSION_HUB

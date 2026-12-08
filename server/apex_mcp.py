@@ -224,6 +224,9 @@ def _open_ro_db(*, apply_authorizer: bool = True, timeout_sec: float = QUERY_TIM
     conn = sqlite3.connect(uri, uri=True, timeout=timeout_sec)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only = ON")
+    conn.execute("PRAGMA temp_store = MEMORY")
+    conn.execute("PRAGMA cache_size = -8000")
+    conn.execute("PRAGMA mmap_size = 67108864")
     deadline = time.monotonic() + timeout_sec
     conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 10_000)
     if apply_authorizer:

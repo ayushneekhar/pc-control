@@ -272,5 +272,120 @@ class JellyfinImage304AndLruTests(unittest.TestCase):
                 pcapi.local_token_authorized = orig_local_auth
 
 
+class NewPerfPassTests(unittest.TestCase):
+    def test_opencode_zen_direct_sqlite_matches_schema_without_spawning_cli(self):
+        import sqlite3
+        import datetime
+        import usage as usage_mod
+
+        with tempfile.TemporaryDirectory() as d:
+            db_path = os.path.join(d, "opencode.db")
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INT, time_created INT, time_updated INT, data TEXT)"
+            )
+            now_dt = datetime.datetime(2026, 12, 8, 12, 0, 0, tzinfo=datetime.timezone.utc)
+            in_range_ms = int((now_dt - datetime.timedelta(days=2)).timestamp() * 1000)
+            old_ms = int((now_dt - datetime.timedelta(days=15)).timestamp() * 1000)
+            rows = [
+                ("m1", "s1", "user", 1, in_range_ms, in_range_ms, json.dumps({"role": "user"})),
+                ("m2", "s1", "assistant", 2, in_range_ms + 1, in_range_ms + 1, json.dumps({"cost": 0.01, "model": {"providerID": "opencode", "id": "deepseek-v4.1-flash-free"}})),
+                ("m3", "s1", "assistant", 3, in_range_ms + 2, in_range_ms + 2, json.dumps({"cost": 0.02, "model": {"providerID": "opencode", "id": "deepseek-v4.1-flash-free"}})),
+                ("m4", "s2", "assistant", 1, in_range_ms + 3, in_range_ms + 3, json.dumps({"cost": 0.0, "model": {"providerID": "colab-local", "id": "inkling"}})),
+                ("m_old", "s_old", "assistant", 1, old_ms, old_ms, json.dumps({"cost": 9.99, "model": {"providerID": "opencode", "id": "old"}})),
+            ]
+            conn.executemany("INSERT INTO session_message VALUES (?,?,?,?,?,?,?)", rows)
+            conn.commit()
+            conn.close()
+
+            res = usage_mod.fetch_opencode_zen_from_db(db_path, days=7, limit=5, now=now_dt)
+            self.assertIsNotNone(res)
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["sessions"], 2)
+            self.assertEqual(res["messages"], 3)
+            self.assertEqual(res["zen_messages"], 2)
+            self.assertEqual(res["total_cost"], "$0.03")
+            self.assertEqual(res["models"][0]["model"], "opencode/deepseek-v4.1-flash-free")
+            self.assertEqual(res["models"][0]["messages"], 2)
+
+            # Explicit empty opencode_bin without opencode_db still returns n/a
+            self.assertEqual(usage_mod.fetch_opencode_zen(""), {"status": "n/a"})
+
+    def test_list_services_cache_and_invalidation(self):
+        calls = {"n": 0}
+        orig_uncached = pcapi._list_services_uncached
+
+        def fake_uncached(timeout=15):
+            calls["n"] += 1
+            return [{"unit": "kbd-lock.service", "active": "active", "sub": "running"}]
+
+        pcapi._list_services_uncached = fake_uncached
+        pcapi.invalidate_services_cache()
+        try:
+            s1 = pcapi.list_services()
+            s2 = pcapi.list_services()
+            self.assertEqual(calls["n"], 1)
+            self.assertEqual(s1, s2)
+
+            # kbd_lock_status reuses warm list_services cache with zero extra subprocesses
+            kbd = pcapi.kbd_lock_status()
+            self.assertEqual(kbd, {"available": True, "enabled": True, "active": "active"})
+
+            pcapi.invalidate_services_cache()
+            pcapi.list_services()
+            self.assertEqual(calls["n"], 2)
+        finally:
+            pcapi._list_services_uncached = orig_uncached
+            pcapi.invalidate_services_cache()
+
+    def test_vpn_handshake_age_memoizes_permission_denied(self):
+        import subprocess as sp
+        from unittest import mock
+
+        calls = {"n": 0}
+
+        def fake_run(*args, **kwargs):
+            calls["n"] += 1
+            return sp.CompletedProcess(args[0], 1, "", "Unable to access interface: Operation not permitted\n")
+
+        with tempfile.TemporaryDirectory() as d:
+            vm = pcapi.VpnManager(notify=None, conf_file=os.path.join(d, "conf.json"))
+            with mock.patch.object(pcapi.subprocess, "run", side_effect=fake_run):
+                self.assertIsNone(vm._handshake_age())
+                self.assertIsNone(vm._handshake_age())
+                self.assertIsNone(vm._handshake_age())
+            self.assertEqual(calls["n"], 1)
+
+    def test_space_cache_hit_and_invalidation(self):
+        import space
+        from unittest import mock
+
+        calls = {"n": 0}
+
+        def fake_uncached(watched_mod=None, agent_mod=None, mount=None, watcher=space.WATCHER, scope="watched"):
+            calls["n"] += 1
+            return 200, {"hdd": {"mounted": True}, "candidates": [], "scope": scope, "errors": {}, "ts": calls["n"]}
+
+        space.invalidate_space_cache()
+        try:
+            with mock.patch.object(space, "_get_space_uncached", side_effect=fake_uncached):
+                c1, p1 = space.get_space(scope="watched")
+                c2, p2 = space.get_space(scope="watched")
+                self.assertEqual((c1, c2), (200, 200))
+                self.assertEqual(calls["n"], 1)
+                self.assertEqual(p1, p2)
+
+                # force_refresh bypasses cache
+                space.get_space(scope="watched", force_refresh=True)
+                self.assertEqual(calls["n"], 2)
+
+                # invalidate clears cache
+                space.invalidate_space_cache()
+                space.get_space(scope="watched")
+                self.assertEqual(calls["n"], 3)
+        finally:
+            space.invalidate_space_cache()
+
+
 if __name__ == "__main__":
     unittest.main()

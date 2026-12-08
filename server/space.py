@@ -9,8 +9,14 @@ import concurrent.futures
 import os
 import re
 import sys
+import threading
 import time
 from pathlib import Path
+
+try:
+    import http_pool as _http_pool
+except Exception:  # pragma: no cover
+    _http_pool = None
 
 HOME = os.path.expanduser("~")
 LOCALAGENT_DIR = os.environ.get("PCAPI_LOCALAGENT_DIR", os.path.join(HOME, "tools", "localagent"))
@@ -18,6 +24,21 @@ HDD_MNT = os.environ.get("PCAPI_HDD_MNT", "/run/media/ayushlive/New Volume")
 WATCHER = os.environ.get("PCAPI_SPACE_WATCHER", "ayush").lower()
 THRESHOLD_BYTES = 150 * 1024 ** 3
 MAX_FREE_ITEMS = 50
+
+_SPACE_CACHE_TTL = 10.0
+_SPACE_CACHE_LOCK = threading.Lock()
+_SPACE_CACHE: dict[tuple[str, str, str], tuple[float, dict]] = {}
+_SPACE_INFLIGHT: dict[tuple[str, str, str], threading.Event] = {}
+
+
+def invalidate_space_cache():
+    """Clear the short-TTL /pc/api/space cache after disk/media mutations."""
+    with _SPACE_CACHE_LOCK:
+        _SPACE_CACHE.clear()
+
+
+def _shared_executor():
+    return getattr(_http_pool, "SHARED_EXECUTOR", None)
 
 
 def _clip(text, limit=240):
@@ -106,8 +127,10 @@ def _jellyfin_played_by_user(agent_mod):
         u for u in (agent_mod.jellyfin("GET", "/Users") or [])
         if not (u.get("Policy") or {}).get("IsDisabled") and u.get("Name") and u.get("Id")
     ]
-    out = {}
-    for u in users:
+    if not users:
+        return {}
+
+    def _fetch_one(u):
         res = agent_mod.jellyfin(
             "GET",
             f"/Users/{u['Id']}/Items?Recursive=true&IncludeItemTypes=Movie,Episode"
@@ -121,7 +144,20 @@ def _jellyfin_played_by_user(agent_mod):
             for i in items
             if (i.get("ProviderIds") or {}).get("Tmdb")
         }
-        out[u["Name"].lower()] = {"name": u["Name"], "paths": paths, "tmdb": tmdb}
+        return u["Name"].lower(), {"name": u["Name"], "paths": paths, "tmdb": tmdb}
+
+    if len(users) == 1:
+        k, v = _fetch_one(users[0])
+        return {k: v}
+
+    pool = _shared_executor()
+    if pool is not None:
+        futs = [pool.submit(_fetch_one, u) for u in users]
+        return dict(f.result() for f in futs)
+    out = {}
+    for u in users:
+        k, v = _fetch_one(u)
+        out[k] = v
     return out
 
 
@@ -251,18 +287,70 @@ def _fetch_sonarr_all(watched_mod):
             active_ids.append(s["id"])
     ep_files = {}
     if active_ids:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(active_ids))) as pool:
+        pool = _shared_executor()
+        if pool is not None:
             futs = {pool.submit(watched_mod.sonarr, "GET", f"/episodefile?seriesId={sid}"): sid for sid in active_ids}
             for fut, sid in futs.items():
                 try:
                     ep_files[sid] = fut.result() or []
                 except Exception:
                     ep_files[sid] = []
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(active_ids))) as local_pool:
+                futs = {local_pool.submit(watched_mod.sonarr, "GET", f"/episodefile?seriesId={sid}"): sid for sid in active_ids}
+                for fut, sid in futs.items():
+                    try:
+                        ep_files[sid] = fut.result() or []
+                    except Exception:
+                        ep_files[sid] = []
     return series_list, ep_files
 
 
-def get_space(watched_mod=None, agent_mod=None, mount=None, watcher=WATCHER, scope="watched"):
+def get_space(watched_mod=None, agent_mod=None, mount=None, watcher=WATCHER, scope="watched", force_refresh=False):
     """GET /pc/api/space handler. Always returns (200, payload) with graceful partial errors."""
+    norm_scope = "all" if str(scope or "").strip().lower() == "all" else "watched"
+    use_cache = watched_mod is None and agent_mod is None and not force_refresh
+    cache_key = (norm_scope, str(mount or ""), str(watcher or ""))
+    if use_cache:
+        now = time.monotonic()
+        wait_ev = None
+        my_ev = None
+        with _SPACE_CACHE_LOCK:
+            hit = _SPACE_CACHE.get(cache_key)
+            if hit is not None and (now - hit[0]) < _SPACE_CACHE_TTL:
+                return 200, hit[1]
+            wait_ev = _SPACE_INFLIGHT.get(cache_key)
+            if wait_ev is None:
+                my_ev = threading.Event()
+                _SPACE_INFLIGHT[cache_key] = my_ev
+        if wait_ev is not None:
+            wait_ev.wait(timeout=15.0)
+            with _SPACE_CACHE_LOCK:
+                hit = _SPACE_CACHE.get(cache_key)
+                if hit is not None:
+                    return 200, hit[1]
+            return _get_space_uncached(watched_mod=None, agent_mod=None, mount=mount, watcher=watcher, scope=norm_scope)
+        try:
+            code, payload = _get_space_uncached(
+                watched_mod=None, agent_mod=None, mount=mount, watcher=watcher, scope=norm_scope
+            )
+            if code == 200 and not payload.get("errors"):
+                with _SPACE_CACHE_LOCK:
+                    _SPACE_CACHE[cache_key] = (time.monotonic(), payload)
+            return code, payload
+        finally:
+            with _SPACE_CACHE_LOCK:
+                if _SPACE_INFLIGHT.get(cache_key) is my_ev:
+                    del _SPACE_INFLIGHT[cache_key]
+            if my_ev is not None:
+                my_ev.set()
+
+    return _get_space_uncached(
+        watched_mod=watched_mod, agent_mod=agent_mod, mount=mount, watcher=watcher, scope=norm_scope
+    )
+
+
+def _get_space_uncached(watched_mod=None, agent_mod=None, mount=None, watcher=WATCHER, scope="watched"):
     norm_scope = "all" if str(scope or "").strip().lower() == "all" else "watched"
     include_unwatched = norm_scope == "all"
     errors = {}
@@ -291,7 +379,10 @@ def get_space(watched_mod=None, agent_mod=None, mount=None, watcher=WATCHER, sco
     movies = None
     sonarr_data = None
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+    shared_pool = _shared_executor()
+    local_pool = None if shared_pool is not None else concurrent.futures.ThreadPoolExecutor(max_workers=4)
+    pool = shared_pool or local_pool
+    try:
         f_qbt = pool.submit(_pending_downloads, agent_mod, mnt)
         f_jf = pool.submit(_jellyfin_played_by_user, agent_mod) if mounted else None
         f_radarr = pool.submit(watched_mod.radarr, "GET", "/movie") if mounted else None
@@ -322,6 +413,9 @@ def get_space(watched_mod=None, agent_mod=None, mount=None, watcher=WATCHER, sco
                 sonarr_data = f_sonarr.result()
             except Exception as e:
                 errors["sonarr"] = _clip(f"Sonarr unavailable: {e}")
+    finally:
+        if local_pool is not None:
+            local_pool.shutdown(wait=True)
 
     candidates = []
     if mounted and (everyone is not None or include_unwatched):
@@ -597,6 +691,7 @@ def free_space(body, watched_mod=None, agent_mod=None, mount=None):
         pass
 
     total_freed = sum(int(r.get("freed_bytes") or 0) for r in results)
+    invalidate_space_cache()
     return 200, {
         "ok": all(r["ok"] for r in results),
         "freed_bytes": total_freed,

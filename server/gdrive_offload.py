@@ -317,6 +317,13 @@ class GDriveOffloadManager:
             json.dump(data, f, indent=2, sort_keys=True)
         os.replace(tmp, self.metadata_file)
 
+    def _invalidate_space_cache(self):
+        try:
+            import space as _space_mod
+            _space_mod.invalidate_space_cache()
+        except Exception:
+            pass
+
     def _save_item_metadata(self, rel_path, entry):
         with self._lock:
             meta = self._read_metadata()
@@ -327,6 +334,7 @@ class GDriveOffloadManager:
                 pass
             self._items_cache = None
             self._quota_cache = None
+        self._invalidate_space_cache()
 
     def _delete_item_metadata(self, rel_path):
         with self._lock:
@@ -339,6 +347,7 @@ class GDriveOffloadManager:
                     pass
             self._items_cache = None
             self._quota_cache = None
+        self._invalidate_space_cache()
 
     # ---- rclone helpers ----
 

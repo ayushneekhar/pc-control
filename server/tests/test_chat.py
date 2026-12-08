@@ -2996,11 +2996,13 @@ class T3RunChainAndUnsolicitedDeliveryTests(unittest.TestCase):
                 self.assertEqual(code, 202)
                 user_msg_id = sent["user_message"]["id"]
 
-                # Wait until continuation run 27 is actively running: chat must STILL be in working state!
+                # Wait until continuation run 27 is actively running: chat must STILL be in working state,
+                # AND run 26's finalized message should already be visible live as its own bubble!
                 self.assertTrue(run27_started.wait(timeout=3.0))
                 _, mid = mgr.handle_get_messages({})
                 self.assertTrue(mid["running"], "Message must stay in working state until continuation settles")
-                self.assertEqual([m["role"] for m in mid["messages"]], ["user"])
+                self.assertEqual([m["role"] for m in mid["messages"]], ["user", "assistant"])
+                self.assertEqual(mid["messages"][1]["text"], "The DeX update is out as v2.6.0 (41).")
 
                 # Now let run 27 finish and settle.
                 release_run27.set()
@@ -3011,14 +3013,13 @@ class T3RunChainAndUnsolicitedDeliveryTests(unittest.TestCase):
                 _, final = mgr.handle_get_messages({})
                 self.assertFalse(final["running"])
                 asst_msgs = [m for m in final["messages"] if m["role"] == "assistant"]
-                self.assertEqual(len(asst_msgs), 1, f"Expected 1 assistant reply, got: {asst_msgs}")
-                reply_msg = asst_msgs[0]
-                self.assertEqual(reply_msg.get("reply_to"), user_msg_id)
-                self.assertIn("The DeX update is out as v2.6.0 (41).", reply_msg["text"])
-                self.assertIn("It's a strong screen. Add bottom padding to Stop playback.", reply_msg["text"])
-                self.assertLess(
-                    reply_msg["text"].index("The DeX update is out"),
-                    reply_msg["text"].index("It's a strong screen"),
+                self.assertEqual(len(asst_msgs), 2, f"Expected 2 separate assistant bubbles, got: {asst_msgs}")
+                self.assertEqual(asst_msgs[0].get("reply_to"), user_msg_id)
+                self.assertEqual(asst_msgs[1].get("reply_to"), user_msg_id)
+                self.assertEqual(asst_msgs[0]["text"], "The DeX update is out as v2.6.0 (41).")
+                self.assertEqual(
+                    asst_msgs[1]["text"],
+                    "It's a strong screen. Add bottom padding to Stop playback.",
                 )
                 # Both messageIds persisted in delivery store to prevent duplicate delivery.
                 self.assertTrue(mgr.delivery_store.has_message(tid, "msg-a26"))
@@ -3147,30 +3148,35 @@ class T3RunChainAndUnsolicitedDeliveryTests(unittest.TestCase):
         client.push_run_settled(tid, "run-25", "completed", cursor="c-25")
 
         self.assertTrue(
-            self._wait_for(lambda: len(mgr.store.get_messages()[0]) == 1),
-            "Unsolicited message should be delivered via events/stream",
+            self._wait_for(lambda: len(mgr.store.get_messages()[0]) == 2),
+            "Unsolicited messages should be delivered as separate bubbles via events/stream",
         )
         self.assertTrue(mgr.wait_idle(timeout=2.0))
 
         msgs, _ = mgr.store.get_messages()
-        self.assertEqual(len(msgs), 1)
-        m = msgs[0]
-        self.assertEqual(m["role"], "assistant")
-        self.assertEqual(m["engine"], "claude")
-        self.assertEqual(m["status"], "done")
-        self.assertIsNone(m["error"])
-        self.assertNotIn("reply_to", m)
-        self.assertEqual(m["text"], "Release v2.6.0 is live: https://github.com/example/releases/v2.6.0")
+        self.assertEqual(len(msgs), 2)
+        for m in msgs:
+            self.assertEqual(m["role"], "assistant")
+            self.assertEqual(m["engine"], "claude")
+            self.assertEqual(m["status"], "done")
+            self.assertIsNone(m["error"])
+            self.assertNotIn("reply_to", m)
+        self.assertEqual(msgs[0]["text"], "Checking build status...")
+        self.assertEqual(msgs[1]["text"], "Release v2.6.0 is live: https://github.com/example/releases/v2.6.0")
 
-        # SSE emitted matching message event.
-        ev_name, ev_payload = q.get(timeout=2.0)
-        self.assertEqual(ev_name, "message")
-        self.assertEqual(ev_payload["message"]["id"], m["id"])
-        self.assertNotIn("reply_to", ev_payload["message"])
-        self.assertEqual(ev_payload["engine"], "claude")
+        # SSE emitted matching message events in chronological order.
+        ev1_name, ev1_payload = q.get(timeout=2.0)
+        ev2_name, ev2_payload = q.get(timeout=2.0)
+        self.assertEqual(ev1_name, "message")
+        self.assertEqual(ev1_payload["message"]["id"], msgs[0]["id"])
+        self.assertEqual(ev2_name, "message")
+        self.assertEqual(ev2_payload["message"]["id"], msgs[1]["id"])
+        self.assertNotIn("reply_to", ev2_payload["message"])
+        self.assertEqual(ev2_payload["engine"], "claude")
 
-        # Notification router / FCM called with same behavior as /pc/api/chat/push.
+        # Notification router / FCM called once for the batch with the final reply (no spam).
         self.assertTrue(notify.event.wait(timeout=2.0))
+        self.assertEqual(len(notify.calls), 1)
         cat, title, body, kw = notify.calls[-1]
         self.assertEqual(cat, "chat")
         self.assertEqual(title, "Claude")

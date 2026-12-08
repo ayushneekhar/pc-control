@@ -81,6 +81,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -125,6 +126,13 @@ import com.neekhar.pccontrol.core.ui.onSecondaryClick
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+private data class ChatViewportPinSnapshot(
+    val viewportHeight: Int,
+    val afterContentPadding: Int,
+    val canScrollForward: Boolean,
+    val isScrollInProgress: Boolean,
+)
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -281,6 +289,49 @@ fun ChatScreen(
 
     LaunchedEffect(isNearBottom) {
         viewModel.onNearBottomChanged(isNearBottom)
+    }
+
+    // Keep the chat pinned at 0px from bottom whenever the viewport shrinks (IME open, bottom
+    // nav bar re-expanding after IME close) or composer bottom padding grows, without jumping
+    // when the user is scrolled up reading history.
+    LaunchedEffect(listState) {
+        var pinnedToBottom = true
+        var lastViewportHeight = -1
+        var lastAfterPadding = -1
+        snapshotFlow {
+            val info = listState.layoutInfo
+            ChatViewportPinSnapshot(
+                viewportHeight = info.viewportSize.height,
+                afterContentPadding = info.afterContentPadding,
+                canScrollForward = listState.canScrollForward,
+                isScrollInProgress = listState.isScrollInProgress,
+            )
+        }.collect { snap ->
+            if (snap.viewportHeight <= 0) return@collect
+
+            if (lastViewportHeight < 0) {
+                lastViewportHeight = snap.viewportHeight
+                lastAfterPadding = snap.afterContentPadding
+                pinnedToBottom = !snap.canScrollForward
+                return@collect
+            }
+
+            val shrunk = snap.viewportHeight < lastViewportHeight ||
+                snap.afterContentPadding > lastAfterPadding
+            lastViewportHeight = snap.viewportHeight
+            lastAfterPadding = snap.afterContentPadding
+
+            when {
+                !snap.canScrollForward -> pinnedToBottom = true
+                snap.isScrollInProgress -> pinnedToBottom = false
+                shrunk && pinnedToBottom && !isManualJumpingToBottom && !viewModel.uiState.value.searchActive -> {
+                    val total = listState.layoutInfo.totalItemsCount
+                    if (total > 0) {
+                        listState.scrollToItem(index = total - 1)
+                    }
+                }
+            }
+        }
     }
 
     // Initial jump to bottom as soon as cached or loaded messages appear

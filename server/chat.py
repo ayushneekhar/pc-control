@@ -102,7 +102,7 @@ DEFAULT_MAX_BYTES = 2 * 1024 * 1024
 DEFAULT_KEEP_MESSAGES = 500
 DISPATCH_TIMEOUT = 900.0
 DEFAULT_T3_POLL_WAIT_MS = 2000
-DEFAULT_ACTIVITY_POLL_INTERVAL_S = 0.10
+DEFAULT_ACTIVITY_POLL_INTERVAL_S = 0.25
 DEFAULT_EXTERNAL_ACTIVITY_POLL_INTERVAL_S = 0.40
 DEFAULT_EXTERNAL_IDLE_PROBE_INTERVAL_S = 1.50
 T3_EVENTS_PROTOCOL_VERSION = T3_PROTOCOL_VERSION
@@ -7144,12 +7144,13 @@ class ChatManager:
             if s.get("startedAt") is not None:
                 out_s["startedAt"] = s["startedAt"]
             st = s.get("status")
-            if finalize and st == "running":
+            was_running = st == "running"
+            if finalize and was_running:
                 st = "error" if is_error_turn else "done"
             if st:
                 out_s["status"] = st
             elapsed_val = s.get("elapsedMs")
-            if finalize and elapsed_val is None and s.get("startedAt") is not None:
+            if finalize and was_running and elapsed_val is None and s.get("startedAt") is not None:
                 elapsed_val = max(0, int(round((float(self.clock()) - float(s["startedAt"])) * 1000.0)))
             if elapsed_val is not None:
                 out_s["elapsedMs"] = int(elapsed_val)

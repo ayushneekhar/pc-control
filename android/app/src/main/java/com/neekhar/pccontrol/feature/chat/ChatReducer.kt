@@ -1,9 +1,11 @@
 package com.neekhar.pccontrol.feature.chat
 
+import androidx.compose.runtime.Immutable
 import com.neekhar.pccontrol.core.storage.ChatBusySendMode
 import com.neekhar.pccontrol.feature.agent.AgentUsageResponse
 import kotlinx.serialization.json.JsonPrimitive
 
+@Immutable
 data class ChatUiState(
     val messages: List<ChatMessage> = emptyList(),
     val queuedIds: Set<String> = emptySet(),
@@ -600,7 +602,8 @@ object ChatReducer {
 
         is ChatSseEvent.Delta -> {
             val nextEngine = event.engine?.let { ChatEngines.normalize(it) } ?: state.engine
-            val existing = state.messages.firstOrNull { it.id == event.id }
+            val existingIdx = state.messages.indexOfLast { it.id == event.id }
+            val existing = if (existingIdx >= 0) state.messages[existingIdx] else null
             // Never overwrite an already-completed message with a late delta.
             if (existing != null && !existing.isStreaming && existing.status == ChatStatuses.DONE) {
                 state
@@ -615,6 +618,9 @@ object ChatReducer {
                 } else {
                     existing?.htmlRenders.orEmpty()
                 }
+                val nextReplyTo = event.replyTo?.takeIf { it.isNotBlank() }?.let { JsonPrimitive(it) }
+                    ?: existing?.replyTo
+                val nextProgress = state.activeProgress ?: existing?.progress
                 val streamMsg = ChatMessage(
                     id = event.id,
                     role = ChatRoles.ASSISTANT,
@@ -622,20 +628,41 @@ object ChatReducer {
                     text = event.text,
                     createdAt = createdAt,
                     status = ChatStatuses.STREAMING,
-                    replyTo = event.replyTo?.takeIf { it.isNotBlank() }?.let { JsonPrimitive(it) } ?: existing?.replyTo,
-                    progress = state.activeProgress ?: existing?.progress,
+                    replyTo = nextReplyTo,
+                    progress = nextProgress,
                     htmlRenders = mergedRenders,
                     optimistic = false,
                 )
-                val nextMessages = ChatLogic.upsertChatMessage(
-                    stripStaleStreaming(state.messages, keepId = event.id),
-                    streamMsg,
-                )
-                state.copy(
-                    engine = nextEngine,
-                    running = event.running,
-                    messages = nextMessages,
-                )
+                val hasStaleStreaming = state.messages.any { it.isStreaming && it.id != event.id }
+                if (existing != null && !hasStaleStreaming && existing == streamMsg &&
+                    state.engine == nextEngine && state.running == event.running
+                ) {
+                    state
+                } else {
+                    val nextMessages = when {
+                        existing != null && !hasStaleStreaming && createdAt == existing.createdAt -> {
+                            // Fast path: O(N) single-slot replacement without resorting the timeline.
+                            ArrayList(state.messages).apply { this[existingIdx] = streamMsg }
+                        }
+                        existing == null && !hasStaleStreaming &&
+                            (state.messages.isEmpty() || createdAt >= state.messages.last().createdAt) -> {
+                            // Fast path: append new tail streaming message without resorting.
+                            ArrayList<ChatMessage>(state.messages.size + 1).apply {
+                                addAll(state.messages)
+                                add(streamMsg)
+                            }
+                        }
+                        else -> ChatLogic.upsertChatMessage(
+                            stripStaleStreaming(state.messages, keepId = event.id),
+                            streamMsg,
+                        )
+                    }
+                    state.copy(
+                        engine = nextEngine,
+                        running = event.running,
+                        messages = nextMessages,
+                    )
+                }
             }
         }
 

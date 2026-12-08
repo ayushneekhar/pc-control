@@ -1,5 +1,6 @@
 package com.neekhar.pccontrol.feature.chat
 
+import androidx.compose.runtime.Immutable
 import com.neekhar.pccontrol.core.platform.MarkdownStripper
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -14,9 +15,9 @@ import kotlinx.serialization.json.longOrNull
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
-import java.text.SimpleDateFormat
-import java.util.Calendar
-import java.util.Date
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.abs
@@ -45,6 +46,7 @@ data class ChatTarget(
     val custom: Boolean,
 )
 
+@Immutable
 data class ChatAttachmentSource(
     val uri: String,
     val headers: Map<String, String> = emptyMap(),
@@ -62,21 +64,29 @@ enum class TableAlignment {
     RIGHT,
 }
 
+@Immutable
 sealed interface MessageSegment {
+    @Immutable
     data class Text(val text: String) : MessageSegment
+
+    @Immutable
     data class CodeBlock(val lang: String, val code: String) : MessageSegment
+
+    @Immutable
     data class Table(
         val headers: List<String>,
         val alignments: List<TableAlignment>,
         val rows: List<List<String>>,
     ) : MessageSegment
 
+    @Immutable
     data class Image(
         val alt: String,
         val url: String,
         val linkUrl: String? = null,
     ) : MessageSegment
 
+    @Immutable
     data class Details(
         val summary: String,
         val body: String,
@@ -84,12 +94,24 @@ sealed interface MessageSegment {
     ) : MessageSegment
 }
 
+@Immutable
 sealed interface InlineToken {
+    @Immutable
     data class Text(val text: String) : InlineToken
+
+    @Immutable
     data class Code(val code: String) : InlineToken
+
+    @Immutable
     data class Bold(val children: List<InlineToken>) : InlineToken
+
+    @Immutable
     data class Italic(val children: List<InlineToken>) : InlineToken
+
+    @Immutable
     data class Strike(val children: List<InlineToken>) : InlineToken
+
+    @Immutable
     data class Link(val children: List<InlineToken>, val url: String, val external: Boolean) : InlineToken
 }
 
@@ -102,6 +124,7 @@ fun InlineToken.plainText(): String = when (this) {
     is InlineToken.Link -> children.joinToString("") { it.plainText() }
 }
 
+@Immutable
 data class InlineImageBoxSize(
     val width: Int,
     val height: Int,
@@ -139,8 +162,9 @@ object ChatLogic {
     )
     private val htmlTagStripRe = Regex("""<[^>]+>""")
     private val linkUrlSchemeRe = Regex("""^[a-zA-Z][a-zA-Z0-9+.-]*://""")
-    private val trailingPunctRe = Regex("""[.,;:!?'"\]}]""")
     private const val MAX_INLINE_DEPTH = 8
+    private val chatTimeFormatter = DateTimeFormatter.ofPattern("h:mm a", Locale.US)
+    private val chatDateFormatter = DateTimeFormatter.ofPattern("MMM d", Locale.US)
     private val geminiLabelRe = Regex("""^Gemini\s+[\d.]+\s+(.+)$""", RegexOption.IGNORE_CASE)
     private val orchestratorLabelRe = Regex("""^Orchestrator\b""", RegexOption.IGNORE_CASE)
     private val parenCaptureRe = Regex("""\(([^)]+)\)""")
@@ -525,34 +549,50 @@ object ChatLogic {
     fun parseChatSseBlocks(buf: String, json: Json = chatJson): ChatSseParseResult {
         val events = mutableListOf<ChatSseEvent>()
         var lastEventId: String? = null
-        var rem = buf.replace("\r\n", "\n")
+        val normalized = if (buf.indexOf('\r') >= 0) buf.replace("\r\n", "\n") else buf
+        var blockStart = 0
 
         while (true) {
-            val idx = rem.indexOf("\n\n")
-            if (idx < 0) break
-            val block = rem.substring(0, idx)
-            rem = rem.substring(idx + 2)
+            val sepIdx = normalized.indexOf("\n\n", blockStart)
+            if (sepIdx < 0) break
 
             var eventName = "message"
             var blockId: String? = null
-            val dataLines = mutableListOf<String>()
-            for (line in block.split('\n')) {
-                if (line.startsWith(":")) continue
-                if (line.startsWith("id:")) {
-                    val parsedId = line.substring(3).trim()
-                    if (parsedId.isNotEmpty()) blockId = parsedId
-                } else if (line.startsWith("event:")) {
-                    eventName = line.substring(6).trim()
-                } else if (line.startsWith("data:")) {
-                    val raw = line.substring(5)
-                    dataLines.add(if (raw.startsWith(" ")) raw.substring(1) else raw)
+            var singleData: String? = null
+            var multiData: StringBuilder? = null
+            var lineStart = blockStart
+            while (lineStart <= sepIdx) {
+                val nlIdx = normalized.indexOf('\n', lineStart)
+                val lineEnd = if (nlIdx < 0 || nlIdx > sepIdx) sepIdx else nlIdx
+                if (lineEnd > lineStart && normalized[lineStart] != ':') {
+                    if (normalized.regionMatches(lineStart, "data:", 0, 5)) {
+                        var valStart = lineStart + 5
+                        if (valStart < lineEnd && normalized[valStart] == ' ') valStart += 1
+                        val chunk = normalized.substring(valStart, lineEnd)
+                        if (singleData == null && multiData == null) {
+                            singleData = chunk
+                        } else {
+                            val sb = multiData ?: StringBuilder(singleData!!.length + chunk.length + 1).apply {
+                                append(singleData)
+                                singleData = null
+                            }.also { multiData = it }
+                            sb.append('\n').append(chunk)
+                        }
+                    } else if (normalized.regionMatches(lineStart, "event:", 0, 6)) {
+                        eventName = normalized.substring(lineStart + 6, lineEnd).trim()
+                    } else if (normalized.regionMatches(lineStart, "id:", 0, 3)) {
+                        val parsedId = normalized.substring(lineStart + 3, lineEnd).trim()
+                        if (parsedId.isNotEmpty()) blockId = parsedId
+                    }
                 }
+                if (nlIdx < 0 || nlIdx >= sepIdx) break
+                lineStart = nlIdx + 1
             }
+            blockStart = sepIdx + 2
             if (blockId != null) {
                 lastEventId = blockId
             }
-            if (dataLines.isEmpty()) continue
-            val payloadStr = dataLines.joinToString("\n")
+            val payloadStr = multiData?.toString() ?: singleData ?: continue
             val obj = try {
                 json.parseToJsonElement(payloadStr) as? JsonObject
             } catch (_: Exception) {
@@ -726,7 +766,12 @@ object ChatLogic {
                 }
             }
         }
-        return ChatSseParseResult(events = events, rest = rem, lastEventId = lastEventId)
+        val rest = when {
+            blockStart == 0 -> normalized
+            blockStart >= normalized.length -> ""
+            else -> normalized.substring(blockStart)
+        }
+        return ChatSseParseResult(events = events, rest = rest, lastEventId = lastEventId)
     }
 
     // ---------------------------------------------------------------- Links & Markdown
@@ -794,21 +839,31 @@ object ChatLogic {
         return unicodeBulletLineRe.replace(text, "$1- ")
     }
 
+    private fun isTrailingUrlPunct(ch: Char): Boolean = when (ch) {
+        '.', ',', ';', ':', '!', '?', '\'', '"', ']', '}' -> true
+        else -> false
+    }
+
     private fun trimBareUrl(raw: String): Pair<String, String> {
         var end = raw.length
         while (end > 0) {
             val ch = raw[end - 1]
             if (ch == ')') {
-                val slice = raw.substring(0, end)
-                val opens = slice.count { it == '(' }
-                val closes = slice.count { it == ')' }
+                var opens = 0
+                var closes = 0
+                for (k in 0 until end) {
+                    when (raw[k]) {
+                        '(' -> opens += 1
+                        ')' -> closes += 1
+                    }
+                }
                 if (closes > opens) {
                     end -= 1
                     continue
                 }
                 break
             }
-            if (trailingPunctRe.matches(ch.toString())) {
+            if (isTrailingUrlPunct(ch)) {
                 end -= 1
                 continue
             }
@@ -1003,15 +1058,21 @@ object ChatLogic {
     ): List<InlineToken> {
         if (text.isEmpty()) return emptyList()
         val tokens = mutableListOf<InlineToken>()
+        val textBuf = StringBuilder()
+
+        fun flushText() {
+            if (textBuf.isNotEmpty()) {
+                tokens.add(InlineToken.Text(textBuf.toString()))
+                textBuf.setLength(0)
+            }
+        }
 
         fun pushText(chunk: String) {
-            if (chunk.isEmpty()) return
-            val last = tokens.lastOrNull()
-            if (last is InlineToken.Text) {
-                tokens[tokens.lastIndex] = InlineToken.Text(last.text + chunk)
-            } else {
-                tokens.add(InlineToken.Text(chunk))
-            }
+            if (chunk.isNotEmpty()) textBuf.append(chunk)
+        }
+
+        fun pushRange(start: Int, end: Int) {
+            if (end > start) textBuf.append(text, start, end)
         }
 
         fun parseNested(inner: String, nestedInsideLink: Boolean = insideLink): List<InlineToken> =
@@ -1029,6 +1090,7 @@ object ChatLogic {
             if (ch == '`') {
                 val code = matchCodeSpan(text, i)
                 if (code != null) {
+                    flushText()
                     val content = normalizeCodeSpanContent(text.substring(code.first, code.second))
                     tokens.add(InlineToken.Code(content))
                     i = code.third
@@ -1036,7 +1098,7 @@ object ChatLogic {
                 }
                 var tickEnd = i
                 while (tickEnd < text.length && text[tickEnd] == '`') tickEnd += 1
-                pushText(text.substring(i, tickEnd))
+                pushRange(i, tickEnd)
                 i = tickEnd
                 continue
             }
@@ -1045,6 +1107,7 @@ object ChatLogic {
             if (!insideLink && ch == '[') {
                 val link = matchMarkdownLink(text, i)
                 if (link != null) {
+                    flushText()
                     val (labelRaw, url, afterClose) = link
                     tokens.add(
                         InlineToken.Link(
@@ -1072,6 +1135,7 @@ object ChatLogic {
                 val rawUrl = text.substring(i, end)
                 val (cleanUrl, trailing) = trimBareUrl(rawUrl)
                 if (cleanUrl.isNotEmpty() && httpHostRe.containsMatchIn(cleanUrl)) {
+                    flushText()
                     tokens.add(
                         InlineToken.Link(
                             children = listOf(InlineToken.Text(cleanUrl)),
@@ -1090,6 +1154,7 @@ object ChatLogic {
                 if (depth < MAX_INLINE_DEPTH) {
                     val closing = findClosingDoubleDelimiter(text, i + 2, '*')
                     if (closing != null) {
+                        flushText()
                         val (contentEnd, afterClose) = closing
                         tokens.add(InlineToken.Bold(parseNested(text.substring(i + 2, contentEnd))))
                         i = afterClose
@@ -1106,6 +1171,7 @@ object ChatLogic {
                 if (depth < MAX_INLINE_DEPTH) {
                     val closing = findClosingDoubleDelimiter(text, i + 2, '~')
                     if (closing != null) {
+                        flushText()
                         val (contentEnd, afterClose) = closing
                         tokens.add(InlineToken.Strike(parseNested(text.substring(i + 2, contentEnd))))
                         i = afterClose
@@ -1121,6 +1187,7 @@ object ChatLogic {
             if (ch == '*' && depth < MAX_INLINE_DEPTH) {
                 val closeIdx = findClosingSingleItalic(text, i + 1)
                 if (closeIdx != null) {
+                    flushText()
                     tokens.add(InlineToken.Italic(parseNested(text.substring(i + 1, closeIdx))))
                     i = closeIdx + 1
                     continue
@@ -1135,9 +1202,10 @@ object ChatLogic {
                 if (c == '`' || c == '[' || c == '*' || c == '~' || c == 'h' || c == 'H') break
                 i += 1
             }
-            pushText(text.substring(plainStart, i))
+            pushRange(plainStart, i)
         }
 
+        flushText()
         return tokens
     }
 
@@ -1156,19 +1224,41 @@ object ChatLogic {
     /** Return the first external http(s) URL in a message (ignoring code blocks, inline code, and standalone images). */
     fun extractPreviewUrl(text: String): String? {
         if (text.isBlank()) return null
+        if (!text.contains("http://", ignoreCase = true) && !text.contains("https://", ignoreCase = true)) {
+            return null
+        }
         val links = mutableListOf<InlineToken.Link>()
         for (seg in parseMessageSegments(text)) {
             when (seg) {
                 is MessageSegment.Text -> {
+                    if (!seg.text.contains("http://", ignoreCase = true) &&
+                        !seg.text.contains("https://", ignoreCase = true)
+                    ) {
+                        continue
+                    }
                     links.clear()
                     collectLinks(parseInlineTokens(seg.text), links)
                     links.firstOrNull { it.external }?.let { return it.url }
                 }
 
                 is MessageSegment.Table -> {
-                    val allRows = listOf(seg.headers) + seg.rows
-                    for (row in allRows) {
+                    for (cell in seg.headers) {
+                        if (!cell.contains("http://", ignoreCase = true) &&
+                            !cell.contains("https://", ignoreCase = true)
+                        ) {
+                            continue
+                        }
+                        links.clear()
+                        collectLinks(parseInlineTokens(cell), links)
+                        links.firstOrNull { it.external }?.let { return it.url }
+                    }
+                    for (row in seg.rows) {
                         for (cell in row) {
+                            if (!cell.contains("http://", ignoreCase = true) &&
+                                !cell.contains("https://", ignoreCase = true)
+                            ) {
+                                continue
+                            }
                             links.clear()
                             collectLinks(parseInlineTokens(cell), links)
                             links.firstOrNull { it.external }?.let { return it.url }
@@ -1188,11 +1278,21 @@ object ChatLogic {
     /** Extract all T3 Code thread links (either `t3-thread://v2/...` or `https://app.t3.codes/threads/...`). */
     fun extractT3ThreadLinks(text: String): List<Pair<String, String>> {
         if (text.isBlank()) return emptyList()
+        if (!text.contains("t3-thread://", ignoreCase = true) &&
+            !text.contains("app.t3.codes/threads/", ignoreCase = true)
+        ) {
+            return emptyList()
+        }
         val seen = LinkedHashSet<String>()
         val results = mutableListOf<Pair<String, String>>()
         val links = mutableListOf<InlineToken.Link>()
         for (seg in parseMessageSegments(text)) {
             if (seg !is MessageSegment.Text) continue
+            if (!seg.text.contains("t3-thread://", ignoreCase = true) &&
+                !seg.text.contains("app.t3.codes/threads/", ignoreCase = true)
+            ) {
+                continue
+            }
             links.clear()
             collectLinks(parseInlineTokens(seg.text), links)
             for (tok in links) {
@@ -1523,7 +1623,11 @@ object ChatLogic {
     }
 
     private fun splitTextAndTables(text: String): List<MessageSegment> {
-        val normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        val normalized = if (text.indexOf('\r') >= 0) text.replace("\r\n", "\n").replace("\r", "\n") else text
+        if (normalized.indexOf('|') < 0) {
+            val trimmed = normalized.trim('\n')
+            return if (trimmed.isNotBlank()) splitTextAndImages(trimmed) else emptyList()
+        }
         val lines = normalized.split('\n')
         val out = mutableListOf<MessageSegment>()
         val textBuf = mutableListOf<String>()
@@ -1611,6 +1715,11 @@ object ChatLogic {
     /** Split message text into plain text, GFM tables, Markdown images, `<details>` blocks, and fenced code blocks. */
     fun parseMessageSegments(text: String): List<MessageSegment> {
         if (text.isEmpty()) return emptyList()
+        if (!text.contains("```")) {
+            val trimmed = text.trim('\r', '\n')
+            val parsed = splitDetailsAndTables(trimmed)
+            return if (parsed.isNotEmpty()) parsed else listOf(MessageSegment.Text(trimmed))
+        }
         val out = mutableListOf<MessageSegment>()
         var lastIndex = 0
         for (match in codeFenceRe.findAll(text)) {
@@ -1865,14 +1974,13 @@ object ChatLogic {
 
     fun formatChatTime(epochSec: Double, nowMs: Long = System.currentTimeMillis()): String {
         if (!epochSec.isFinite() || epochSec <= 0.0) return ""
-        val msgDate = Date((epochSec * 1000.0).toLong())
-        val msgCal = Calendar.getInstance().apply { time = msgDate }
-        val nowCal = Calendar.getInstance().apply { timeInMillis = nowMs }
-        val sameDay = msgCal.get(Calendar.YEAR) == nowCal.get(Calendar.YEAR) &&
-            msgCal.get(Calendar.DAY_OF_YEAR) == nowCal.get(Calendar.DAY_OF_YEAR)
-        val timeFmt = SimpleDateFormat("h:mm a", Locale.US).format(msgDate).lowercase(Locale.US)
+        val zone = ZoneId.systemDefault()
+        val msgDt = Instant.ofEpochMilli((epochSec * 1000.0).toLong()).atZone(zone)
+        val nowDt = Instant.ofEpochMilli(nowMs).atZone(zone)
+        val sameDay = msgDt.year == nowDt.year && msgDt.dayOfYear == nowDt.dayOfYear
+        val timeFmt = chatTimeFormatter.format(msgDt).lowercase(Locale.US)
         if (sameDay) return timeFmt
-        val dateFmt = SimpleDateFormat("MMM d", Locale.US).format(msgDate)
+        val dateFmt = chatDateFormatter.format(msgDt)
         return "$dateFmt, $timeFmt"
     }
 
@@ -2273,6 +2381,7 @@ object ChatLogic {
     }
 }
 
+@Immutable
 data class ChatSessionSummary(
     val id: String,
     val firstListIndex: Int,

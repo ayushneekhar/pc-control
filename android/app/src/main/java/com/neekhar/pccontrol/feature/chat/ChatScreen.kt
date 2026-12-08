@@ -112,6 +112,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.neekhar.pccontrol.core.platform.ChatForegroundState
+import com.neekhar.pccontrol.core.storage.ChatBusySendMode
 import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.tabular
@@ -154,8 +155,16 @@ fun ChatScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val listItems = state.listItems
     val listState = rememberLazyListState()
-    val sessions = remember(listItems) { ChatLogic.extractChatSessions(listItems) }
-    val turnJumpItems = remember(listItems) { ChatLogic.extractTurnJumpItems(listItems) }
+    val useTwoPane = windowInfo.useTwoPane
+    val sessions = remember(listItems, useTwoPane) {
+        if (useTwoPane) ChatLogic.extractChatSessions(listItems) else emptyList()
+    }
+    val turnCount = remember(listItems) {
+        listItems.count { it.isUser && !it.isSystem && !it.isPending }
+    }
+    val activeSearchQuery = remember(state.searchActive, state.searchQuery) {
+        if (state.searchActive) state.searchQuery.trim() else ""
+    }
     val latestCompletedAssistantId = remember(listItems, state.running) {
         if (state.running) null
         else listItems.lastOrNull { !it.isSystem }
@@ -402,7 +411,6 @@ fun ChatScreen(
     val density = LocalDensity.current
     var composerHeightDp by remember { mutableStateOf(76.dp) }
     val overlayClearance = (composerHeightDp - 4.dp).coerceAtLeast(0.dp)
-    val useTwoPane = windowInfo.useTwoPane
     val sidebarWidthDp = remember(windowInfo.contentWidthDp) {
         AdaptiveLayoutMetrics.listPaneWidthDp(
             totalWidthDp = windowInfo.contentWidthDp,
@@ -553,6 +561,82 @@ fun ChatScreen(
             }
         }
     }
+    val onComposerSend = remember(viewModel) {
+        { modeOverride: ChatBusySendMode? -> viewModel.sendCurrentDraft(modeOverride) }
+    }
+    val onComposerOpenModelPicker = remember(keyboard, viewModel) {
+        {
+            keyboard?.hide()
+            viewModel.clearApplyModelError()
+            showModelPicker = true
+            if (viewModel.uiState.value.agentSettings == null) {
+                viewModel.refreshAgentSettings(force = true)
+            }
+        }
+    }
+    val onComposerOpenQuotaDetails = remember(keyboard, onOpenAgentSettings) {
+        {
+            keyboard?.hide()
+            if (onOpenAgentSettings != null) {
+                onOpenAgentSettings()
+            } else {
+                showModelPicker = true
+            }
+        }
+    }
+    val onComposerSelectSlashCommand = remember(viewModel, keyboard, onOpenAgentSettings) {
+        { spec: SlashCommandSpec ->
+            when (spec.action) {
+                SlashCommandAction.NEW_CHAT -> {
+                    viewModel.onDraftChanged("")
+                    showNewChatDialog = true
+                }
+
+                SlashCommandAction.SEND_LITERAL -> {
+                    viewModel.sendSlashCommandLiteral(spec.templateText.ifBlank { spec.command })
+                }
+
+                SlashCommandAction.INSERT_TEMPLATE -> {
+                    viewModel.onDraftChanged(spec.templateText)
+                    focusTrigger += 1
+                }
+
+                SlashCommandAction.OPEN_USAGE -> {
+                    viewModel.onDraftChanged("")
+                    keyboard?.hide()
+                    viewModel.refreshAgentUsage(force = true)
+                    if (onOpenAgentSettings != null) {
+                        onOpenAgentSettings()
+                    } else {
+                        viewModel.sendSlashCommandLiteral("/usage")
+                    }
+                }
+
+                SlashCommandAction.SWITCH_CLAUDE -> {
+                    viewModel.quickSwitchEngine(ChatEngines.CLAUDE)
+                }
+
+                SlashCommandAction.SWITCH_GEMINI -> {
+                    viewModel.quickSwitchEngine(ChatEngines.GEMINI)
+                }
+
+                SlashCommandAction.OPEN_SEARCH -> {
+                    viewModel.onDraftChanged("")
+                    viewModel.openSearch()
+                }
+
+                SlashCommandAction.STOP_GENERATION -> {
+                    viewModel.onDraftChanged("")
+                    viewModel.stopGeneration()
+                }
+
+                SlashCommandAction.STASH_DRAFT -> {
+                    viewModel.onDraftChanged("")
+                    viewModel.notifyCopied("Type a draft first, then tap Stash")
+                }
+            }
+        }
+    }
 
     // Single top-level Row keeps the conversation pane at a stable composition slot across
     // resize/DeX transitions so LazyColumn scroll position and composer state always survive.
@@ -656,7 +740,7 @@ fun ChatScreen(
                         modifier = Modifier.fillMaxSize(),
                     ) {
                         if (state.hasMore) {
-                            item(key = "__load_earlier__") {
+                            item(key = "__load_earlier__", contentType = "load_earlier") {
                                 Box(
                                     contentAlignment = Alignment.Center,
                                     modifier = Modifier
@@ -695,6 +779,16 @@ fun ChatScreen(
                         itemsIndexed(
                             items = listItems,
                             key = { _, item -> ChatLogic.getChatMessageKey(item) },
+                            contentType = { _, item ->
+                                when {
+                                    item.isSystem -> "system"
+                                    item.isPending -> "pending"
+                                    item.isUser -> "user"
+                                    item.isError -> "assistant_error"
+                                    item.isStreaming -> "assistant_streaming"
+                                    else -> "assistant"
+                                }
+                            },
                         ) { index, item ->
                             val canRetry = item.isAssistant &&
                                 item.isError &&
@@ -708,9 +802,30 @@ fun ChatScreen(
                                 (item.isUser || item.isError || item.text.isNotBlank() || !item.attachments.isNullOrEmpty())
                             val itemPreviewUrl = remember(item.role, item.status, item.text) {
                                 if (!item.isSystem && !item.isPending && !item.isStreaming && !item.isError) {
-                                    ChatLogic.extractPreviewUrl(item.text)
+                                    ChatMarkdownCache.previewUrl(item.text)
                                 } else {
                                     null
+                                }
+                            }
+                            val itemT3Links = remember(item.role, item.status, item.text) {
+                                if (!item.isSystem && !item.isPending && !item.isStreaming && !item.isError) {
+                                    ChatMarkdownCache.t3ThreadLinks(item.text)
+                                } else {
+                                    emptyList()
+                                }
+                            }
+                            val itemT3Peeks = if (itemT3Links.isEmpty()) {
+                                emptyMap()
+                            } else {
+                                remember(itemT3Links, state.t3ThreadPeeks) {
+                                    buildMap {
+                                        for ((_, url) in itemT3Links) {
+                                            val tid = ChatLogic.extractT3ThreadId(url)
+                                            if (tid != null && state.t3ThreadPeeks.containsKey(tid)) {
+                                                put(tid, state.t3ThreadPeeks[tid])
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             val itemLinkPreview = if (itemPreviewUrl != null) state.linkPreviews[itemPreviewUrl] else null
@@ -747,18 +862,21 @@ fun ChatScreen(
                                         onPressImage = onItemPressImage,
                                         onToggleActivityExpand = onItemToggleActivityExpand,
                                         onStreamingRevealGrow = if (item.isStreaming) onItemStreamingRevealGrow else null,
-                                        t3ThreadPeeks = state.t3ThreadPeeks,
+                                        t3ThreadPeeks = itemT3Peeks,
                                         onRequestT3ThreadPeek = viewModel::requestT3ThreadPeek,
                                         onPeekT3Thread = onItemPeekT3Thread,
                                         onNotify = onItemNotify,
                                         isLatestAssistant = item.id == latestCompletedAssistantId,
                                         onApprovePlan = viewModel::approveProposedPlan,
                                         onPlanFeedback = viewModel::givePlanFeedback,
-                                        searchQuery = if (state.searchActive) state.searchQuery.trim() else "",
+                                        searchQuery = activeSearchQuery,
                                         isActiveSearchMatch = state.searchActive && state.activeSearchMessageId == item.id,
                                         busyReason = if (item.isPending) state.busyReason else null,
                                         busySince = if (item.isPending) state.busySince else null,
                                         backgroundTasks = if (item.isPending) state.backgroundTasks else emptyList(),
+                                        precomputedPreviewUrl = itemPreviewUrl,
+                                        hasPrecomputedPreviewUrl = true,
+                                        precomputedT3Links = itemT3Links,
                                     )
 
                                 if (contextMenuMsgId == item.id) {
@@ -859,7 +977,7 @@ fun ChatScreen(
                             }
                         }
 
-                        item(key = "bottom_anchor") {
+                        item(key = "bottom_anchor", contentType = "bottom_anchor") {
                             Spacer(modifier = Modifier.height(1.dp))
                         }
                     }
@@ -983,9 +1101,9 @@ fun ChatScreen(
                         horizontalArrangement = Arrangement.spacedBy(2.dp),
                         modifier = Modifier.align(Alignment.CenterEnd),
                     ) {
-                        if (turnJumpItems.size >= 2) {
+                        if (turnCount >= 2) {
                             TimelineMinimapPill(
-                                turnCount = turnJumpItems.size,
+                                turnCount = turnCount,
                                 onClick = {
                                     keyboard?.hide()
                                     showMinimap = true
@@ -1181,22 +1299,15 @@ fun ChatScreen(
                 editingQueued = state.editingQueuedMessageId != null,
                 focusTrigger = focusTrigger,
                 onDraftChange = viewModel::onDraftChanged,
-                onSend = { modeOverride -> viewModel.sendCurrentDraft(modeOverride) },
+                onSend = onComposerSend,
                 onStopGeneration = viewModel::stopGeneration,
-                onOpenModelPicker = {
-                    keyboard?.hide()
-                    viewModel.clearApplyModelError()
-                    showModelPicker = true
-                    if (state.agentSettings == null) {
-                        viewModel.refreshAgentSettings(force = true)
-                    }
-                },
+                onOpenModelPicker = onComposerOpenModelPicker,
                 onPrewarm = viewModel::triggerPrewarm,
                 onPickFiles = viewModel::uploadFiles,
                 onCancelReply = viewModel::cancelReply,
                 onRemoveCitation = viewModel::removeQuotedCitation,
                 onCancelEdit = viewModel::cancelEdit,
-                onError = { msg -> viewModel.notifyCopied(msg) },
+                onError = onItemNotify,
                 activeQuota = state.activeQuota,
                 showQuotaBanner = state.showQuotaSwitchBanner,
                 stashedDrafts = state.stashedDrafts,
@@ -1205,70 +1316,13 @@ fun ChatScreen(
                 submittingRequestIds = state.submittingRequestIds,
                 queuedRuns = state.displayQueuedRuns,
                 queueBusyIds = state.queueBusyIds,
-                onOpenQuotaDetails = {
-                    keyboard?.hide()
-                    if (onOpenAgentSettings != null) {
-                        onOpenAgentSettings()
-                    } else {
-                        showModelPicker = true
-                    }
-                },
+                onOpenQuotaDetails = onComposerOpenQuotaDetails,
                 onSwitchSuggestedQuota = viewModel::applySuggestedInstanceSwitch,
                 onDismissQuotaBanner = viewModel::dismissQuotaBanner,
                 onStashDraft = viewModel::stashCurrentDraft,
                 onRestoreStash = viewModel::restoreStashedDraft,
                 onDeleteStash = viewModel::deleteStashedDraft,
-                onSelectSlashCommand = { spec ->
-                    when (spec.action) {
-                        SlashCommandAction.NEW_CHAT -> {
-                            viewModel.onDraftChanged("")
-                            showNewChatDialog = true
-                        }
-
-                        SlashCommandAction.SEND_LITERAL -> {
-                            viewModel.sendSlashCommandLiteral(spec.templateText.ifBlank { spec.command })
-                        }
-
-                        SlashCommandAction.INSERT_TEMPLATE -> {
-                            viewModel.onDraftChanged(spec.templateText)
-                            focusTrigger += 1
-                        }
-
-                        SlashCommandAction.OPEN_USAGE -> {
-                            viewModel.onDraftChanged("")
-                            keyboard?.hide()
-                            viewModel.refreshAgentUsage(force = true)
-                            if (onOpenAgentSettings != null) {
-                                onOpenAgentSettings()
-                            } else {
-                                viewModel.sendSlashCommandLiteral("/usage")
-                            }
-                        }
-
-                        SlashCommandAction.SWITCH_CLAUDE -> {
-                            viewModel.quickSwitchEngine(ChatEngines.CLAUDE)
-                        }
-
-                        SlashCommandAction.SWITCH_GEMINI -> {
-                            viewModel.quickSwitchEngine(ChatEngines.GEMINI)
-                        }
-
-                        SlashCommandAction.OPEN_SEARCH -> {
-                            viewModel.onDraftChanged("")
-                            viewModel.openSearch()
-                        }
-
-                        SlashCommandAction.STOP_GENERATION -> {
-                            viewModel.onDraftChanged("")
-                            viewModel.stopGeneration()
-                        }
-
-                        SlashCommandAction.STASH_DRAFT -> {
-                            viewModel.onDraftChanged("")
-                            viewModel.notifyCopied("Type a draft first, then tap Stash")
-                        }
-                    }
-                },
+                onSelectSlashCommand = onComposerSelectSlashCommand,
                 onSubmitPendingQuestion = viewModel::respondToPendingRequest,
                 onSubmitSecretRequest = viewModel::submitSecretRequest,
                 onDismissPendingRequest = viewModel::dismissPendingRequest,
@@ -1526,20 +1580,23 @@ fun ChatScreen(
         )
     }
 
-    // Turn-Jump Minimap bottom sheet
-    if (showMinimap && turnJumpItems.isNotEmpty()) {
-        val visibleListIndex = (listState.firstVisibleItemIndex - if (state.hasMore) 1 else 0).coerceAtLeast(0)
-        TimelineMinimapSheet(
-            turns = turnJumpItems,
-            currentVisibleListIndex = visibleListIndex,
-            onJumpToTurn = { turn ->
-                scope.launch {
-                    val lazyIdx = turn.listIndex + if (state.hasMore) 1 else 0
-                    listState.animateScrollToItem(lazyIdx)
-                }
-            },
-            onDismiss = { showMinimap = false },
-        )
+    // Turn-Jump Minimap bottom sheet (lazy extraction only while sheet is open)
+    if (showMinimap && turnCount > 0) {
+        val turnJumpItems = remember(listItems) { ChatLogic.extractTurnJumpItems(listItems) }
+        if (turnJumpItems.isNotEmpty()) {
+            val visibleListIndex = (listState.firstVisibleItemIndex - if (state.hasMore) 1 else 0).coerceAtLeast(0)
+            TimelineMinimapSheet(
+                turns = turnJumpItems,
+                currentVisibleListIndex = visibleListIndex,
+                onJumpToTurn = { turn ->
+                    scope.launch {
+                        val lazyIdx = turn.listIndex + if (state.hasMore) 1 else 0
+                        listState.animateScrollToItem(lazyIdx)
+                    }
+                },
+                onDismiss = { showMinimap = false },
+            )
+        }
     }
 
     // Live T3 Coding Thread Peek bottom sheet

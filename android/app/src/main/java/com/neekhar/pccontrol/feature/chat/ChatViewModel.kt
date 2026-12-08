@@ -165,8 +165,8 @@ class ChatViewModel(
             updatePendingQueuePollingLoop()
         } else {
             latestSettledMessageId(_uiState.value.messages)?.let { latestId ->
-                repository.saveLastSeenMessageId(latestId)
                 pendingVisitLastSeenId = latestId
+                viewModelScope.launch { repository.saveLastSeenMessageIdAsync(latestId) }
             }
             if (_uiState.value.newDividerAfterMessageId != null) {
                 _uiState.update { it.copy(newDividerAfterMessageId = null) }
@@ -407,7 +407,7 @@ class ChatViewModel(
                 if (dividerAnchor != null) {
                     pendingVisitLastSeenId = null
                 } else {
-                    latestSettledMessageId(next.messages)?.let { repository.saveLastSeenMessageId(it) }
+                    latestSettledMessageId(next.messages)?.let { repository.saveLastSeenMessageIdAsync(it) }
                 }
                 _uiState.value = next
                 schedulePersistChatState(next.messages, next.engine, next.hasMore)
@@ -1233,13 +1233,25 @@ class ChatViewModel(
 
         val (hit, cached) = repository.getCachedLinkPreview(key)
         if (hit) {
-            _uiState.update { it.copy(linkPreviews = it.linkPreviews + (key to cached)) }
+            _uiState.update { state ->
+                if (state.linkPreviews.containsKey(key) && state.linkPreviews[key] == cached) {
+                    state
+                } else {
+                    state.copy(linkPreviews = state.linkPreviews + (key to cached))
+                }
+            }
             return
         }
 
         viewModelScope.launch {
             val preview = repository.fetchLinkPreview(key)
-            _uiState.update { it.copy(linkPreviews = it.linkPreviews + (key to preview)) }
+            _uiState.update { state ->
+                if (state.linkPreviews.containsKey(key) && state.linkPreviews[key] == preview) {
+                    state
+                } else {
+                    state.copy(linkPreviews = state.linkPreviews + (key to preview))
+                }
+            }
         }
     }
 
@@ -1251,7 +1263,13 @@ class ChatViewModel(
         if (!force) {
             val (hit, cached) = repository.getCachedT3ThreadPeek(key)
             if (hit) {
-                _uiState.update { it.copy(t3ThreadPeeks = it.t3ThreadPeeks + (key to cached)) }
+                _uiState.update { state ->
+                    if (state.t3ThreadPeeks.containsKey(key) && state.t3ThreadPeeks[key] == cached) {
+                        state
+                    } else {
+                        state.copy(t3ThreadPeeks = state.t3ThreadPeeks + (key to cached))
+                    }
+                }
                 return
             }
             if (key in _uiState.value.t3ThreadPeekLoading) return
@@ -1324,11 +1342,18 @@ class ChatViewModel(
                     val prunedDismissed = cur.dismissedRequestIds.filterTo(HashSet()) {
                         it.startsWith(SecretPromptDetector.SYNTHETIC_PREFIX) || it in activeIds
                     }
-                    cur.copy(
-                        pendingRequests = nextPending,
-                        t3QueuedRuns = nextQueue,
-                        dismissedRequestIds = prunedDismissed,
-                    )
+                    if (nextPending == cur.pendingRequests &&
+                        nextQueue == cur.t3QueuedRuns &&
+                        prunedDismissed == cur.dismissedRequestIds
+                    ) {
+                        cur
+                    } else {
+                        cur.copy(
+                            pendingRequests = nextPending,
+                            t3QueuedRuns = nextQueue,
+                            dismissedRequestIds = prunedDismissed,
+                        )
+                    }
                 }
                 updatePendingQueuePollingLoop()
             }

@@ -1433,4 +1433,88 @@ class ChatLogicTest {
             blocks,
         )
     }
+
+    @Test
+    fun chatMarkdownCache_cachesFinalizedAndSkipsStreamingChurn() {
+        ChatMarkdownCache.clear()
+        val md = "See **bold** and `code` at https://example.com/docs\n\n```kotlin\nval x = 1\n```"
+        val segs1 = ChatMarkdownCache.segments(md, cacheable = true)
+        val segs2 = ChatMarkdownCache.segments(md, cacheable = true)
+        assertTrue(segs1 === segs2)
+
+        val streamSegs = ChatMarkdownCache.segments("Streaming *partial* text", cacheable = false)
+        assertEquals(1, streamSegs.size)
+
+        val blocks1 = ChatMarkdownCache.blocks("## Title\n\nParagraph", cacheable = true)
+        val blocks2 = ChatMarkdownCache.blocks("## Title\n\nParagraph", cacheable = true)
+        assertTrue(blocks1 === blocks2)
+
+        val toks1 = ChatMarkdownCache.inlineTokens("Hello **world** `ok`", cacheable = true)
+        val toks2 = ChatMarkdownCache.inlineTokens("Hello **world** `ok`", cacheable = true)
+        assertTrue(toks1 === toks2)
+
+        assertEquals("https://example.com/docs", ChatMarkdownCache.previewUrl(md))
+        assertNull(ChatMarkdownCache.previewUrl("plain message without links"))
+        assertEquals(emptyList<Pair<String, String>>(), ChatMarkdownCache.t3ThreadLinks(md))
+        assertNull(ChatMarkdownCache.proposedPlan("short message without plan"))
+    }
+
+    @Test
+    fun chatReducer_deltaFastPathUpdatesTailAndSkipsIdenticalDelta() {
+        val base = ChatUiState(
+            messages = listOf(
+                ChatMessage(id = "u1", role = ChatRoles.USER, text = "hi", createdAt = 100.0),
+            ),
+            engine = ChatEngines.GEMINI,
+            running = true,
+        )
+        val d1 = ChatSseEvent.Delta(
+            id = "a1",
+            replyTo = "u1",
+            engine = ChatEngines.GEMINI,
+            text = "Hello",
+            delta = "Hello",
+            createdAt = 101.0,
+            running = true,
+            ts = 101L,
+        )
+        val s1 = ChatReducer.onSseEvent(base, d1)
+        assertEquals(2, s1.messages.size)
+        assertEquals("Hello", s1.messages[1].text)
+        assertTrue(s1.messages[1].isStreaming)
+
+        // Identical duplicate delta returns the exact same state instance without copy.
+        val s1Dup = ChatReducer.onSseEvent(s1, d1)
+        assertTrue(s1 === s1Dup)
+
+        // Subsequent delta replaces tail slot in-place preserving chronological order.
+        val d2 = d1.copy(text = "Hello world", delta = " world", ts = 102L)
+        val s2 = ChatReducer.onSseEvent(s1, d2)
+        assertEquals(2, s2.messages.size)
+        assertEquals("Hello world", s2.messages[1].text)
+        assertEquals(101.0, s2.messages[1].createdAt, 0.0001)
+
+        // Late delta after completion is ignored.
+        val doneState = s2.copy(
+            messages = listOf(
+                s2.messages[0],
+                s2.messages[1].copy(status = ChatStatuses.DONE, text = "Final answer"),
+            ),
+        )
+        val afterLate = ChatReducer.onSseEvent(doneState, d2)
+        assertTrue(doneState === afterLate)
+    }
+
+    @Test
+    fun parseChatSseBlocks_handlesCrlfAndMultilineDataAndPartialTail() {
+        val raw = "id: 10\r\nevent: delta\r\ndata: {\"id\":\"s1\",\"text\":\"abc\",\r\ndata: \"created_at\":5.0,\"running\":true,\"ts\":5}\r\n\r\n" +
+            "id: 11\r\nevent: state\r\ndata: {\"running\":false"
+        val parsed = ChatLogic.parseChatSseBlocks(raw)
+        assertEquals("10", parsed.lastEventId)
+        assertEquals(1, parsed.events.size)
+        val delta = parsed.events[0] as ChatSseEvent.Delta
+        assertEquals("s1", delta.id)
+        assertEquals("abc", delta.text)
+        assertTrue(parsed.rest.contains("\"running\":false"))
+    }
 }

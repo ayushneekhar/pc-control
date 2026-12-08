@@ -1,5 +1,6 @@
 package com.neekhar.pccontrol.feature.chat
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
@@ -34,6 +35,7 @@ object ChatStatuses {
     const val ERROR = "error"
 }
 
+@Immutable
 @Serializable
 data class ChatAttachment(
     val id: String,
@@ -46,6 +48,7 @@ data class ChatAttachment(
     val isImage: Boolean get() = kind == "image"
 }
 
+@Immutable
 @Serializable
 data class ChatReplyRef(
     val id: String,
@@ -61,6 +64,7 @@ data class ChatReplyRef(
     }
 }
 
+@Immutable
 @Serializable
 data class HtmlRenderPayload(
     val id: String = "",
@@ -69,6 +73,7 @@ data class HtmlRenderPayload(
     val height: Int = 420,
 )
 
+@Immutable
 @Serializable
 data class ChatProgressStep(
     val t: Double = 0.0,
@@ -88,6 +93,7 @@ data class ChatProgressStep(
     val displayText: String get() = summary?.takeIf { it.isNotBlank() } ?: text
 }
 
+@Immutable
 @Serializable
 data class ChatProgress(
     val engine: String? = null,
@@ -117,6 +123,7 @@ data class ChatSearchResponse(
     val ts: Long = 0L,
 )
 
+@Immutable
 data class ChatSearchHit(
     val messageId: String,
     val createdAt: Double,
@@ -129,6 +136,7 @@ data class ChatSearchHit(
  * `reply_to` may be either a legacy string message ID (on assistant messages) or a structured
  * [ChatReplyRef] JSON object (on user messages quoting another message), so it is decoded as [JsonElement].
  */
+@Immutable
 @Serializable
 data class ChatMessage(
     val id: String,
@@ -180,6 +188,7 @@ object ChatBusyKinds {
     const val WAITING_FOR_INPUT = "waiting_for_input"
 }
 
+@Immutable
 @Serializable
 data class ChatBackgroundTask(
     @SerialName("task_id") val taskId: String? = null,
@@ -341,6 +350,7 @@ sealed interface ChatSseEvent {
     ) : ChatSseEvent
 }
 
+@Immutable
 @Serializable
 data class LinkPreview(
     val url: String,
@@ -364,12 +374,14 @@ data class ChatCacheState(
     @SerialName("has_more") val hasMore: Boolean = false,
 )
 
+@Immutable
 @Serializable
 data class AgentModelOption(
     val id: String,
     val label: String,
 )
 
+@Immutable
 @Serializable
 data class GeminiInstanceOption(
     val id: String,
@@ -378,6 +390,7 @@ data class GeminiInstanceOption(
     val email: String? = null,
 )
 
+@Immutable
 @Serializable
 data class ClaudeAgentConfig(
     val account: String? = null,
@@ -387,6 +400,7 @@ data class ClaudeAgentConfig(
     val efforts: List<String> = emptyList(),
 )
 
+@Immutable
 @Serializable
 data class GeminiAgentConfig(
     @SerialName("instance_id") val instanceId: String = "antigravity",
@@ -398,6 +412,7 @@ data class GeminiAgentConfig(
     val efforts: List<String> = emptyList(),
 )
 
+@Immutable
 @Serializable
 data class ChatAgentSettings(
     val claude: ClaudeAgentConfig = ClaudeAgentConfig(),
@@ -444,6 +459,7 @@ data class AgentSelectionResult(
     val patch: ChatAgentSettingsPatch,
 )
 
+@Immutable
 data class PreviewImageItem(
     val url: String,
     val name: String,
@@ -451,6 +467,7 @@ data class PreviewImageItem(
     val linkUrl: String? = null,
 )
 
+@Immutable
 data class EditingMessageState(
     val messageId: String,
     val previewText: String,
@@ -464,6 +481,7 @@ class PickedLocalFile(
     val bytes: ByteArray,
 )
 
+@Immutable
 @Serializable
 data class T3ThreadPeekMessage(
     val id: String = "",
@@ -472,6 +490,7 @@ data class T3ThreadPeekMessage(
     val createdAt: Double = 0.0,
 )
 
+@Immutable
 @Serializable
 data class T3ThreadPeekResponse(
     val ok: Boolean = true,
@@ -488,6 +507,7 @@ data class T3ThreadPeekResponse(
     val ts: Long = 0L,
 )
 
+@Immutable
 data class QuotedCitation(
     val id: String,
     val messageId: String,
@@ -529,12 +549,14 @@ enum class PendingRequestKind {
     SECRET,
 }
 
+@Immutable
 data class PendingQuestionOption(
     val label: String,
     val value: String,
     val description: String? = null,
 )
 
+@Immutable
 data class PendingQuestion(
     val key: String,
     val header: String? = null,
@@ -543,6 +565,7 @@ data class PendingQuestion(
     val options: List<PendingQuestionOption> = emptyList(),
 )
 
+@Immutable
 data class PendingSecretField(
     val name: String,
     val label: String,
@@ -550,6 +573,7 @@ data class PendingSecretField(
     val isSecret: Boolean = true,
 )
 
+@Immutable
 data class PendingUserRequest(
     val requestId: String,
     val threadId: String? = null,
@@ -758,6 +782,7 @@ enum class QueuedRunSource {
     LOCAL_CHAT_QUEUE,
 }
 
+@Immutable
 data class QueuedRunItem(
     val id: String,
     val text: String,
@@ -792,6 +817,7 @@ object QueuedRunParser {
 
 // ---------------------------------------------------------------- Wave 2: Draft Stash
 
+@Immutable
 @Serializable
 data class StashedDraft(
     val id: String,
@@ -801,6 +827,7 @@ data class StashedDraft(
 
 // ---------------------------------------------------------------- Wave 2: Inline Quota & Instance Switch
 
+@Immutable
 data class SuggestedInstanceSwitch(
     val targetEngine: String,
     val targetInstanceId: String?,
@@ -808,6 +835,7 @@ data class SuggestedInstanceSwitch(
     val targetRemainingPct: Int?,
 )
 
+@Immutable
 data class ActiveQuotaStatus(
     val activeLabel: String,
     val usedPct: Int,

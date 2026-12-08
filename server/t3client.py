@@ -28,6 +28,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+try:
+    import http_pool as _http_pool_mod
+except Exception:  # pragma: no cover
+    _http_pool_mod = None
+
 HOME = os.path.expanduser("~")
 T3_MCP_URL = os.environ.get("T3_MCP_URL") or os.environ.get(
     "GEMINI_AGENT_T3_URL", "http://127.0.0.1:3773/mcp"
@@ -89,6 +94,13 @@ def read_t3_oauth_expiry_ms(credentials_file: str | Path = T3_CREDENTIALS_FILE) 
     return None
 
 
+_INSTANCES_CACHE_LOCK = threading.Lock()
+_INSTANCES_CACHE: dict[
+    tuple[str, str],
+    tuple[tuple[int, int, int], list[tuple[str, str, Path, Path]]],
+] = {}
+
+
 def list_t3_antigravity_instances(
     t3_settings_path: str | Path | None = None,
     t3_providers_dir: str | Path | None = None,
@@ -103,36 +115,60 @@ def list_t3_antigravity_instances(
     providers_p = Path(
         os.path.expanduser(str(t3_providers_dir if t3_providers_dir is not None else T3_PROVIDERS_DIR))
     )
-    if not settings_p.is_file():
-        return []
+    cache_key = (str(settings_p), str(providers_p))
     try:
-        raw = json.loads(settings_p.read_text(encoding="utf-8"))
-    except Exception:
+        st = os.stat(settings_p)
+    except OSError:
+        with _INSTANCES_CACHE_LOCK:
+            _INSTANCES_CACHE.pop(cache_key, None)
         return []
-    providers = raw.get("providerInstances") if isinstance(raw, dict) else None
-    if not isinstance(providers, dict):
-        return []
+    sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+
+    entries: list[tuple[str, str, Path, Path]] | None = None
+    with _INSTANCES_CACHE_LOCK:
+        cached = _INSTANCES_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            entries = cached[1]
+
+    if entries is None:
+        try:
+            raw = json.loads(settings_p.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+        providers = raw.get("providerInstances") if isinstance(raw, dict) else None
+        if not isinstance(providers, dict):
+            return []
+        parsed_entries: list[tuple[str, str, Path, Path]] = []
+        for iid, entry in providers.items():
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("driver") != "antigravity" or entry.get("enabled") is False:
+                continue
+            inst_id = str(iid)
+            label = str(entry.get("displayName") or inst_id)
+            digest = hashlib.sha256(inst_id.encode("utf-8")).hexdigest()
+            gemini_home = providers_p / digest
+            token_path = gemini_home / "antigravity-acp" / "antigravity-oauth-token"
+            parsed_entries.append((inst_id, label, gemini_home, token_path))
+        entries = parsed_entries
+        with _INSTANCES_CACHE_LOCK:
+            if len(_INSTANCES_CACHE) > 32:
+                _INSTANCES_CACHE.clear()
+            _INSTANCES_CACHE[cache_key] = (sig, entries)
 
     out: list[dict[str, Any]] = []
-    for iid, entry in providers.items():
-        if not isinstance(entry, dict):
-            continue
-        if entry.get("driver") != "antigravity" or entry.get("enabled") is False:
-            continue
-        inst_id = str(iid)
-        label = str(entry.get("displayName") or inst_id)
-        digest = hashlib.sha256(inst_id.encode("utf-8")).hexdigest()
-        gemini_home = providers_p / digest
-        token_path = gemini_home / "antigravity-acp" / "antigravity-oauth-token"
+    emap = email_map or {}
+    for inst_id, label, gemini_home, token_path in entries:
         try:
-            signed_in = token_path.is_file() and token_path.stat().st_size > 0
+            tst = os.stat(token_path)
+            signed_in = tst.st_size > 0
         except OSError:
             signed_in = False
         row: dict[str, Any] = {
             "id": inst_id,
             "label": label,
             "signed_in": signed_in,
-            "email": (email_map or {}).get(inst_id),
+            "email": emap.get(inst_id),
         }
         if include_paths:
             row["instance_id"] = inst_id
@@ -181,14 +217,21 @@ class T3Client:
             maxsize=max(2, int(pool_size))
         )
         self._conn_max_idle_s = 4.0
-
-    def _meta(self, *, events: bool = False) -> dict[str, Any]:
-        caps: dict[str, Any] = {"extensions": {"io.modelcontextprotocol/events": {}}} if events else {}
-        return {
+        self._meta_plain: dict[str, Any] = {
             "io.modelcontextprotocol/protocolVersion": T3_PROTOCOL_VERSION,
-            "io.modelcontextprotocol/clientCapabilities": caps,
+            "io.modelcontextprotocol/clientCapabilities": {},
             "io.modelcontextprotocol/clientInfo": {"name": self.client_name, "version": "1"},
         }
+        self._meta_events: dict[str, Any] = {
+            "io.modelcontextprotocol/protocolVersion": T3_PROTOCOL_VERSION,
+            "io.modelcontextprotocol/clientCapabilities": {
+                "extensions": {"io.modelcontextprotocol/events": {}}
+            },
+            "io.modelcontextprotocol/clientInfo": {"name": self.client_name, "version": "1"},
+        }
+
+    def _meta(self, *, events: bool = False) -> dict[str, Any]:
+        return self._meta_events if events else self._meta_plain
 
     def _new_conn(self) -> http.client.HTTPConnection:
         if self._scheme == "https":
@@ -264,7 +307,7 @@ class T3Client:
             headers["mcp-name"] = mcp_name
         encoded_body = json.dumps(body, separators=(",", ":")).encode("utf-8")
 
-        raw = ""
+        raw_bytes = b""
         for attempt in range(2):
             conn, reused = self._acquire_conn(force_fresh=(attempt > 0))
             try:
@@ -285,7 +328,6 @@ class T3Client:
                     else:
                         self._close_conn(conn)
                     raise urllib.error.HTTPError(self.mcp_url, status, reason, resp.headers, fp)
-                raw = raw_bytes.decode("utf-8", errors="replace")
                 if keep_alive:
                     self._release_conn(conn)
                 else:
@@ -310,6 +352,15 @@ class T3Client:
                 self._close_conn(conn)
                 raise RuntimeError(f"T3 Code unreachable: {exc}") from None
 
+        stripped = raw_bytes.lstrip()
+        if not stripped:
+            return None
+        # Fast path: direct JSON response (`{...}` or `[...]`) avoids UTF-8 decode + splitlines().
+        if stripped[0] in (123, 91):
+            parsed = json.loads(stripped)
+            return parsed if isinstance(parsed, dict) else {"value": parsed}
+
+        raw = raw_bytes.decode("utf-8", errors="replace")
         payload_txt = raw
         for line in raw.splitlines():
             if line.startswith("data: "):
@@ -388,22 +439,33 @@ class T3Client:
             {"name": name, "arguments": arguments if arguments is not None else {}, "_meta": self._meta()},
             mcp_name=name,
         )
-        text_parts = [
-            item["text"]
-            for item in (result.get("content") or [])
-            if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str)
-        ]
-        combined = "\n".join(text_parts).strip()
         if result.get("isError"):
+            text_parts = [
+                item["text"]
+                for item in (result.get("content") or [])
+                if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str)
+            ]
+            combined = "\n".join(text_parts).strip()
             raise RuntimeError(f"T3 tool error on {name}: {combined or 'unknown error'}")
-        if combined:
-            try:
-                parsed = json.loads(combined)
-                return parsed if isinstance(parsed, dict) else {"value": parsed}
-            except ValueError:
-                return {"text": combined}
-        if isinstance(result.get("structuredContent"), dict):
-            return result["structuredContent"]
+        # Fast path: T3 MCP returns pre-decoded structuredContent matching content[0].text;
+        # returning it directly skips a redundant second json.loads() on large thread payloads.
+        structured = result.get("structuredContent")
+        if isinstance(structured, dict):
+            return structured
+        content = result.get("content")
+        if content:
+            text_parts = [
+                item["text"]
+                for item in content
+                if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str)
+            ]
+            combined = "\n".join(text_parts).strip()
+            if combined:
+                try:
+                    parsed = json.loads(combined)
+                    return parsed if isinstance(parsed, dict) else {"value": parsed}
+                except ValueError:
+                    return {"text": combined}
         return {}
 
     def _base_origin(self) -> str:
@@ -450,15 +512,25 @@ class T3Client:
 
         with self._lock:
             token = self._get_token_locked()
-        req = urllib.request.Request(
-            str(upload_url),
-            data=data,
-            headers={"Content-Type": resolved_mime, "Authorization": f"Bearer {token}"},
-            method="POST",
-        )
+        upload_headers = {"Content-Type": resolved_mime, "Authorization": f"Bearer {token}"}
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                resp.read()
+            if _http_pool_mod is not None:
+                _http_pool_mod.request_bytes(
+                    "POST",
+                    str(upload_url),
+                    headers=upload_headers,
+                    body=data,
+                    timeout=self.timeout,
+                )
+            else:
+                req = urllib.request.Request(
+                    str(upload_url),
+                    data=data,
+                    headers=upload_headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    resp.read()
         except urllib.error.HTTPError as exc:
             try:
                 err_body = exc.read().decode("utf-8", errors="replace")[:200]

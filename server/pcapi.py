@@ -2235,12 +2235,32 @@ def _write_json_atomic(path, data, mode=0o600):
     os.replace(tmp, path)
 
 
+_CLAUDE_EMAIL_CACHE_LOCK = threading.Lock()
+_CLAUDE_EMAIL_CACHE = {}  # path -> ((ino, mtime_ns, size), email_or_none)
+
+
 def _read_claude_email(claude_config_path=None):
-    p = claude_config_path if claude_config_path is not None else CLAUDE_CONFIG_FILE
-    raw = _read_json_file(os.path.expanduser(p))
+    p = os.path.expanduser(claude_config_path if claude_config_path is not None else CLAUDE_CONFIG_FILE)
+    try:
+        st = os.stat(p)
+    except OSError:
+        with _CLAUDE_EMAIL_CACHE_LOCK:
+            _CLAUDE_EMAIL_CACHE.pop(p, None)
+        return None
+    sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+    with _CLAUDE_EMAIL_CACHE_LOCK:
+        cached = _CLAUDE_EMAIL_CACHE.get(p)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+    raw = _read_json_file(p)
     oa = raw.get("oauthAccount") if isinstance(raw, dict) else None
     email = oa.get("emailAddress") if isinstance(oa, dict) else None
-    return email.strip() if isinstance(email, str) and email.strip() else None
+    val = email.strip() if isinstance(email, str) and email.strip() else None
+    with _CLAUDE_EMAIL_CACHE_LOCK:
+        if len(_CLAUDE_EMAIL_CACHE) > 32:
+            _CLAUDE_EMAIL_CACHE.clear()
+        _CLAUDE_EMAIL_CACHE[p] = (sig, val)
+    return val
 
 
 def _claude_has_credentials(claude_creds_path=None):
@@ -10080,7 +10100,19 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(*_chat_manager().handle_list_watched_threads())
             m = re.fullmatch(r"/api/chat/file/([0-9a-f]{16})", path)
             if m:
-                res = _chat_manager().handle_get_file(m.group(1))
+                att_id = m.group(1)
+                etag = f'"{att_id}"'
+                inm = self.headers.get("If-None-Match") or ""
+                if inm and _etag_matches(inm, etag):
+                    if _chat_manager()._resolve_uploaded_file(att_id) is not None:
+                        self.send_response(304)
+                        self.send_header("ETag", etag)
+                        self.send_header("Cache-Control", "private, max-age=604800, immutable")
+                        self.send_header("X-Content-Type-Options", "nosniff")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                res = _chat_manager().handle_get_file(att_id)
                 if res is None:
                     return self.send_json(404, {"error": "attachment not found"})
                 data, ctype, filename = res
@@ -10088,9 +10120,11 @@ class H(BaseHTTPRequestHandler):
                     data,
                     ctype,
                     extra=[
+                        ("ETag", etag),
                         ("X-Content-Type-Options", "nosniff"),
                         ("Content-Disposition", f'inline; filename="{filename}"'),
                     ],
+                    cache_control="private, max-age=604800, immutable",
                 )
             m = re.fullmatch(r"/api/jellyfin/image/([^/]+)", path)
             if m:
@@ -10553,6 +10587,12 @@ class H(BaseHTTPRequestHandler):
         )
         return self.send_json(*_chat_manager().handle_upload_binary(data, name=name, mime_type=raw_mime))
 
+    def _format_sse_frame(self, event, data, event_id=None, mgr=None):
+        if mgr is not None and event_id is not None and hasattr(mgr, "encode_sse_frame"):
+            return mgr.encode_sse_frame(event_id, event, data)
+        prefix = f"id: {event_id}\n" if event_id is not None else ""
+        return f"{prefix}event: {event}\ndata: {json.dumps(data, ensure_ascii=False, separators=(',', ':'))}\n\n".encode()
+
     def sse_chat(self):
         mgr = _chat_manager()
         u = urllib.parse.urlsplit(self.path)
@@ -10584,11 +10624,13 @@ class H(BaseHTTPRequestHandler):
             snap = mgr.snapshot_state()
             snap["last_event_id"] = current_seq
             snap["replay_gap"] = replay_gap
-            self.write_event("snapshot", snap, event_id=current_seq)
-            self.wfile.write(b"retry: 2000\n\n")
-            self.wfile.flush()
+            init_buf = bytearray()
+            init_buf.extend(self._format_sse_frame("snapshot", snap, event_id=current_seq))
+            init_buf.extend(b"retry: 2000\n\n")
             for ev_id, ev_name, ev_data in replay:
-                self.write_event(ev_name, ev_data, event_id=ev_id)
+                init_buf.extend(self._format_sse_frame(ev_name, ev_data, event_id=ev_id, mgr=mgr))
+            self.wfile.write(init_buf)
+            self.wfile.flush()
             while True:
                 try:
                     msg = q.get(timeout=SSE_KEEPALIVE_SEC)
@@ -10598,11 +10640,26 @@ class H(BaseHTTPRequestHandler):
                     continue
                 if msg is None:
                     break
-                if len(msg) == 3:
-                    ev_id, ev_name, ev_data = msg
-                    self.write_event(ev_name, ev_data, event_id=ev_id)
-                else:
-                    self.write_event(*msg)
+                batch = bytearray()
+                stop_after = False
+                while True:
+                    if len(msg) == 3:
+                        ev_id, ev_name, ev_data = msg
+                        batch.extend(self._format_sse_frame(ev_name, ev_data, event_id=ev_id, mgr=mgr))
+                    else:
+                        batch.extend(self._format_sse_frame(msg[0], msg[1]))
+                    try:
+                        nxt = q.get_nowait()
+                    except queue.Empty:
+                        break
+                    if nxt is None:
+                        stop_after = True
+                        break
+                    msg = nxt
+                self.wfile.write(batch)
+                self.wfile.flush()
+                if stop_after:
+                    break
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
         finally:

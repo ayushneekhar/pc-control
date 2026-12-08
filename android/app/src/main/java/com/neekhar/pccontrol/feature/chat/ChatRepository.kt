@@ -144,6 +144,13 @@ class ChatRepository(
         }
     }
 
+    suspend fun saveLastSeenMessageIdAsync(messageId: String) {
+        val clean = messageId.trim()
+        if (clean.isNotEmpty()) {
+            localCache?.putStringAsync(LAST_SEEN_MSG_ID_CACHE_KEY, clean)
+        }
+    }
+
     fun loadCachedAgentUsage(): AgentUsageResponse? =
         localCache?.get<AgentUsageResponse>(UsageSummary.CACHE_AGENT_USAGE)
 

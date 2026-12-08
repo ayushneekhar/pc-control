@@ -102,6 +102,11 @@ class LocalCache(
         putRawPayload(key, value)
     }
 
+    suspend fun putStringAsync(key: String, value: String) =
+        withContext(ioDispatcher) {
+            putString(key, value)
+        }
+
     fun getTimestamp(key: String): Long? {
         synchronized(memoryLock) {
             memory[key]?.let { return it.ts }

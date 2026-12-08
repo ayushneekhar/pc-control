@@ -55,7 +55,9 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -67,7 +69,6 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
@@ -136,6 +137,15 @@ private val UserBubbleShape = RoundedCornerShape(
     bottomEnd = 5.dp,
 )
 
+private val BlockquoteShape = RoundedCornerShape(
+    topStart = 3.dp,
+    bottomStart = 3.dp,
+    topEnd = 8.dp,
+    bottomEnd = 8.dp,
+)
+
+private val CodeCardShape = RoundedCornerShape(12.dp)
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ChatMessageItem(
@@ -168,6 +178,9 @@ fun ChatMessageItem(
     busyReason: String? = null,
     busySince: Double? = null,
     backgroundTasks: List<ChatBackgroundTask> = emptyList(),
+    precomputedPreviewUrl: String? = null,
+    hasPrecomputedPreviewUrl: Boolean = false,
+    precomputedT3Links: List<Pair<String, String>>? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalPcColors.current
@@ -197,16 +210,20 @@ fun ChatMessageItem(
         return
     }
 
-    val previewUrl = remember(msg.role, msg.status, msg.text) {
-        if (!msg.isSystem && !msg.isPending && !msg.isStreaming && !msg.isError) {
-            ChatLogic.extractPreviewUrl(msg.text)
+    val previewUrl = remember(msg.role, msg.status, msg.text, hasPrecomputedPreviewUrl, precomputedPreviewUrl) {
+        if (hasPrecomputedPreviewUrl) {
+            precomputedPreviewUrl
+        } else if (!msg.isSystem && !msg.isPending && !msg.isStreaming && !msg.isError) {
+            ChatMarkdownCache.previewUrl(msg.text)
         } else {
             null
         }
     }
-    val t3Links = remember(msg.role, msg.status, msg.text) {
-        if (!msg.isSystem && !msg.isPending && !msg.isStreaming && !msg.isError) {
-            ChatLogic.extractT3ThreadLinks(msg.text)
+    val t3Links = remember(msg.role, msg.status, msg.text, precomputedT3Links) {
+        if (precomputedT3Links != null) {
+            precomputedT3Links
+        } else if (!msg.isSystem && !msg.isPending && !msg.isStreaming && !msg.isError) {
+            ChatMarkdownCache.t3ThreadLinks(msg.text)
         } else {
             emptyList()
         }
@@ -225,11 +242,14 @@ fun ChatMessageItem(
         (msg.isUser || msg.isError || hasText || attachments.isNotEmpty())
     val canSwipeReply = remember(msg) { !msg.isStreaming && ChatLogic.isReplyableMessage(msg) }
 
-    val triggerLongPress: (() -> Unit)? = if (canOpenActions) {
-        { onLongPress(msg) }
-    } else {
-        null
+    val triggerLongPress: (() -> Unit)? = remember(canOpenActions, msg, onLongPress) {
+        if (canOpenActions) {
+            { onLongPress(msg) }
+        } else {
+            null
+        }
     }
+    val onSwipeReply = remember(msg, onReply) { { onReply(msg) } }
 
     if (msg.isUser) {
         val queuedBg = colors.surface
@@ -237,7 +257,7 @@ fun ChatMessageItem(
 
         SwipeableMessageRow(
             enabled = canSwipeReply,
-            onSwipeReply = { onReply(msg) },
+            onSwipeReply = onSwipeReply,
             modifier = modifier,
         ) {
             Column(
@@ -418,7 +438,7 @@ fun ChatMessageItem(
 
         SwipeableMessageRow(
             enabled = canSwipeReply,
-            onSwipeReply = { onReply(msg) },
+            onSwipeReply = onSwipeReply,
         ) {
             if (msg.isError) {
                 val errDisplay = msg.error?.takeIf { it.isNotBlank() } ?: "Request failed"
@@ -536,7 +556,7 @@ fun ChatMessageItem(
                         )
                         val parsedPlan = remember(msg.id, msg.status, msg.text) {
                             if (!msg.isStreaming && !msg.isError && !msg.isPending) {
-                                ProposedPlanParser.detect(msg.text)
+                                ChatMarkdownCache.proposedPlan(msg.text)
                             } else {
                                 null
                             }
@@ -592,6 +612,7 @@ fun ChatMessageItem(
                                 onNotify = onNotify,
                                 searchQuery = searchQuery,
                                 isActiveSearchMatch = isActiveSearchMatch,
+                                isStreaming = msg.isStreaming,
                             )
                         }
 
@@ -656,6 +677,8 @@ private fun SwipeableMessageRow(
 
     val dragDp = remember { Animatable(0f) }
     var thresholdReached by remember { mutableStateOf(false) }
+    val currentOnSwipeReply by rememberUpdatedState(onSwipeReply)
+    val showReplyIcon by remember { derivedStateOf { dragDp.value > 4f } }
 
     Box(
         contentAlignment = Alignment.CenterStart,
@@ -663,7 +686,7 @@ private fun SwipeableMessageRow(
             .fillMaxWidth()
             .then(
                 if (enabled) {
-                    Modifier.pointerInput(onSwipeReply) {
+                    Modifier.pointerInput(enabled) {
                         var rawDxDp = 0f
                         detectHorizontalDragGestures(
                             onDragStart = {
@@ -694,7 +717,7 @@ private fun SwipeableMessageRow(
                                         ),
                                     )
                                 }
-                                if (triggered) onSwipeReply()
+                                if (triggered) currentOnSwipeReply()
                             },
                             onDragCancel = {
                                 thresholdReached = false
@@ -709,14 +732,18 @@ private fun SwipeableMessageRow(
                 }
             ),
     ) {
-        if (enabled && dragDp.value > 4f) {
-            val progress = ((dragDp.value - 12f) / (SWIPE_REPLY_THRESHOLD - 12f)).coerceIn(0f, 1f)
+        if (enabled && showReplyIcon) {
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .offset { IntOffset(x = (progress * 8.dp.toPx()).roundToInt(), y = 0) }
+                    .offset {
+                        val progress = ((dragDp.value - 12f) / (SWIPE_REPLY_THRESHOLD - 12f)).coerceIn(0f, 1f)
+                        IntOffset(x = (progress * 8.dp.toPx()).roundToInt(), y = 0)
+                    }
                     .size(32.dp)
-                    .alpha(progress)
+                    .graphicsLayer {
+                        alpha = ((dragDp.value - 12f) / (SWIPE_REPLY_THRESHOLD - 12f)).coerceIn(0f, 1f)
+                    }
                     .clip(CircleShape)
                     .background(if (thresholdReached) colors.accentSoft else colors.surfaceRaised),
             ) {
@@ -901,8 +928,9 @@ private fun MarkdownMessageBody(
     onNotify: (String) -> Unit = {},
     searchQuery: String = "",
     isActiveSearchMatch: Boolean = false,
+    isStreaming: Boolean = false,
 ) {
-    val segments = remember(text) { ChatLogic.parseMessageSegments(text) }
+    val segments = remember(text, isStreaming) { ChatMarkdownCache.segments(text, cacheable = !isStreaming) }
     if (segments.isEmpty()) return
 
     Column(
@@ -929,6 +957,7 @@ private fun MarkdownMessageBody(
                             onLongPress = onLongPress,
                             searchQuery = searchQuery,
                             isActiveSearchMatch = isActiveSearchMatch,
+                            isStreaming = isStreaming,
                         )
                     }
                 }
@@ -968,6 +997,7 @@ private fun MarkdownMessageBody(
                     onNotify = onNotify,
                     searchQuery = searchQuery,
                     isActiveSearchMatch = isActiveSearchMatch,
+                    isStreaming = isStreaming,
                 )
 
                 is MessageSegment.Text -> MarkdownTextBlock(
@@ -977,6 +1007,7 @@ private fun MarkdownMessageBody(
                     onOpenUrl = onOpenUrl,
                     searchQuery = searchQuery,
                     isActiveSearchMatch = isActiveSearchMatch,
+                    isStreaming = isStreaming,
                 )
             }
         }
@@ -998,6 +1029,7 @@ private fun DetailsBlockCard(
     onNotify: (String) -> Unit,
     searchQuery: String = "",
     isActiveSearchMatch: Boolean = false,
+    isStreaming: Boolean = false,
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
@@ -1058,6 +1090,7 @@ private fun DetailsBlockCard(
                         onNotify = onNotify,
                         searchQuery = searchQuery,
                         isActiveSearchMatch = isActiveSearchMatch,
+                        isStreaming = isStreaming,
                     )
                 }
             }
@@ -1065,16 +1098,28 @@ private fun DetailsBlockCard(
     }
 }
 
+@Immutable
 internal sealed interface MdBlock {
+    @Immutable
     data class Heading(val level: Int, val text: String) : MdBlock
+
+    @Immutable
     data class Blockquote(
         val lines: List<String>,
         val indent: Int = 0,
         val depth: Int = 1,
     ) : MdBlock
+
+    @Immutable
     data class BulletItem(val indent: Int, val text: String) : MdBlock
+
+    @Immutable
     data class OrderedItem(val indent: Int, val marker: String, val text: String) : MdBlock
+
+    @Immutable
     data object HorizontalRule : MdBlock
+
+    @Immutable
     data class Paragraph(val text: String) : MdBlock
 }
 
@@ -1208,6 +1253,7 @@ private fun MarkdownTextBlock(
     onOpenUrl: (String) -> Unit,
     searchQuery: String = "",
     isActiveSearchMatch: Boolean = false,
+    isStreaming: Boolean = false,
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
@@ -1217,9 +1263,10 @@ private fun MarkdownTextBlock(
     val quoteCodeBg = if (isUser) colors.surface else colors.surfaceRaised
     val lineHeight = if (isUser) 22.sp else 23.5.sp
     val bodyStyle = type.body.copy(fontSize = 15.sp, lineHeight = lineHeight)
-    val blocks = remember(text) { parseMarkdownBlocks(text) }
+    val blocks = remember(text, isStreaming) { ChatMarkdownCache.blocks(text, cacheable = !isStreaming) }
     val hlBg = if (isActiveSearchMatch) colors.accent else colors.accent.copy(alpha = 0.26f)
     val hlFg = if (isActiveSearchMatch) colors.onAccent else colors.text
+    val cacheableInline = !isStreaming
     // Per-block inline cache so streaming updates only re-parse the single growing tail block (O(1) hits for prior blocks).
     val inlineCache = remember(
         textColor,
@@ -1232,7 +1279,7 @@ private fun MarkdownTextBlock(
         hlFg,
         onOpenUrl,
     ) { HashMap<MdBlock, AnnotatedString?>() }
-    val blockAnnotatedStrings = remember(blocks, inlineCache) {
+    val blockAnnotatedStrings = remember(blocks, inlineCache, cacheableInline) {
         val currentKeys = HashSet<MdBlock>(blocks.size * 2)
         val result = blocks.map { block ->
             currentKeys.add(block)
@@ -1246,6 +1293,7 @@ private fun MarkdownTextBlock(
                             textColor = if (block.level == 6) colors.textDim else textColor,
                             accentColor = colors.accent,
                             codeBg = inlineCodeBg,
+                            cacheable = cacheableInline,
                             onOpenUrl = onOpenUrl,
                         ),
                         query = searchQuery,
@@ -1261,6 +1309,7 @@ private fun MarkdownTextBlock(
                             textColor = colors.textDim,
                             accentColor = colors.accent,
                             codeBg = quoteCodeBg,
+                            cacheable = cacheableInline,
                             onOpenUrl = onOpenUrl,
                         ),
                         query = searchQuery,
@@ -1274,6 +1323,7 @@ private fun MarkdownTextBlock(
                             textColor = textColor,
                             accentColor = colors.accent,
                             codeBg = inlineCodeBg,
+                            cacheable = cacheableInline,
                             onOpenUrl = onOpenUrl,
                         ),
                         query = searchQuery,
@@ -1287,6 +1337,7 @@ private fun MarkdownTextBlock(
                             textColor = textColor,
                             accentColor = colors.accent,
                             codeBg = inlineCodeBg,
+                            cacheable = cacheableInline,
                             onOpenUrl = onOpenUrl,
                         ),
                         query = searchQuery,
@@ -1300,6 +1351,7 @@ private fun MarkdownTextBlock(
                             textColor = textColor,
                             accentColor = colors.accent,
                             codeBg = inlineCodeBg,
+                            cacheable = cacheableInline,
                             onOpenUrl = onOpenUrl,
                         ),
                         query = searchQuery,
@@ -1354,19 +1406,13 @@ private fun MarkdownTextBlock(
                 is MdBlock.Blockquote -> {
                     val barColor = if (muted) colors.textFaint else colors.accent.copy(alpha = 0.65f)
                     val nestedBarColor = if (muted) colors.textFaint.copy(alpha = 0.6f) else colors.accent.copy(alpha = 0.35f)
-                    val quoteShape = RoundedCornerShape(
-                        topStart = 3.dp,
-                        bottomStart = 3.dp,
-                        topEnd = 8.dp,
-                        bottomEnd = 8.dp,
-                    )
                     val startPad = ((block.indent * 14) + ((block.depth - 1).coerceAtLeast(0) * 10)).dp
                     Row(
                         modifier = Modifier
                             .then(if (isUser) Modifier else Modifier.fillMaxWidth())
                             .padding(start = startPad)
                             .height(IntrinsicSize.Min)
-                            .clip(quoteShape)
+                            .clip(BlockquoteShape)
                             .background(if (isUser) colors.bg else colors.surface),
                     ) {
                         Box(
@@ -1512,9 +1558,10 @@ internal fun buildInlineAnnotatedString(
     codeBg: Color,
     codeFontSize: TextUnit = 13.sp,
     clickableLinks: Boolean = true,
+    cacheable: Boolean = true,
     onOpenUrl: (String) -> Unit,
 ): AnnotatedString {
-    val tokens = ChatLogic.parseInlineTokens(raw)
+    val tokens = ChatMarkdownCache.inlineTokens(raw, cacheable = cacheable)
     return buildAnnotatedString {
         withStyle(SpanStyle(color = textColor)) {
             appendInlineTokens(
@@ -1527,6 +1574,13 @@ internal fun buildInlineAnnotatedString(
             )
         }
     }
+}
+
+private fun findNextPlainChar(tokens: List<InlineToken>, startIdx: Int, fallback: Char?): Char? {
+    for (j in startIdx until tokens.size) {
+        tokens[j].firstPlainChar()?.let { return it }
+    }
+    return fallback
 }
 
 internal fun AnnotatedString.Builder.appendInlineTokens(
@@ -1542,7 +1596,7 @@ internal fun AnnotatedString.Builder.appendInlineTokens(
 ): Char? {
     var lastChar = initialLastChar
     tokens.forEachIndexed { idx, tok ->
-        val nextChar = tokens.drop(idx + 1).firstNotNullOfOrNull { it.firstPlainChar() } ?: followingChar
+        val nextChar = findNextPlainChar(tokens, idx + 1, followingChar)
         when (tok) {
             is InlineToken.Text -> {
                 append(tok.text)
@@ -1738,6 +1792,7 @@ private fun CodeBlockCard(
     onLongPress: (() -> Unit)?,
     searchQuery: String = "",
     isActiveSearchMatch: Boolean = false,
+    isStreaming: Boolean = false,
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
@@ -1762,8 +1817,13 @@ private fun CodeBlockCard(
 
     val hlBg = if (isActiveSearchMatch) colors.accent else colors.accent.copy(alpha = 0.26f)
     val hlFg = if (isActiveSearchMatch) colors.onAccent else colors.text
-    val codeAnnotated = remember(displayedCode, lang, colors, searchQuery, isActiveSearchMatch, hlBg, hlFg) {
-        val highlighted = CodeSyntaxHighlighter.highlight(displayedCode, lang, colors)
+    val codeAnnotated = remember(displayedCode, lang, colors, searchQuery, isActiveSearchMatch, hlBg, hlFg, isStreaming) {
+        val highlighted = ChatMarkdownCache.syntaxHighlight(
+            code = displayedCode,
+            lang = lang,
+            colors = colors,
+            cacheable = !isStreaming,
+        )
         applySearchHighlight(
             source = highlighted,
             query = searchQuery,
@@ -1782,9 +1842,9 @@ private fun CodeBlockCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(CodeCardShape)
             .background(if (isUser) colors.bg else colors.surface)
-            .border(0.5.dp, colors.hairline, RoundedCornerShape(12.dp)),
+            .border(0.5.dp, colors.hairline, CodeCardShape),
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -1916,7 +1976,7 @@ private fun CodeBlockCard(
 // ---------------------------------------------------------------- GFM Table Card
 
 private fun cellDisplayLength(raw: String): Int =
-    ChatLogic.parseInlineTokens(raw).sumOf { it.plainText().length }
+    ChatMarkdownCache.inlineTokens(raw).sumOf { it.plainText().length }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -1947,13 +2007,49 @@ private fun MarkdownTableCard(
             min(220, max(72, ceil(maxLen * 7.8).toInt() + 24)).dp
         }
     }
+    val headerAnnotated = remember(headers, colors.text, colors.accent, inlineCodeBg, searchQuery, hlBg, hlFg, onOpenUrl) {
+        headers.map { cell ->
+            applySearchHighlight(
+                source = buildInlineAnnotatedString(
+                    raw = cell,
+                    textColor = colors.text,
+                    accentColor = colors.accent,
+                    codeBg = inlineCodeBg,
+                    codeFontSize = 11.5.sp,
+                    onOpenUrl = onOpenUrl,
+                ),
+                query = searchQuery,
+                highlightBg = hlBg,
+                highlightFg = hlFg,
+            )
+        }
+    }
+    val rowAnnotated = remember(rows, headers.size, colors.text, colors.accent, inlineCodeBg, searchQuery, hlBg, hlFg, onOpenUrl) {
+        rows.map { row ->
+            List(headers.size) { colIdx ->
+                applySearchHighlight(
+                    source = buildInlineAnnotatedString(
+                        raw = row.getOrElse(colIdx) { "" },
+                        textColor = colors.text,
+                        accentColor = colors.accent,
+                        codeBg = inlineCodeBg,
+                        codeFontSize = 12.sp,
+                        onOpenUrl = onOpenUrl,
+                    ),
+                    query = searchQuery,
+                    highlightBg = hlBg,
+                    highlightFg = hlFg,
+                )
+            }
+        }
+    }
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(CodeCardShape)
             .background(surfaceBg)
-            .border(0.5.dp, colors.hairline, RoundedCornerShape(12.dp)),
+            .border(0.5.dp, colors.hairline, CodeCardShape),
     ) {
         val tableScrollState = rememberScrollState()
         Column(
@@ -1968,7 +2064,7 @@ private fun MarkdownTableCard(
                     .height(IntrinsicSize.Min)
                     .background(headerBg),
             ) {
-                headers.forEachIndexed { colIdx, cell ->
+                headers.indices.forEach { colIdx ->
                     val align = alignments.getOrElse(colIdx) { TableAlignment.LEFT }
                     if (colIdx > 0) {
                         Box(
@@ -1984,19 +2080,7 @@ private fun MarkdownTableCard(
                             .padding(horizontal = 10.dp, vertical = 8.dp),
                     ) {
                         Text(
-                            text = applySearchHighlight(
-                                source = buildInlineAnnotatedString(
-                                    raw = cell,
-                                    textColor = colors.text,
-                                    accentColor = colors.accent,
-                                    codeBg = inlineCodeBg,
-                                    codeFontSize = 11.5.sp,
-                                    onOpenUrl = onOpenUrl,
-                                ),
-                                query = searchQuery,
-                                highlightBg = hlBg,
-                                highlightFg = hlFg,
-                            ),
+                            text = headerAnnotated[colIdx],
                             style = TabularNumStyle.copy(
                                 fontSize = 13.sp,
                                 lineHeight = 19.sp,
@@ -2010,7 +2094,7 @@ private fun MarkdownTableCard(
             }
 
             // Data rows
-            rows.forEach { row ->
+            rowAnnotated.forEach { cells ->
                 HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
                 Row(modifier = Modifier.height(IntrinsicSize.Min)) {
                     headers.indices.forEach { colIdx ->
@@ -2029,19 +2113,7 @@ private fun MarkdownTableCard(
                                 .padding(horizontal = 10.dp, vertical = 8.dp),
                         ) {
                             Text(
-                                text = applySearchHighlight(
-                                    source = buildInlineAnnotatedString(
-                                        raw = row.getOrElse(colIdx) { "" },
-                                        textColor = colors.text,
-                                        accentColor = colors.accent,
-                                        codeBg = inlineCodeBg,
-                                        codeFontSize = 12.sp,
-                                        onOpenUrl = onOpenUrl,
-                                    ),
-                                    query = searchQuery,
-                                    highlightBg = hlBg,
-                                    highlightFg = hlFg,
-                                ),
+                                text = cells[colIdx],
                                 style = TabularNumStyle.copy(
                                     fontSize = 13.5.sp,
                                     lineHeight = 20.sp,

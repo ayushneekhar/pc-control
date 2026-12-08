@@ -27,6 +27,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -44,12 +45,14 @@ import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.tabular
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 
+@Immutable
 data class ProposedPlanStep(
     val number: Int,
     val title: String,
     val detail: String? = null,
 )
 
+@Immutable
 data class ParsedProposedPlan(
     val title: String,
     val summary: String? = null,
@@ -78,34 +81,40 @@ object ProposedPlanParser {
     )
     private val NUMBERED_STEP_REGEX = Regex("""^\s*(\d+)[.)]\s+(.+)$""")
     private val BULLET_STEP_REGEX = Regex("""^\s*[-*•]\s+(.+)$""")
+    private val HEADING_PREFIX_REGEX = Regex("""^#{1,4}\s+""")
+    private val BOLD_STEP_REGEX = Regex("""^\*\*(.+?)\*\*\s*(?:[:—–-]\s*(.+))?$""")
 
     fun detect(text: String): ParsedProposedPlan? {
         val trimmed = text.trim()
-        if (trimmed.length < 30) return null
+        if (trimmed.length < 30 || !trimmed.contains("plan", ignoreCase = true)) return null
 
         // 1. Explicit <proposed_plan>...</proposed_plan>
-        XML_PLAN_REGEX.find(trimmed)?.let { m ->
-            val inner = m.groupValues[1].trim()
-            if (inner.isNotEmpty()) {
-                return buildParsed(
-                    title = "Proposed Plan",
-                    rawBody = inner,
-                    before = trimmed.substring(0, m.range.first).trim(),
-                    after = trimmed.substring(m.range.last + 1).trim(),
-                )
+        if (trimmed.contains("<proposed_plan>", ignoreCase = true)) {
+            XML_PLAN_REGEX.find(trimmed)?.let { m ->
+                val inner = m.groupValues[1].trim()
+                if (inner.isNotEmpty()) {
+                    return buildParsed(
+                        title = "Proposed Plan",
+                        rawBody = inner,
+                        before = trimmed.substring(0, m.range.first).trim(),
+                        after = trimmed.substring(m.range.last + 1).trim(),
+                    )
+                }
             }
         }
 
         // 2. Explicit ```plan ... ``` block
-        FENCED_PLAN_REGEX.find(trimmed)?.let { m ->
-            val inner = m.groupValues[1].trim()
-            if (inner.isNotEmpty()) {
-                return buildParsed(
-                    title = "Proposed Plan",
-                    rawBody = inner,
-                    before = trimmed.substring(0, m.range.first).trim(),
-                    after = trimmed.substring(m.range.last + 1).trim(),
-                )
+        if (trimmed.contains("```plan", ignoreCase = true)) {
+            FENCED_PLAN_REGEX.find(trimmed)?.let { m ->
+                val inner = m.groupValues[1].trim()
+                if (inner.isNotEmpty()) {
+                    return buildParsed(
+                        title = "Proposed Plan",
+                        rawBody = inner,
+                        before = trimmed.substring(0, m.range.first).trim(),
+                        after = trimmed.substring(m.range.last + 1).trim(),
+                    )
+                }
             }
         }
 
@@ -116,7 +125,7 @@ object ProposedPlanParser {
             if (afterHeading.isEmpty()) return null
 
             val headingLine = m.value
-                .replace(Regex("""^#{1,4}\s+"""), "")
+                .replace(HEADING_PREFIX_REGEX, "")
                 .replace("**", "")
                 .trim()
                 .trimEnd(':')
@@ -165,6 +174,7 @@ object ProposedPlanParser {
 
     private fun extractSteps(body: String): List<ProposedPlanStep> {
         val steps = mutableListOf<ProposedPlanStep>()
+        val hasNumberedFirst = body.contains("\n1.")
         var inFence = false
         for (rawLine in body.lines()) {
             val trimmed = rawLine.trim()
@@ -190,7 +200,7 @@ object ProposedPlanParser {
             // Only collect top-level bullets when we haven't seen numbered steps, or as sub-detail
             if (!rawLine.startsWith("  ") && !rawLine.startsWith("\t")) {
                 val bulletMatch = BULLET_STEP_REGEX.matchEntire(rawLine)
-                if (bulletMatch != null && steps.none { it.number > 0 && body.contains("\n1.") }) {
+                if (bulletMatch != null && !(hasNumberedFirst && steps.isNotEmpty())) {
                     val (stepTitle, stepDetail) = splitStepTitleAndDetail(bulletMatch.groupValues[1])
                     steps.add(
                         ProposedPlanStep(
@@ -208,7 +218,7 @@ object ProposedPlanParser {
     private fun splitStepTitleAndDetail(raw: String): Pair<String, String?> {
         val clean = raw.trim()
         // Pattern: **Step title**: description OR **Step title** — description
-        val boldMatch = Regex("""^\*\*(.+?)\*\*\s*(?:[:—–-]\s*(.+))?$""").matchEntire(clean)
+        val boldMatch = BOLD_STEP_REGEX.matchEntire(clean)
         if (boldMatch != null) {
             val t = boldMatch.groupValues[1].trim()
             val d = boldMatch.groupValues[2].trim().takeIf { it.isNotEmpty() }

@@ -47,6 +47,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalTextToolbar
 import androidx.compose.ui.platform.TextToolbar
 import androidx.compose.ui.platform.TextToolbarStatus
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -374,11 +375,18 @@ private fun SelectModeChip(
     }
 }
 
+private val SelectableQuoteShape = RoundedCornerShape(
+    topStart = 3.dp,
+    bottomStart = 3.dp,
+    topEnd = 8.dp,
+    bottomEnd = 8.dp,
+)
+
 @Composable
 private fun SelectableMarkdownContent(text: String) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
-    val segments = remember(text) { ChatLogic.parseMessageSegments(text) }
+    val segments = remember(text) { ChatMarkdownCache.segments(text) }
     val bodyStyle = type.body.copy(fontSize = 15.sp, lineHeight = 23.5.sp)
 
     Column(
@@ -479,12 +487,65 @@ private fun SelectableMarkdownContent(text: String) {
                 }
 
                 is MessageSegment.Text -> {
-                    val blocks = remember(seg.text) { parseMarkdownBlocks(seg.text) }
+                    val blocks = remember(seg.text) { ChatMarkdownCache.blocks(seg.text) }
+                    val blockAnnotatedStrings = remember(blocks, colors) {
+                        blocks.map { block ->
+                            when (block) {
+                                is MdBlock.Heading -> buildInlineAnnotatedString(
+                                    raw = block.text,
+                                    textColor = if (block.level == 6) colors.textDim else colors.text,
+                                    accentColor = colors.accent,
+                                    codeBg = colors.surfaceRaised,
+                                    clickableLinks = false,
+                                    onOpenUrl = {},
+                                )
+
+                                is MdBlock.HorizontalRule -> null
+
+                                is MdBlock.Blockquote -> buildInlineAnnotatedString(
+                                    raw = block.lines.joinToString("\n"),
+                                    textColor = colors.textDim,
+                                    accentColor = colors.accent,
+                                    codeBg = colors.surfaceRaised,
+                                    clickableLinks = false,
+                                    onOpenUrl = {},
+                                )
+
+                                is MdBlock.BulletItem -> buildInlineAnnotatedString(
+                                    raw = block.text,
+                                    textColor = colors.text,
+                                    accentColor = colors.accent,
+                                    codeBg = colors.surfaceRaised,
+                                    clickableLinks = false,
+                                    onOpenUrl = {},
+                                )
+
+                                is MdBlock.OrderedItem -> buildInlineAnnotatedString(
+                                    raw = block.text,
+                                    textColor = colors.text,
+                                    accentColor = colors.accent,
+                                    codeBg = colors.surfaceRaised,
+                                    clickableLinks = false,
+                                    onOpenUrl = {},
+                                )
+
+                                is MdBlock.Paragraph -> buildInlineAnnotatedString(
+                                    raw = block.text,
+                                    textColor = colors.text,
+                                    accentColor = colors.accent,
+                                    codeBg = colors.surfaceRaised,
+                                    clickableLinks = false,
+                                    onOpenUrl = {},
+                                )
+                            }
+                        }
+                    }
                     Column(
                         verticalArrangement = Arrangement.spacedBy(7.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        for (block in blocks) {
+                        blocks.forEachIndexed { idx, block ->
+                            val annotated = blockAnnotatedStrings[idx]
                             when (block) {
                                 is MdBlock.Heading -> {
                                     val fontSize = when (block.level) {
@@ -495,14 +556,7 @@ private fun SelectableMarkdownContent(text: String) {
                                         else -> 14.5.sp
                                     }
                                     Text(
-                                        text = buildInlineAnnotatedString(
-                                            raw = block.text,
-                                            textColor = if (block.level == 6) colors.textDim else colors.text,
-                                            accentColor = colors.accent,
-                                            codeBg = colors.surfaceRaised,
-                                            clickableLinks = false,
-                                            onOpenUrl = {},
-                                        ),
+                                        text = annotated ?: AnnotatedString(block.text),
                                         style = type.cardTitle.copy(
                                             fontSize = fontSize,
                                             lineHeight = (fontSize.value + 6f).sp,
@@ -520,19 +574,13 @@ private fun SelectableMarkdownContent(text: String) {
                                 }
 
                                 is MdBlock.Blockquote -> {
-                                    val quoteShape = RoundedCornerShape(
-                                        topStart = 3.dp,
-                                        bottomStart = 3.dp,
-                                        topEnd = 8.dp,
-                                        bottomEnd = 8.dp,
-                                    )
                                     val startPad = ((block.indent * 14) + ((block.depth - 1).coerceAtLeast(0) * 10)).dp
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .padding(start = startPad)
                                             .height(IntrinsicSize.Min)
-                                            .clip(quoteShape)
+                                            .clip(SelectableQuoteShape)
                                             .background(colors.bg),
                                     ) {
                                         Box(
@@ -553,14 +601,7 @@ private fun SelectableMarkdownContent(text: String) {
                                             }
                                         }
                                         Text(
-                                            text = buildInlineAnnotatedString(
-                                                raw = block.lines.joinToString("\n"),
-                                                textColor = colors.textDim,
-                                                accentColor = colors.accent,
-                                                codeBg = colors.surfaceRaised,
-                                                clickableLinks = false,
-                                                onOpenUrl = {},
-                                            ),
+                                            text = annotated ?: AnnotatedString(block.lines.joinToString("\n")),
                                             style = type.body.copy(fontSize = 14.5.sp, lineHeight = 21.5.sp),
                                             modifier = Modifier
                                                 .weight(1f)
@@ -583,14 +624,7 @@ private fun SelectableMarkdownContent(text: String) {
                                             style = bodyStyle,
                                         )
                                         Text(
-                                            text = buildInlineAnnotatedString(
-                                                raw = block.text,
-                                                textColor = colors.text,
-                                                accentColor = colors.accent,
-                                                codeBg = colors.surfaceRaised,
-                                                clickableLinks = false,
-                                                onOpenUrl = {},
-                                            ),
+                                            text = annotated ?: AnnotatedString(block.text),
                                             style = bodyStyle,
                                             modifier = Modifier.weight(1f),
                                         )
@@ -616,14 +650,7 @@ private fun SelectableMarkdownContent(text: String) {
                                             modifier = Modifier.widthIn(min = 20.dp),
                                         )
                                         Text(
-                                            text = buildInlineAnnotatedString(
-                                                raw = block.text,
-                                                textColor = colors.text,
-                                                accentColor = colors.accent,
-                                                codeBg = colors.surfaceRaised,
-                                                clickableLinks = false,
-                                                onOpenUrl = {},
-                                            ),
+                                            text = annotated ?: AnnotatedString(block.text),
                                             style = bodyStyle,
                                             modifier = Modifier.weight(1f),
                                         )
@@ -632,14 +659,7 @@ private fun SelectableMarkdownContent(text: String) {
 
                                 is MdBlock.Paragraph -> {
                                     Text(
-                                        text = buildInlineAnnotatedString(
-                                            raw = block.text,
-                                            textColor = colors.text,
-                                            accentColor = colors.accent,
-                                            codeBg = colors.surfaceRaised,
-                                            clickableLinks = false,
-                                            onOpenUrl = {},
-                                        ),
+                                        text = annotated ?: AnnotatedString(block.text),
                                         style = bodyStyle,
                                     )
                                 }

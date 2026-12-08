@@ -1,5 +1,6 @@
 package com.neekhar.pccontrol.feature.chat
 
+import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -9,6 +10,7 @@ import androidx.compose.ui.text.font.FontWeight
 import com.neekhar.pccontrol.core.theme.PcColors
 import java.util.Locale
 
+@Immutable
 data class DiffStats(
     val added: Int,
     val removed: Int,

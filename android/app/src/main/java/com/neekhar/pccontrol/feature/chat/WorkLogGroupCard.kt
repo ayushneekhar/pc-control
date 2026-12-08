@@ -154,23 +154,7 @@ fun LiveStreamingActivityCard(
         )
     }
 
-    // Live ticking elapsed timer (1s cadence, anchored to server progress.started or busySince)
     val startedSec = ChatLogic.resolveActivityStartedSec(progress, busySince)
-    var elapsedSec by remember(startedSec) {
-        val init = if (startedSec > 0.0) {
-            ((System.currentTimeMillis() / 1000.0) - startedSec).toLong().coerceAtLeast(0L)
-        } else {
-            0L
-        }
-        mutableLongStateOf(init)
-    }
-    LaunchedEffect(startedSec) {
-        val anchorMs = if (startedSec > 0.0) (startedSec * 1000.0).toLong() else System.currentTimeMillis()
-        while (true) {
-            elapsedSec = ((System.currentTimeMillis() - anchorMs) / 1000L).coerceAtLeast(0L)
-            delay(1000L)
-        }
-    }
 
     val transition = rememberInfiniteTransition(label = "activityShimmer")
     val shimmerPhaseState = transition.animateFloat(
@@ -262,14 +246,7 @@ fun LiveStreamingActivityCard(
                     },
             )
 
-            if (elapsedSec > 0L) {
-                Text(
-                    text = ChatLogic.formatProgressDuration(elapsedSec.toDouble()),
-                    style = type.micro.tabular(),
-                    color = colors.textFaint,
-                    maxLines = 1,
-                )
-            }
+            LiveElapsedTimerText(startedSec = startedSec)
 
             if (steps.isNotEmpty()) {
                 Text(
@@ -391,6 +368,39 @@ fun LiveStreamingActivityCard(
                 )
             }
         }
+    }
+}
+
+/**
+ * Isolated leaf composable for the 1s ticking elapsed duration so timer ticks never recompose
+ * the shimmer text, background task list, or expanded step timeline in [LiveStreamingActivityCard].
+ */
+@Composable
+private fun LiveElapsedTimerText(startedSec: Double) {
+    val colors = LocalPcColors.current
+    val type = LocalPcType.current
+    var elapsedSec by remember(startedSec) {
+        val init = if (startedSec > 0.0) {
+            ((System.currentTimeMillis() / 1000.0) - startedSec).toLong().coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        mutableLongStateOf(init)
+    }
+    LaunchedEffect(startedSec) {
+        val anchorMs = if (startedSec > 0.0) (startedSec * 1000.0).toLong() else System.currentTimeMillis()
+        while (true) {
+            elapsedSec = ((System.currentTimeMillis() - anchorMs) / 1000L).coerceAtLeast(0L)
+            delay(1000L)
+        }
+    }
+    if (elapsedSec > 0L) {
+        Text(
+            text = ChatLogic.formatProgressDuration(elapsedSec.toDouble()),
+            style = type.micro.tabular(),
+            color = colors.textFaint,
+            maxLines = 1,
+        )
     }
 }
 

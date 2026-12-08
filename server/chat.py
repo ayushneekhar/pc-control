@@ -16,6 +16,7 @@ import base64
 import collections
 import dataclasses
 import fcntl
+import functools
 import hashlib
 import inspect
 import json
@@ -627,9 +628,52 @@ class ChatHistoryStore:
         self._lock = threading.Lock()
         self._messages: list[dict[str, Any]] = []
         self._by_id: dict[str, dict[str, Any]] = {}
+        self._index_by_id: dict[str, int] = {}
         self._by_client_id: dict[str, str] = {}
+        self._pending_ids: set[str] = set()
+        self._max_ts: float = 0.0
+        self._search_cache: dict[str, tuple[tuple[str, str], ...]] = {}
         self._line_count = 0
+        self._file_size = 0
+        self._parent_ensured = False
         self._load()
+
+    def _rebuild_indexes_locked(self) -> None:
+        by_id: dict[str, dict[str, Any]] = {}
+        index_by_id: dict[str, int] = {}
+        by_client_id: dict[str, str] = {}
+        pending_ids: set[str] = set()
+        max_ts = 0.0
+        for idx, m in enumerate(self._messages):
+            mid = m["id"]
+            by_id[mid] = m
+            index_by_id[mid] = idx
+            cid = m.get("client_id")
+            if isinstance(cid, str) and cid and m.get("role") == "user":
+                by_client_id[cid] = mid
+            if m.get("status") == "pending":
+                pending_ids.add(mid)
+            raw_ts = m.get("created_at")
+            if isinstance(raw_ts, (int, float)):
+                f_ts = float(raw_ts)
+                if f_ts > max_ts:
+                    max_ts = f_ts
+        self._by_id = by_id
+        self._index_by_id = index_by_id
+        self._by_client_id = by_client_id
+        self._pending_ids = pending_ids
+        self._max_ts = max_ts
+        self._search_cache.clear()
+
+    def _recompute_max_ts_locked(self) -> None:
+        max_ts = 0.0
+        for m in self._messages:
+            raw_ts = m.get("created_at")
+            if isinstance(raw_ts, (int, float)):
+                f_ts = float(raw_ts)
+                if f_ts > max_ts:
+                    max_ts = f_ts
+        self._max_ts = max_ts
 
     def _load(self) -> None:
         if not os.path.exists(self.path):
@@ -673,13 +717,12 @@ class ChatHistoryStore:
             return
 
         self._messages = [by_id[mid] for mid in ordered_ids]
-        self._by_id = by_id
-        self._by_client_id = {}
-        for m in self._messages:
-            cid = m.get("client_id")
-            if isinstance(cid, str) and cid and m.get("role") == "user":
-                self._by_client_id[cid] = m["id"]
         self._line_count = line_count
+        try:
+            self._file_size = os.path.getsize(self.path)
+        except OSError:
+            self._file_size = 0
+        self._parent_ensured = True
 
         # Recover any leftover pending assistant messages or queued user messages from an earlier crash/restart.
         recovered: list[dict[str, Any]] = []
@@ -691,14 +734,17 @@ class ChatHistoryStore:
             elif m.get("role") == "user" and m.get("queued"):
                 m["queued"] = False
                 recovered.append(dict(m))
+        self._rebuild_indexes_locked()
         if recovered:
             for rec in recovered:
                 self._append_raw_locked(rec)
 
     def _append_raw_locked(self, record: dict[str, Any]) -> None:
-        parent = os.path.dirname(self.path)
-        if parent:
-            os.makedirs(parent, mode=0o700, exist_ok=True)
+        if not self._parent_ensured:
+            parent = os.path.dirname(self.path)
+            if parent:
+                os.makedirs(parent, mode=0o700, exist_ok=True)
+            self._parent_ensured = True
         line = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
@@ -706,29 +752,31 @@ class ChatHistoryStore:
         finally:
             os.close(fd)
         self._line_count += 1
+        self._file_size += len(line)
         self._maybe_compact_locked()
 
     def _maybe_compact_locked(self) -> None:
+        if self._line_count <= self.max_lines and self._file_size <= self.max_bytes:
+            return
         try:
             size = os.path.getsize(self.path)
         except OSError:
-            size = 0
+            size = self._file_size
+        self._file_size = size
         if self._line_count <= self.max_lines and size <= self.max_bytes:
             return
         kept = self._messages[-self.keep_messages :]
         self._messages = kept
-        self._by_id = {m["id"]: m for m in kept}
-        self._by_client_id = {
-            m["client_id"]: m["id"]
-            for m in kept
-            if isinstance(m.get("client_id"), str) and m.get("client_id") and m.get("role") == "user"
-        }
+        self._rebuild_indexes_locked()
         tmp = f"{self.path}.{os.getpid()}.{threading.get_ident()}.tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        written_bytes = 0
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 for m in kept:
-                    f.write(json.dumps(m, ensure_ascii=False, separators=(",", ":")) + "\n")
+                    s = json.dumps(m, ensure_ascii=False, separators=(",", ":")) + "\n"
+                    f.write(s)
+                    written_bytes += len(s.encode("utf-8"))
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, self.path)
@@ -739,16 +787,25 @@ class ChatHistoryStore:
                 pass
             raise
         self._line_count = len(kept)
+        self._file_size = written_bytes
 
     def append_memory(self, message: dict[str, Any]) -> dict[str, Any]:
         """Append message to in-memory state immediately without blocking on disk I/O."""
         rec = dict(message)
         with self._lock:
+            mid = rec["id"]
+            self._index_by_id[mid] = len(self._messages)
             self._messages.append(rec)
-            self._by_id[rec["id"]] = rec
+            self._by_id[mid] = rec
             cid = rec.get("client_id")
             if isinstance(cid, str) and cid and rec.get("role") == "user":
-                self._by_client_id[cid] = rec["id"]
+                self._by_client_id[cid] = mid
+            if rec.get("status") == "pending":
+                self._pending_ids.add(mid)
+            raw_ts = rec.get("created_at")
+            if isinstance(raw_ts, (int, float)) and float(raw_ts) > self._max_ts:
+                self._max_ts = float(raw_ts)
+            self._search_cache.pop(mid, None)
             return dict(rec)
 
     def persist_record(self, record: dict[str, Any]) -> None:
@@ -759,11 +816,19 @@ class ChatHistoryStore:
     def append(self, message: dict[str, Any]) -> dict[str, Any]:
         rec = dict(message)
         with self._lock:
+            mid = rec["id"]
+            self._index_by_id[mid] = len(self._messages)
             self._messages.append(rec)
-            self._by_id[rec["id"]] = rec
+            self._by_id[mid] = rec
             cid = rec.get("client_id")
             if isinstance(cid, str) and cid and rec.get("role") == "user":
-                self._by_client_id[cid] = rec["id"]
+                self._by_client_id[cid] = mid
+            if rec.get("status") == "pending":
+                self._pending_ids.add(mid)
+            raw_ts = rec.get("created_at")
+            if isinstance(raw_ts, (int, float)) and float(raw_ts) > self._max_ts:
+                self._max_ts = float(raw_ts)
+            self._search_cache.pop(mid, None)
             self._append_raw_locked(rec)
             return dict(rec)
 
@@ -772,21 +837,26 @@ class ChatHistoryStore:
             existing = self._by_id.get(msg_id)
             if existing is None:
                 return None
+            prev_ts = existing.get("created_at")
             existing.update(fields)
+            if existing.get("status") == "pending":
+                self._pending_ids.add(msg_id)
+            else:
+                self._pending_ids.discard(msg_id)
+            if "created_at" in fields:
+                new_ts = existing.get("created_at")
+                if isinstance(new_ts, (int, float)) and float(new_ts) >= self._max_ts:
+                    self._max_ts = float(new_ts)
+                elif isinstance(prev_ts, (int, float)) and float(prev_ts) >= self._max_ts:
+                    self._recompute_max_ts_locked()
+            self._search_cache.pop(msg_id, None)
             snap = dict(existing)
             self._append_raw_locked(snap)
             return snap
 
     def latest_timestamp(self) -> float:
         with self._lock:
-            return max(
-                (
-                    float(m.get("created_at") or 0.0)
-                    for m in self._messages
-                    if isinstance(m.get("created_at"), (int, float))
-                ),
-                default=0.0,
-            )
+            return self._max_ts
 
     def reposition_to_end(
         self,
@@ -799,25 +869,37 @@ class ChatHistoryStore:
         if not msg_id:
             return None
         with self._lock:
-            idx = next((i for i, m in enumerate(self._messages) if m.get("id") == msg_id), None)
+            idx = self._index_by_id.get(msg_id)
+            if idx is None or idx >= len(self._messages) or self._messages[idx].get("id") != msg_id:
+                idx = next((i for i, m in enumerate(self._messages) if m.get("id") == msg_id), None)
             if idx is None:
                 return None
             existing = self._messages.pop(idx)
-            last_ts = max(
-                (
-                    float(m.get("created_at") or 0.0)
-                    for m in self._messages
-                    if isinstance(m.get("created_at"), (int, float))
-                ),
-                default=0.0,
-            )
             raw_cur_ts = existing.get("created_at")
             cur_ts = float(raw_cur_ts) if isinstance(raw_cur_ts, (int, float)) else 0.0
+            if not self._messages:
+                last_ts = 0.0
+            elif cur_ts < self._max_ts:
+                last_ts = self._max_ts
+            else:
+                self._recompute_max_ts_locked()
+                last_ts = self._max_ts
             base_ts = float(created_at) if created_at is not None else cur_ts
             new_ts = max(base_ts, last_ts + 0.001) if self._messages else base_ts
             existing.update(fields)
             existing["created_at"] = new_ts
             self._messages.append(existing)
+            for i in range(idx, len(self._messages)):
+                self._index_by_id[self._messages[i]["id"]] = i
+            if existing.get("status") == "pending":
+                self._pending_ids.add(msg_id)
+            else:
+                self._pending_ids.discard(msg_id)
+            if new_ts > self._max_ts or not self._messages:
+                self._max_ts = new_ts
+            else:
+                self._max_ts = max(last_ts, new_ts)
+            self._search_cache.pop(msg_id, None)
             snap = dict(existing)
             disk_rec = dict(snap)
             disk_rec["_repositioned"] = True
@@ -857,21 +939,23 @@ class ChatHistoryStore:
     ) -> tuple[list[dict[str, Any]], bool]:
         lim = max(1, min(MAX_LIMIT, int(limit)))
         with self._lock:
+            n_total = len(self._messages)
             if before:
-                idx = next((i for i, m in enumerate(self._messages) if m["id"] == before), None)
+                idx = self._index_by_id.get(before)
                 if idx is None:
                     return [], False
-                window = self._messages[:idx]
+                win_len = idx
             else:
-                window = self._messages
+                win_len = n_total
             if include_id:
-                target_idx = next((i for i, m in enumerate(window) if m.get("id") == include_id), None)
-                if target_idx is not None:
-                    start = max(0, min(len(window) - lim, target_idx - 10))
-                    chunk = window[start:]
+                target_idx = self._index_by_id.get(include_id)
+                if target_idx is not None and target_idx < win_len:
+                    start = max(0, min(win_len - lim, target_idx - 10))
+                    chunk = self._messages[start:win_len]
                     return [dict(m) for m in chunk], start > 0
-            has_more = len(window) > lim
-            chunk = window[-lim:]
+            has_more = win_len > lim
+            start = max(0, win_len - lim)
+            chunk = self._messages[start:win_len]
             return [dict(m) for m in chunk], has_more
 
     def get_messages_after(
@@ -883,14 +967,17 @@ class ChatHistoryStore:
         """Return (messages, has_more, after_found) for delta sync after `after_id`."""
         lim = max(1, min(MAX_LIMIT, int(limit)))
         with self._lock:
-            idx = next((i for i, m in enumerate(self._messages) if m.get("id") == after_id), None)
+            idx = self._index_by_id.get(after_id)
             if idx is None:
                 has_more = len(self._messages) > lim
                 return [dict(m) for m in self._messages[-lim:]], has_more, False
-            tail = self._messages[idx + 1 :]
-            if len(tail) > lim:
-                return [dict(m) for m in tail[-lim:]], True, True
-            return [dict(m) for m in tail], idx > 0, True
+            tail_start = idx + 1
+            tail_len = len(self._messages) - tail_start
+            if tail_len == 0:
+                return [], idx > 0, True
+            if tail_len > lim:
+                return [dict(m) for m in self._messages[-lim:]], True, True
+            return [dict(m) for m in self._messages[tail_start:]], idx > 0, True
 
     def search(
         self,
@@ -903,34 +990,63 @@ class ChatHistoryStore:
         if not q:
             return [], 0
         q_low = q.lower()
+        q_len = len(q)
         lim = max(1, min(MAX_LIMIT, int(limit)))
         all_matches: list[dict[str, Any]] = []
         with self._lock:
-            snapshot = list(self._messages)
-        for m in snapshot:
-            if m.get("role") == "system" or m.get("status") == "pending":
-                continue
-            text = str(m.get("text") or "")
-            err = str(m.get("error") or "")
-            att_names = [
-                str(a.get("name") or "")
-                for a in (m.get("attachments") or [])
-                if isinstance(a, dict) and a.get("name")
-            ]
-            haystacks = [s for s in (text, err, " ".join(att_names)) if s]
-            if not haystacks:
-                continue
+            entries: list[tuple[str, str, str, float, tuple[tuple[str, str], ...]]] = []
+            cache = self._search_cache
+            for m in self._messages:
+                role = m.get("role")
+                if role == "system" or m.get("status") == "pending":
+                    continue
+                mid = str(m["id"])
+                cached_h = cache.get(mid)
+                if cached_h is None:
+                    h_list: list[tuple[str, str]] = []
+                    text = m.get("text")
+                    if text:
+                        ts = str(text)
+                        h_list.append((ts, ts.lower()))
+                    err = m.get("error")
+                    if err:
+                        es = str(err)
+                        h_list.append((es, es.lower()))
+                    atts = m.get("attachments")
+                    if atts:
+                        att_names = [
+                            str(a["name"])
+                            for a in atts
+                            if isinstance(a, dict) and a.get("name")
+                        ]
+                        if att_names:
+                            joined_att = " ".join(att_names)
+                            h_list.append((joined_att, joined_att.lower()))
+                    cached_h = tuple(h_list)
+                    cache[mid] = cached_h
+                if cached_h:
+                    entries.append(
+                        (
+                            mid,
+                            str(role or "assistant"),
+                            str(m.get("engine") or "claude"),
+                            float(m.get("created_at") or 0.0),
+                            cached_h,
+                        )
+                    )
+        for mid, role, eng, created_at, haystacks in entries:
             combined_count = 0
             snippet = ""
-            for h in haystacks:
-                h_low = h.lower()
+            for h, h_low in haystacks:
+                if q_low not in h_low:
+                    continue
                 c = h_low.count(q_low)
                 if c > 0:
                     combined_count += c
                     if not snippet:
                         pos = h_low.find(q_low)
                         start = max(0, pos - 48)
-                        end = min(len(h), pos + len(q) + 72)
+                        end = min(len(h), pos + q_len + 72)
                         raw_snip = " ".join(h[start:end].split())
                         if start > 0:
                             raw_snip = "…" + raw_snip
@@ -940,10 +1056,10 @@ class ChatHistoryStore:
             if combined_count > 0:
                 all_matches.append(
                     {
-                        "id": str(m["id"]),
-                        "role": str(m.get("role") or "assistant"),
-                        "engine": str(m.get("engine") or "claude"),
-                        "created_at": float(m.get("created_at") or 0.0),
+                        "id": mid,
+                        "role": role,
+                        "engine": eng,
+                        "created_at": created_at,
                         "snippet": snippet,
                         "match_count": combined_count,
                     }
@@ -953,13 +1069,15 @@ class ChatHistoryStore:
 
     def has_pending(self) -> bool:
         with self._lock:
-            return any(m.get("status") == "pending" for m in self._messages)
+            return bool(self._pending_ids)
 
     def remove_pending_assistant_for(self, user_id: str) -> str | None:
         """Remove a paired pending assistant placeholder for a steered user message, if any."""
         if not user_id:
             return None
         with self._lock:
+            if not self._pending_ids:
+                return None
             idx = next(
                 (
                     i
@@ -975,6 +1093,14 @@ class ChatHistoryStore:
             removed = self._messages.pop(idx)
             aid = str(removed["id"])
             self._by_id.pop(aid, None)
+            self._index_by_id.pop(aid, None)
+            self._pending_ids.discard(aid)
+            self._search_cache.pop(aid, None)
+            for i in range(idx, len(self._messages)):
+                self._index_by_id[self._messages[i]["id"]] = i
+            raw_ts = removed.get("created_at")
+            if isinstance(raw_ts, (int, float)) and float(raw_ts) >= self._max_ts:
+                self._recompute_max_ts_locked()
             self._append_raw_locked({"id": aid, "_deleted": True})
             return aid
 
@@ -983,14 +1109,24 @@ class ChatHistoryStore:
         if not msg_id:
             return None
         with self._lock:
-            idx = next((i for i, m in enumerate(self._messages) if m.get("id") == msg_id), None)
+            idx = self._index_by_id.get(msg_id)
+            if idx is None or idx >= len(self._messages) or self._messages[idx].get("id") != msg_id:
+                idx = next((i for i, m in enumerate(self._messages) if m.get("id") == msg_id), None)
             if idx is None:
                 return None
             removed = self._messages.pop(idx)
             self._by_id.pop(msg_id, None)
+            self._index_by_id.pop(msg_id, None)
+            self._pending_ids.discard(msg_id)
+            self._search_cache.pop(msg_id, None)
+            for i in range(idx, len(self._messages)):
+                self._index_by_id[self._messages[i]["id"]] = i
             cid = removed.get("client_id")
             if isinstance(cid, str) and cid and self._by_client_id.get(cid) == msg_id:
                 self._by_client_id.pop(cid, None)
+            raw_ts = removed.get("created_at")
+            if isinstance(raw_ts, (int, float)) and float(raw_ts) >= self._max_ts:
+                self._recompute_max_ts_locked()
             self._append_raw_locked({"id": msg_id, "_deleted": True})
             return dict(removed)
 
@@ -1069,14 +1205,19 @@ class T3DeliveryStateStore:
         *,
         max_message_ids: int = _DELIVERED_MSG_ID_LIMIT,
         max_run_ids: int = _DELIVERED_RUN_ID_LIMIT,
+        cursor_save_interval_s: float = 2.0,
     ) -> None:
         self.path = os.path.abspath(os.path.expanduser(path or CHAT_DELIVERY_STATE_FILE))
         self.max_message_ids = max(16, int(max_message_ids))
         self.max_run_ids = max(16, int(max_run_ids))
+        self._cursor_save_interval_s = max(0.0, float(cursor_save_interval_s))
         self._lock = threading.Lock()
         self._threads: dict[str, dict[str, Any]] = {}
         self._stream_cursor: str | None = None
         self._stream_thread_ids: list[str] = []
+        self._cursor_dirty = False
+        self._last_cursor_save_mono = 0.0
+        self._parent_ensured = False
         self._load()
 
     def _empty_entry(self) -> dict[str, Any]:
@@ -1154,9 +1295,11 @@ class T3DeliveryStateStore:
             self._threads[tid.strip()] = entry
 
     def _save_locked(self) -> None:
-        parent = os.path.dirname(self.path)
-        if parent:
-            os.makedirs(parent, mode=0o700, exist_ok=True)
+        if not self._parent_ensured:
+            parent = os.path.dirname(self.path)
+            if parent:
+                os.makedirs(parent, mode=0o700, exist_ok=True)
+            self._parent_ensured = True
         payload = {
             "stream_cursor": self._stream_cursor,
             "stream_thread_ids": list(self._stream_thread_ids),
@@ -1170,13 +1313,18 @@ class T3DeliveryStateStore:
                 for tid, entry in self._threads.items()
             },
         }
+        raw = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         tmp = f"{self.path}.{os.getpid()}.{threading.get_ident()}.tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
-                f.write("\n")
-                f.flush()
+            try:
+                view = memoryview(raw)
+                written = 0
+                total = len(raw)
+                while written < total:
+                    written += os.write(fd, view[written:])
+            finally:
+                os.close(fd)
             os.replace(tmp, self.path)
         except Exception:
             try:
@@ -1184,6 +1332,8 @@ class T3DeliveryStateStore:
             except OSError:
                 pass
             raise
+        self._cursor_dirty = False
+        self._last_cursor_save_mono = time.monotonic()
 
     def has_message(self, thread_id: str, message_id: str) -> bool:
         if not thread_id or not message_id:
@@ -1457,6 +1607,80 @@ class T3DeliveryStateStore:
                 except OSError:
                     pass
 
+    def claim_messages_and_consume(
+        self,
+        thread_id: str,
+        message_id_groups: list[list[str]],
+        *,
+        run_ids: Iterable[str] = (),
+        all_message_ids: Iterable[str] = (),
+        max_position: int | None = None,
+    ) -> list[int]:
+        """Atomically claim multiple message-ID groups and record run consumption in a single disk save.
+
+        Returns the list of indices into `message_id_groups` that were newly claimed.
+        """
+        if not thread_id:
+            return []
+        claimed_indices: list[int] = []
+        with self._lock:
+            entry = self._entry_locked(thread_id)
+            msg_set = entry["_msg_set"]
+            changed = False
+            for idx, mids in enumerate(message_id_groups):
+                cleaned: list[str] = []
+                for mid in mids:
+                    if isinstance(mid, str) and mid.strip():
+                        s = mid.strip()
+                        if s not in cleaned:
+                            cleaned.append(s)
+                if not cleaned:
+                    claimed_indices.append(idx)
+                    continue
+                if any(m in msg_set for m in cleaned):
+                    continue
+                for m in cleaned:
+                    if _bounded_append_unique(
+                        entry["delivered_message_ids"],
+                        msg_set,
+                        m,
+                        self.max_message_ids,
+                    ):
+                        changed = True
+                claimed_indices.append(idx)
+            for rid in run_ids:
+                if isinstance(rid, str) and rid.strip():
+                    rid_s = rid.strip()
+                    if _bounded_append_unique(
+                        entry["delivered_run_ids"],
+                        entry["_run_set"],
+                        rid_s,
+                        self.max_run_ids,
+                    ):
+                        changed = True
+                    if entry["submitted_runs"].pop(rid_s, None) is not None:
+                        changed = True
+            for mid in all_message_ids:
+                if isinstance(mid, str) and mid.strip():
+                    if _bounded_append_unique(
+                        entry["delivered_message_ids"],
+                        msg_set,
+                        mid.strip(),
+                        self.max_message_ids,
+                    ):
+                        changed = True
+            if isinstance(max_position, int):
+                prev = entry["last_position"]
+                if prev is None or max_position > prev:
+                    entry["last_position"] = max_position
+                    changed = True
+            if changed or self._cursor_dirty:
+                try:
+                    self._save_locked()
+                except OSError:
+                    pass
+        return claimed_indices
+
     def get_stream_cursor(self, thread_ids: list[str]) -> str | None:
         norm = sorted(t.strip() for t in thread_ids if isinstance(t, str) and t.strip())
         with self._lock:
@@ -1464,7 +1688,13 @@ class T3DeliveryStateStore:
                 return self._stream_cursor
             return None
 
-    def set_stream_cursor(self, thread_ids: list[str], cursor: str | None) -> None:
+    def set_stream_cursor(
+        self,
+        thread_ids: list[str],
+        cursor: str | None,
+        *,
+        immediate: bool = False,
+    ) -> None:
         norm = sorted(t.strip() for t in thread_ids if isinstance(t, str) and t.strip())
         cur_clean = cursor.strip() if isinstance(cursor, str) and cursor.strip() else None
         with self._lock:
@@ -1472,6 +1702,27 @@ class T3DeliveryStateStore:
                 return
             self._stream_cursor = cur_clean
             self._stream_thread_ids = norm
+            now_mono = time.monotonic()
+            should_save = (
+                immediate
+                or cur_clean is None
+                or self._cursor_save_interval_s <= 0.0
+                or self._last_cursor_save_mono <= 0.0
+                or (now_mono - self._last_cursor_save_mono) >= self._cursor_save_interval_s
+            )
+            if should_save:
+                try:
+                    self._save_locked()
+                except OSError:
+                    self._cursor_dirty = True
+            else:
+                self._cursor_dirty = True
+
+    def flush(self) -> None:
+        """Persist any coalesced stream cursor updates to disk immediately."""
+        with self._lock:
+            if not self._cursor_dirty:
+                return
             try:
                 self._save_locked()
             except OSError:
@@ -1670,6 +1921,8 @@ class T3RunCoordinator:
 # ---------------------------------------------------------------- Unified T3 thread state & wake helpers
 
 _THREADS_FILE_LOCK = threading.Lock()
+_JSON_DICT_CACHE_LOCK = threading.Lock()
+_JSON_DICT_CACHE: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
 
 
 def _legacy_thread_file_for(engine: str) -> str:
@@ -1677,19 +1930,45 @@ def _legacy_thread_file_for(engine: str) -> str:
 
 
 def _read_json_dict(path: str | Path) -> dict[str, Any]:
+    resolved = os.path.abspath(os.path.expanduser(str(path)))
     try:
-        raw = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
-        return raw if isinstance(raw, dict) else {}
+        st = os.stat(resolved)
+    except OSError:
+        with _JSON_DICT_CACHE_LOCK:
+            _JSON_DICT_CACHE.pop(resolved, None)
+        return {}
+    sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+    with _JSON_DICT_CACHE_LOCK:
+        cached = _JSON_DICT_CACHE.get(resolved)
+        if cached is not None and cached[0] == sig:
+            return dict(cached[1])
+    try:
+        raw = json.loads(Path(resolved).read_text(encoding="utf-8"))
+        out = raw if isinstance(raw, dict) else {}
     except Exception:
         return {}
+    with _JSON_DICT_CACHE_LOCK:
+        if len(_JSON_DICT_CACHE) > 64:
+            _JSON_DICT_CACHE.clear()
+        _JSON_DICT_CACHE[resolved] = (sig, out)
+    return dict(out)
 
 
 def _write_json_dict_atomic(path: str | Path, data: dict[str, Any]) -> None:
     target = Path(path).expanduser()
+    resolved = os.path.abspath(str(target))
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
     tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, target)
+    try:
+        st = os.stat(resolved)
+        sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+        with _JSON_DICT_CACHE_LOCK:
+            _JSON_DICT_CACHE[resolved] = (sig, dict(data))
+    except OSError:
+        with _JSON_DICT_CACHE_LOCK:
+            _JSON_DICT_CACHE.pop(resolved, None)
 
 
 def read_engine_thread_state(
@@ -1853,9 +2132,24 @@ def _format_t3_reasoning(text: str, max_len: int = MAX_PROGRESS_STEP_LEN) -> str
     return ""
 
 
+_UNSET_PARSED: Any = object()
+
+
+def _parse_json_object_text(text: str) -> dict[str, Any] | None:
+    if not text or not text.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 def format_t3_activity_item(
     item: dict[str, Any],
     max_len: int = MAX_PROGRESS_STEP_LEN,
+    *,
+    _parsed_text: Any = _UNSET_PARSED,
 ) -> tuple[str, str] | None:
     """Convert one T3 `view='activity'` item into `(kind, step_text)` or None to skip."""
     if not isinstance(item, dict):
@@ -1901,10 +2195,7 @@ def format_t3_activity_item(
 
     # Tool calls (`dynamic_tool`, `mcp_tool_call`, `tool_call`, `web_search`, `subagent`, etc.)
     if text.startswith("{"):
-        try:
-            parsed = json.loads(text)
-        except ValueError:
-            parsed = None
+        parsed = _parse_json_object_text(text) if _parsed_text is _UNSET_PARSED else _parsed_text
         if isinstance(parsed, dict):
             tname = str(parsed.get("toolName") or parsed.get("name") or "").strip()
             if tname:
@@ -2075,6 +2366,8 @@ def extract_html_render_from_activity_item(item: dict[str, Any]) -> dict[str, An
     if not isinstance(item, dict):
         return None
     item_type = str(item.get("type") or "").strip().lower()
+    if item_type in ("user_message", "checkpoint", "assistant_message", "reasoning", "command_execution", "file_change", "web_search"):
+        return None
     title_raw = str(item.get("title") or "").strip()
     text = str(item.get("text") or "").strip()
 
@@ -2087,11 +2380,10 @@ def extract_html_render_from_activity_item(item: dict[str, Any]) -> dict[str, An
             cand = item.get("input") or item.get("arguments")
             if isinstance(cand, dict):
                 payload = cand
-        if payload is None and text.startswith("{"):
-            try:
-                parsed = json.loads(text)
-            except ValueError:
-                parsed = None
+        if payload is None and text.startswith("{") and (
+            "html" in text or "HTML" in text or "Html" in text or "html_render" in title_raw.lower()
+        ):
+            parsed = _parse_json_object_text(text)
             if isinstance(parsed, dict):
                 tname = str(parsed.get("toolName") or parsed.get("name") or "").strip()
                 if _is_html_render_tool_name(tname):
@@ -2153,13 +2445,22 @@ def parse_t3_activity_step(
     max_len: int = MAX_PROGRESS_STEP_LEN,
 ) -> dict[str, Any] | None:
     """Parse one T3 `view='activity'` item into a rich structured step dict or None to skip."""
-    formatted = format_t3_activity_item(item, max_len=max_len)
+    if not isinstance(item, dict):
+        return None
+    item_type = str(item.get("type") or "").strip().lower()
+    if item_type in ("user_message", "checkpoint", "assistant_message", ""):
+        return None
+    text = str(item.get("text") or "").strip()
+    parsed_json = (
+        _parse_json_object_text(text)
+        if (item_type not in ("reasoning", "command_execution", "file_change", "web_search") and text.startswith("{"))
+        else None
+    )
+    formatted = format_t3_activity_item(item, max_len=max_len, _parsed_text=parsed_json)
     if formatted is None:
         return None
     kind, summary = formatted
-    item_type = str(item.get("type") or "").strip().lower()
     title = str(item.get("title") or "").strip()
-    text = str(item.get("text") or "").strip()
     raw_status = str(item.get("status") or "").strip().lower()
 
     if raw_status in _T3_IN_PROGRESS_STATUSES:
@@ -2193,28 +2494,24 @@ def parse_t3_activity_step(
         tool_name = tool_name or "Edit"
     elif item_type == "web_search":
         tool_name = tool_name or "WebSearch"
-    elif text.startswith("{"):
-        try:
-            parsed = json.loads(text)
-        except ValueError:
-            parsed = None
-        if isinstance(parsed, dict):
-            parsed_name = str(parsed.get("toolName") or parsed.get("name") or "").strip()
-            if parsed_name:
-                tool_name = parsed_name
-            tinput = parsed.get("input")
-            if not isinstance(tinput, dict):
-                tinput = parsed.get("arguments") if isinstance(parsed.get("arguments"), dict) else {}
-            if isinstance(tinput, dict) and tool_name.lower() in ("bash", "run_command", "shell"):
-                cmd_raw = _first_str(tinput, ("command", "CommandLine", "cmd"))
-                if cmd_raw:
-                    command = cmd_raw[: MAX_STEP_COMMAND_LEN - 1] + "…" if len(cmd_raw) > MAX_STEP_COMMAND_LEN else cmd_raw
-            if parsed.get("output") is not None:
-                output = _clean_step_output(parsed.get("output"))
-            elif parsed.get("result") is not None and not _is_html_render_tool_name(tool_name):
-                output = _clean_step_output(parsed.get("result"))
-            if parsed.get("isError") or parsed.get("error"):
-                step_status = "error"
+    elif isinstance(parsed_json, dict):
+        parsed = parsed_json
+        parsed_name = str(parsed.get("toolName") or parsed.get("name") or "").strip()
+        if parsed_name:
+            tool_name = parsed_name
+        tinput = parsed.get("input")
+        if not isinstance(tinput, dict):
+            tinput = parsed.get("arguments") if isinstance(parsed.get("arguments"), dict) else {}
+        if isinstance(tinput, dict) and tool_name.lower() in ("bash", "run_command", "shell"):
+            cmd_raw = _first_str(tinput, ("command", "CommandLine", "cmd"))
+            if cmd_raw:
+                command = cmd_raw[: MAX_STEP_COMMAND_LEN - 1] + "…" if len(cmd_raw) > MAX_STEP_COMMAND_LEN else cmd_raw
+        if parsed.get("output") is not None:
+            output = _clean_step_output(parsed.get("output"))
+        elif parsed.get("result") is not None and not _is_html_render_tool_name(tool_name):
+            output = _clean_step_output(parsed.get("result"))
+        if parsed.get("isError") or parsed.get("error"):
+            step_status = "error"
 
     if output is None and item.get("output") is not None:
         output = _clean_step_output(item.get("output"))
@@ -2328,33 +2625,62 @@ def _is_not_running_interrupt_error(exc: Exception) -> bool:
     )
 
 
+@functools.lru_cache(maxsize=256)
+def _inspect_callable_sig_cached(fn: Any, strip_first: bool = False) -> tuple[frozenset[str], bool, int, bool]:
+    """Return `(param_names, has_var_kw, positional_count, has_var_pos)` cached by callable."""
+    try:
+        params = list(inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError):
+        return frozenset(), False, 0, False
+    if strip_first and params:
+        params = params[1:]
+    names = frozenset(p.name for p in params)
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+    has_var_pos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+    return names, has_var_kw, len(params), has_var_pos
+
+
+def _inspect_callable_sig(cb: Any) -> tuple[frozenset[str], bool, int, bool]:
+    if cb is None:
+        return frozenset(), False, 0, False
+    # For bound methods, inspect the underlying function to avoid holding instance refs in LRU cache,
+    # stripping the bound `self`/`cls` parameter so names and counts match `inspect.signature(cb)`.
+    underlying = getattr(cb, "__func__", None)
+    if underlying is not None:
+        try:
+            return _inspect_callable_sig_cached(underlying, True)
+        except TypeError:
+            pass
+    try:
+        return _inspect_callable_sig_cached(cb, False)
+    except TypeError:
+        try:
+            params = list(inspect.signature(cb).parameters.values())
+        except (TypeError, ValueError):
+            return frozenset(), False, 0, False
+        return (
+            frozenset(p.name for p in params),
+            any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params),
+            len(params),
+            any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params),
+        )
+
+
 def _callback_accepts_step_id(cb: Callable[..., None] | None) -> tuple[bool, bool]:
     """Return (accepts_step_id_kwarg, accepts_3rd_positional)."""
     if cb is None:
         return False, False
-    try:
-        params = list(inspect.signature(cb).parameters.values())
-    except (TypeError, ValueError):
-        return False, False
-    has_kw = any(
-        p.kind == inspect.Parameter.VAR_KEYWORD or p.name == "step_id"
-        for p in params
-    )
-    has_pos3 = len(params) >= 3 or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+    names, has_var_kw, n_params, has_var_pos = _inspect_callable_sig(cb)
+    has_kw = has_var_kw or ("step_id" in names)
+    has_pos3 = n_params >= 3 or has_var_pos
     return has_kw, has_pos3
 
 
 def _callback_accepts_kwarg(cb: Callable[..., None] | None, kw_name: str) -> bool:
     if cb is None:
         return False
-    try:
-        params = list(inspect.signature(cb).parameters.values())
-    except (TypeError, ValueError):
-        return False
-    return any(
-        p.kind == inspect.Parameter.VAR_KEYWORD or p.name == kw_name
-        for p in params
-    )
+    names, has_var_kw, _, _ = _inspect_callable_sig(cb)
+    return has_var_kw or (kw_name in names)
 
 
 @dataclasses.dataclass
@@ -2883,6 +3209,7 @@ class T3ThreadAdapter:
         seen_finalized_messages: set[str] | None = None,
         allow_finalize_assistant: bool = True,
         accepts_delta_key: bool = False,
+        seen_done_items: set[str] | None = None,
     ) -> int:
         """Fetch incremental T3 activity items and forward steps, html_renders, deltas & finalized mid-turn messages.
 
@@ -3035,6 +3362,13 @@ class T3ThreadAdapter:
                                             pass
                     continue
 
+                raw_id = item.get("itemId")
+                item_id = str(raw_id) if isinstance(raw_id, str) and raw_id else (
+                    f"pos:{pos}" if isinstance(pos, int) else None
+                )
+                if not is_in_progress and seen_done_items is not None and item_id is not None and item_id in seen_done_items:
+                    continue
+
                 if on_html_render is not None:
                     render = extract_html_render_from_activity_item(item)
                     if render is not None:
@@ -3049,19 +3383,21 @@ class T3ThreadAdapter:
                                 pass
 
                 if on_step is None:
+                    if not is_in_progress and seen_done_items is not None and item_id is not None:
+                        seen_done_items.add(item_id)
                     continue
                 parsed_step = parse_t3_activity_step(item)
                 if parsed_step is None:
+                    if not is_in_progress and seen_done_items is not None and item_id is not None:
+                        seen_done_items.add(item_id)
                     continue
                 kind = str(parsed_step["kind"])
                 step_text = str(parsed_step["text"])
-                raw_id = item.get("itemId")
-                item_id = str(raw_id) if isinstance(raw_id, str) and raw_id else (
-                    f"pos:{pos}" if isinstance(pos, int) else None
-                )
                 dedupe_val = f"{step_text}|{parsed_step.get('status')}|{len(str(parsed_step.get('output') or ''))}"
                 if item_id is not None:
                     if seen_items.get(item_id) == dedupe_val:
+                        if not is_in_progress and seen_done_items is not None:
+                            seen_done_items.add(item_id)
                         continue
                     seen_items[item_id] = dedupe_val
 
@@ -3076,6 +3412,8 @@ class T3ThreadAdapter:
                         on_step(step_text, kind)
                 except Exception:
                     pass
+                if not is_in_progress and seen_done_items is not None and item_id is not None:
+                    seen_done_items.add(item_id)
 
             if hit_in_progress:
                 break
@@ -3577,6 +3915,7 @@ class T3ThreadAdapter:
             "prev_latest_run_id": prev_latest_run_id,
             "allow_poll": True,
         }
+        seen_done_activity_items: set[str] = set()
         stop_poller = threading.Event()
         poller_thread: threading.Thread | None = None
 
@@ -3627,6 +3966,7 @@ class T3ThreadAdapter:
                             seen_finalized_messages=seen_finalized_messages,
                             allow_finalize_assistant=True,
                             accepts_delta_key=accepts_delta_key,
+                            seen_done_items=seen_done_activity_items,
                         )
                         with poll_lock:
                             if new_pos > shared_state["activity_pos"]:
@@ -3810,6 +4150,7 @@ class T3ThreadAdapter:
                             seen_finalized_messages=seen_finalized_messages,
                             allow_finalize_assistant=(not run_settled_now),
                             accepts_delta_key=accepts_delta_key,
+                            seen_done_items=seen_done_activity_items,
                         )
                         shared_state["activity_pos"] = cur_pos
                         activity_pos = cur_pos
@@ -5446,9 +5787,14 @@ class ChatManager:
         self._event_ring: collections.deque[tuple[int, str, dict[str, Any]]] = collections.deque(
             maxlen=SSE_EVENT_RING_SIZE
         )
+        self._frame_cache: collections.OrderedDict[int, bytes] = collections.OrderedDict()
+        self._frame_cache_max = SSE_EVENT_RING_SIZE * 2
         self._last_prewarm: dict[str, float] = {}
         self._t3_busy_cache_ttl = max(0.0, float(t3_busy_cache_ttl))
         self._t3_busy_cache: dict[str, dict[str, Any]] = {}
+        self._t3_busy_inflight: dict[tuple[str, str], threading.Event] = {}
+        self._upload_index_lock = threading.Lock()
+        self._upload_index: dict[str, tuple[str, str]] = {}
         self._ext_activity_poll_interval = max(0.02, float(external_activity_poll_interval))
         self._ext_idle_probe_interval = max(0.05, float(external_idle_probe_interval))
         self._ext_progress: dict[str, dict[str, Any]] = {}
@@ -5600,6 +5946,7 @@ class ChatManager:
                 "raw_steps": [],
                 "step_index_by_id": {},
                 "seen_items": {},
+                "seen_done_items": set(),
                 "html_renders": [],
                 "html_render_index_by_id": {},
                 "seen_html_renders": {},
@@ -5862,6 +6209,14 @@ class ChatManager:
                         self._emit("delta", payload_d)
                 continue
 
+            raw_id = item.get("itemId")
+            step_id = str(raw_id) if isinstance(raw_id, str) and raw_id else (
+                f"pos:{pos}" if isinstance(pos, int) else None
+            )
+            seen_done = st.setdefault("seen_done_items", set())
+            if not is_in_progress and step_id is not None and step_id in seen_done:
+                continue
+
             render = extract_html_render_from_activity_item(item)
             if render is not None:
                 rrid = render["id"]
@@ -5876,14 +6231,14 @@ class ChatManager:
 
             parsed_step = parse_t3_activity_step(item)
             if parsed_step is None:
+                if not is_in_progress and step_id is not None:
+                    seen_done.add(step_id)
                 continue
-            raw_id = item.get("itemId")
-            step_id = str(raw_id) if isinstance(raw_id, str) and raw_id else (
-                f"pos:{pos}" if isinstance(pos, int) else None
-            )
             dedupe_val = f"{parsed_step['text']}|{parsed_step.get('status')}|{len(str(parsed_step.get('output') or ''))}"
             if step_id is not None:
                 if st["seen_items"].get(step_id) == dedupe_val:
+                    if not is_in_progress:
+                        seen_done.add(step_id)
                     continue
                 st["seen_items"][step_id] = dedupe_val
             now_epoch = float(self.clock())
@@ -5909,6 +6264,8 @@ class ChatManager:
                 st["raw_steps"].append(step_entry)
                 if step_id:
                     st["step_index_by_id"][step_id] = len(st["raw_steps"]) - 1
+            if not is_in_progress and step_id is not None:
+                seen_done.add(step_id)
             steps_changed = True
 
         st["after_pos"] = cur_after
@@ -5933,7 +6290,7 @@ class ChatManager:
                         "progress": {
                             "engine": snap_prog["engine"],
                             "started": snap_prog["started"],
-                            "steps": [dict(s) for s in snap_prog["steps"]],
+                            "steps": snap_prog["steps"],
                         },
                         "ts": int(self.clock()),
                     },
@@ -6093,19 +6450,16 @@ class ChatManager:
         ext_t = self._ext_tail_thread
         if ext_t is not None and ext_t.is_alive() and ext_t is not threading.current_thread():
             ext_t.join(timeout=2.0)
+        self.delivery_store.flush()
 
     def _read_last_channel(self) -> str:
         path = self.last_channel_file or os.environ.get("PCAPI_LAST_CHANNEL_FILE") or LAST_CHANNEL_FILE
         if not path:
             return "app"
-        try:
-            raw = json.loads(Path(os.path.abspath(os.path.expanduser(path))).read_text(encoding="utf-8"))
-        except Exception:
-            return "app"
-        if isinstance(raw, dict):
-            ch = raw.get("channel")
-            if isinstance(ch, str) and ch in VALID_CHANNELS:
-                return ch
+        raw = _read_json_dict(path)
+        ch = raw.get("channel")
+        if isinstance(ch, str) and ch in VALID_CHANNELS:
+            return ch
         return "app"
 
     def _monotonic_now(self) -> float:
@@ -6249,20 +6603,18 @@ class ChatManager:
                 )
                 return False
 
-            # Atomically claim each undelivered message (and mark the run consumed).
-            claimed_entries: list[tuple[int, dict[str, Any], str]] = []
-            for idx, item, all_mids, it_text in undelivered_indexed:
-                if all_mids:
-                    if not self.delivery_store.claim_message(tid, all_mids):
-                        continue
-                claimed_entries.append((idx, item, it_text))
-
-            self.delivery_store.record_consumed(
+            # Atomically claim each undelivered message and mark the run consumed in a single disk save.
+            claimed_indices = self.delivery_store.claim_messages_and_consume(
                 tid,
+                [all_mids for _, _, all_mids, _ in undelivered_indexed],
                 run_ids=[rid],
-                message_ids=run_msgs.message_ids(),
+                all_message_ids=run_msgs.message_ids(),
                 max_position=run_msgs.max_position,
             )
+            claimed_entries: list[tuple[int, dict[str, Any], str]] = [
+                (undelivered_indexed[i][0], undelivered_indexed[i][1], undelivered_indexed[i][3])
+                for i in claimed_indices
+            ]
             if not claimed_entries:
                 return False
 
@@ -6434,6 +6786,23 @@ class ChatManager:
             self._subscribers.discard(q)
             self._seq_subscribers.discard(q)
 
+    def encode_sse_frame(self, event_id: int, event: str, payload: dict[str, Any]) -> bytes:
+        """Return pre-encoded UTF-8 SSE frame bytes for `event_id` (shared across subscribers/replays)."""
+        with self._lock:
+            cached = self._frame_cache.get(event_id)
+        if cached is not None:
+            return cached
+        frame = (
+            f"id: {event_id}\nevent: {event}\n"
+            f"data: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
+        ).encode("utf-8")
+        if event != "delta":
+            with self._lock:
+                self._frame_cache[event_id] = frame
+                while len(self._frame_cache) > self._frame_cache_max:
+                    self._frame_cache.popitem(last=False)
+        return frame
+
     def _emit(self, event: str, payload: dict[str, Any]) -> None:
         with self._lock:
             self._event_seq += 1
@@ -6444,6 +6813,15 @@ class ChatManager:
             seq_subs = list(self._seq_subscribers)
         if not subs and not seq_subs:
             return
+        if seq_subs:
+            frame = (
+                f"id: {seq}\nevent: {event}\n"
+                f"data: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
+            ).encode("utf-8")
+            with self._lock:
+                self._frame_cache[seq] = frame
+                while len(self._frame_cache) > self._frame_cache_max:
+                    self._frame_cache.popitem(last=False)
         if subs:
             item = (event, payload)
             for q in subs:
@@ -6523,6 +6901,9 @@ class ChatManager:
 
         now_mono = time.monotonic()
         prev_busy: bool | None = None
+        inflight_key = (eng, tid)
+        leader_ev: threading.Event | None = None
+        wait_ev: threading.Event | None = None
         with self._lock:
             cached = self._t3_busy_cache.get(eng)
             if cached is not None:
@@ -6542,22 +6923,58 @@ class ChatManager:
                         "busy_since": cached.get("busy_since"),
                         "thread_id": tid,
                     }
+            if not force:
+                existing_ev = self._t3_busy_inflight.get(inflight_key)
+                if existing_ev is not None:
+                    wait_ev = existing_ev
+                else:
+                    leader_ev = threading.Event()
+                    self._t3_busy_inflight[inflight_key] = leader_ev
+
+        if wait_ev is not None:
+            wait_ev.wait(timeout=5.0)
+            with self._lock:
+                cached_after = self._t3_busy_cache.get(eng)
+                if cached_after is not None and cached_after.get("thread_id") == tid:
+                    return {
+                        "busy": bool(cached_after.get("busy")),
+                        "busy_kind": cached_after.get("busy_kind"),
+                        "reason": cached_after.get("reason"),
+                        "active_run_id": cached_after.get("active_run_id"),
+                        "pending_bg_tasks": int(cached_after.get("pending_bg_tasks") or 0),
+                        "background_tasks": list(cached_after.get("background_tasks") or []),
+                        "busy_since": cached_after.get("busy_since"),
+                        "thread_id": tid,
+                    }
 
         try:
-            res = client.call_tool(
-                "t3_thread_read",
-                {"threadId": tid, "view": "activity", "limit": 1},
-            )
-            info = _extract_t3_thread_busy_info(res)
-            active_rid = info.get("active_run_id")
-            if (
-                info.get("busy")
-                and isinstance(active_rid, str)
-                and active_rid
-                and int(info.get("pending_bg_tasks") or 0) == 0
-                and info.get("work_state") != "waiting_for_children"
-                and self.delivery_store.has_run(tid, active_rid)
-            ):
+            try:
+                res = client.call_tool(
+                    "t3_thread_read",
+                    {"threadId": tid, "view": "activity", "limit": 1},
+                )
+                info = _extract_t3_thread_busy_info(res)
+                active_rid = info.get("active_run_id")
+                if (
+                    info.get("busy")
+                    and isinstance(active_rid, str)
+                    and active_rid
+                    and int(info.get("pending_bg_tasks") or 0) == 0
+                    and info.get("work_state") != "waiting_for_children"
+                    and self.delivery_store.has_run(tid, active_rid)
+                ):
+                    info = {
+                        "busy": False,
+                        "busy_kind": None,
+                        "reason": None,
+                        "active_run_id": None,
+                        "latest_run_id": None,
+                        "pending_bg_tasks": 0,
+                        "background_tasks": [],
+                        "work_state": "",
+                        "busy_since": None,
+                    }
+            except Exception:
                 info = {
                     "busy": False,
                     "busy_kind": None,
@@ -6569,66 +6986,60 @@ class ChatManager:
                     "work_state": "",
                     "busy_since": None,
                 }
-        except Exception:
-            info = {
-                "busy": False,
-                "busy_kind": None,
-                "reason": None,
-                "active_run_id": None,
-                "latest_run_id": None,
-                "pending_bg_tasks": 0,
-                "background_tasks": [],
-                "work_state": "",
-                "busy_since": None,
-            }
 
-        should_emit = False
-        queued_ids: list[str] = []
-        busy_since: float | None = None
-        with self._lock:
-            old = self._t3_busy_cache.get(eng)
-            if old is not None:
-                prev_busy = bool(old.get("busy"))
-            if info["busy"]:
-                parsed_since = info.get("busy_since")
-                if (
-                    old is not None
-                    and bool(old.get("busy"))
-                    and old.get("thread_id") == tid
-                    and isinstance(old.get("busy_since"), (int, float))
-                    and float(old["busy_since"]) > 0.0
-                ):
-                    new_active = info.get("active_run_id")
-                    old_active = old.get("active_run_id")
-                    new_latest = info.get("latest_run_id")
-                    old_latest = old.get("latest_run_id")
-                    if new_active:
-                        episode_changed = old_active is not None and new_active != old_active
-                    else:
-                        episode_changed = (
-                            bool(new_latest)
-                            and old_latest is not None
-                            and new_latest != old_latest
-                        )
-                    if episode_changed and isinstance(parsed_since, (int, float)) and float(parsed_since) > 0.0:
+            should_emit = False
+            queued_ids: list[str] = []
+            busy_since: float | None = None
+            with self._lock:
+                old = self._t3_busy_cache.get(eng)
+                if old is not None:
+                    prev_busy = bool(old.get("busy"))
+                if info["busy"]:
+                    parsed_since = info.get("busy_since")
+                    if (
+                        old is not None
+                        and bool(old.get("busy"))
+                        and old.get("thread_id") == tid
+                        and isinstance(old.get("busy_since"), (int, float))
+                        and float(old["busy_since"]) > 0.0
+                    ):
+                        new_active = info.get("active_run_id")
+                        old_active = old.get("active_run_id")
+                        new_latest = info.get("latest_run_id")
+                        old_latest = old.get("latest_run_id")
+                        if new_active:
+                            episode_changed = old_active is not None and new_active != old_active
+                        else:
+                            episode_changed = (
+                                bool(new_latest)
+                                and old_latest is not None
+                                and new_latest != old_latest
+                            )
+                        if episode_changed and isinstance(parsed_since, (int, float)) and float(parsed_since) > 0.0:
+                            busy_since = float(parsed_since)
+                        else:
+                            busy_since = float(old["busy_since"])
+                    elif isinstance(parsed_since, (int, float)) and float(parsed_since) > 0.0:
                         busy_since = float(parsed_since)
                     else:
-                        busy_since = float(old["busy_since"])
-                elif isinstance(parsed_since, (int, float)) and float(parsed_since) > 0.0:
-                    busy_since = float(parsed_since)
-                else:
-                    busy_since = float(self.clock())
-            entry = {
-                **info,
-                "busy_since": busy_since,
-                "thread_id": tid,
-                "checked_at": time.monotonic(),
-            }
-            self._t3_busy_cache[eng] = entry
-            if emit_on_change and old is not None and _busy_emit_sig(old) != _busy_emit_sig(entry):
-                if not self._local_running_locked():
-                    should_emit = True
-                    queued_ids = self._queued_message_ids_locked()
+                        busy_since = float(self.clock())
+                entry = {
+                    **info,
+                    "busy_since": busy_since,
+                    "thread_id": tid,
+                    "checked_at": time.monotonic(),
+                }
+                self._t3_busy_cache[eng] = entry
+                if emit_on_change and old is not None and _busy_emit_sig(old) != _busy_emit_sig(entry):
+                    if not self._local_running_locked():
+                        should_emit = True
+                        queued_ids = self._queued_message_ids_locked()
+        finally:
+            if leader_ev is not None:
+                with self._lock:
+                    if self._t3_busy_inflight.get(inflight_key) is leader_ev:
+                        self._t3_busy_inflight.pop(inflight_key, None)
+                leader_ev.set()
 
         if should_emit:
             self._emit(
@@ -6926,14 +7337,8 @@ class ChatManager:
 
     @staticmethod
     def _callable_accepts_param(fn: Any, param_name: str) -> bool:
-        try:
-            sig = inspect.signature(fn)
-        except (TypeError, ValueError):
-            return False
-        for param in sig.parameters.values():
-            if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == param_name:
-                return True
-        return False
+        names, has_var_kw, _, _ = _inspect_callable_sig(fn)
+        return has_var_kw or (param_name in names)
 
     @classmethod
     def _adapter_accepts_on_step(cls, adapter: Any) -> bool:
@@ -7179,7 +7584,7 @@ class ChatManager:
                         "progress": {
                             "engine": snap["engine"],
                             "started": snap["started"],
-                            "steps": [dict(s) for s in snap["steps"]],
+                            "steps": snap["steps"],
                         },
                         "ts": int(self.clock()),
                     },
@@ -7743,6 +8148,15 @@ class ChatManager:
     def _resolve_uploaded_file(self, att_id: str) -> tuple[str, str] | None:
         if not isinstance(att_id, str) or not _ATT_ID_RE.match(att_id):
             return None
+        with self._upload_index_lock:
+            cached = self._upload_index.get(att_id)
+        if cached is not None:
+            cand, orig_name = cached
+            if not os.path.islink(cand) and os.path.isfile(cand):
+                return cand, orig_name
+            with self._upload_index_lock:
+                if self._upload_index.get(att_id) == cached:
+                    self._upload_index.pop(att_id, None)
         if not os.path.isdir(self.uploads_dir):
             return None
         prefix = f"{att_id}_"
@@ -7755,7 +8169,12 @@ class ChatManager:
                 if not cand.startswith(root_real + os.sep):
                     continue
                 if os.path.isfile(cand):
-                    return cand, entry[len(prefix) :]
+                    result = (cand, entry[len(prefix) :])
+                    with self._upload_index_lock:
+                        if len(self._upload_index) >= 2048:
+                            self._upload_index.clear()
+                        self._upload_index[att_id] = result
+                    return result
         except OSError:
             return None
         return None
@@ -7789,6 +8208,14 @@ class ChatManager:
             except OSError:
                 pass
             raise
+        try:
+            real_dest = os.path.realpath(dest)
+            with self._upload_index_lock:
+                if len(self._upload_index) >= 2048:
+                    self._upload_index.clear()
+                self._upload_index[att_id] = (real_dest, safe_name)
+        except OSError:
+            pass
 
         return 200, {
             "id": att_id,

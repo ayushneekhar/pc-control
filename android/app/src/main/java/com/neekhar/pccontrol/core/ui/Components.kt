@@ -1,10 +1,8 @@
 package com.neekhar.pccontrol.core.ui
 
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -71,6 +69,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
@@ -159,6 +158,7 @@ fun PcCard(
 
     val interactiveModifier = if (isInteractive) {
         baseModifier
+            .pcPressScale(interactionSource = interactionSource, pressedScale = 0.98f)
             .hoverable(interactionSource = interactionSource)
             .pcPointerHand()
             .then(
@@ -245,6 +245,11 @@ fun PcListRow(
 
     val clickableModifier = if (isInteractive) {
         Modifier
+            .pcPressScale(
+                interactionSource = interactionSource,
+                pressedScale = 0.985f,
+                enabled = !selected,
+            )
             .hoverable(interactionSource = interactionSource)
             .pcPointerHand()
             .then(
@@ -374,6 +379,13 @@ fun PcStatStrip(
     )
     val baseModifier = modifier
         .fillMaxWidth()
+        .let { m ->
+            if (onClick != null) {
+                m.pcPressScale(interactionSource = interactionSource, pressedScale = 0.98f)
+            } else {
+                m
+            }
+        }
         .clip(shape)
         .background(bg)
         .let { m ->
@@ -421,9 +433,14 @@ fun PcStatStrip(
                     verticalAlignment = Alignment.Bottom,
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    Text(
+                    val valueColor by animateColorAsState(
+                        targetValue = item.valueColor ?: colors.text,
+                        animationSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, rememberReducedMotion()),
+                        label = "pcStatValueColor",
+                    )
+                    RollingNumberText(
                         text = item.value,
-                        color = item.valueColor ?: colors.text,
+                        color = valueColor,
                         style = type.metricValue,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -469,6 +486,13 @@ fun PcPill(
 
     Row(
         modifier = modifier
+            .let { m ->
+                if (onClick != null) {
+                    m.pcPressScale(interactionSource = interactionSource, pressedScale = 0.96f)
+                } else {
+                    m
+                }
+            }
             .clip(CircleShape)
             .background(bg)
             .let { m ->
@@ -573,20 +597,26 @@ fun PcFilterChip(
         selected -> colors.accent
         else -> colors.textDim
     }
+    val reducedMotion = rememberReducedMotion()
     val bg by animateColorAsState(
         targetValue = targetBg,
-        animationSpec = tween(durationMillis = 160),
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
         label = "pcFilterChipBg",
     )
     val fg by animateColorAsState(
         targetValue = targetFg,
-        animationSpec = tween(durationMillis = 160),
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
         label = "pcFilterChipFg",
     )
 
     Box(
         modifier = modifier
             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+            .pcPressScale(
+                interactionSource = interactionSource,
+                pressedScale = 0.96f,
+                enabled = enabled,
+            )
             .semantics { this.selected = selected }
             .hoverable(interactionSource = interactionSource, enabled = enabled)
             .pcPointerHand(enabled = enabled)
@@ -696,6 +726,11 @@ fun PcButton(
 
     Row(
         modifier = modifier
+            .pcPressScale(
+                interactionSource = interactionSource,
+                pressedScale = 0.97f,
+                enabled = isClickable,
+            )
             .hoverable(interactionSource = interactionSource, enabled = isClickable)
             .pcPointerHand(enabled = isClickable)
             .clickable(
@@ -859,6 +894,7 @@ fun <T> PcSegmentedControl(
     modifier: Modifier = Modifier,
 ) {
     val colors = PcTheme.colors
+    val reducedMotion = rememberReducedMotion()
     val count = options.size
     if (count == 0) return
 
@@ -884,10 +920,7 @@ fun <T> PcSegmentedControl(
         }
         val animatedOffset by animateDpAsState(
             targetValue = targetOffset,
-            animationSpec = spring(
-                dampingRatio = Spring.DampingRatioNoBouncy,
-                stiffness = Spring.StiffnessMediumLow,
-            ),
+            animationSpec = PcMotion.gentleSpec(reducedMotion),
             label = "pcSegmentPillOffset",
         )
 
@@ -919,13 +952,19 @@ fun <T> PcSegmentedControl(
                 )
                 val contentColor by animateColorAsState(
                     targetValue = if (isSelected) colors.text else colors.textDim,
-                    animationSpec = tween(durationMillis = 160),
+                    animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
                     label = "pcSegmentContentColor",
+                )
+                val iconScale by animateFloatAsState(
+                    targetValue = if (isSelected) 1.07f else 1f,
+                    animationSpec = PcMotion.snappySpec(reducedMotion),
+                    label = "pcSegmentIconScale",
                 )
                 Row(
                     modifier = Modifier
                         .weight(1f)
                         .height(segmentHeight)
+                        .pcPressScale(interactionSource = interactionSource, pressedScale = 0.97f)
                         .clip(RoundedCornerShape(PcDimens.RadiusSm))
                         .background(segHoverBg)
                         .hoverable(interactionSource = interactionSource)
@@ -945,7 +984,12 @@ fun <T> PcSegmentedControl(
                             imageVector = option.icon,
                             contentDescription = null,
                             tint = contentColor,
-                            modifier = Modifier.size(15.dp),
+                            modifier = Modifier
+                                .size(15.dp)
+                                .graphicsLayer {
+                                    scaleX = iconScale
+                                    scaleY = iconScale
+                                },
                         )
                     }
                     Text(
@@ -1377,7 +1421,13 @@ fun PcMeter(
     badThreshold: Float = 0.95f,
 ) {
     val colors = PcTheme.colors
+    val reducedMotion = rememberReducedMotion()
     val safeProgress = if (progress.isFinite()) progress.coerceIn(0f, 1f) else 0f
+    val animatedProgress by animateFloatAsState(
+        targetValue = safeProgress,
+        animationSpec = PcMotion.floatSpec(PcMotion.MeterDuration, reducedMotion),
+        label = "pcMeterProgress",
+    )
     val targetFill = color ?: when {
         safeProgress >= badThreshold -> colors.bad
         safeProgress >= warnThreshold -> colors.warn
@@ -1385,7 +1435,7 @@ fun PcMeter(
     }
     val fill by animateColorAsState(
         targetValue = targetFill,
-        animationSpec = tween(durationMillis = 180),
+        animationSpec = PcMotion.fadeSpec(PcMotion.CrossfadeSkeleton, reducedMotion),
         label = "pcMeterFillColor",
     )
 
@@ -1396,9 +1446,12 @@ fun PcMeter(
             .clip(CircleShape)
             .background(trackColor),
     ) {
-        if (safeProgress > 0f && maxWidth > 0.dp) {
+        if (animatedProgress > 0.001f && maxWidth > 0.dp) {
             val minWidth = minVisibleFillWidth.coerceAtMost(maxWidth)
-            val fillWidth = (maxWidth * safeProgress).coerceIn(minWidth, maxWidth)
+            val fillWidth = (maxWidth * animatedProgress).coerceIn(
+                if (safeProgress > 0f) minWidth else 0.dp,
+                maxWidth,
+            )
             Box(
                 modifier = Modifier
                     .width(fillWidth)

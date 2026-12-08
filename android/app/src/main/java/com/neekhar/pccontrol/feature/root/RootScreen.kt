@@ -1,5 +1,19 @@
 package com.neekhar.pccontrol.feature.root
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,8 +39,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.CheckBox
 import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.VerifiedUser
@@ -41,7 +57,6 @@ import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -50,6 +65,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -63,17 +79,23 @@ import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.MonoTextStyle
 import com.neekhar.pccontrol.core.theme.PcDimens
 import com.neekhar.pccontrol.core.theme.tabular
+import com.neekhar.pccontrol.core.ui.PcBannerVisibility
 import com.neekhar.pccontrol.core.ui.PcBottomSheet
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcCard
 import com.neekhar.pccontrol.core.ui.PcConfirmDialog
+import com.neekhar.pccontrol.core.ui.PcContentCrossfade
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcListCard
+import com.neekhar.pccontrol.core.ui.PcMotion
 import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcScaffold
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
+import com.neekhar.pccontrol.core.ui.RollingNumberText
+import com.neekhar.pccontrol.core.ui.pcPressScale
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
+import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -118,6 +140,9 @@ fun RootScreen(
     }
 
     val listState = rememberLazyListState()
+    val reducedMotion = rememberReducedMotion()
+    val visiblePending = state.visiblePending
+    val waitingLoading = state.rootdState == RootdState.UNKNOWN && !state.isLive && visiblePending.isEmpty()
 
     PcScaffold(
         title = "Root",
@@ -156,8 +181,11 @@ fun RootScreen(
                 ),
                 verticalArrangement = Arrangement.spacedBy(PcDimens.Space2),
             ) {
-                if (state.rootdState == RootdState.NOT_INSTALLED) {
-                    item(key = "banner_not_installed") {
+                item(key = "banner_not_installed") {
+                    PcBannerVisibility(
+                        visible = state.rootdState == RootdState.NOT_INSTALLED,
+                        label = "rootBannerNotInstalled",
+                    ) {
                         PcCard(
                             modifier = Modifier.padding(
                                 start = PcDimens.ScreenPad,
@@ -190,8 +218,11 @@ fun RootScreen(
                     }
                 }
 
-                if (state.rootdState == RootdState.DOWN) {
-                    item(key = "banner_down") {
+                item(key = "banner_down") {
+                    PcBannerVisibility(
+                        visible = state.rootdState == RootdState.DOWN,
+                        label = "rootBannerDown",
+                    ) {
                         PcErrorBanner(
                             message = "rootd is not running · Check: sudo systemctl status rootd",
                             modifier = Modifier.padding(
@@ -203,8 +234,11 @@ fun RootScreen(
                     }
                 }
 
-                if (state.rootdState == RootdState.OK && !state.enrolled) {
-                    item(key = "banner_enroll") {
+                item(key = "banner_enroll") {
+                    PcBannerVisibility(
+                        visible = state.rootdState == RootdState.OK && !state.enrolled,
+                        label = "rootBannerEnroll",
+                    ) {
                         PcCard(
                             modifier = Modifier.padding(
                                 start = PcDimens.ScreenPad,
@@ -251,28 +285,49 @@ fun RootScreen(
                     )
                 }
 
-                if (state.pending.isEmpty()) {
+                if (visiblePending.isEmpty()) {
                     item(key = "empty_waiting") {
-                        CompactRootEmptyCard(
-                            modifier = Modifier.padding(horizontal = PcDimens.ScreenPad),
-                        )
+                        PcContentCrossfade(
+                            targetState = waitingLoading,
+                            durationMillis = PcMotion.CrossfadeSkeleton,
+                            label = "rootWaitingCrossfade",
+                            modifier = Modifier
+                                .animateItem(
+                                    fadeInSpec = PcMotion.fadeSpec(PcMotion.CrossfadeSkeleton, reducedMotion),
+                                    placementSpec = PcMotion.gentleSpec(reducedMotion),
+                                    fadeOutSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                                )
+                                .padding(horizontal = PcDimens.ScreenPad),
+                        ) { loading ->
+                            if (loading) {
+                                RootWaitingSkeletonCard()
+                            } else {
+                                CompactRootEmptyCard()
+                            }
+                        }
                     }
                 } else {
                     items(
-                        count = state.pending.size,
-                        key = { "pending_${state.pending[it].id}" },
+                        count = visiblePending.size,
+                        key = { "pending_${visiblePending[it].id}" },
                     ) { idx ->
-                        val req = state.pending[idx]
+                        val req = visiblePending[idx]
                         PendingRequestCard(
                             req = req,
                             busyKey = state.busyKey,
                             onDecide = { d -> viewModel.decide(req, d) },
                             onOpenDetail = { viewModel.openDetail(req.id) },
-                            modifier = Modifier.padding(
-                                start = PcDimens.ScreenPad,
-                                end = PcDimens.ScreenPad,
-                                top = if (idx > 0) 4.dp else 0.dp,
-                            ),
+                            modifier = Modifier
+                                .animateItem(
+                                    fadeInSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, reducedMotion),
+                                    placementSpec = PcMotion.gentleSpec(reducedMotion),
+                                    fadeOutSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, reducedMotion),
+                                )
+                                .padding(
+                                    start = PcDimens.ScreenPad,
+                                    end = PcDimens.ScreenPad,
+                                    top = if (idx > 0) 4.dp else 0.dp,
+                                ),
                         )
                     }
                 }
@@ -288,12 +343,19 @@ fun RootScreen(
                     )
                 }
 
-                if (state.historyError != null) {
-                    item(key = "history_err") {
-                        PcErrorBanner(
-                            message = state.historyError!!,
-                            modifier = Modifier.padding(horizontal = PcDimens.ScreenPad),
-                        )
+                item(key = "history_err") {
+                    var lastHistErr by remember { mutableStateOf(state.historyError) }
+                    if (state.historyError != null) lastHistErr = state.historyError
+                    PcBannerVisibility(
+                        visible = state.historyError != null,
+                        label = "rootHistoryErrBanner",
+                    ) {
+                        lastHistErr?.let { err ->
+                            PcErrorBanner(
+                                message = err,
+                                modifier = Modifier.padding(horizontal = PcDimens.ScreenPad),
+                            )
+                        }
                     }
                 }
 
@@ -357,6 +419,35 @@ fun RootScreen(
     }
 }
 
+@Composable
+private fun RootWaitingSkeletonCard(modifier: Modifier = Modifier) {
+    val colors = LocalPcColors.current
+    PcCard(
+        modifier = modifier,
+        contentPadding = PaddingValues(horizontal = PcDimens.Space4, vertical = 18.dp),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(148.dp)
+                    .height(16.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(colors.surfaceRaised),
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(0.78f)
+                    .height(13.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(colors.surfaceRaised),
+            )
+        }
+    }
+}
+
 /**
  * Compact (~120.dp) empty state card for the "Waiting for you" section.
  */
@@ -414,7 +505,10 @@ private fun PendingRequestCard(
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val reducedMotion = rememberReducedMotion()
     val isPending = req.status == "pending"
+    val isApprovedOutcome = req.status == "running" || (req.status == "done" && (req.exit == null || req.exit == 0))
+    val isDeniedOutcome = req.status == "denied" || (req.status == "done" && req.exit != null && req.exit != 0)
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
     LaunchedEffect(req.id, isPending) {
@@ -430,18 +524,82 @@ private fun PendingRequestCard(
     var showArgs by remember(req.id, longCmd) { mutableStateOf(longCmd) }
     var reviewedFull by remember(req.id) { mutableStateOf(false) }
 
-    PcCard(modifier = modifier) {
+    // Subtle breathing accent border while pending; morphs to crisp mint (Approved) or red (Denied)
+    val shouldBreatheBorder = isPending && !reducedMotion
+    val borderBreathAlpha = if (shouldBreatheBorder) {
+        val transition = rememberInfiniteTransition(label = "rootPendingBorder")
+        transition.animateFloat(
+            initialValue = 0.26f,
+            targetValue = 0.78f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = PcMotion.BorderBreathDuration, easing = PcMotion.EaseStandard),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "rootPendingBorderAlpha",
+        ).value
+    } else {
+        0.55f
+    }
+    val targetBorderColor = when {
+        isPending -> colors.accent.copy(alpha = borderBreathAlpha)
+        isApprovedOutcome -> colors.ok.copy(alpha = 0.72f)
+        isDeniedOutcome -> colors.bad.copy(alpha = 0.72f)
+        else -> Color.Transparent
+    }
+    val cardBorderColor by animateColorAsState(
+        targetValue = targetBorderColor,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, reducedMotion),
+        label = "rootCardBorderColor",
+    )
+    val cardShape = RoundedCornerShape(PcDimens.RadiusLg)
+
+    PcCard(
+        modifier = modifier
+            .fillMaxWidth()
+            .border(width = 1.dp, color = cardBorderColor, shape = cardShape)
+            .animateContentSize(animationSpec = PcMotion.gentleSpec(reducedMotion)),
+    ) {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Security,
-                    contentDescription = null,
-                    tint = if (isPending) colors.warn else colors.accent,
-                    modifier = Modifier.size(20.dp),
-                )
+                val headerPhase = when {
+                    isPending -> 0
+                    isApprovedOutcome -> 1
+                    isDeniedOutcome -> 2
+                    else -> 3
+                }
+                AnimatedContent(
+                    targetState = headerPhase,
+                    transitionSpec = {
+                        if (reducedMotion) {
+                            ContentTransform(fadeIn(tween(0)), fadeOut(tween(0)))
+                        } else {
+                            ContentTransform(
+                                targetContentEnter = fadeIn(tween(PcMotion.FadeFast, easing = PcMotion.EaseOut)) +
+                                    scaleIn(initialScale = 0.86f, animationSpec = PcMotion.SpringSnappy),
+                                initialContentExit = fadeOut(tween(110, easing = PcMotion.EaseIn)) +
+                                    scaleOut(targetScale = 0.86f, animationSpec = PcMotion.SpringSnappy),
+                                sizeTransform = SizeTransform(clip = false),
+                            )
+                        }
+                    },
+                    label = "rootCardIconMorph",
+                ) { phase ->
+                    val (icon, tint) = when (phase) {
+                        0 -> Icons.Rounded.Security to colors.accent
+                        1 -> Icons.Rounded.CheckCircle to colors.ok
+                        2 -> Icons.Rounded.Cancel to colors.bad
+                        else -> Icons.Rounded.Security to colors.textDim
+                    }
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = tint,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
                 Text(
                     text = req.reason.ifBlank { "Root command" },
                     color = colors.text,
@@ -450,15 +608,52 @@ private fun PendingRequestCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                if (isPending) {
-                    val timerText = "${secsLeft / 60}:${(secsLeft % 60).toString().padStart(2, '0')}"
-                    PcPill(
-                        text = timerText,
-                        color = if (secsLeft < 30) colors.bad else colors.warn,
-                        backgroundColor = if (secsLeft < 30) colors.badSoft else colors.warnSoft,
-                    )
-                } else {
-                    RootStatusPill(req)
+                AnimatedContent(
+                    targetState = isPending,
+                    transitionSpec = {
+                        if (reducedMotion) {
+                            ContentTransform(fadeIn(tween(0)), fadeOut(tween(0)))
+                        } else {
+                            ContentTransform(
+                                targetContentEnter = fadeIn(tween(PcMotion.FadeFast, easing = PcMotion.EaseOut)) +
+                                    scaleIn(initialScale = 0.90f, animationSpec = PcMotion.SpringSnappy),
+                                initialContentExit = fadeOut(tween(110, easing = PcMotion.EaseIn)) +
+                                    scaleOut(targetScale = 0.90f, animationSpec = PcMotion.SpringSnappy),
+                                sizeTransform = SizeTransform(clip = false),
+                            )
+                        }
+                    },
+                    label = "rootCardBadgeMorph",
+                ) { pendingNow ->
+                    if (pendingNow) {
+                        val timerText = "${secsLeft / 60}:${(secsLeft % 60).toString().padStart(2, '0')}"
+                        val timerFg by animateColorAsState(
+                            targetValue = if (secsLeft < 30) colors.bad else colors.warn,
+                            animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                            label = "rootTimerFg",
+                        )
+                        val timerBg by animateColorAsState(
+                            targetValue = if (secsLeft < 30) colors.badSoft else colors.warnSoft,
+                            animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                            label = "rootTimerBg",
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(timerBg)
+                                .padding(horizontal = 9.dp, vertical = 4.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            RollingNumberText(
+                                text = timerText,
+                                color = timerFg,
+                                style = type.label.tabular().copy(fontWeight = FontWeight.Medium),
+                                label = "rootTimerRoll",
+                            )
+                        }
+                    } else {
+                        RootStatusPill(req)
+                    }
                 }
             }
 
@@ -545,35 +740,103 @@ private fun PendingRequestCard(
                 style = type.caption.tabular(),
             )
 
-            if (isPending) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    RootActionButton(
-                        label = "Deny",
-                        variant = PcButtonVariant.Subtle,
-                        enabled = busyKey == null,
-                        busy = busyKey == "${req.id}:deny",
-                        onClick = { onDecide(Decision.DENY) },
-                        modifier = Modifier.weight(1f),
-                    )
-                    RootActionButton(
-                        label = "Approve",
-                        variant = PcButtonVariant.Primary,
-                        enabled = busyKey == null && secsLeft > 0 && (!longCmd || reviewedFull),
-                        busy = busyKey == "${req.id}:approve",
-                        onClick = { onDecide(Decision.APPROVE) },
-                        modifier = Modifier.weight(1.4f),
-                    )
+            val actionPhase = when {
+                isPending -> 0
+                isDeniedOutcome -> 1
+                else -> 2
+            }
+            AnimatedContent(
+                targetState = actionPhase,
+                transitionSpec = {
+                    if (reducedMotion) {
+                        ContentTransform(fadeIn(tween(0)), fadeOut(tween(0)))
+                    } else {
+                        ContentTransform(
+                            targetContentEnter = fadeIn(tween(PcMotion.FadeStandard, easing = PcMotion.EaseOut)) +
+                                scaleIn(initialScale = 0.96f, animationSpec = PcMotion.SpringSnappy),
+                            initialContentExit = fadeOut(tween(120, easing = PcMotion.EaseIn)),
+                            sizeTransform = SizeTransform(clip = false),
+                        )
+                    }
+                },
+                label = "rootCardFooterMorph",
+            ) { phase ->
+                when (phase) {
+                    0 -> Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        RootActionButton(
+                            label = "Deny",
+                            variant = PcButtonVariant.Subtle,
+                            enabled = busyKey == null,
+                            busy = busyKey == "${req.id}:deny",
+                            onClick = { onDecide(Decision.DENY) },
+                            modifier = Modifier.weight(1f),
+                        )
+                        RootActionButton(
+                            label = "Approve",
+                            variant = PcButtonVariant.Primary,
+                            enabled = busyKey == null && secsLeft > 0 && (!longCmd || reviewedFull),
+                            busy = busyKey == "${req.id}:approve",
+                            onClick = { onDecide(Decision.APPROVE) },
+                            modifier = Modifier.weight(1.4f),
+                        )
+                    }
+                    1 -> Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp)
+                            .clip(RoundedCornerShape(PcDimens.RadiusSm))
+                            .background(colors.badSoft)
+                            .padding(horizontal = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Cancel,
+                            contentDescription = null,
+                            tint = colors.bad,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = if (req.status == "denied") "Denied" else "Command failed",
+                            color = colors.bad,
+                            style = type.cardTitle.copy(fontWeight = FontWeight.SemiBold),
+                        )
+                    }
+                    else -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(40.dp)
+                                .clip(RoundedCornerShape(PcDimens.RadiusSm))
+                                .background(colors.okSoft)
+                                .padding(horizontal = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CheckCircle,
+                                contentDescription = null,
+                                tint = colors.ok,
+                                modifier = Modifier.size(17.dp),
+                            )
+                            Text(
+                                text = if (req.status == "running") "Approved · Running" else "Approved",
+                                color = colors.ok,
+                                style = type.body.copy(fontWeight = FontWeight.SemiBold),
+                            )
+                        }
+                        PcButton(
+                            label = "View output",
+                            variant = PcButtonVariant.Subtle,
+                            compact = true,
+                            onClick = onOpenDetail,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                 }
-            } else {
-                PcButton(
-                    label = "View output",
-                    variant = PcButtonVariant.Subtle,
-                    onClick = onOpenDetail,
-                    modifier = Modifier.fillMaxWidth(),
-                )
             }
         }
     }
@@ -606,6 +869,11 @@ private fun RootActionButton(
     Row(
         modifier = modifier
             .height(44.dp)
+            .pcPressScale(
+                interactionSource = interactionSource,
+                pressedScale = 0.97f,
+                enabled = interactive,
+            )
             .clip(RoundedCornerShape(PcDimens.RadiusSm))
             .background(bg)
             .clickable(
@@ -769,139 +1037,145 @@ private fun RootDetailSheetContent(
             .padding(horizontal = 18.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        if (loading && req == null) {
-            Text(text = "Loading…", color = colors.textDim, style = type.body)
-        }
-        if (error != null && req == null) {
-            PcErrorBanner(message = error)
-        }
-        if (req != null) {
-            val cmd = remember(req.argv) { RootPayload.commandLine(req.argv) }
-            val longCmd = remember(req.argv) { RootPayload.isLongCommand(req.argv) }
-            val cmdLen = cmd.length
+        PcContentCrossfade(
+            targetState = loading && req == null,
+            durationMillis = PcMotion.CrossfadeSkeleton,
+            label = "rootDetailLoadingCrossfade",
+        ) { isLoading ->
+            if (isLoading) {
+                Text(text = "Loading…", color = colors.textDim, style = type.body)
+            } else if (error != null && req == null) {
+                PcErrorBanner(message = error)
+            } else if (req != null) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    val cmd = remember(req.argv) { RootPayload.commandLine(req.argv) }
+                    val longCmd = remember(req.argv) { RootPayload.isLongCommand(req.argv) }
+                    val cmdLen = cmd.length
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Text(
-                    text = req.reason.ifBlank { "Root command" },
-                    color = colors.text,
-                    style = type.collapsedTitle,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                RootStatusPill(req)
-            }
-
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(colors.surfaceRaised)
-                    .padding(12.dp),
-            ) {
-                Text(
-                    text = "# $cmd",
-                    color = colors.text,
-                    style = MonoTextStyle.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = type.caption.fontSize,
-                        lineHeight = type.caption.lineHeight,
-                    ),
-                )
-            }
-
-            ArgvList(argv = req.argv)
-
-            if (req.status == "pending" && longCmd) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(colors.surfaceRaised)
-                        .border(
-                            width = 1.dp,
-                            color = if (reviewedFull) colors.ok else colors.warn,
-                            shape = RoundedCornerShape(12.dp),
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = req.reason.ifBlank { "Root command" },
+                            color = colors.text,
+                            style = type.collapsedTitle,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
                         )
-                        .clickable { reviewedFull = !reviewedFull }
-                        .padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Icon(
-                        imageVector = if (reviewedFull) Icons.Rounded.CheckBox else Icons.Rounded.CheckBoxOutlineBlank,
-                        contentDescription = null,
-                        tint = if (reviewedFull) colors.ok else colors.warn,
-                        modifier = Modifier.size(20.dp),
-                    )
-                    Text(
-                        text = "I reviewed all ${req.argv.size} arguments ($cmdLen chars)",
-                        color = colors.text,
-                        style = type.body,
-                    )
-                }
-            }
+                        RootStatusPill(req)
+                    }
 
-            if (req.status == "pending") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    RootActionButton(
-                        label = "Deny",
-                        variant = PcButtonVariant.Subtle,
-                        enabled = busyKey == null,
-                        busy = busyKey == "${req.id}:deny",
-                        onClick = { onDecide(req, Decision.DENY) },
-                        modifier = Modifier.weight(1f),
-                    )
-                    RootActionButton(
-                        label = "Approve",
-                        variant = PcButtonVariant.Primary,
-                        enabled = busyKey == null && (!longCmd || reviewedFull),
-                        busy = busyKey == "${req.id}:approve",
-                        onClick = { onDecide(req, Decision.APPROVE) },
-                        modifier = Modifier.weight(1.4f),
-                    )
-                }
-            }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(colors.surfaceRaised)
+                            .padding(12.dp),
+                    ) {
+                        Text(
+                            text = "# $cmd",
+                            color = colors.text,
+                            style = MonoTextStyle.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = type.caption.fontSize,
+                                lineHeight = type.caption.lineHeight,
+                            ),
+                        )
+                    }
 
-            PcCard {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    DetailKvRow("Requested", formatClock(req.created))
-                    if (req.decided != null) {
-                        val label = if (req.status == "denied") "Denied" else "Approved"
-                        val dev = req.device?.let { " · $it" } ?: ""
-                        DetailKvRow(label, "${formatClock(req.decided)}$dev")
-                    }
-                    if (req.finished != null && req.started != null) {
-                        DetailKvRow("Ran for", formatDuration((req.finished - req.started).roundToInt().coerceAtLeast(1)))
-                    }
-                    if (req.exit != null) {
-                        DetailKvRow("Exit code", req.exit.toString(), mono = true)
-                    }
-                    if (!req.snapSha256.isNullOrBlank()) {
-                        DetailKvRow("Snapshot SHA-256", req.snapSha256, mono = true)
-                    }
-                    DetailKvRow("Request ID", req.id, mono = true)
-                }
-            }
+                    ArgvList(argv = req.argv)
 
-            if (!req.stdout.isNullOrEmpty()) {
-                OutputBlock(title = "Stdout", text = req.stdout, isError = false)
-            }
-            if (!req.stderr.isNullOrEmpty()) {
-                OutputBlock(title = "Stderr", text = req.stderr, isError = true)
-            }
-            if (req.status == "done" && req.stdout.isNullOrEmpty() && req.stderr.isNullOrEmpty()) {
-                Text(
-                    text = if (req.outputExpired == true) "Output expired (kept for 24 h)." else "No output.",
-                    color = colors.textFaint,
-                    style = type.caption,
-                )
+                    if (req.status == "pending" && longCmd) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(colors.surfaceRaised)
+                                .border(
+                                    width = 1.dp,
+                                    color = if (reviewedFull) colors.ok else colors.warn,
+                                    shape = RoundedCornerShape(12.dp),
+                                )
+                                .clickable { reviewedFull = !reviewedFull }
+                                .padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (reviewedFull) Icons.Rounded.CheckBox else Icons.Rounded.CheckBoxOutlineBlank,
+                                contentDescription = null,
+                                tint = if (reviewedFull) colors.ok else colors.warn,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(
+                                text = "I reviewed all ${req.argv.size} arguments ($cmdLen chars)",
+                                color = colors.text,
+                                style = type.body,
+                            )
+                        }
+                    }
+
+                    if (req.status == "pending") {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            RootActionButton(
+                                label = "Deny",
+                                variant = PcButtonVariant.Subtle,
+                                enabled = busyKey == null,
+                                busy = busyKey == "${req.id}:deny",
+                                onClick = { onDecide(req, Decision.DENY) },
+                                modifier = Modifier.weight(1f),
+                            )
+                            RootActionButton(
+                                label = "Approve",
+                                variant = PcButtonVariant.Primary,
+                                enabled = busyKey == null && (!longCmd || reviewedFull),
+                                busy = busyKey == "${req.id}:approve",
+                                onClick = { onDecide(req, Decision.APPROVE) },
+                                modifier = Modifier.weight(1.4f),
+                            )
+                        }
+                    }
+
+                    PcCard {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            DetailKvRow("Requested", formatClock(req.created))
+                            if (req.decided != null) {
+                                val label = if (req.status == "denied") "Denied" else "Approved"
+                                val dev = req.device?.let { " · $it" } ?: ""
+                                DetailKvRow(label, "${formatClock(req.decided)}$dev")
+                            }
+                            if (req.finished != null && req.started != null) {
+                                DetailKvRow("Ran for", formatDuration((req.finished - req.started).roundToInt().coerceAtLeast(1)))
+                            }
+                            if (req.exit != null) {
+                                DetailKvRow("Exit code", req.exit.toString(), mono = true)
+                            }
+                            if (!req.snapSha256.isNullOrBlank()) {
+                                DetailKvRow("Snapshot SHA-256", req.snapSha256, mono = true)
+                            }
+                            DetailKvRow("Request ID", req.id, mono = true)
+                        }
+                    }
+
+                    if (!req.stdout.isNullOrEmpty()) {
+                        OutputBlock(title = "Stdout", text = req.stdout, isError = false)
+                    }
+                    if (!req.stderr.isNullOrEmpty()) {
+                        OutputBlock(title = "Stderr", text = req.stderr, isError = true)
+                    }
+                    if (req.status == "done" && req.stdout.isNullOrEmpty() && req.stderr.isNullOrEmpty()) {
+                        Text(
+                            text = if (req.outputExpired == true) "Output expired (kept for 24 h)." else "No output.",
+                            color = colors.textFaint,
+                            style = type.caption,
+                        )
+                    }
+                }
             }
         }
 

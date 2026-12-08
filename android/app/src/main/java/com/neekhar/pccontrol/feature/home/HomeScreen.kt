@@ -92,10 +92,14 @@ import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.PcDimens
 import com.neekhar.pccontrol.core.theme.tabular
+import com.neekhar.pccontrol.core.ui.BreathingDot
+import com.neekhar.pccontrol.core.ui.PcBannerVisibility
 import com.neekhar.pccontrol.core.ui.PcCard
+import com.neekhar.pccontrol.core.ui.PcContentCrossfade
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcListCard
 import com.neekhar.pccontrol.core.ui.PcListRow
+import com.neekhar.pccontrol.core.ui.PcMotion
 import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcProgressBar
 import com.neekhar.pccontrol.core.ui.PcScaffold
@@ -105,7 +109,9 @@ import com.neekhar.pccontrol.core.ui.PcStatStrip
 import com.neekhar.pccontrol.core.ui.PcStatusDot
 import com.neekhar.pccontrol.core.ui.PcTone
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
+import com.neekhar.pccontrol.core.ui.pcPressScale
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
+import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 import com.neekhar.pccontrol.feature.cams.LinkKind
 import com.neekhar.pccontrol.feature.cams.WebRtcCamLink
 import com.neekhar.pccontrol.feature.cams.WebRtcLivePlayer
@@ -220,6 +226,7 @@ fun HomeScreenContent(
     val colors = LocalPcColors.current
     val type = LocalPcType.current
     val context = LocalContext.current
+    val reducedMotion = rememberReducedMotion()
     val pullState = rememberPullToRefreshState()
     val listState = rememberLazyListState()
     val isCamerasVisible by remember(listState) {
@@ -297,9 +304,12 @@ fun HomeScreenContent(
                 ),
                 verticalArrangement = Arrangement.spacedBy(0.dp),
             ) {
-                // Offline banner
-                if (state.isOffline) {
-                    item(key = "offline_banner") {
+                // Offline banner (smooth slide + fade entrance/exit)
+                item(key = "offline_banner") {
+                    PcBannerVisibility(
+                        visible = state.isOffline,
+                        label = "homeOfflineBanner",
+                    ) {
                         PcErrorBanner(
                             title = "Can't reach the laptop",
                             message = "Check the server address in Settings and make sure Tailscale is connected.",
@@ -316,48 +326,63 @@ fun HomeScreenContent(
                     }
                 }
 
-                // Vitals Stat Strip
+                // Vitals Stat Strip (soft crossfade from loading placeholder to live metrics)
                 item(key = "vitals_strip") {
                     val v = state.vitals
+                    val stripPhase = when {
+                        v != null -> 2
+                        !state.loaded -> 1
+                        else -> 0
+                    }
                     Box(modifier = Modifier.padding(horizontal = PcDimens.ScreenPad)) {
-                        if (v != null) {
-                            val gib = 1024.0 * 1024.0 * 1024.0
-                            val cpuTemp = ServiceHelpers.primaryCpuTemp(v)
-                            PcStatStrip(
-                                onClick = onOpenVitals,
-                                items = listOf(
-                                    PcStatItem(
-                                        label = "CPU",
-                                        value = "${v.cpu.roundToInt()}",
-                                        unit = "%",
-                                        valueColor = if (v.cpu >= 80.0) colors.warn else null,
-                                    ),
-                                    PcStatItem(
-                                        label = "Memory",
-                                        value = String.format(Locale.US, "%.1f", v.mem.used / gib),
-                                        unit = "/ ${(v.mem.total / gib).roundToInt()} GB",
-                                        valueColor = if (v.mem.pct >= 80.0) colors.warn else null,
-                                    ),
-                                    PcStatItem(
-                                        label = "Temp",
-                                        value = cpuTemp?.let { "${it.roundToInt()}" } ?: "–",
-                                        unit = if (cpuTemp != null) "°C" else null,
-                                        valueColor = when {
-                                            cpuTemp == null -> null
-                                            cpuTemp >= 85.0 -> colors.bad
-                                            cpuTemp >= 70.0 -> colors.warn
-                                            else -> null
-                                        },
-                                    ),
-                                ),
-                            )
-                        } else if (!state.loaded) {
-                            PcCard {
-                                Text(
-                                    text = "Loading vitals…",
-                                    color = colors.textDim,
-                                    style = type.body,
-                                )
+                        PcContentCrossfade(
+                            targetState = stripPhase,
+                            durationMillis = PcMotion.CrossfadeSkeleton,
+                            label = "homeVitalsStripCrossfade",
+                        ) { phase ->
+                            when (phase) {
+                                2 -> {
+                                    val vitals = v ?: return@PcContentCrossfade
+                                    val gib = 1024.0 * 1024.0 * 1024.0
+                                    val cpuTemp = ServiceHelpers.primaryCpuTemp(vitals)
+                                    PcStatStrip(
+                                        onClick = onOpenVitals,
+                                        items = listOf(
+                                            PcStatItem(
+                                                label = "CPU",
+                                                value = "${vitals.cpu.roundToInt()}",
+                                                unit = "%",
+                                                valueColor = if (vitals.cpu >= 80.0) colors.warn else null,
+                                            ),
+                                            PcStatItem(
+                                                label = "Memory",
+                                                value = String.format(Locale.US, "%.1f", vitals.mem.used / gib),
+                                                unit = "/ ${(vitals.mem.total / gib).roundToInt()} GB",
+                                                valueColor = if (vitals.mem.pct >= 80.0) colors.warn else null,
+                                            ),
+                                            PcStatItem(
+                                                label = "Temp",
+                                                value = cpuTemp?.let { "${it.roundToInt()}" } ?: "–",
+                                                unit = if (cpuTemp != null) "°C" else null,
+                                                valueColor = when {
+                                                    cpuTemp == null -> null
+                                                    cpuTemp >= 85.0 -> colors.bad
+                                                    cpuTemp >= 70.0 -> colors.warn
+                                                    else -> null
+                                                },
+                                            ),
+                                        ),
+                                    )
+                                }
+                                1 -> {
+                                    PcCard {
+                                        Text(
+                                            text = "Loading vitals…",
+                                            color = colors.textDim,
+                                            style = type.body,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -375,11 +400,17 @@ fun HomeScreenContent(
                                     HomeAttentionAction.OPEN_SETTINGS -> onOpenSettings()
                                 }
                             },
-                            modifier = Modifier.padding(
-                                start = PcDimens.ScreenPad,
-                                end = PcDimens.ScreenPad,
-                                top = PcDimens.Space3,
-                            ),
+                            modifier = Modifier
+                                .animateItem(
+                                    fadeInSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, reducedMotion),
+                                    placementSpec = PcMotion.gentleSpec(reducedMotion),
+                                    fadeOutSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                                )
+                                .padding(
+                                    start = PcDimens.ScreenPad,
+                                    end = PcDimens.ScreenPad,
+                                    top = PcDimens.Space3,
+                                ),
                         )
                     }
                 }
@@ -458,11 +489,17 @@ fun HomeScreenContent(
                             onClick = {
                                 if (transfers.isDriveOnly) onOpenSpace() else onOpenDownloads()
                             },
-                            modifier = Modifier.padding(
-                                start = PcDimens.ScreenPad,
-                                end = PcDimens.ScreenPad,
-                                top = PcDimens.Space6,
-                            ),
+                            modifier = Modifier
+                                .animateItem(
+                                    fadeInSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, reducedMotion),
+                                    placementSpec = PcMotion.gentleSpec(reducedMotion),
+                                    fadeOutSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                                )
+                                .padding(
+                                    start = PcDimens.ScreenPad,
+                                    end = PcDimens.ScreenPad,
+                                    top = PcDimens.Space6,
+                                ),
                         )
                     }
                 }
@@ -515,6 +552,7 @@ private fun HomeSectionActionButton(
         Box(
             modifier = Modifier
                 .padding(bottom = 4.dp)
+                .pcPressScale(interactionSource = interactionSource, pressedScale = 0.95f)
                 .clip(RoundedCornerShape(8.dp))
                 .pcHoverHighlight(interactionSource = interactionSource)
                 .indication(interactionSource = interactionSource, indication = ripple())
@@ -791,9 +829,10 @@ private fun CameraHeroLiveTile(
         }
     }
 
+    val reducedMotion = rememberReducedMotion()
     val snapshotOverlayAlpha by animateFloatAsState(
         targetValue = if (videoLive) 0f else 1f,
-        animationSpec = tween(durationMillis = 160),
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, reducedMotion),
         label = "home_hero_snapshot_fade",
     )
 
@@ -877,7 +916,7 @@ private fun CameraHeroLiveTile(
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             if (videoLive) {
-                PcStatusDot(tone = PcTone.Ok, size = 5.dp)
+                BreathingDot(color = colors.bad, size = 5.dp, breathing = true)
             }
             Text(
                 text = cam.name,

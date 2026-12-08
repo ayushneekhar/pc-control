@@ -9,9 +9,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -119,12 +117,17 @@ import com.neekhar.pccontrol.core.platform.SharedTarget
 import com.neekhar.pccontrol.core.theme.PcTheme
 import com.neekhar.pccontrol.core.theme.TabularNumStyle
 import com.neekhar.pccontrol.core.ui.AdaptiveLayoutMetrics
+import com.neekhar.pccontrol.core.ui.LocalPcReducedMotion
 import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcConfirmDialog
+import com.neekhar.pccontrol.core.ui.PcMotion
 import com.neekhar.pccontrol.core.ui.animatePcHoverColor
+import com.neekhar.pccontrol.core.ui.isSystemReducedMotion
 import com.neekhar.pccontrol.core.ui.pcPointerHand
+import com.neekhar.pccontrol.core.ui.pcPressScale
 import com.neekhar.pccontrol.core.ui.rememberPcWindowInfo
+import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 import com.neekhar.pccontrol.feature.agent.AgentRuleScreen
 import com.neekhar.pccontrol.feature.agent.AgentSettingsScreen
 import com.neekhar.pccontrol.feature.agent.AgentSettingsViewModel
@@ -341,7 +344,10 @@ fun PcAppShell(
         },
     )
 
-    LifecycleStartEffect(rootViewModel) {
+    var reducedMotion by remember(context) { mutableStateOf(context.isSystemReducedMotion()) }
+
+    LifecycleStartEffect(rootViewModel, context) {
+        reducedMotion = context.isSystemReducedMotion()
         rootViewModel.setAppForeground(true)
         onStopOrDispose {
             rootViewModel.setAppForeground(false)
@@ -885,7 +891,10 @@ fun PcAppShell(
         }
     }
 
-    CompositionLocalProvider(LocalPcWindowInfo provides windowInfo) {
+    CompositionLocalProvider(
+        LocalPcWindowInfo provides windowInfo,
+        LocalPcReducedMotion provides reducedMotion,
+    ) {
         Row(
             modifier = modifier
                 .fillMaxSize()
@@ -1179,6 +1188,7 @@ fun PcBottomNavBar(
 ) {
     val colors = PcTheme.colors
     val type = PcTheme.type
+    val reducedMotion = rememberReducedMotion()
     val count = tabs.size
     if (count == 0) return
     val selectedIndex = tabs.indexOfFirst { isSelected(it) }
@@ -1204,24 +1214,20 @@ fun PcBottomNavBar(
             }
             val animatedPillOffset by animateDpAsState(
                 targetValue = targetPillOffset,
-                animationSpec = spring(
-                    dampingRatio = Spring.DampingRatioNoBouncy,
-                    stiffness = Spring.StiffnessMediumLow,
-                ),
+                animationSpec = PcMotion.gentleSpec(reducedMotion),
                 label = "bottomNavPillOffset",
             )
             val pillScaleX = remember { Animatable(1f) }
             var previousSelectedIndex by remember { mutableIntStateOf(selectedIndex) }
-            LaunchedEffect(selectedIndex) {
-                if (selectedIndex >= 0 && previousSelectedIndex >= 0 && selectedIndex != previousSelectedIndex) {
-                    pillScaleX.snapTo(0.72f)
+            LaunchedEffect(selectedIndex, reducedMotion) {
+                if (!reducedMotion && selectedIndex >= 0 && previousSelectedIndex >= 0 && selectedIndex != previousSelectedIndex) {
+                    pillScaleX.snapTo(0.88f)
                     pillScaleX.animateTo(
                         targetValue = 1f,
-                        animationSpec = spring(
-                            dampingRatio = Spring.DampingRatioMediumBouncy,
-                            stiffness = Spring.StiffnessMediumLow,
-                        ),
+                        animationSpec = PcMotion.SpringSnappy,
                     )
+                } else {
+                    pillScaleX.snapTo(1f)
                 }
                 previousSelectedIndex = selectedIndex
             }
@@ -1255,40 +1261,30 @@ fun PcBottomNavBar(
                     )
                     val iconScale = remember { Animatable(1f) }
                     var wasSelected by remember { mutableStateOf(selected) }
-                    LaunchedEffect(selected) {
-                        if (selected && !wasSelected) {
+                    LaunchedEffect(selected, reducedMotion) {
+                        if (!reducedMotion && selected && !wasSelected) {
+                            iconScale.snapTo(0.93f)
+                            iconScale.animateTo(
+                                targetValue = 1.07f,
+                                animationSpec = tween(durationMillis = 85, easing = PcMotion.EaseOut),
+                            )
+                            iconScale.animateTo(
+                                targetValue = 1f,
+                                animationSpec = PcMotion.SpringSnappy,
+                            )
+                        } else {
                             iconScale.snapTo(1f)
-                            iconScale.animateTo(
-                                targetValue = 0.88f,
-                                animationSpec = tween(durationMillis = 60, easing = FastOutLinearInEasing),
-                            )
-                            iconScale.animateTo(
-                                targetValue = 1.12f,
-                                animationSpec = tween(durationMillis = 90, easing = LinearOutSlowInEasing),
-                            )
-                            iconScale.animateTo(
-                                targetValue = 1f,
-                                animationSpec = spring(
-                                    dampingRatio = Spring.DampingRatioMediumBouncy,
-                                    stiffness = Spring.StiffnessMedium,
-                                ),
-                            )
-                        } else if (!selected && wasSelected) {
-                            iconScale.animateTo(
-                                targetValue = 1f,
-                                animationSpec = tween(durationMillis = 120),
-                            )
                         }
                         wasSelected = selected
                     }
                     val iconTint by animateColorAsState(
                         targetValue = if (selected) colors.accent else colors.textFaint,
-                        animationSpec = tween(durationMillis = 180),
+                        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
                         label = "bottomNavIconTint",
                     )
                     val labelColor by animateColorAsState(
                         targetValue = if (selected) colors.text else colors.textFaint,
-                        animationSpec = tween(durationMillis = 180),
+                        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
                         label = "bottomNavLabelColor",
                     )
 
@@ -1296,6 +1292,7 @@ fun PcBottomNavBar(
                         modifier = Modifier
                             .weight(1f)
                             .defaultMinSize(minHeight = 52.dp)
+                            .pcPressScale(interactionSource = interactionSource, pressedScale = 0.96f)
                             .semantics { this.selected = selected }
                             .hoverable(interactionSource = interactionSource)
                             .pcPointerHand()
@@ -1323,7 +1320,7 @@ fun PcBottomNavBar(
                             ) {
                                 Crossfade(
                                     targetState = selected,
-                                    animationSpec = tween(durationMillis = 160),
+                                    animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
                                     label = "bottomNavIconCrossfade",
                                     modifier = Modifier.graphicsLayer {
                                         scaleX = iconScale.value
@@ -1395,6 +1392,7 @@ fun PcNavigationRail(
 ) {
     val colors = PcTheme.colors
     val type = PcTheme.type
+    val reducedMotion = rememberReducedMotion()
     if (tabs.isEmpty()) return
 
     val selectedIndex = tabs.indexOfFirst { isSelected(it) }
@@ -1409,24 +1407,20 @@ fun PcNavigationRail(
     }
     val animatedPillOffsetY by animateDpAsState(
         targetValue = targetPillOffsetY,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioNoBouncy,
-            stiffness = Spring.StiffnessMediumLow,
-        ),
+        animationSpec = PcMotion.gentleSpec(reducedMotion),
         label = "navRailPillOffsetY",
     )
     val pillScaleY = remember { Animatable(1f) }
     var previousSelectedIndex by remember { mutableIntStateOf(selectedIndex) }
-    LaunchedEffect(selectedIndex) {
-        if (selectedIndex >= 0 && previousSelectedIndex >= 0 && selectedIndex != previousSelectedIndex) {
-            pillScaleY.snapTo(0.76f)
+    LaunchedEffect(selectedIndex, reducedMotion) {
+        if (!reducedMotion && selectedIndex >= 0 && previousSelectedIndex >= 0 && selectedIndex != previousSelectedIndex) {
+            pillScaleY.snapTo(0.88f)
             pillScaleY.animateTo(
                 targetValue = 1f,
-                animationSpec = spring(
-                    dampingRatio = Spring.DampingRatioMediumBouncy,
-                    stiffness = Spring.StiffnessMediumLow,
-                ),
+                animationSpec = PcMotion.SpringSnappy,
             )
+        } else {
+            pillScaleY.snapTo(1f)
         }
         previousSelectedIndex = selectedIndex
     }
@@ -1480,40 +1474,30 @@ fun PcNavigationRail(
                         )
                         val iconScale = remember { Animatable(1f) }
                         var wasSelected by remember { mutableStateOf(selected) }
-                        LaunchedEffect(selected) {
-                            if (selected && !wasSelected) {
+                        LaunchedEffect(selected, reducedMotion) {
+                            if (!reducedMotion && selected && !wasSelected) {
+                                iconScale.snapTo(0.93f)
+                                iconScale.animateTo(
+                                    targetValue = 1.07f,
+                                    animationSpec = tween(durationMillis = 85, easing = PcMotion.EaseOut),
+                                )
+                                iconScale.animateTo(
+                                    targetValue = 1f,
+                                    animationSpec = PcMotion.SpringSnappy,
+                                )
+                            } else {
                                 iconScale.snapTo(1f)
-                                iconScale.animateTo(
-                                    targetValue = 0.88f,
-                                    animationSpec = tween(durationMillis = 60, easing = FastOutLinearInEasing),
-                                )
-                                iconScale.animateTo(
-                                    targetValue = 1.12f,
-                                    animationSpec = tween(durationMillis = 90, easing = LinearOutSlowInEasing),
-                                )
-                                iconScale.animateTo(
-                                    targetValue = 1f,
-                                    animationSpec = spring(
-                                        dampingRatio = Spring.DampingRatioMediumBouncy,
-                                        stiffness = Spring.StiffnessMedium,
-                                    ),
-                                )
-                            } else if (!selected && wasSelected) {
-                                iconScale.animateTo(
-                                    targetValue = 1f,
-                                    animationSpec = tween(durationMillis = 120),
-                                )
                             }
                             wasSelected = selected
                         }
                         val iconTint by animateColorAsState(
                             targetValue = if (selected) colors.accent else colors.textFaint,
-                            animationSpec = tween(durationMillis = 180),
+                            animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
                             label = "navRailIconTint",
                         )
                         val labelColor by animateColorAsState(
                             targetValue = if (selected) colors.text else colors.textFaint,
-                            animationSpec = tween(durationMillis = 180),
+                            animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
                             label = "navRailLabelColor",
                         )
 
@@ -1521,6 +1505,7 @@ fun PcNavigationRail(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(itemHeight)
+                                .pcPressScale(interactionSource = interactionSource, pressedScale = 0.96f)
                                 .semantics { this.selected = selected }
                                 .hoverable(interactionSource = interactionSource)
                                 .pcPointerHand()
@@ -1548,7 +1533,7 @@ fun PcNavigationRail(
                                 ) {
                                     Crossfade(
                                         targetState = selected,
-                                        animationSpec = tween(durationMillis = 160),
+                                        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
                                         label = "navRailIconCrossfade",
                                         modifier = Modifier.graphicsLayer {
                                             scaleX = iconScale.value

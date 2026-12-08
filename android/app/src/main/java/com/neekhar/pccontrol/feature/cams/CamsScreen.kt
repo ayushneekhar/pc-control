@@ -10,15 +10,14 @@ import android.view.HapticFeedbackConstants
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -52,6 +51,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -87,15 +87,19 @@ import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.PcDimens
 import com.neekhar.pccontrol.core.theme.tabular
+import com.neekhar.pccontrol.core.ui.PcBannerVisibility
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcCard
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
+import com.neekhar.pccontrol.core.ui.PcMotion
 import com.neekhar.pccontrol.core.ui.PcScaffold
 import com.neekhar.pccontrol.core.ui.PcSegmentOption
 import com.neekhar.pccontrol.core.ui.PcSegmentedControl
 import com.neekhar.pccontrol.core.ui.PcStatusDot
 import com.neekhar.pccontrol.core.ui.PcTone
+import com.neekhar.pccontrol.core.ui.pcPressScale
+import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 import com.neekhar.pccontrol.feature.cams.CamsMediaTools.findActivity
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -1050,6 +1054,7 @@ private fun ListenTalkBar(
     val colors = LocalPcColors.current
     val type = LocalPcType.current
     val view = LocalView.current
+    val reducedMotion = rememberReducedMotion()
     val currentOnTalkPressDown by rememberUpdatedState(onTalkPressDown)
     val currentOnTalkRelease by rememberUpdatedState(onTalkRelease)
 
@@ -1065,22 +1070,35 @@ private fun ListenTalkBar(
         val listenBusy = listenOn && earState.phase != LinkPhase.LIVE && earState.phase != LinkPhase.ERROR
         val listenLive = listenOn && earState.phase == LinkPhase.LIVE
         val listenErr = listenOn && earState.phase == LinkPhase.ERROR
+        val listenInteraction = remember { MutableInteractionSource() }
 
-        val listenBg = when {
-            listenLive -> colors.okSoft
-            listenErr -> colors.warnSoft
-            else -> colors.surface
-        }
-        val listenBorder = when {
-            listenLive -> colors.ok.copy(alpha = 0.4f)
-            listenErr -> colors.warn.copy(alpha = 0.4f)
-            else -> colors.hairline
-        }
-        val listenFg = when {
-            listenLive -> colors.ok
-            listenErr -> colors.warn
-            else -> colors.textDim
-        }
+        val listenBg by animateColorAsState(
+            targetValue = when {
+                listenLive -> colors.okSoft
+                listenErr -> colors.warnSoft
+                else -> colors.surface
+            },
+            animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+            label = "camsListenBg",
+        )
+        val listenBorder by animateColorAsState(
+            targetValue = when {
+                listenLive -> colors.ok.copy(alpha = 0.4f)
+                listenErr -> colors.warn.copy(alpha = 0.4f)
+                else -> colors.hairline
+            },
+            animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+            label = "camsListenBorder",
+        )
+        val listenFg by animateColorAsState(
+            targetValue = when {
+                listenLive -> colors.ok
+                listenErr -> colors.warn
+                else -> colors.textDim
+            },
+            animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+            label = "camsListenFg",
+        )
         val listenLabel = when {
             !listenOn -> "Listen"
             listenLive -> "Listening"
@@ -1092,10 +1110,15 @@ private fun ListenTalkBar(
             modifier = Modifier
                 .weight(1f)
                 .height(44.dp)
+                .pcPressScale(interactionSource = listenInteraction, pressedScale = 0.97f)
                 .clip(RoundedCornerShape(12.dp))
                 .background(listenBg)
                 .border(0.5.dp, listenBorder, RoundedCornerShape(12.dp))
-                .clickable(onClick = onToggleListen)
+                .clickable(
+                    interactionSource = listenInteraction,
+                    indication = ripple(),
+                    onClick = onToggleListen,
+                )
                 .padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
@@ -1135,17 +1158,33 @@ private fun ListenTalkBar(
             null
         }
 
-        val talkBg = when {
-            talkLive -> colors.bad
-            talkBusy -> colors.surfaceRaised
-            else -> colors.surface
-        }
-        val talkBorder = if (talkLive) Color.Transparent else colors.hairline
-        val talkIconTint = when {
-            talkLive -> colors.onMedia
-            else -> colors.textDim
-        }
-        val talkTextColor = if (talkLive) colors.onMedia else colors.text
+        val talkBg by animateColorAsState(
+            targetValue = when {
+                talkLive -> colors.bad
+                talkBusy -> colors.surfaceRaised
+                else -> colors.surface
+            },
+            animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+            label = "camsTalkBg",
+        )
+        val talkBorder by animateColorAsState(
+            targetValue = if (talkLive) Color.Transparent else colors.hairline,
+            animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+            label = "camsTalkBorder",
+        )
+        val talkIconTint by animateColorAsState(
+            targetValue = when {
+                talkLive -> colors.onMedia
+                else -> colors.textDim
+            },
+            animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+            label = "camsTalkTint",
+        )
+        val talkTextColor by animateColorAsState(
+            targetValue = if (talkLive) colors.onMedia else colors.text,
+            animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+            label = "camsTalkText",
+        )
         val talkLabel = when {
             !talkActive -> "Hold to talk"
             talkLive -> if (talkTimer != null) "Talking · $talkTimer" else "Talking"
@@ -1208,13 +1247,16 @@ private fun CamsToastBanner(
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
-    AnimatedVisibility(
+    var lastToast by remember { mutableStateOf(toast) }
+    if (toast != null) lastToast = toast
+
+    PcBannerVisibility(
         visible = toast != null,
-        enter = fadeIn(),
-        exit = fadeOut(),
+        floatingBottom = true,
+        label = "camsToastBanner",
         modifier = modifier,
     ) {
-        val current = toast ?: return@AnimatedVisibility
+        val current = lastToast ?: return@PcBannerVisibility
         Row(
             modifier = Modifier
                 .padding(horizontal = PcDimens.ScreenPad)

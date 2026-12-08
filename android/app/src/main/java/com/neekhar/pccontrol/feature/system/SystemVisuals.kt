@@ -1,5 +1,7 @@
 package com.neekhar.pccontrol.feature.system
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -18,7 +20,11 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.PriorityHigh
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -32,6 +38,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.neekhar.pccontrol.core.theme.LocalPcColors
+import com.neekhar.pccontrol.core.ui.PcMotion
+import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 import kotlin.math.max
 import kotlin.math.min
 
@@ -63,8 +71,42 @@ fun computeCpuSparklineMax(values: List<Double?>, maxPoints: Int = 60): Double {
 }
 
 /**
- * Smooth anti-aliased Jetpack Compose Canvas sparkline with no gradients or glow,
- * adhering strictly to docs/DESIGN.md.
+ * Linearly interpolates between a previous sparkline series snapshot [from] and the latest [to]
+ * series by [fraction] (`0f..1f`), safely handling null/non-finite samples and changing lengths.
+ */
+fun interpolateSparklineSamples(
+    from: List<Double?>,
+    to: List<Double?>,
+    fraction: Float,
+): List<Double?> {
+    if (to.isEmpty()) return emptyList()
+    val t = if (fraction.isFinite()) fraction.coerceIn(0f, 1f) else 1f
+    if (t >= 0.999f || from.isEmpty()) return to
+    val fromLast = (from.size - 1).coerceAtLeast(0)
+    val toLast = (to.size - 1).coerceAtLeast(1)
+    return List(to.size) { i ->
+        val target = to[i]
+        if (target == null || !target.isFinite()) {
+            null
+        } else {
+            val mappedIdx = if (from.size == to.size) {
+                i
+            } else {
+                ((i.toLong() * fromLast) / toLast).toInt().coerceIn(0, fromLast)
+            }
+            val start = from[mappedIdx]
+            if (start == null || !start.isFinite()) {
+                target
+            } else {
+                start + (target - start) * t.toDouble()
+            }
+        }
+    }
+}
+
+/**
+ * Smooth anti-aliased Jetpack Compose Canvas sparkline with eased Y-axis scaling and fluid
+ * sample interpolation on live poll updates. No gradients or glow, adhering strictly to DESIGN.md.
  */
 @Composable
 fun VitalsSparkline(
@@ -76,6 +118,48 @@ fun VitalsSparkline(
     height: Dp = 44.dp,
     maxPoints: Int = 60,
 ) {
+    val reducedMotion = rememberReducedMotion()
+    val trimmed = remember(series, maxPoints) {
+        series.map { s -> s.copy(values = s.values.takeLast(maxPoints)) }
+    }
+    val targetMax = remember(trimmed, maxValue) {
+        (maxValue ?: max(
+            1.0,
+            trimmed.flatMap { it.values }.filterNotNull().filter { it.isFinite() }.maxOrNull() ?: 1.0,
+        )).coerceAtLeast(1.0)
+    }
+    val animatedMax by animateFloatAsState(
+        targetValue = targetMax.toFloat(),
+        animationSpec = PcMotion.floatSpec(durationMillis = 360, reducedMotion = reducedMotion),
+        label = "vitals_sparkline_max",
+    )
+
+    val targetValues = remember(trimmed) { trimmed.map { it.values } }
+    var fromValues by remember { mutableStateOf(targetValues) }
+    var lastTargetValues by remember { mutableStateOf(targetValues) }
+    val morphProgress = remember { Animatable(1f) }
+
+    LaunchedEffect(targetValues, reducedMotion) {
+        if (reducedMotion || lastTargetValues == targetValues) {
+            fromValues = targetValues
+            lastTargetValues = targetValues
+            morphProgress.snapTo(1f)
+            return@LaunchedEffect
+        }
+        val currentProgress = morphProgress.value
+        val snapshot = lastTargetValues.mapIndexed { idx, prevTo ->
+            val prevFrom = fromValues.getOrNull(idx).orEmpty()
+            interpolateSparklineSamples(prevFrom, prevTo, currentProgress)
+        }
+        fromValues = snapshot
+        lastTargetValues = targetValues
+        morphProgress.snapTo(0f)
+        morphProgress.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(durationMillis = 340, easing = PcMotion.EaseOut),
+        )
+    }
+
     Canvas(
         modifier = modifier
             .fillMaxWidth()
@@ -104,14 +188,19 @@ fun VitalsSparkline(
             strokeWidth = 1f,
         )
 
-        val trimmed = series.map { s -> s.copy(values = s.values.takeLast(maxPoints)) }
-        val computedMax = maxValue ?: max(
-            1.0,
-            trimmed.flatMap { it.values }.filterNotNull().filter { it.isFinite() }.maxOrNull() ?: 1.0,
-        )
+        val computedMax = animatedMax.toDouble().coerceAtLeast(1.0)
+        val progress = morphProgress.value
 
         trimmed.forEachIndexed { seriesIdx, s ->
-            val vals = s.values
+            val vals = if (reducedMotion || progress >= 0.999f) {
+                s.values
+            } else {
+                interpolateSparklineSamples(
+                    from = fromValues.getOrNull(seriesIdx).orEmpty(),
+                    to = s.values,
+                    fraction = progress,
+                )
+            }
             if (vals.isEmpty()) return@forEachIndexed
             val count = vals.size
             val stepX = if (count > 1) plotW / (count - 1).toFloat() else 0f
@@ -175,12 +264,18 @@ fun VitalsProgressBar(
     trackColor: Color = vitalsProgressTrackColor(),
     height: Dp = 4.dp,
 ) {
+    val reducedMotion = rememberReducedMotion()
     val hasFill = percent.isFinite() && percent > 0.0
     val target = vitalsProgressFraction(percent)
     val animated by animateFloatAsState(
         targetValue = target,
-        animationSpec = tween(durationMillis = 280),
+        animationSpec = PcMotion.floatSpec(PcMotion.MeterDuration, reducedMotion),
         label = "vitals_bar",
+    )
+    val animatedFill by animateColorAsState(
+        targetValue = fillColor,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, reducedMotion),
+        label = "vitals_bar_color",
     )
     val shape = RoundedCornerShape(height)
     Box(
@@ -197,7 +292,7 @@ fun VitalsProgressBar(
                     .defaultMinSize(minWidth = if (hasFill) 6.dp else 0.dp)
                     .fillMaxHeight()
                     .clip(shape)
-                    .background(fillColor),
+                    .background(animatedFill),
             )
         }
     }
@@ -213,6 +308,7 @@ fun PerCoreCpuStrip(
     height: Dp = 10.dp,
 ) {
     if (perCpu.isEmpty()) return
+    val reducedMotion = rememberReducedMotion()
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -221,8 +317,17 @@ fun PerCoreCpuStrip(
         verticalAlignment = Alignment.Bottom,
     ) {
         perCpu.forEach { load ->
-            val fraction = (load / 100.0).toFloat().coerceIn(0.08f, 1f)
-            val barColor = if (load >= 80.0) warnColor else normalColor
+            val targetFraction = (load / 100.0).toFloat().coerceIn(0.08f, 1f)
+            val animatedFraction by animateFloatAsState(
+                targetValue = targetFraction,
+                animationSpec = PcMotion.floatSpec(PcMotion.MeterDuration, reducedMotion),
+                label = "per_core_bar",
+            )
+            val animatedBarColor by animateColorAsState(
+                targetValue = if (load >= 80.0) warnColor else normalColor,
+                animationSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, reducedMotion),
+                label = "per_core_color",
+            )
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -234,9 +339,9 @@ fun PerCoreCpuStrip(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .fillMaxHeight(fraction)
+                        .fillMaxHeight(animatedFraction)
                         .clip(RoundedCornerShape(3.dp))
-                        .background(barColor),
+                        .background(animatedBarColor),
                 )
             }
         }
@@ -258,13 +363,24 @@ fun ServicesStatusRing(
     modifier: Modifier = Modifier,
     size: Dp = 42.dp,
 ) {
-    val healthyRatio = if (totalCount > 0) {
+    val reducedMotion = rememberReducedMotion()
+    val targetHealthyRatio = if (totalCount > 0) {
         (runningCount.toFloat() / totalCount.toFloat()).coerceIn(0f, 1f)
     } else if (problemCount == 0) {
         1f
     } else {
         0f
     }
+    val animatedHealthyRatio by animateFloatAsState(
+        targetValue = targetHealthyRatio,
+        animationSpec = PcMotion.floatSpec(durationMillis = 360, reducedMotion = reducedMotion),
+        label = "services_ring_ratio",
+    )
+    val animatedRingColor by animateColorAsState(
+        targetValue = ringColor,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, reducedMotion),
+        label = "services_ring_color",
+    )
 
     Box(
         modifier = modifier.size(size),
@@ -289,7 +405,7 @@ fun ServicesStatusRing(
 
             if (problemCount == 0) {
                 drawArc(
-                    color = ringColor,
+                    color = animatedRingColor,
                     startAngle = -90f,
                     sweepAngle = 360f,
                     useCenter = false,
@@ -298,7 +414,7 @@ fun ServicesStatusRing(
                     style = Stroke(width = strokePx, cap = StrokeCap.Round),
                 )
             } else {
-                val okSweep = (healthyRatio * 360f).coerceIn(0f, 330f)
+                val okSweep = (animatedHealthyRatio * 360f).coerceIn(0f, 330f)
                 if (okSweep > 4f) {
                     drawArc(
                         color = okColor.copy(alpha = 0.45f),
@@ -312,7 +428,7 @@ fun ServicesStatusRing(
                 }
                 val problemSweep = (360f - okSweep).coerceAtLeast(36f)
                 drawArc(
-                    color = ringColor,
+                    color = animatedRingColor,
                     startAngle = -90f + okSweep,
                     sweepAngle = problemSweep,
                     useCenter = false,
@@ -326,7 +442,7 @@ fun ServicesStatusRing(
         Icon(
             imageVector = if (problemCount == 0) Icons.Rounded.Check else Icons.Rounded.PriorityHigh,
             contentDescription = if (problemCount == 0) "All services healthy" else "$problemCount problems",
-            tint = ringColor,
+            tint = animatedRingColor,
             modifier = Modifier.size(19.dp),
         )
     }

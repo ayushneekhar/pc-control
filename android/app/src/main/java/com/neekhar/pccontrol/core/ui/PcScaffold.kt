@@ -1,8 +1,6 @@
 package com.neekhar.pccontrol.core.ui
 
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -296,12 +294,10 @@ private fun PcScaffoldCollapsingTopBar(
         else -> 0f
     }
 
+    val reducedMotion = rememberReducedMotion()
     val collapseFraction by animateFloatAsState(
         targetValue = targetCollapseFraction,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioNoBouncy,
-            stiffness = Spring.StiffnessHigh,
-        ),
+        animationSpec = PcMotion.snappySpec(reducedMotion),
         label = "pcScaffoldCollapseFraction",
     )
 
@@ -404,12 +400,22 @@ private fun PcScaffoldTopBar(
                             } else if (showStatusDot) {
                                 PcStatusDot(tone = statusTone, size = 7.dp)
                             }
-                            Text(
-                                text = statusText,
-                                style = type.caption.tabular(),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            if (PcMotionMath.hasNumericContent(statusText)) {
+                                RollingNumberText(
+                                    text = statusText,
+                                    style = type.caption.tabular(),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    label = "pcScaffoldStatusRoll",
+                                )
+                            } else {
+                                Text(
+                                    text = statusText,
+                                    style = type.caption.tabular(),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
                     Text(

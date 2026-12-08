@@ -36,6 +36,7 @@ data class RootUiState(
     val enrolled: Boolean = false,
     val deviceFingerprint: String? = null,
     val pending: List<RootRequest> = emptyList(),
+    val recentlyResolved: List<RootRequest> = emptyList(),
     val history: List<RootRequest> = emptyList(),
     val historyError: String? = null,
     val isRefreshing: Boolean = false,
@@ -47,6 +48,14 @@ data class RootUiState(
     val alert: RootAlert? = null,
 ) {
     val waitingCount: Int get() = pending.count { it.status == "pending" }
+
+    val visiblePending: List<RootRequest>
+        get() {
+            if (recentlyResolved.isEmpty()) return pending
+            val activeIds = pending.mapTo(HashSet()) { it.id }
+            return (pending + recentlyResolved.filterNot { it.id in activeIds })
+                .sortedByDescending { it.created }
+        }
 }
 
 class RootViewModel(
@@ -64,6 +73,7 @@ class RootViewModel(
 
     private var sseJob: Job? = null
     private var fallbackPollJob: Job? = null
+    private val resolvedHoldJobs = mutableMapOf<String, Job>()
     private var appForeground: Boolean = false
     private var screenVisible: Boolean = false
 
@@ -221,6 +231,7 @@ class RootViewModel(
     }
 
     private fun upsertPendingFromSse(req: RootRequest) {
+        val wasDisplayedPending = _uiState.value.pending.any { it.id == req.id && it.status == "pending" }
         _uiState.update { state ->
             val without = state.pending.filterNot { it.id == req.id }
             val nextPending = if (req.status == "pending" || req.status == "running") {
@@ -235,6 +246,9 @@ class RootViewModel(
                 pending = nextPending,
                 detailRequest = nextDetail,
             )
+        }
+        if (screenVisible && wasDisplayedPending && (req.status == "denied" || req.status == "done")) {
+            holdResolvedBriefly(req)
         }
     }
 
@@ -465,14 +479,35 @@ class RootViewModel(
             val nextDetail = if (state.selectedId == updated.id) updated else state.detailRequest
             state.copy(pending = nextPending, detailRequest = nextDetail)
         }
+        if (updated.status == "denied" || updated.status == "done") {
+            holdResolvedBriefly(updated)
+        }
+    }
+
+    private fun holdResolvedBriefly(resolved: RootRequest) {
+        _uiState.update { state ->
+            val next = state.recentlyResolved.filterNot { it.id == resolved.id } + resolved
+            state.copy(recentlyResolved = next)
+        }
+        resolvedHoldJobs.remove(resolved.id)?.cancel()
+        resolvedHoldJobs[resolved.id] = viewModelScope.launch {
+            delay(RESOLVED_MORPH_HOLD_MS)
+            _uiState.update { state ->
+                state.copy(recentlyResolved = state.recentlyResolved.filterNot { it.id == resolved.id })
+            }
+            resolvedHoldJobs.remove(resolved.id)
+        }
     }
 
     override fun onCleared() {
+        resolvedHoldJobs.values.forEach { it.cancel() }
+        resolvedHoldJobs.clear()
         stopPolling()
         super.onCleared()
     }
 
     companion object {
         private const val FALLBACK_POLL_INTERVAL_MS = 30_000L
+        private const val RESOLVED_MORPH_HOLD_MS = 1_150L
     }
 }

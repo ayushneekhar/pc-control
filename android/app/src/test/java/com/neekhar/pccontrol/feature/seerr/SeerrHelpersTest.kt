@@ -284,4 +284,21 @@ class SeerrHelpersTest {
         assertEquals("1 movie", SeerrHelpers.boxSetCountLabel(1))
         assertEquals("6 movies", SeerrHelpers.boxSetCountLabel(6))
     }
+
+    @Test
+    fun heroKenBurnsRemainingMs_respectsReducedMotionAndProgress() {
+        assertEquals(0, SeerrHelpers.heroKenBurnsRemainingMs(1.0f, reducedMotion = true))
+        assertEquals(
+            SeerrHelpers.HERO_KEN_BURNS_DURATION_MS,
+            SeerrHelpers.heroKenBurnsRemainingMs(1.0f, reducedMotion = false),
+        )
+        val halfway = 1.0f + (SeerrHelpers.HERO_KEN_BURNS_MAX_SCALE - 1.0f) / 2f
+        val halfMs = SeerrHelpers.heroKenBurnsRemainingMs(halfway, reducedMotion = false)
+        assertTrue(halfMs in 3_150..3_350)
+        assertEquals(
+            0,
+            SeerrHelpers.heroKenBurnsRemainingMs(SeerrHelpers.HERO_KEN_BURNS_MAX_SCALE, reducedMotion = false),
+        )
+        assertEquals(0, SeerrHelpers.heroKenBurnsRemainingMs(Float.NaN, reducedMotion = false))
+    }
 }

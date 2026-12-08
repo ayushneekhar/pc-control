@@ -382,4 +382,26 @@ object SeerrHelpers {
         val safe = count.coerceAtLeast(0)
         return if (safe == 1) "1 movie" else "$safe movies"
     }
+
+    const val HERO_KEN_BURNS_MAX_SCALE: Float = 1.045f
+    const val HERO_KEN_BURNS_DURATION_MS: Int = 6_500
+
+    /**
+     * Computes remaining Ken Burns drift duration in milliseconds from [currentScale] toward
+     * [HERO_KEN_BURNS_MAX_SCALE]. Returns `0` when [reducedMotion] is enabled or drift is complete.
+     */
+    fun heroKenBurnsRemainingMs(
+        currentScale: Float,
+        reducedMotion: Boolean,
+        maxScale: Float = HERO_KEN_BURNS_MAX_SCALE,
+        totalDurationMs: Int = HERO_KEN_BURNS_DURATION_MS,
+    ): Int {
+        if (reducedMotion || !currentScale.isFinite() || maxScale <= 1f || totalDurationMs <= 0) {
+            return 0
+        }
+        val span = maxScale - 1f
+        val remainingFrac = ((maxScale - currentScale) / span).coerceIn(0f, 1f)
+        if (remainingFrac <= 0.001f) return 0
+        return (remainingFrac * totalDurationMs).toInt().coerceAtLeast(200)
+    }
 }

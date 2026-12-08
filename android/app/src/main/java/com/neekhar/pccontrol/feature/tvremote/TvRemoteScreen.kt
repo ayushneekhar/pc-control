@@ -2,16 +2,28 @@ package com.neekhar.pccontrol.feature.tvremote
 
 import android.graphics.Bitmap
 import android.text.format.DateFormat
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -123,17 +135,23 @@ import com.neekhar.pccontrol.core.theme.PcDimens
 import com.neekhar.pccontrol.core.theme.TabularNumStyle
 import com.neekhar.pccontrol.core.theme.tabular
 import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
+import com.neekhar.pccontrol.core.ui.PcBannerVisibility
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcCard
+import com.neekhar.pccontrol.core.ui.PcContentCrossfade
 import com.neekhar.pccontrol.core.ui.PcEmptyState
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcIconButton
+import com.neekhar.pccontrol.core.ui.PcMotion
 import com.neekhar.pccontrol.core.ui.PcScaffold
 import com.neekhar.pccontrol.core.ui.PcSegmentedControl
 import com.neekhar.pccontrol.core.ui.PcTone
+import com.neekhar.pccontrol.core.ui.RollingNumberText
 import com.neekhar.pccontrol.core.ui.pcPointerHand
+import com.neekhar.pccontrol.core.ui.pcPressScale
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
+import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 import com.neekhar.pccontrol.feature.seerr.SeerrItem
 import com.neekhar.pccontrol.feature.seerr.SeerrStatus
 import com.neekhar.pccontrol.feature.watch.player.TrickplayTileCache
@@ -248,12 +266,31 @@ fun TvRemoteScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                val reducedMotion = rememberReducedMotion()
                 val powerOn = state.isProjectorOn
-                val powerBg = if (powerOn) colors.accentSoft else colors.surfaceRaised
-                val powerBorder = if (powerOn) colors.accent.copy(alpha = 0.35f) else colors.hairline
-                val powerTint = if (powerOn) colors.accent else colors.textDim
+                val powerInteraction = remember { MutableInteractionSource() }
+                val powerBg by animateColorAsState(
+                    targetValue = if (powerOn) colors.accentSoft else colors.surfaceRaised,
+                    animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                    label = "tvHeaderPowerBg",
+                )
+                val powerBorder by animateColorAsState(
+                    targetValue = if (powerOn) colors.accent.copy(alpha = 0.35f) else colors.hairline,
+                    animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                    label = "tvHeaderPowerBorder",
+                )
+                val powerTint by animateColorAsState(
+                    targetValue = if (powerOn) colors.accent else colors.textDim,
+                    animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                    label = "tvHeaderPowerTint",
+                )
                 Row(
                     modifier = Modifier
+                        .pcPressScale(
+                            interactionSource = powerInteraction,
+                            pressedScale = 0.95f,
+                            enabled = !state.projectorPowerBusy,
+                        )
                         .clip(RoundedCornerShape(PcDimens.RadiusPill))
                         .background(powerBg)
                         .border(0.5.dp, powerBorder, RoundedCornerShape(PcDimens.RadiusPill))
@@ -261,6 +298,8 @@ fun TvRemoteScreen(
                         .clickable(
                             enabled = !state.projectorPowerBusy,
                             role = Role.Button,
+                            interactionSource = powerInteraction,
+                            indication = ripple(),
                         ) {
                             viewModel.toggleProjectorPower()
                         }
@@ -296,13 +335,18 @@ fun TvRemoteScreen(
                     )
                 }
 
+                val devicesInteraction = remember { MutableInteractionSource() }
                 Row(
                     modifier = Modifier
+                        .pcPressScale(interactionSource = devicesInteraction, pressedScale = 0.95f)
                         .clip(RoundedCornerShape(PcDimens.RadiusPill))
                         .background(colors.surfaceRaised)
                         .border(0.5.dp, colors.hairline, RoundedCornerShape(PcDimens.RadiusPill))
                         .pcPointerHand()
-                        .clickable {
+                        .clickable(
+                            interactionSource = devicesInteraction,
+                            indication = ripple(),
+                        ) {
                             viewModel.refreshDevices()
                             showDevicePicker = true
                         }
@@ -393,43 +437,61 @@ fun TvRemoteScreen(
                     }
                 }
 
-                state.projectorPowerError?.takeIf { it.isNotBlank() }?.let { powerErr ->
-                    PcErrorBanner(
-                        title = "Projector power",
-                        message = powerErr,
-                        tone = PcTone.Warn,
-                    )
+                PcBannerVisibility(
+                    visible = !state.projectorPowerError.isNullOrBlank(),
+                    label = "projectorPowerErrorBanner",
+                ) {
+                    state.projectorPowerError?.takeIf { it.isNotBlank() }?.let { powerErr ->
+                        PcErrorBanner(
+                            title = "Projector power",
+                            message = powerErr,
+                            tone = PcTone.Warn,
+                        )
+                    }
                 }
 
-                if (state.activeTab == TvRemoteTab.REMOTE) {
-                    ProjectorRemotePanel(
-                        projectorName = state.projectorName,
-                        projectorIsOn = state.isProjectorOn,
-                        projectorPowerBusy = state.projectorPowerBusy,
-                        remoteStatus = state.projectorRemoteStatus,
-                        inputMode = state.remoteInputMode,
-                        pairingBusy = state.projectorRemotePairingBusy,
-                        sendingText = state.projectorRemoteSendingText,
-                        launchingApp = state.projectorRemoteLaunchingApp,
-                        errorMessage = state.projectorRemoteError,
-                        onSelectInputMode = viewModel::selectRemoteInputMode,
-                        onStartPairing = viewModel::startProjectorRemotePairing,
-                        onFinishPairing = viewModel::finishProjectorRemotePairing,
-                        onCancelPairing = viewModel::cancelProjectorRemotePairing,
-                        onUnpair = viewModel::unpairProjectorRemote,
-                        onSendKey = viewModel::sendProjectorRemoteKey,
-                        onSendText = viewModel::sendProjectorRemoteText,
-                        onLaunchApp = viewModel::launchProjectorRemoteApp,
-                        onTogglePower = viewModel::toggleProjectorPower,
-                    )
-                } else {
-                if (!state.commandError.isNullOrBlank()) {
-                    PcErrorBanner(
-                        title = "TV Remote",
-                        message = state.commandError,
-                        tone = PcTone.Warn,
-                    )
-                }
+                PcContentCrossfade(
+                    targetState = state.activeTab,
+                    label = "tvRemoteTabCrossfade",
+                ) { activeTab ->
+                    if (activeTab == TvRemoteTab.REMOTE) {
+                        ProjectorRemotePanel(
+                            projectorName = state.projectorName,
+                            projectorIsOn = state.isProjectorOn,
+                            projectorPowerBusy = state.projectorPowerBusy,
+                            remoteStatus = state.projectorRemoteStatus,
+                            inputMode = state.remoteInputMode,
+                            pairingBusy = state.projectorRemotePairingBusy,
+                            sendingText = state.projectorRemoteSendingText,
+                            launchingApp = state.projectorRemoteLaunchingApp,
+                            errorMessage = state.projectorRemoteError,
+                            onSelectInputMode = viewModel::selectRemoteInputMode,
+                            onStartPairing = viewModel::startProjectorRemotePairing,
+                            onFinishPairing = viewModel::finishProjectorRemotePairing,
+                            onCancelPairing = viewModel::cancelProjectorRemotePairing,
+                            onUnpair = viewModel::unpairProjectorRemote,
+                            onSendKey = viewModel::sendProjectorRemoteKey,
+                            onSendText = viewModel::sendProjectorRemoteText,
+                            onLaunchApp = viewModel::launchProjectorRemoteApp,
+                            onTogglePower = viewModel::toggleProjectorPower,
+                        )
+                    } else {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(16.dp),
+                        ) {
+                            PcBannerVisibility(
+                                visible = !state.commandError.isNullOrBlank(),
+                                label = "tvCommandErrorBanner",
+                            ) {
+                                if (!state.commandError.isNullOrBlank()) {
+                                    PcErrorBanner(
+                                        title = "TV Remote",
+                                        message = state.commandError,
+                                        tone = PcTone.Warn,
+                                    )
+                                }
+                            }
 
                 val session = state.session
                 val nowPlaying = session?.nowPlaying
@@ -748,6 +810,8 @@ fun TvRemoteScreen(
                         }
                     }
                 }
+                        }
+                    }
                 }
             }
         }
@@ -887,6 +951,13 @@ private fun TvMediaHeroSection(
             modifier = Modifier
                 .width(posterWidth)
                 .aspectRatio(2f / 3f)
+                .then(
+                    if (onOpenDetail != null) {
+                        Modifier.pcPressScale(interactionSource = interactionSource, pressedScale = 0.97f)
+                    } else {
+                        Modifier
+                    },
+                )
                 .clip(posterShape)
                 .background(colors.surfaceRaised)
                 .border(0.5.dp, colors.hairline, posterShape)
@@ -967,12 +1038,19 @@ private fun TvMediaHeroSection(
                 )
             }
             if (onOpenDetail != null) {
+                val detailLinkInteraction = remember { MutableInteractionSource() }
                 Row(
                     modifier = Modifier
                         .padding(top = 4.dp)
+                        .pcPressScale(interactionSource = detailLinkInteraction, pressedScale = 0.95f)
                         .clip(RoundedCornerShape(6.dp))
                         .pcPointerHand()
-                        .clickable(role = Role.Button, onClick = onOpenDetail)
+                        .clickable(
+                            role = Role.Button,
+                            interactionSource = detailLinkInteraction,
+                            indication = ripple(),
+                            onClick = onOpenDetail,
+                        )
                         .padding(vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -1257,6 +1335,7 @@ private fun TvSkipSegmentBanner(
     onSkip: (WatchMediaSegment) -> Unit,
 ) {
     val colors = LocalPcColors.current
+    val reducedMotion = rememberReducedMotion()
     var lastActiveSeg by remember(itemId) { mutableStateOf<WatchMediaSegment?>(null) }
     if (activeSegment != null) {
         lastActiveSeg = activeSegment
@@ -1264,22 +1343,47 @@ private fun TvSkipSegmentBanner(
 
     AnimatedVisibility(
         visible = activeSegment != null,
-        enter = fadeIn() + expandVertically(),
-        exit = fadeOut() + shrinkVertically(),
+        enter = if (reducedMotion) {
+            EnterTransition.None
+        } else {
+            fadeIn(tween(PcMotion.FadeStandard, easing = PcMotion.EaseOut)) +
+                slideInVertically(tween(PcMotion.FadeStandard, easing = PcMotion.EaseOut)) {
+                    (it * 0.35f).roundToInt()
+                } +
+                expandVertically(animationSpec = PcMotion.gentleSpec(reducedMotion = false))
+        },
+        exit = if (reducedMotion) {
+            ExitTransition.None
+        } else {
+            fadeOut(tween(PcMotion.FadeFast, easing = PcMotion.EaseIn)) +
+                slideOutVertically(tween(PcMotion.FadeFast, easing = PcMotion.EaseIn)) {
+                    (it * 0.35f).roundToInt()
+                } +
+                shrinkVertically(animationSpec = PcMotion.gentleSpec(reducedMotion = false))
+        },
         modifier = Modifier.fillMaxWidth(),
+        label = "tvSkipSegmentBanner",
     ) {
         val seg = activeSegment ?: lastActiveSeg
         if (seg != null) {
             val shape = RoundedCornerShape(PcDimens.RadiusMd)
+            val skipInteraction = remember { MutableInteractionSource() }
+            val skipPressed by skipInteraction.collectIsPressedAsState()
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .pcPressScale(interactionSource = skipInteraction, pressedScale = 0.97f)
                     .height(44.dp)
                     .clip(shape)
                     .background(colors.accentSoft)
+                    .tvRadialPressOverlay(pressed = skipPressed, color = colors.accent, maxAlpha = 0.20f)
                     .border(1.dp, colors.accent, shape)
                     .pcPointerHand()
-                    .clickable(role = Role.Button) { onSkip(seg) }
+                    .clickable(
+                        role = Role.Button,
+                        interactionSource = skipInteraction,
+                        indication = ripple(),
+                    ) { onSkip(seg) }
                     .padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
@@ -1351,7 +1455,7 @@ private fun TvTransportSection(
         ) {
             if (skipNavMode != TvSkipNavMode.NONE) {
                 val isChapter = skipNavMode == TvSkipNavMode.CHAPTER
-                PcIconButton(
+                TvTransportIconButton(
                     icon = Icons.Rounded.SkipPrevious,
                     contentDescription = if (isChapter) "Previous chapter" else "Previous episode",
                     onClick = if (isChapter) onPreviousChapter else onPreviousTrack,
@@ -1362,7 +1466,7 @@ private fun TvTransportSection(
                 )
             }
 
-            PcIconButton(
+            TvTransportIconButton(
                 icon = Icons.Rounded.Replay10,
                 contentDescription = "Rewind 10 seconds",
                 onClick = { onSeekRelative(-10.0) },
@@ -1377,7 +1481,7 @@ private fun TvTransportSection(
                 onClick = onTogglePlayPause,
             )
 
-            PcIconButton(
+            TvTransportIconButton(
                 icon = Icons.Rounded.Forward30,
                 contentDescription = "Forward 30 seconds",
                 onClick = { onSeekRelative(30.0) },
@@ -1389,7 +1493,7 @@ private fun TvTransportSection(
 
             if (skipNavMode != TvSkipNavMode.NONE) {
                 val isChapter = skipNavMode == TvSkipNavMode.CHAPTER
-                PcIconButton(
+                TvTransportIconButton(
                     icon = Icons.Rounded.SkipNext,
                     contentDescription = if (isChapter) "Next chapter" else "Next episode",
                     onClick = if (isChapter) onNextChapter else onNextTrack,
@@ -1418,18 +1522,85 @@ private fun TvTransportSection(
 }
 
 @Composable
+private fun TvTransportIconButton(
+    icon: ImageVector,
+    contentDescription: String,
+    onClick: () -> Unit,
+    enabled: Boolean,
+    tint: Color,
+    iconSize: Dp,
+    visualSize: Dp,
+) {
+    val colors = LocalPcColors.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val resolvedTint = if (enabled) tint else colors.textFaint
+
+    Box(
+        modifier = Modifier
+            .size(48.dp)
+            .pcPressScale(
+                interactionSource = interactionSource,
+                pressedScale = 0.92f,
+                enabled = enabled,
+            )
+            .pcPointerHand(enabled = enabled)
+            .clickable(
+                enabled = enabled,
+                role = Role.Button,
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(visualSize)
+                .clip(CircleShape)
+                .tvRadialPressOverlay(
+                    pressed = enabled && pressed,
+                    color = colors.accent,
+                    maxAlpha = 0.26f,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = resolvedTint,
+                modifier = Modifier.size(iconSize),
+            )
+        }
+    }
+}
+
+@Composable
 private fun TvSpeedPillButton(
     rate: Float,
     onClick: () -> Unit,
 ) {
     val colors = LocalPcColors.current
+    val reducedMotion = rememberReducedMotion()
     val shape = RoundedCornerShape(PcDimens.RadiusPill)
     val isCustom = kotlin.math.abs(rate - 1.0f) >= 0.01f
     val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val pillBg by animateColorAsState(
+        targetValue = if (isCustom) colors.accentSoft else colors.surface,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "tvSpeedPillBg",
+    )
+    val pillBorder by animateColorAsState(
+        targetValue = if (isCustom) colors.accent.copy(alpha = 0.55f) else colors.hairline,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "tvSpeedPillBorder",
+    )
 
     Box(
         modifier = Modifier
             .minimumInteractiveComponentSize()
+            .pcPressScale(interactionSource = interactionSource, pressedScale = 0.95f)
             .pcPointerHand()
             .clickable(
                 role = Role.Button,
@@ -1443,10 +1614,11 @@ private fun TvSpeedPillButton(
             modifier = Modifier
                 .height(36.dp)
                 .clip(shape)
-                .background(if (isCustom) colors.accentSoft else colors.surface)
+                .background(pillBg)
+                .tvRadialPressOverlay(pressed = pressed, color = colors.accent, maxAlpha = 0.18f)
                 .border(
                     width = 1.dp,
-                    color = if (isCustom) colors.accent.copy(alpha = 0.55f) else colors.hairline,
+                    color = pillBorder,
                     shape = shape,
                 )
                 .padding(horizontal = 14.dp),
@@ -1479,10 +1651,12 @@ private fun TvStopPlaybackButton(
     val colors = LocalPcColors.current
     val shape = RoundedCornerShape(PcDimens.RadiusPill)
     val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
 
     Box(
         modifier = Modifier
             .minimumInteractiveComponentSize()
+            .pcPressScale(interactionSource = interactionSource, pressedScale = 0.95f)
             .pcPointerHand()
             .clickable(
                 role = Role.Button,
@@ -1497,6 +1671,7 @@ private fun TvStopPlaybackButton(
                 .height(36.dp)
                 .clip(shape)
                 .background(colors.surface)
+                .tvRadialPressOverlay(pressed = pressed, color = colors.bad, maxAlpha = 0.20f)
                 .border(1.dp, colors.bad.copy(alpha = 0.45f), shape)
                 .padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -1525,12 +1700,16 @@ private fun PlayPausePrimaryButton(
     onClick: () -> Unit,
 ) {
     val colors = LocalPcColors.current
+    val reducedMotion = rememberReducedMotion()
     val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
     Box(
         modifier = Modifier
             .size(64.dp)
+            .pcPressScale(interactionSource = interactionSource, pressedScale = 0.92f)
             .clip(CircleShape)
             .background(colors.accent)
+            .tvRadialPressOverlay(pressed = pressed, color = colors.onAccent, maxAlpha = 0.22f)
             .pcPointerHand()
             .clickable(
                 role = Role.Button,
@@ -1540,12 +1719,31 @@ private fun PlayPausePrimaryButton(
             ),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(
-            imageVector = if (isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
-            contentDescription = if (isPaused) "Play" else "Pause",
-            tint = colors.onAccent,
-            modifier = Modifier.size(32.dp),
-        )
+        AnimatedContent(
+            targetState = isPaused,
+            transitionSpec = {
+                if (reducedMotion) {
+                    EnterTransition.None togetherWith ExitTransition.None
+                } else {
+                    (scaleIn(
+                        initialScale = 0.78f,
+                        animationSpec = PcMotion.springSnappy(),
+                    ) + fadeIn(tween(PcMotion.FadeFast))) togetherWith
+                        (scaleOut(
+                            targetScale = 0.82f,
+                            animationSpec = tween(100),
+                        ) + fadeOut(tween(100)))
+                }
+            },
+            label = "tvRemotePlayPauseIcon",
+        ) { paused ->
+            Icon(
+                imageVector = if (paused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                contentDescription = if (paused) "Play" else "Pause",
+                tint = colors.onAccent,
+                modifier = Modifier.size(32.dp),
+            )
+        }
     }
 }
 
@@ -1683,20 +1881,32 @@ private fun TvVolumeCard(
                         )
                     }
                     reportedLevel != null -> {
-                        Text(
+                        RollingNumberText(
                             text = "$reportedLevel%",
                             color = colors.textDim,
                             style = TabularNumStyle.copy(
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Medium,
                             ),
+                            label = "tvVolumePct",
                         )
                     }
                 }
             }
 
             if (reportedLevel != null) {
-                val frac = (reportedLevel / 100f).coerceIn(0f, 1f)
+                val reducedMotion = rememberReducedMotion()
+                val targetFrac = (reportedLevel / 100f).coerceIn(0f, 1f)
+                val animatedFrac by animateFloatAsState(
+                    targetValue = targetFrac,
+                    animationSpec = PcMotion.floatSpec(PcMotion.MeterDuration, reducedMotion),
+                    label = "tvVolumeBarFrac",
+                )
+                val barFillColor by animateColorAsState(
+                    targetValue = if (session.isMuted) colors.textFaint else colors.accent,
+                    animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                    label = "tvVolumeBarColor",
+                )
                 Canvas(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1709,11 +1919,11 @@ private fun TvVolumeCard(
                         size = size,
                         cornerRadius = corner,
                     )
-                    if (frac > 0f) {
+                    if (animatedFrac > 0.001f) {
                         drawRoundRect(
-                            color = if (session.isMuted) colors.textFaint else colors.accent,
+                            color = barFillColor,
                             topLeft = Offset.Zero,
-                            size = Size(size.width * frac, size.height),
+                            size = Size(size.width * animatedFrac, size.height),
                             cornerRadius = corner,
                         )
                     }
@@ -1774,24 +1984,47 @@ private fun TvVolumeStepButton(
     highlightFg: Color = Color.Unspecified,
 ) {
     val colors = LocalPcColors.current
+    val reducedMotion = rememberReducedMotion()
     val shape = RoundedCornerShape(PcDimens.RadiusMd)
-    val bg = when {
+    val targetBg = when {
         !enabled -> colors.surfaceRaised.copy(alpha = 0.5f)
         highlighted -> highlightBg
         else -> colors.surfaceRaised
     }
-    val fg = when {
+    val targetFg = when {
         !enabled -> colors.textFaint
         highlighted && highlightFg != Color.Unspecified -> highlightFg
         else -> colors.text
     }
+    val bg by animateColorAsState(
+        targetValue = targetBg,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "tvVolStepBg",
+    )
+    val fg by animateColorAsState(
+        targetValue = targetFg,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "tvVolStepFg",
+    )
     val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val radialAccent = if (highlighted && highlightFg != Color.Unspecified) highlightFg else colors.accent
 
     Row(
         modifier = modifier
+            .pcPressScale(
+                interactionSource = interactionSource,
+                pressedScale = 0.94f,
+                enabled = enabled,
+            )
             .height(44.dp)
             .clip(shape)
             .background(bg)
+            .tvRadialPressOverlay(
+                pressed = enabled && pressed,
+                color = radialAccent,
+                maxAlpha = 0.22f,
+            )
             .pcPointerHand(enabled = enabled)
             .clickable(
                 enabled = enabled,
@@ -1804,12 +2037,31 @@ private fun TvVolumeStepButton(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = contentDescription,
-            tint = fg,
-            modifier = Modifier.size(18.dp),
-        )
+        AnimatedContent(
+            targetState = icon,
+            transitionSpec = {
+                if (reducedMotion) {
+                    EnterTransition.None togetherWith ExitTransition.None
+                } else {
+                    (scaleIn(
+                        initialScale = 0.78f,
+                        animationSpec = PcMotion.springSnappy(),
+                    ) + fadeIn(tween(PcMotion.FadeFast))) togetherWith
+                        (scaleOut(
+                            targetScale = 0.82f,
+                            animationSpec = tween(100),
+                        ) + fadeOut(tween(100)))
+                }
+            },
+            label = "tvVolStepIcon",
+        ) { targetIcon ->
+            Icon(
+                imageVector = targetIcon,
+                contentDescription = contentDescription,
+                tint = fg,
+                modifier = Modifier.size(18.dp),
+            )
+        }
         Text(
             text = label,
             color = fg,

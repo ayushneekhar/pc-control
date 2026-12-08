@@ -4972,7 +4972,21 @@ def own_units():
 
 
 PROPS = ["Id", "Description", "ActiveState", "SubState", "UnitFileState", "ActiveEnterTimestamp",
-         "MainPID", "MemoryCurrent", "NRestarts", "Type", "Result"]
+         "ActiveEnterTimestampMonotonic", "MainPID", "MemoryCurrent", "NRestarts", "Type", "Result"]
+
+
+def _service_since(block, now_wall=None, now_mono=None):
+    """Derive active service start time from monotonic clock so pre-NTP boot timestamps don't skew uptime."""
+    raw_mono = block.get("ActiveEnterTimestampMonotonic", "")
+    if block.get("ActiveState") == "active" and raw_mono.isdigit():
+        mono_us = int(raw_mono)
+        if mono_us > 0:
+            wall = time.time() if now_wall is None else now_wall
+            mono = time.monotonic() if now_mono is None else now_mono
+            elapsed = mono - (mono_us / 1_000_000.0)
+            if elapsed >= 0:
+                return time.strftime("%a %Y-%m-%d %H:%M:%S %Z", time.localtime(wall - elapsed))
+    return block.get("ActiveEnterTimestamp")
 
 
 def list_services(timeout=15):
@@ -4989,12 +5003,14 @@ def list_services(timeout=15):
         cur[k] = v
     if cur: blocks.append(cur)
     timers = {os.path.basename(t)[:-6] for t in glob.glob(os.path.join(UNIT_DIR, "*.timer"))}
+    now_wall, now_mono = time.time(), time.monotonic()
     out = []
     for b in blocks:
         mem = b.get("MemoryCurrent", "")
         out.append({
             "unit": b.get("Id"), "description": b.get("Description", ""), "active": b.get("ActiveState"),
-            "sub": b.get("SubState"), "enabled": b.get("UnitFileState"), "since": b.get("ActiveEnterTimestamp"),
+            "sub": b.get("SubState"), "enabled": b.get("UnitFileState"),
+            "since": _service_since(b, now_wall=now_wall, now_mono=now_mono),
             "pid": int(b.get("MainPID") or 0), "memory": int(mem) if mem.isdigit() else None,
             "restarts": int(b["NRestarts"]) if b.get("NRestarts", "").isdigit() else None,
             "type": b.get("Type"), "result": b.get("Result"),

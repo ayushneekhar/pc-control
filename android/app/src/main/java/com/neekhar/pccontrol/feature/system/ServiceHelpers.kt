@@ -59,6 +59,51 @@ object ServiceHelpers {
 
     private val WORD_START = Regex("\\b[a-z]")
 
+    private val TRANSITIONING_ACTIVE = setOf("activating", "deactivating", "reloading", "restarting")
+    private val TRANSITIONING_SUB = setOf(
+        "auto-restart",
+        "start-pre",
+        "start",
+        "start-post",
+        "stop",
+        "stop-sigterm",
+        "stop-sigkill",
+        "reload",
+        "restarting",
+    )
+
+    fun isTransitioning(active: String, sub: String = ""): Boolean {
+        val a = active.trim().lowercase(Locale.US)
+        if (a in TRANSITIONING_ACTIVE) return true
+        val s = sub.trim().lowercase(Locale.US)
+        return s in TRANSITIONING_SUB
+    }
+
+    /**
+     * Counts how many new lines were appended to the tail of [current] compared to [previous],
+     * handling both simple appends and fixed-size rolling tail buffers (e.g., `journalctl -n 120`).
+     * Returns `0` on initial load (`previous.isEmpty()`), empty [current], or unchanged lists.
+     */
+    fun countNewlyAppendedLogLines(previous: List<String>, current: List<String>): Int {
+        if (previous.isEmpty() || current.isEmpty()) return 0
+        if (previous == current) return 0
+        val maxOverlap = minOf(previous.size, current.size)
+        for (overlap in maxOverlap downTo 1) {
+            val prevStart = previous.size - overlap
+            var matches = true
+            for (i in 0 until overlap) {
+                if (previous[prevStart + i] != current[i]) {
+                    matches = false
+                    break
+                }
+            }
+            if (matches) {
+                return (current.size - overlap).coerceAtLeast(0)
+            }
+        }
+        return 0
+    }
+
     fun tone(service: ServiceUnit): ServiceTone = when (service.active) {
         "active" -> ServiceTone.OK
         "failed" -> ServiceTone.BAD

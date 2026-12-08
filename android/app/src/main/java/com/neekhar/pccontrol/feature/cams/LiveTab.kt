@@ -1,12 +1,20 @@
 package com.neekhar.pccontrol.feature.cams
 
 import android.view.HapticFeedbackConstants
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -42,6 +50,7 @@ import androidx.compose.material.icons.rounded.VideocamOff
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -50,6 +59,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -68,10 +78,13 @@ import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.MonoTextStyle
 import com.neekhar.pccontrol.core.theme.PcDimens
+import com.neekhar.pccontrol.core.ui.BreathingDot
+import com.neekhar.pccontrol.core.ui.PcAnimatedVisibility
 import com.neekhar.pccontrol.core.ui.PcCard
+import com.neekhar.pccontrol.core.ui.PcMotion
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
-import com.neekhar.pccontrol.core.ui.PcStatusDot
-import com.neekhar.pccontrol.core.ui.PcTone
+import com.neekhar.pccontrol.core.ui.pcPressScale
+import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 import org.webrtc.VideoTrack
 
 data class LiveCamFeed(
@@ -287,11 +300,17 @@ private fun LiveCamCard(
     val colors = LocalPcColors.current
     val type = LocalPcType.current
     val context = LocalContext.current
+    val reducedMotion = rememberReducedMotion()
     val state = feed.state
     var firstFrameRendered by remember(feed.camId, feed.videoTrack) { mutableStateOf(false) }
     var snapshotReady by remember(feed.camId, snapshotBaseUrl) { mutableStateOf(false) }
     val videoLive = feed.videoTrack != null && (firstFrameRendered || state.fps > 0)
     val showStatusCenter = !videoLive && (!snapshotReady || state.phase == LinkPhase.ERROR || state.phase == LinkPhase.RETRYING || state.phase == LinkPhase.STALLED)
+    val placeholderAlpha by animateFloatAsState(
+        targetValue = if (videoLive) 0f else 1f,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, reducedMotion),
+        label = "liveCamPlaceholderAlpha",
+    )
     val corner = when {
         fullscreen -> 0.dp
         compact -> PcDimens.RadiusSm
@@ -358,23 +377,29 @@ private fun LiveCamCard(
             )
         }
 
-        // Instant JPEG snapshot placeholder while WebRTC negotiates & decodes its first frame
-        if (!videoLive && snapshotBaseUrl.isNotBlank()) {
+        // Smooth crossfade from JPEG snapshot poster into live WebRTC video on connect
+        if (placeholderAlpha > 0.01f && snapshotBaseUrl.isNotBlank()) {
             AsyncImage(
                 model = snapshotRequest,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 onSuccess = { snapshotReady = true },
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = placeholderAlpha },
             )
         }
 
-        // Center connecting / error state (hidden once snapshot or live frame is visible)
-        if (showStatusCenter && !compact) {
+        // Center connecting / error state (fades smoothly out once snapshot or live frame is visible)
+        PcAnimatedVisibility(
+            visible = showStatusCenter && !compact,
+            enter = fadeIn(animationSpec = tween(durationMillis = PcMotion.FadeFast, easing = PcMotion.EaseOut)),
+            exit = fadeOut(animationSpec = tween(durationMillis = PcMotion.FadeFast, easing = PcMotion.EaseIn)),
+            label = "liveCamStatusCenter",
+            modifier = Modifier.align(Alignment.Center),
+        ) {
             Column(
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .padding(16.dp),
+                modifier = Modifier.padding(16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -406,7 +431,7 @@ private fun LiveCamCard(
             }
         }
 
-        // Top-left camera label pill chip (crisp over bright/white walls on both hero and small tiles)
+        // Top-left camera label pill chip with subtle breathing red LIVE indicator dot
         Row(
             modifier = Modifier
                 .align(Alignment.TopStart)
@@ -420,12 +445,35 @@ private fun LiveCamCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(if (compact) 5.dp else 6.dp),
         ) {
-            val dotTone = when {
-                videoLive -> PcTone.Ok
-                state.phase == LinkPhase.ERROR -> PcTone.Bad
-                else -> PcTone.Warn
+            val dotColor = when {
+                videoLive -> colors.bad
+                state.phase == LinkPhase.ERROR -> colors.bad
+                else -> colors.warn
             }
-            PcStatusDot(tone = dotTone, size = 6.dp)
+            val dotBreathing = videoLive || state.phase != LinkPhase.ERROR
+            BreathingDot(
+                color = dotColor,
+                size = 6.dp,
+                breathing = dotBreathing,
+            )
+            if (videoLive && !compact) {
+                Text(
+                    text = "LIVE",
+                    color = colors.onMedia,
+                    style = type.micro.copy(
+                        color = colors.onMedia,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 0.6.sp,
+                    ),
+                    maxLines = 1,
+                )
+                Text(
+                    text = "·",
+                    color = colors.onMediaDim,
+                    style = type.micro.copy(color = colors.onMediaDim),
+                    maxLines = 1,
+                )
+            }
             Text(
                 text = feed.camId.displayName,
                 color = colors.onMedia,
@@ -479,15 +527,22 @@ private fun LiveCamCard(
                 )
             }
 
-            if (ptzOpen) {
+            PcAnimatedVisibility(
+                visible = ptzOpen,
+                enter = fadeIn(tween(durationMillis = PcMotion.FadeFast, easing = PcMotion.EaseOut)) +
+                    scaleIn(initialScale = 0.94f, animationSpec = PcMotion.SpringSnappy),
+                exit = fadeOut(tween(durationMillis = PcMotion.FadeFast, easing = PcMotion.EaseIn)) +
+                    scaleOut(targetScale = 0.94f, animationSpec = PcMotion.SpringSnappy),
+                label = "ptzPadVisibility",
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(if (fullscreen) 20.dp else 10.dp),
+            ) {
                 PtzControlPad(
                     size = if (fullscreen) 172.dp else 142.dp,
                     onStart = onPtzStart,
                     onStop = onPtzStop,
                     onClose = onTogglePtz,
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(if (fullscreen) 20.dp else 10.dp),
                 )
             }
         }
@@ -502,11 +557,17 @@ private fun BorderlessOverlayIconButton(
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalPcColors.current
+    val interactionSource = remember { MutableInteractionSource() }
     Box(
         modifier = modifier
             .size(40.dp)
+            .pcPressScale(interactionSource = interactionSource, pressedScale = 0.94f)
             .clip(CircleShape)
-            .clickable(onClick = onClick),
+            .clickable(
+                interactionSource = interactionSource,
+                indication = ripple(),
+                onClick = onClick,
+            ),
         contentAlignment = Alignment.Center,
     ) {
         Icon(
@@ -534,23 +595,45 @@ private fun OverlayToggleChip(
     onClick: () -> Unit,
 ) {
     val colors = LocalPcColors.current
+    val reducedMotion = rememberReducedMotion()
+    val interactionSource = remember { MutableInteractionSource() }
+    val chipBg by animateColorAsState(
+        targetValue = if (active) colors.accent else colors.mediaChip,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "overlayChipBg",
+    )
+    val chipBorder by animateColorAsState(
+        targetValue = if (active) colors.accent else colors.mediaChipBorder,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "overlayChipBorder",
+    )
+    val chipTint by animateColorAsState(
+        targetValue = if (active) colors.onAccent else colors.onMedia,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "overlayChipTint",
+    )
     Box(
         modifier = Modifier
             .size(40.dp)
+            .pcPressScale(interactionSource = interactionSource, pressedScale = 0.94f)
             .clip(CircleShape)
-            .background(if (active) colors.accent else colors.mediaChip)
+            .background(chipBg)
             .border(
                 width = 0.5.dp,
-                color = if (active) colors.accent else colors.mediaChipBorder,
+                color = chipBorder,
                 shape = CircleShape,
             )
-            .clickable(onClick = onClick),
+            .clickable(
+                interactionSource = interactionSource,
+                indication = ripple(),
+                onClick = onClick,
+            ),
         contentAlignment = Alignment.Center,
     ) {
         Icon(
             imageVector = icon,
             contentDescription = contentDescription,
-            tint = if (active) colors.onAccent else colors.onMedia,
+            tint = chipTint,
             modifier = Modifier.size(20.dp),
         )
     }
@@ -722,12 +805,34 @@ private fun PtzPresetsSection(
         ) {
             items(presets, key = { it.id }) { preset ->
                 val busy = activePresetId == preset.id
+                val reducedMotion = rememberReducedMotion()
+                val interactionSource = remember { MutableInteractionSource() }
+                val presetBg by animateColorAsState(
+                    targetValue = if (busy) colors.accentSoft else colors.surface,
+                    animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                    label = "ptzPresetBg_${preset.id}",
+                )
+                val presetFg by animateColorAsState(
+                    targetValue = if (busy) colors.accent else colors.text,
+                    animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                    label = "ptzPresetFg_${preset.id}",
+                )
                 Row(
                     modifier = Modifier
                         .height(38.dp)
+                        .pcPressScale(
+                            interactionSource = interactionSource,
+                            pressedScale = 0.96f,
+                            enabled = activePresetId == null,
+                        )
                         .clip(CircleShape)
-                        .background(if (busy) colors.accentSoft else colors.surface)
-                        .clickable(enabled = activePresetId == null) { onRunPreset(preset) }
+                        .background(presetBg)
+                        .clickable(
+                            enabled = activePresetId == null,
+                            interactionSource = interactionSource,
+                            indication = ripple(),
+                            onClick = { onRunPreset(preset) },
+                        )
                         .padding(horizontal = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -741,7 +846,7 @@ private fun PtzPresetsSection(
                     }
                     Text(
                         text = preset.label,
-                        color = if (busy) colors.accent else colors.text,
+                        color = presetFg,
                         style = type.caption.copy(fontWeight = FontWeight.Medium),
                     )
                 }

@@ -201,4 +201,41 @@ class ServiceHelpersTest {
         val history = listOf(95.0) + List(60) { 6.0 }
         assertEquals(20.0, computeCpuSparklineMax(history, maxPoints = 60), 0.001)
     }
+
+    @Test
+    fun `isTransitioning detects restarting and activating states`() {
+        assertTrue(ServiceHelpers.isTransitioning("activating"))
+        assertTrue(ServiceHelpers.isTransitioning("reloading"))
+        assertTrue(ServiceHelpers.isTransitioning("deactivating"))
+        assertTrue(ServiceHelpers.isTransitioning("restarting"))
+        assertTrue(ServiceHelpers.isTransitioning("active", "auto-restart"))
+        assertTrue(ServiceHelpers.isTransitioning("active", "start-pre"))
+        assertFalse(ServiceHelpers.isTransitioning("active", "running"))
+        assertFalse(ServiceHelpers.isTransitioning("failed", "failed"))
+        assertFalse(ServiceHelpers.isTransitioning("inactive", "dead"))
+    }
+
+    @Test
+    fun `countNewlyAppendedLogLines detects simple appends and rolling tail windows`() {
+        assertEquals(0, ServiceHelpers.countNewlyAppendedLogLines(emptyList(), listOf("a", "b")))
+        assertEquals(0, ServiceHelpers.countNewlyAppendedLogLines(listOf("a", "b"), listOf("a", "b")))
+        assertEquals(2, ServiceHelpers.countNewlyAppendedLogLines(listOf("a", "b"), listOf("a", "b", "c", "d")))
+        assertEquals(2, ServiceHelpers.countNewlyAppendedLogLines(listOf("a", "b", "c"), listOf("c", "d", "e")))
+        assertEquals(0, ServiceHelpers.countNewlyAppendedLogLines(listOf("a", "b"), listOf("x", "y")))
+    }
+
+    @Test
+    fun `interpolateSparklineSamples eases cleanly across same and different lengths`() {
+        val mid = interpolateSparklineSamples(listOf(10.0, 20.0), listOf(30.0, 40.0), 0.5f)
+        assertEquals(20.0, mid[0] ?: -1.0, 0.001)
+        assertEquals(30.0, mid[1] ?: -1.0, 0.001)
+
+        val end = interpolateSparklineSamples(listOf(10.0, 20.0), listOf(30.0, 40.0), 1.0f)
+        assertEquals(listOf(30.0, 40.0), end)
+
+        val resized = interpolateSparklineSamples(listOf(0.0, 100.0), listOf(0.0, 50.0, 100.0), 0.5f)
+        assertEquals(3, resized.size)
+        assertEquals(0.0, resized[0] ?: -1.0, 0.001)
+        assertEquals(100.0, resized[2] ?: -1.0, 0.001)
+    }
 }

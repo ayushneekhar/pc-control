@@ -3,6 +3,8 @@ package com.neekhar.pccontrol.feature.system
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -37,6 +39,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,7 +48,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -59,12 +64,16 @@ import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.MonoTextStyle
 import com.neekhar.pccontrol.core.theme.PcDimens
 import com.neekhar.pccontrol.core.theme.tabular
+import com.neekhar.pccontrol.core.ui.BreathingDot
+import com.neekhar.pccontrol.core.ui.PcBannerVisibility
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcCard
 import com.neekhar.pccontrol.core.ui.PcConfirmDialog
+import com.neekhar.pccontrol.core.ui.PcContentCrossfade
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcKeyValueRow
+import com.neekhar.pccontrol.core.ui.PcMotion
 import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcScaffold
 import com.neekhar.pccontrol.core.ui.PcTone
@@ -72,6 +81,7 @@ import com.neekhar.pccontrol.core.ui.pcHorizontalWheelScroll
 import com.neekhar.pccontrol.core.ui.pcPointerHand
 import com.neekhar.pccontrol.core.ui.pcTextCursor
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
+import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 import com.neekhar.pccontrol.feature.home.PcFormatters
 
 @Composable
@@ -181,21 +191,31 @@ fun ServiceDetailScreenContent(
                 ),
                 verticalArrangement = Arrangement.spacedBy(PcDimens.Space3),
             ) {
-                if (state.actionError != null) {
-                    item(key = "action_error") {
+                item(key = "action_error") {
+                    var lastActionError by remember { mutableStateOf(state.actionError) }
+                    if (state.actionError != null) lastActionError = state.actionError
+                    PcBannerVisibility(
+                        visible = state.actionError != null,
+                        label = "serviceActionErrorBanner",
+                    ) {
                         PcErrorBanner(
                             title = "Action failed",
-                            message = state.actionError,
+                            message = lastActionError,
                             tone = PcTone.Bad,
                         )
                     }
                 }
 
-                if (state.logsError != null) {
-                    item(key = "logs_error") {
+                item(key = "logs_error") {
+                    var lastLogsError by remember { mutableStateOf(state.logsError) }
+                    if (state.logsError != null) lastLogsError = state.logsError
+                    PcBannerVisibility(
+                        visible = state.logsError != null,
+                        label = "serviceLogsErrorBanner",
+                    ) {
                         PcErrorBanner(
                             title = "Can't load logs",
-                            message = state.logsError,
+                            message = lastLogsError,
                             tone = PcTone.Warn,
                         )
                     }
@@ -203,18 +223,38 @@ fun ServiceDetailScreenContent(
 
                 // Metadata card
                 item(key = "metadata") {
+                    val isTransitioning = state.busyAction != null ||
+                        ServiceHelpers.isTransitioning(svc?.active.orEmpty(), svc?.sub.orEmpty())
+                    val dotColor = when {
+                        isTransitioning -> colors.warn
+                        svc?.active == "active" -> colors.ok
+                        svc?.active == "failed" -> colors.bad
+                        else -> colors.textFaint
+                    }
+                    val statusHeadline = when (state.busyAction) {
+                        ServiceAction.RESTART -> "restarting…"
+                        ServiceAction.START -> "starting…"
+                        ServiceAction.STOP -> "stopping…"
+                        null -> svc?.active?.ifBlank { "unknown" } ?: "unknown"
+                    }
+
                     PcCard {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
+                            BreathingDot(
+                                color = dotColor,
+                                size = 8.dp,
+                                breathing = isTransitioning,
+                            )
                             Column(
                                 modifier = Modifier.weight(1f),
                                 verticalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
                                 Text(
-                                    text = svc?.active?.ifBlank { "unknown" } ?: "unknown",
+                                    text = statusHeadline,
                                     color = colors.text,
                                     style = type.cardTitle.copy(fontWeight = FontWeight.SemiBold),
                                 )
@@ -416,8 +456,26 @@ fun ServiceDetailScreenContent(
 
                         Spacer(modifier = Modifier.height(10.dp))
 
-                        // Scrollable monospace log console
+                        // Scrollable monospace log console with soft crossfade and tail fade-in for newly appended lines
                         val hScroll = rememberScrollState()
+                        val logDiff = remember(state.unit, state.logFilter) { ServiceLogDiffHolder() }
+                        val (newTailCount, tailBatchId) = remember(filtered, state.unit, state.logFilter) {
+                            val appended = ServiceHelpers.countNewlyAppendedLogLines(logDiff.lastLines, filtered)
+                            if (appended > 0) {
+                                logDiff.tailCount = appended
+                                logDiff.batchId += 1
+                            } else if (logDiff.lastLines != filtered) {
+                                logDiff.tailCount = 0
+                            }
+                            logDiff.lastLines = filtered
+                            logDiff.tailCount to logDiff.batchId
+                        }
+                        val hasLogContent = !state.logs.isNullOrEmpty() && filtered.isNotEmpty()
+                        val logStyle = MonoTextStyle.copy(
+                            fontSize = type.micro.fontSize,
+                            lineHeight = type.caption.lineHeight,
+                        )
+
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -429,22 +487,48 @@ fun ServiceDetailScreenContent(
                                 .horizontalScroll(hScroll)
                                 .padding(12.dp),
                         ) {
-                            val consoleText = when {
-                                state.logs == null && state.logsLoading -> "Loading logs…"
-                                state.logs == null -> "(no logs loaded)"
-                                filtered.isEmpty() && state.logFilter.isNotBlank() -> "(no matching log lines)"
-                                filtered.isEmpty() -> "(no log lines)"
-                                else -> filtered.joinToString("\n")
-                            }
-                            SelectionContainer {
-                                Text(
-                                    text = consoleText,
-                                    color = if (state.logs.isNullOrEmpty() || filtered.isEmpty()) colors.textFaint else colors.text,
-                                    style = MonoTextStyle.copy(
-                                        fontSize = type.micro.fontSize,
-                                        lineHeight = type.caption.lineHeight,
-                                    ),
-                                )
+                            PcContentCrossfade(
+                                targetState = hasLogContent,
+                                durationMillis = PcMotion.CrossfadeSkeleton,
+                                label = "serviceLogsCrossfade",
+                            ) { populated ->
+                                if (!populated) {
+                                    val placeholder = when {
+                                        state.logs == null && state.logsLoading -> "Loading logs…"
+                                        state.logs == null -> "(no logs loaded)"
+                                        filtered.isEmpty() && state.logFilter.isNotBlank() -> "(no matching log lines)"
+                                        else -> "(no log lines)"
+                                    }
+                                    Text(
+                                        text = placeholder,
+                                        color = colors.textFaint,
+                                        style = logStyle,
+                                    )
+                                } else {
+                                    val safeTail = newTailCount.coerceIn(0, filtered.size)
+                                    val stableLines = if (safeTail > 0) filtered.dropLast(safeTail) else filtered
+                                    val tailLines = if (safeTail > 0) filtered.takeLast(safeTail) else emptyList()
+
+                                    SelectionContainer {
+                                        Column {
+                                            if (stableLines.isNotEmpty()) {
+                                                Text(
+                                                    text = stableLines.joinToString("\n"),
+                                                    color = colors.text,
+                                                    style = logStyle,
+                                                )
+                                            }
+                                            if (tailLines.isNotEmpty()) {
+                                                AppendedLogLinesBlock(
+                                                    batchId = tailBatchId,
+                                                    text = tailLines.joinToString("\n"),
+                                                    color = colors.text,
+                                                    style = logStyle,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
 
@@ -483,4 +567,45 @@ fun ServiceDetailScreenContent(
             onDismiss = { pendingConfirmAction = null },
         )
     }
+}
+
+private class ServiceLogDiffHolder {
+    var lastLines: List<String> = emptyList()
+    var tailCount: Int = 0
+    var batchId: Int = 0
+}
+
+@Composable
+private fun AppendedLogLinesBlock(
+    batchId: Int,
+    text: String,
+    color: androidx.compose.ui.graphics.Color,
+    style: androidx.compose.ui.text.TextStyle,
+) {
+    val reducedMotion = rememberReducedMotion()
+    val density = LocalDensity.current
+    val slidePx = remember(density) { with(density) { 4.dp.toPx() } }
+    val progress = remember(batchId) { Animatable(if (reducedMotion) 1f else 0f) }
+
+    LaunchedEffect(batchId, reducedMotion) {
+        if (reducedMotion) {
+            progress.snapTo(1f)
+        } else {
+            progress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = PcMotion.FadeStandard, easing = PcMotion.EaseOut),
+            )
+        }
+    }
+
+    Text(
+        text = text,
+        color = color,
+        style = style,
+        modifier = Modifier.graphicsLayer {
+            val p = progress.value
+            alpha = p
+            translationY = (1f - p) * slidePx
+        },
+    )
 }

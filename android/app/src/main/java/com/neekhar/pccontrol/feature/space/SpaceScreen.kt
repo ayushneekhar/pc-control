@@ -3,6 +3,8 @@ package com.neekhar.pccontrol.feature.space
 import android.view.HapticFeedbackConstants
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -18,6 +20,7 @@ import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -38,6 +41,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -101,6 +105,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -109,25 +114,31 @@ import coil3.compose.AsyncImage
 import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.tabular
+import com.neekhar.pccontrol.core.ui.PcBannerVisibility
 import com.neekhar.pccontrol.core.ui.PcBottomSheet
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcCard
+import com.neekhar.pccontrol.core.ui.PcContentCrossfade
 import com.neekhar.pccontrol.core.ui.PcContextDropdownMenu
 import com.neekhar.pccontrol.core.ui.PcContextMenuItem
 import com.neekhar.pccontrol.core.ui.PcEmptyState
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcIconButton
 import com.neekhar.pccontrol.core.ui.PcListCard
+import com.neekhar.pccontrol.core.ui.PcMotion
 import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcProgressBar
 import com.neekhar.pccontrol.core.ui.PcScaffold
 import com.neekhar.pccontrol.core.ui.PcSegmentOption
 import com.neekhar.pccontrol.core.ui.PcSegmentedControl
 import com.neekhar.pccontrol.core.ui.PcTone
+import com.neekhar.pccontrol.core.ui.RollingNumberText
 import com.neekhar.pccontrol.core.ui.onSecondaryClick
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
+import com.neekhar.pccontrol.core.ui.pcPressScale
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
+import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 import kotlin.math.abs
 import kotlinx.coroutines.flow.first
 
@@ -190,17 +201,28 @@ fun SpaceScreen(
     val searchFocusRequester = remember { FocusRequester() }
     var wasSearchFieldShown by remember { mutableStateOf(showSearchField) }
     val sidePad = rememberAdaptiveHorizontalPadding(maxWidth = 960.dp)
+    val reducedMotion = rememberReducedMotion()
     val hPad = Modifier.padding(horizontal = sidePad)
+    val sectionPad = Modifier.padding(start = sidePad, end = sidePad, bottom = 12.dp)
 
-    val searchBarIndex =
-        (if (state.error != null) 1 else 0) +
-            (if (state.driveError != null) 1 else 0) +
-            (if (state.notice != null) 1 else 0) +
-            (if (state.freeFeedback != null) 1 else 0) +
-            (if (state.driveDeleteFeedback != null) 1 else 0) +
-            1 + // storage_summary
-            (if (state.activeJobs.isNotEmpty()) 1 else 0) +
-            (if (state.upstreamErrorBanner != null) 1 else 0)
+    val filteredHighlightBytes = remember(
+        state.tab,
+        state.localSelection.totalBytes,
+        state.localStatusChip,
+        state.query,
+        state.visibleLocal,
+    ) {
+        when {
+            state.tab == SpaceTab.OFFLOADED -> 0L
+            state.localSelection.totalBytes > 0L -> state.localSelection.totalBytes
+            state.localStatusChip != LocalStatusChip.ALL || state.query.isNotBlank() ->
+                state.visibleLocal.sumOf { it.sizeBytes }
+            else -> 0L
+        }
+    }
+
+    // Indices 0..7 are stable banner/summary wrappers above search_bar (index 8)
+    val searchBarIndex = 8
 
     LaunchedEffect(showSearchField) {
         if (showSearchField && !wasSearchFieldShown) {
@@ -273,101 +295,136 @@ fun SpaceScreen(
                         top = topPad,
                         bottom = (if (selectionMode) 148.dp else 32.dp) + navBottom,
                     ),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(0.dp),
                 ) {
-                    state.error?.let { err ->
-                        item(key = "err_local") {
-                            PcErrorBanner(
-                                title = err,
-                                tone = PcTone.Bad,
-                                modifier = hPad,
-                            )
-                        }
-                    }
-
-                    state.driveError?.let { driveErr ->
-                        item(key = "err_drive") {
-                            PcErrorBanner(
-                                title = "Drive status unavailable",
-                                message = driveErr,
-                                tone = PcTone.Warn,
-                                modifier = hPad,
-                            )
-                        }
-                    }
-
-                    state.notice?.let { notice ->
-                        item(key = "notice") {
-                            PcErrorBanner(
-                                title = notice.title,
-                                message = notice.body,
-                                tone = when (notice.tone) {
-                                    SpaceNoticeTone.OK -> PcTone.Ok
-                                    SpaceNoticeTone.WARN -> PcTone.Warn
-                                    SpaceNoticeTone.BAD -> PcTone.Bad
-                                },
-                                actionLabel = "Dismiss",
-                                onAction = viewModel::dismissNotice,
-                                modifier = hPad,
-                            )
-                        }
-                    }
-
-                    state.freeFeedback?.let { fb ->
-                        item(key = "free_feedback") {
-                            Box(modifier = hPad) {
-                                FreeFeedbackCard(
-                                    feedback = fb,
-                                    onDismiss = viewModel::dismissFreeFeedback,
+                    item(key = "err_local") {
+                        var lastErr by remember { mutableStateOf(state.error) }
+                        if (state.error != null) lastErr = state.error
+                        PcBannerVisibility(visible = state.error != null, label = "spaceErrLocal") {
+                            lastErr?.let { err ->
+                                PcErrorBanner(
+                                    title = err,
+                                    tone = PcTone.Bad,
+                                    modifier = sectionPad,
                                 )
                             }
                         }
                     }
 
-                    state.driveDeleteFeedback?.let { fb ->
-                        item(key = "drive_delete_feedback") {
-                            Box(modifier = hPad) {
-                                DriveDeleteFeedbackCard(
-                                    feedback = fb,
-                                    onDismiss = viewModel::dismissDriveDeleteFeedback,
+                    item(key = "err_drive") {
+                        var lastDriveErr by remember { mutableStateOf(state.driveError) }
+                        if (state.driveError != null) lastDriveErr = state.driveError
+                        PcBannerVisibility(visible = state.driveError != null, label = "spaceErrDrive") {
+                            lastDriveErr?.let { driveErr ->
+                                PcErrorBanner(
+                                    title = "Drive status unavailable",
+                                    message = driveErr,
+                                    tone = PcTone.Warn,
+                                    modifier = sectionPad,
                                 )
                             }
                         }
                     }
 
-                    // ONE unified Disk + Google Drive storage summary card
+                    item(key = "notice") {
+                        var lastNotice by remember { mutableStateOf(state.notice) }
+                        if (state.notice != null) lastNotice = state.notice
+                        PcBannerVisibility(visible = state.notice != null, label = "spaceNotice") {
+                            lastNotice?.let { notice ->
+                                PcErrorBanner(
+                                    title = notice.title,
+                                    message = notice.body,
+                                    tone = when (notice.tone) {
+                                        SpaceNoticeTone.OK -> PcTone.Ok
+                                        SpaceNoticeTone.WARN -> PcTone.Warn
+                                        SpaceNoticeTone.BAD -> PcTone.Bad
+                                    },
+                                    actionLabel = "Dismiss",
+                                    onAction = viewModel::dismissNotice,
+                                    modifier = sectionPad,
+                                )
+                            }
+                        }
+                    }
+
+                    item(key = "free_feedback") {
+                        var lastFb by remember { mutableStateOf(state.freeFeedback) }
+                        if (state.freeFeedback != null) lastFb = state.freeFeedback
+                        PcBannerVisibility(visible = state.freeFeedback != null, label = "spaceFreeFeedback") {
+                            lastFb?.let { fb ->
+                                Box(modifier = sectionPad) {
+                                    FreeFeedbackCard(
+                                        feedback = fb,
+                                        onDismiss = viewModel::dismissFreeFeedback,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    item(key = "drive_delete_feedback") {
+                        var lastFb by remember { mutableStateOf(state.driveDeleteFeedback) }
+                        if (state.driveDeleteFeedback != null) lastFb = state.driveDeleteFeedback
+                        PcBannerVisibility(visible = state.driveDeleteFeedback != null, label = "spaceDriveDeleteFeedback") {
+                            lastFb?.let { fb ->
+                                Box(modifier = sectionPad) {
+                                    DriveDeleteFeedbackCard(
+                                        feedback = fb,
+                                        onDismiss = viewModel::dismissDriveDeleteFeedback,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // ONE unified Disk + Google Drive storage summary card (soft 180ms skeleton crossfade)
                     item(key = "storage_summary") {
-                        Box(modifier = hPad) {
-                            if (hdd != null) {
-                                UnifiedStorageCard(
-                                    hdd = hdd,
-                                    drive = state.driveData,
-                                )
-                            } else {
-                                StorageSummarySkeleton()
+                        Box(modifier = sectionPad) {
+                            PcContentCrossfade(
+                                targetState = hdd != null,
+                                durationMillis = PcMotion.CrossfadeSkeleton,
+                                label = "spaceStorageCrossfade",
+                            ) { hasHdd ->
+                                if (hasHdd && hdd != null) {
+                                    UnifiedStorageCard(
+                                        hdd = hdd,
+                                        drive = state.driveData,
+                                        highlightBytes = filteredHighlightBytes,
+                                    )
+                                } else {
+                                    StorageSummarySkeleton()
+                                }
                             }
                         }
                     }
 
-                    if (state.activeJobs.isNotEmpty()) {
-                        item(key = "active_transfers") {
-                            Box(modifier = hPad) {
-                                ActiveTransfersCard(
-                                    jobs = state.activeJobs,
-                                    cancellingJobId = state.cancellingJobId,
-                                    onCancel = viewModel::cancelJob,
-                                )
+                    item(key = "active_transfers") {
+                        var lastJobs by remember { mutableStateOf(state.activeJobs) }
+                        if (state.activeJobs.isNotEmpty()) lastJobs = state.activeJobs
+                        PcBannerVisibility(visible = state.activeJobs.isNotEmpty(), label = "spaceActiveTransfers") {
+                            if (lastJobs.isNotEmpty()) {
+                                Box(modifier = sectionPad) {
+                                    ActiveTransfersCard(
+                                        jobs = lastJobs,
+                                        cancellingJobId = state.cancellingJobId,
+                                        onCancel = viewModel::cancelJob,
+                                    )
+                                }
                             }
                         }
                     }
 
-                    state.upstreamErrorBanner?.let { msg ->
-                        item(key = "upstream_err") {
-                            PcErrorBanner(
-                                title = msg,
-                                tone = PcTone.Warn,
-                                modifier = hPad,
-                            )
+                    item(key = "upstream_err") {
+                        var lastMsg by remember { mutableStateOf(state.upstreamErrorBanner) }
+                        if (state.upstreamErrorBanner != null) lastMsg = state.upstreamErrorBanner
+                        PcBannerVisibility(visible = state.upstreamErrorBanner != null, label = "spaceUpstreamErr") {
+                            lastMsg?.let { msg ->
+                                PcErrorBanner(
+                                    title = msg,
+                                    tone = PcTone.Warn,
+                                    modifier = sectionPad,
+                                )
+                            }
                         }
                     }
 
@@ -378,7 +435,7 @@ fun SpaceScreen(
                             enter = expandVertically() + fadeIn(),
                             exit = shrinkVertically() + fadeOut(),
                         ) {
-                            Box(modifier = hPad) {
+                            Box(modifier = sectionPad) {
                                 SpaceSearchField(
                                     query = state.query,
                                     placeholder = when (state.tab) {
@@ -399,7 +456,10 @@ fun SpaceScreen(
 
                     // Compact tabs + edge-to-edge filter chips + labeled count & sort bar
                     item(key = "controls") {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Column(
+                            modifier = Modifier.padding(bottom = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
                             PcSegmentedControl(
                                 options = tabOptions,
                                 selected = state.tab,
@@ -428,12 +488,28 @@ fun SpaceScreen(
                         when {
                             drive == null -> {
                                 item(key = "drive_skel") {
-                                    Box(modifier = hPad) { MediaListSkeleton() }
+                                    Box(
+                                        modifier = Modifier
+                                            .animateItem(
+                                                fadeInSpec = PcMotion.fadeSpec(PcMotion.CrossfadeSkeleton, reducedMotion),
+                                                placementSpec = PcMotion.gentleSpec(reducedMotion),
+                                                fadeOutSpec = PcMotion.fadeSpec(PcMotion.CrossfadeSkeleton, reducedMotion),
+                                            )
+                                            .then(hPad),
+                                    ) { MediaListSkeleton() }
                                 }
                             }
                             !drive.configured -> {
                                 item(key = "drive_unconfigured") {
-                                    Box(modifier = hPad) {
+                                    Box(
+                                        modifier = Modifier
+                                            .animateItem(
+                                                fadeInSpec = PcMotion.fadeSpec(PcMotion.CrossfadeSkeleton, reducedMotion),
+                                                placementSpec = PcMotion.gentleSpec(reducedMotion),
+                                                fadeOutSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                                            )
+                                            .then(hPad),
+                                    ) {
                                         PcCard {
                                             PcEmptyState(
                                                 icon = Icons.Rounded.CloudOff,
@@ -446,7 +522,15 @@ fun SpaceScreen(
                             }
                             state.visibleDrive.isEmpty() -> {
                                 item(key = "drive_empty") {
-                                    Box(modifier = hPad) {
+                                    Box(
+                                        modifier = Modifier
+                                            .animateItem(
+                                                fadeInSpec = PcMotion.fadeSpec(PcMotion.CrossfadeSkeleton, reducedMotion),
+                                                placementSpec = PcMotion.gentleSpec(reducedMotion),
+                                                fadeOutSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                                            )
+                                            .then(hPad),
+                                    ) {
                                         PcCard {
                                             PcEmptyState(
                                                 icon = Icons.Rounded.CloudDone,
@@ -465,34 +549,50 @@ fun SpaceScreen(
                                 }
                             }
                             else -> {
-                                item(key = "drive_list") {
-                                    val items = state.visibleDrive
-                                    val selectedPaths = state.effectiveSelectedDrivePaths
-                                    val activeMap = state.activeDriveJobs
-                                    Box(modifier = hPad) {
-                                        PcListCard {
-                                            items.forEachIndexed { index, item ->
-                                                DriveItemRow(
-                                                    item = item,
-                                                    posterUrl = state.posterUrlFor(item),
-                                                    selectionMode = selectionMode,
-                                                    selected = item.relPath in selectedPaths,
-                                                    activeJob = activeMap[item.relPath],
-                                                    showDivider = index < items.lastIndex,
-                                                    onClick = {
-                                                        if (selectionMode) {
-                                                            viewModel.toggleDriveItem(item.relPath)
-                                                        } else {
-                                                            focusedItem = FocusedSpaceItem.Drive(item)
-                                                        }
-                                                    },
-                                                    onLongClick = {
-                                                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                                                        viewModel.toggleDriveItem(item.relPath)
-                                                    },
-                                                )
-                                            }
-                                        }
+                                val items = state.visibleDrive
+                                val selectedPaths = state.effectiveSelectedDrivePaths
+                                val activeMap = state.activeDriveJobs
+                                itemsIndexed(
+                                    items = items,
+                                    key = { _, item -> "drive_${item.relPath}" },
+                                ) { index, item ->
+                                    val rowShape = RoundedCornerShape(
+                                        topStart = if (index == 0) 16.dp else 0.dp,
+                                        topEnd = if (index == 0) 16.dp else 0.dp,
+                                        bottomStart = if (index == items.lastIndex) 16.dp else 0.dp,
+                                        bottomEnd = if (index == items.lastIndex) 16.dp else 0.dp,
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .animateItem(
+                                                fadeInSpec = PcMotion.fadeSpec(PcMotion.CrossfadeSkeleton, reducedMotion),
+                                                placementSpec = PcMotion.gentleSpec(reducedMotion),
+                                                fadeOutSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                                            )
+                                            .padding(horizontal = sidePad)
+                                            .clip(rowShape)
+                                            .background(colors.surface),
+                                    ) {
+                                        DriveItemRow(
+                                            item = item,
+                                            posterUrl = state.posterUrlFor(item),
+                                            selectionMode = selectionMode,
+                                            selected = item.relPath in selectedPaths,
+                                            activeJob = activeMap[item.relPath],
+                                            showDivider = index < items.lastIndex,
+                                            onClick = {
+                                                if (selectionMode) {
+                                                    viewModel.toggleDriveItem(item.relPath)
+                                                } else {
+                                                    focusedItem = FocusedSpaceItem.Drive(item)
+                                                }
+                                            },
+                                            onLongClick = {
+                                                view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                                viewModel.toggleDriveItem(item.relPath)
+                                            },
+                                        )
                                     }
                                 }
                             }
@@ -501,12 +601,28 @@ fun SpaceScreen(
                         when {
                             state.localData == null -> {
                                 item(key = "local_skel") {
-                                    Box(modifier = hPad) { MediaListSkeleton() }
+                                    Box(
+                                        modifier = Modifier
+                                            .animateItem(
+                                                fadeInSpec = PcMotion.fadeSpec(PcMotion.CrossfadeSkeleton, reducedMotion),
+                                                placementSpec = PcMotion.gentleSpec(reducedMotion),
+                                                fadeOutSpec = PcMotion.fadeSpec(PcMotion.CrossfadeSkeleton, reducedMotion),
+                                            )
+                                            .then(hPad),
+                                    ) { MediaListSkeleton() }
                                 }
                             }
                             state.visibleLocal.isEmpty() -> {
                                 item(key = "local_empty") {
-                                    Box(modifier = hPad) {
+                                    Box(
+                                        modifier = Modifier
+                                            .animateItem(
+                                                fadeInSpec = PcMotion.fadeSpec(PcMotion.CrossfadeSkeleton, reducedMotion),
+                                                placementSpec = PcMotion.gentleSpec(reducedMotion),
+                                                fadeOutSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                                            )
+                                            .then(hPad),
+                                    ) {
                                         PcCard {
                                             PcEmptyState(
                                                 icon = Icons.Rounded.Storage,
@@ -531,34 +647,50 @@ fun SpaceScreen(
                                 }
                             }
                             else -> {
-                                item(key = "local_list") {
-                                    val items = state.visibleLocal
-                                    val selectedIds = state.effectiveSelectedLocalIds
-                                    val activeMap = state.activeLocalJobs
-                                    Box(modifier = hPad) {
-                                        PcListCard {
-                                            items.forEachIndexed { index, item ->
-                                                CandidateRow(
-                                                    item = item,
-                                                    posterUrl = state.posterUrlFor(item),
-                                                    selectionMode = selectionMode,
-                                                    selected = item.id in selectedIds,
-                                                    activeJob = activeMap[item.id],
-                                                    showDivider = index < items.lastIndex,
-                                                    onClick = {
-                                                        if (selectionMode) {
-                                                            viewModel.toggleLocalItem(item.id)
-                                                        } else {
-                                                            focusedItem = FocusedSpaceItem.Local(item)
-                                                        }
-                                                    },
-                                                    onLongClick = {
-                                                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                                                        viewModel.toggleLocalItem(item.id)
-                                                    },
-                                                )
-                                            }
-                                        }
+                                val items = state.visibleLocal
+                                val selectedIds = state.effectiveSelectedLocalIds
+                                val activeMap = state.activeLocalJobs
+                                itemsIndexed(
+                                    items = items,
+                                    key = { _, item -> "local_${item.id}" },
+                                ) { index, item ->
+                                    val rowShape = RoundedCornerShape(
+                                        topStart = if (index == 0) 16.dp else 0.dp,
+                                        topEnd = if (index == 0) 16.dp else 0.dp,
+                                        bottomStart = if (index == items.lastIndex) 16.dp else 0.dp,
+                                        bottomEnd = if (index == items.lastIndex) 16.dp else 0.dp,
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .animateItem(
+                                                fadeInSpec = PcMotion.fadeSpec(PcMotion.CrossfadeSkeleton, reducedMotion),
+                                                placementSpec = PcMotion.gentleSpec(reducedMotion),
+                                                fadeOutSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                                            )
+                                            .padding(horizontal = sidePad)
+                                            .clip(rowShape)
+                                            .background(colors.surface),
+                                    ) {
+                                        CandidateRow(
+                                            item = item,
+                                            posterUrl = state.posterUrlFor(item),
+                                            selectionMode = selectionMode,
+                                            selected = item.id in selectedIds,
+                                            activeJob = activeMap[item.id],
+                                            showDivider = index < items.lastIndex,
+                                            onClick = {
+                                                if (selectionMode) {
+                                                    viewModel.toggleLocalItem(item.id)
+                                                } else {
+                                                    focusedItem = FocusedSpaceItem.Local(item)
+                                                }
+                                            },
+                                            onLongClick = {
+                                                view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                                viewModel.toggleLocalItem(item.id)
+                                            },
+                                        )
                                     }
                                 }
                             }
@@ -682,14 +814,22 @@ fun SpaceScreen(
 private fun UnifiedStorageCard(
     hdd: SpaceHdd,
     drive: DriveStatusResponse?,
+    highlightBytes: Long = 0L,
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val reducedMotion = rememberReducedMotion()
     val total = hdd.totalBytes ?: 0L
     val used = hdd.usedBytes ?: 0L
     val free = hdd.freeBytes ?: 0L
     val predicted = hdd.predictedFreeBytes ?: free
     val usedFraction = if (total > 0L) (used.toDouble() / total.toDouble()).toFloat().coerceIn(0f, 1f) else 0f
+    val highlightFraction = if (total > 0L && highlightBytes > 0L) {
+        (highlightBytes.toDouble() / total.toDouble()).toFloat().coerceIn(0f, usedFraction)
+    } else {
+        0f
+    }
+    val baseUsedFraction = (usedFraction - highlightFraction).coerceAtLeast(0f)
     val pendingFraction = if (total > 0L && hdd.pendingBytes > 0L) {
         (hdd.pendingBytes.toDouble() / total.toDouble()).toFloat().coerceIn(0f, 1f - usedFraction)
     } else {
@@ -698,11 +838,31 @@ private fun UnifiedStorageCard(
 
     val lowNow = hdd.mounted && free < hdd.thresholdBytes
     val lowAfter = hdd.mounted && predicted < hdd.thresholdBytes
-    val usedBarColor = when {
+    val targetUsedBarColor = when {
         predicted < 0L -> colors.bad
         lowNow || lowAfter -> colors.warn
         else -> colors.text
     }
+    val animatedUsedBarColor by animateColorAsState(
+        targetValue = targetUsedBarColor,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, reducedMotion),
+        label = "spaceUsedBarColor",
+    )
+    val animatedBaseUsed by animateFloatAsState(
+        targetValue = baseUsedFraction,
+        animationSpec = PcMotion.floatSpec(PcMotion.MeterDuration, reducedMotion),
+        label = "spaceBaseUsedFraction",
+    )
+    val animatedHighlight by animateFloatAsState(
+        targetValue = highlightFraction,
+        animationSpec = PcMotion.floatSpec(PcMotion.MeterDuration, reducedMotion),
+        label = "spaceHighlightFraction",
+    )
+    val animatedPending by animateFloatAsState(
+        targetValue = pendingFraction,
+        animationSpec = PcMotion.floatSpec(PcMotion.MeterDuration, reducedMotion),
+        label = "spacePendingFraction",
+    )
     val hasPending = hdd.mounted && (hdd.pendingCount > 0 || hdd.pendingBytes > 0L)
 
     PcCard(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)) {
@@ -741,49 +901,70 @@ private fun UnifiedStorageCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.Bottom,
                 ) {
-                    Text(
-                        text = "${formatBytes(free)} free",
-                        color = if (lowNow) colors.warn else colors.text,
-                        style = type.metricValue.copy(fontWeight = FontWeight.SemiBold),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    val freeColor by animateColorAsState(
+                        targetValue = if (lowNow) colors.warn else colors.text,
+                        animationSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, reducedMotion),
+                        label = "spaceFreeColor",
                     )
-                    Text(
+                    Row(verticalAlignment = Alignment.Bottom) {
+                        RollingNumberText(
+                            text = formatBytes(free),
+                            color = freeColor,
+                            style = type.metricValue.copy(fontWeight = FontWeight.SemiBold),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            label = "spaceFreeGbRoll",
+                        )
+                        Text(
+                            text = " free",
+                            color = freeColor,
+                            style = type.metricValue.copy(fontWeight = FontWeight.SemiBold),
+                            maxLines = 1,
+                        )
+                    }
+                    RollingNumberText(
                         text = "${formatBytes(used)} / ${formatBytes(total)}",
                         color = colors.textDim,
                         style = type.caption.tabular(),
                         maxLines = 1,
+                        textAlign = TextAlign.End,
+                        label = "spaceUsedTotalRoll",
                     )
                 }
 
-                // Segmented horizontal HDD bar: used + pending downloads + free track
-                Box(
+                // Segmented horizontal HDD bar: base used + filtered/selected mint slice + pending downloads
+                BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(5.dp)
                         .clip(CircleShape)
                         .background(colors.surfaceRaised),
                 ) {
+                    val barWidth = maxWidth
                     Row(modifier = Modifier.fillMaxSize()) {
-                        if (usedFraction > 0f) {
+                        if (animatedBaseUsed > 0.001f) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxHeight()
-                                    .weight(usedFraction)
-                                    .background(usedBarColor),
+                                    .width(barWidth * animatedBaseUsed)
+                                    .background(animatedUsedBarColor),
                             )
                         }
-                        if (pendingFraction > 0f) {
+                        if (animatedHighlight > 0.001f) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxHeight()
-                                    .weight(pendingFraction)
+                                    .width(barWidth * animatedHighlight)
+                                    .background(colors.accent),
+                            )
+                        }
+                        if (animatedPending > 0.001f) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxHeight()
+                                    .width(barWidth * animatedPending)
                                     .background(colors.warn),
                             )
-                        }
-                        val remaining = (1f - usedFraction - pendingFraction).coerceAtLeast(0f)
-                        if (remaining > 0f) {
-                            Spacer(modifier = Modifier.weight(remaining))
                         }
                     }
                 }
@@ -805,7 +986,7 @@ private fun UnifiedStorageCard(
                             modifier = Modifier.weight(1f),
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text(
+                        RollingNumberText(
                             text = if (predicted >= 0L) {
                                 "${formatBytes(predicted)} free"
                             } else {
@@ -818,6 +999,8 @@ private fun UnifiedStorageCard(
                             },
                             style = type.caption.tabular().copy(fontWeight = FontWeight.Medium),
                             maxLines = 1,
+                            textAlign = TextAlign.End,
+                            label = "spacePredictedRoll",
                         )
                     }
                 }
@@ -852,20 +1035,23 @@ private fun UnifiedStorageCard(
                         tint = if (drive.configured && !drive.mounted) colors.warn else colors.textFaint,
                         modifier = Modifier.size(15.dp),
                     )
-                    Text(
+                    RollingNumberText(
                         text = driveLeftText,
                         color = if (drive.configured && !drive.mounted) colors.warn else colors.textDim,
                         style = type.caption.tabular(),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
+                        label = "spaceDriveLeftRoll",
                     )
                     if (driveRightText != null) {
-                        Text(
+                        RollingNumberText(
                             text = driveRightText,
                             color = colors.textFaint,
                             style = type.caption.tabular(),
                             maxLines = 1,
+                            textAlign = TextAlign.End,
+                            label = "spaceDriveRightRoll",
                         )
                     }
                 }
@@ -1116,7 +1302,7 @@ private fun FilterAndSortBar(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
+            RollingNumberText(
                 text = if (visibleCount > 0) {
                     formatSpaceCountLabel(tab = tab, driveKindFilter = driveKindFilter, count = visibleCount)
                 } else {
@@ -1126,6 +1312,7 @@ private fun FilterAndSortBar(
                 style = type.caption.tabular().copy(fontWeight = FontWeight.Medium),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                label = "spaceVisibleCountRoll",
             )
 
             Box {
@@ -1220,10 +1407,27 @@ private fun FilterChipButton(
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val reducedMotion = rememberReducedMotion()
     val interactionSource = remember { MutableInteractionSource() }
+    val chipBg by animateColorAsState(
+        targetValue = if (selected) colors.accentSoft else colors.surface,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "spaceChipBg_$label",
+    )
+    val chipBorder by animateColorAsState(
+        targetValue = if (selected) Color.Transparent else colors.hairline,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "spaceChipBorder_$label",
+    )
+    val chipFg by animateColorAsState(
+        targetValue = if (selected) colors.accent else colors.textDim,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "spaceChipFg_$label",
+    )
     Box(
         modifier = Modifier
             .heightIn(min = 48.dp)
+            .pcPressScale(interactionSource = interactionSource, pressedScale = 0.96f)
             .clickable(
                 role = Role.Tab,
                 interactionSource = interactionSource,
@@ -1236,10 +1440,10 @@ private fun FilterChipButton(
             modifier = Modifier
                 .height(36.dp)
                 .clip(CircleShape)
-                .background(if (selected) colors.accentSoft else colors.surface)
+                .background(chipBg)
                 .border(
                     width = if (selected) 0.dp else 0.5.dp,
-                    color = if (selected) Color.Transparent else colors.hairline,
+                    color = chipBorder,
                     shape = CircleShape,
                 )
                 .indication(interactionSource, ripple())
@@ -1248,7 +1452,7 @@ private fun FilterChipButton(
         ) {
             Text(
                 text = label,
-                color = if (selected) colors.accent else colors.textDim,
+                color = chipFg,
                 style = type.caption.copy(
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                 ),
@@ -1663,13 +1867,14 @@ private fun SelectionActionBar(
                         .clip(CircleShape)
                         .clickable(onClick = onClear),
                 )
-                Text(
+                RollingNumberText(
                     text = "$count selected · ${formatBytes(totalBytes)}",
                     color = colors.text,
                     style = type.body.tabular().copy(fontWeight = FontWeight.SemiBold),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
+                    label = "spaceSelectionTotalRoll",
                 )
                 Text(
                     text = if (allVisibleSelected) "Deselect all" else "Select all",

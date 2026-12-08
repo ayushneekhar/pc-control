@@ -58,17 +58,23 @@ fun SystemScreen(
     val windowInfo = LocalPcWindowInfo.current
     val scope = rememberCoroutineScope()
     var selectedServiceUnit by rememberSaveable { mutableStateOf<String?>(null) }
+    var restartingUnits by remember { mutableStateOf(emptySet<String>()) }
 
     val quickServiceAction: (String, ServiceAction) -> Unit = remember(api, servicesViewModel) {
         { unit, action ->
+            restartingUnits = restartingUnits + unit
             scope.launch {
-                val encoded = URLEncoder.encode(unit, "UTF-8")
-                api.postJson<Unit>(
-                    pathOrUrl = "/pc/api/services/$encoded/${action.pathSegment}",
-                    bodyJson = "{}",
-                )
-                delay(1_200L)
-                servicesViewModel.refresh()
+                try {
+                    val encoded = URLEncoder.encode(unit, "UTF-8")
+                    api.postJson<Unit>(
+                        pathOrUrl = "/pc/api/services/$encoded/${action.pathSegment}",
+                        bodyJson = "{}",
+                    )
+                    delay(1_200L)
+                    servicesViewModel.refresh()
+                } finally {
+                    restartingUnits = restartingUnits - unit
+                }
             }
         }
     }
@@ -195,6 +201,7 @@ fun SystemScreen(
                                     topPadding = topPad,
                                     selectedUnit = effectiveSelected,
                                     horizontalPaddingOverride = PcDimens.ScreenPad,
+                                    restartingUnits = restartingUnits,
                                     onQuickServiceAction = quickServiceAction,
                                 )
                             },
@@ -236,6 +243,7 @@ fun SystemScreen(
                             onOpenDownloads = onOpenDownloads,
                             listState = servicesListState,
                             topPadding = topPad,
+                            restartingUnits = restartingUnits,
                             onQuickServiceAction = quickServiceAction,
                         )
                     }
@@ -307,17 +315,23 @@ fun ServicesScreen(
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     var selectedServiceUnit by rememberSaveable { mutableStateOf<String?>(null) }
+    var restartingUnits by remember { mutableStateOf(emptySet<String>()) }
 
     val quickServiceAction: (String, ServiceAction) -> Unit = remember(api, viewModel) {
         { unit, action ->
+            restartingUnits = restartingUnits + unit
             scope.launch {
-                val encoded = URLEncoder.encode(unit, "UTF-8")
-                api.postJson<Unit>(
-                    pathOrUrl = "/pc/api/services/$encoded/${action.pathSegment}",
-                    bodyJson = "{}",
-                )
-                delay(1_200L)
-                viewModel.refresh()
+                try {
+                    val encoded = URLEncoder.encode(unit, "UTF-8")
+                    api.postJson<Unit>(
+                        pathOrUrl = "/pc/api/services/$encoded/${action.pathSegment}",
+                        bodyJson = "{}",
+                    )
+                    delay(1_200L)
+                    viewModel.refresh()
+                } finally {
+                    restartingUnits = restartingUnits - unit
+                }
             }
         }
     }
@@ -370,6 +384,7 @@ fun ServicesScreen(
                         topPadding = topPad,
                         selectedUnit = effectiveSelected,
                         horizontalPaddingOverride = PcDimens.ScreenPad,
+                        restartingUnits = restartingUnits,
                         onQuickServiceAction = quickServiceAction,
                     )
                 },
@@ -411,6 +426,7 @@ fun ServicesScreen(
                 onOpenDownloads = onOpenDownloads,
                 listState = listState,
                 topPadding = topPad,
+                restartingUnits = restartingUnits,
                 onQuickServiceAction = quickServiceAction,
                 modifier = Modifier.fillMaxSize(),
             )

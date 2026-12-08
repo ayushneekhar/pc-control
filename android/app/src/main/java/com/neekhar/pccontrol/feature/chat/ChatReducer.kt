@@ -366,11 +366,22 @@ object ChatReducer {
     fun onOptimisticSteer(
         state: ChatUiState,
         messageId: String,
-    ): ChatUiState = state.copy(
-        messages = ChatLogic.applyOptimisticSteer(state.messages, messageId),
-        queuedIds = state.queuedIds - messageId,
-        error = null,
-    )
+    ): ChatUiState {
+        val targetText = state.messages.firstOrNull { it.id == messageId }?.text?.trim().orEmpty()
+        val nextT3Queue = if (state.t3QueuedRuns.isEmpty()) {
+            state.t3QueuedRuns
+        } else {
+            state.t3QueuedRuns.filterNot { q ->
+                q.id == messageId || (targetText.isNotEmpty() && q.text.trim() == targetText)
+            }
+        }
+        return state.copy(
+            messages = ChatLogic.applyOptimisticSteer(state.messages, messageId),
+            queuedIds = state.queuedIds - messageId,
+            t3QueuedRuns = nextT3Queue,
+            error = null,
+        )
+    }
 
     fun onSteerSuccess(
         state: ChatUiState,
@@ -381,11 +392,58 @@ object ChatReducer {
             ChatLogic.upsertChatMessage(state.messages, response.userMessage),
             optimisticSteeredIds,
         )
+        val steeredText = response.userMessage.text.trim()
+        val nextT3Queue = if (state.t3QueuedRuns.isEmpty()) {
+            state.t3QueuedRuns
+        } else {
+            state.t3QueuedRuns.filterNot { q ->
+                q.id == response.userMessage.id || (steeredText.isNotEmpty() && q.text.trim() == steeredText)
+            }
+        }
         return state.copy(
             messages = nextMessages,
             queuedIds = deriveQueuedIds(nextMessages, response.running),
+            t3QueuedRuns = nextT3Queue,
             running = response.running,
             activeProgress = if (response.running) state.activeProgress else null,
+        )
+    }
+
+    fun onQueueSteerSuccess(
+        state: ChatUiState,
+        queuedRunId: String,
+        itemText: String,
+        responseUserMessage: ChatMessage? = null,
+        serverRunning: Boolean? = null,
+        optimisticSteeredIds: Set<String> = emptySet(),
+    ): ChatUiState {
+        val nextRunning = serverRunning ?: state.running
+        val trimmedText = itemText.trim()
+        val updatedMessages = when {
+            responseUserMessage != null -> ChatLogic.upsertChatMessage(state.messages, responseUserMessage)
+            else -> {
+                val matchedLocal = state.messages.firstOrNull { msg ->
+                    msg.isUser && (msg.queued || msg.id in state.queuedIds) && (
+                        msg.id == queuedRunId ||
+                            (trimmedText.isNotEmpty() && msg.text.trim() == trimmedText)
+                        )
+                }
+                if (matchedLocal != null) {
+                    ChatLogic.applyOptimisticSteer(state.messages, matchedLocal.id)
+                } else {
+                    state.messages
+                }
+            }
+        }
+        val nextMessages = ChatLogic.preserveOptimisticSteers(updatedMessages, optimisticSteeredIds)
+        return state.copy(
+            messages = nextMessages,
+            queuedIds = deriveQueuedIds(nextMessages, nextRunning),
+            t3QueuedRuns = state.t3QueuedRuns.filterNot { it.id == queuedRunId },
+            queueBusyIds = state.queueBusyIds - queuedRunId,
+            running = nextRunning,
+            activeProgress = if (nextRunning) state.activeProgress else null,
+            error = null,
         )
     }
 

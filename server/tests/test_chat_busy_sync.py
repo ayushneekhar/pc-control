@@ -358,3 +358,191 @@ def test_busy_since_prefers_earliest_pending_task_started_at(tmp_path):
         assert abs(res["busy_since"] - expected) < 0.001
     finally:
         mgr.stop()
+
+
+def test_sending_followup_while_externally_busy_preserves_timer_and_queue_action_steer_syncs_state(tmp_path):
+    """Sending a follow-up while externally busy must preserve the external busy_since timer
+    while queued in T3, and POST /pc/api/chat/queue/action promote_to_steer must auto-resolve
+    targetRunId, sync _active_job + local message state, and preserve the external timer."""
+    tid = "mcp:ext-steer-1"
+    tf = _write_thread_file(tmp_path / "gemini-thread.json", tid)
+    ext_started = 1765141000.0
+    now_clock = [ext_started + 300.0]  # 5 minutes elapsed on external run
+
+    t3_queued_seen = threading.Event()
+    promoted = threading.Event()
+    ext_done = threading.Event()
+    queue_calls: list[dict] = []
+
+    class FakeSteerBusyClient:
+        def call_tool(self, name: str, args=None):
+            args = args or {}
+            if name == "t3_thread_read" and args.get("limit") == 1:
+                if ext_done.is_set():
+                    return {
+                        "thread": {"status": "idle", "activeRunId": None, "latestRunId": "run-ext-1"},
+                        "items": [],
+                    }
+                return {
+                    "thread": {
+                        "status": "running",
+                        "activeRunId": "run-ext-1",
+                        "latestRunId": "run-q-2" if t3_queued_seen.is_set() else "run-ext-1",
+                    },
+                    "recentRuns": [
+                        {
+                            "runId": "run-ext-1",
+                            "status": "running",
+                            "startedAt": ext_started,
+                        }
+                    ],
+                    "items": [{"position": 5}],
+                }
+            if name == "t3_thread_send":
+                return {"queuedRunId": "run-q-2", "status": "queued", "activeRunId": "run-ext-1"}
+            if name == "t3_queue":
+                queue_calls.append(dict(args))
+                promoted.set()
+                return {"ok": True, "targetRunId": "run-ext-1"}
+            if name == "t3_thread_wait":
+                rid = args.get("runId")
+                if rid == "run-q-2":
+                    t3_queued_seen.set()
+                    promoted.wait(timeout=3.0)
+                    return {"status": "cancelled", "runId": "run-q-2"}
+                if rid == "run-ext-1":
+                    ext_done.wait(timeout=3.0)
+                    return {"status": "completed", "runId": "run-ext-1"}
+                return {"timedOut": True}
+            if name == "t3_thread_read":
+                return {
+                    "items": [
+                        {
+                            "itemId": "it-1",
+                            "type": "assistant_message",
+                            "runId": "run-ext-1",
+                            "text": "Steered reply",
+                            "textTruncated": False,
+                        }
+                    ],
+                    "hasMore": False,
+                }
+            return {}
+
+    adapter = chat_mod.T3GeminiAdapter(
+        client=FakeSteerBusyClient(),
+        thread_file=tf,
+        settings_file=str(tmp_path / "none.json"),
+        poll_wait_ms=50,
+        retry_delay=0.0,
+    )
+    mgr = chat_mod.ChatManager(
+        store=chat_mod.ChatHistoryStore(str(tmp_path / "hist.jsonl")),
+        engine_fn=lambda: "gemini",
+        gemini_adapter=adapter,
+        last_channel_file=str(tmp_path / "last-channel.json"),
+        delivery_state_file=str(tmp_path / "delivery.json"),
+        clock=lambda: now_clock[0],
+        t3_busy_cache_ttl=0.0,
+    )
+    try:
+        # 1. Initial state: externally busy for 5 minutes (ext_started).
+        _, initial = mgr.handle_get_messages({})
+        assert initial["running"] is True
+        assert abs(initial["busy_since"] - ext_started) < 0.001
+        assert initial["progress"] is None
+
+        # 2. User sends a follow-up -> queued in T3 behind run-ext-1.
+        c_send, r_send = mgr.handle_send({"text": "steer this"})
+        assert c_send == 202
+        msg_id = r_send["user_message"]["id"]
+        assert t3_queued_seen.wait(timeout=3.0)
+
+        # While queued in T3, busy_since MUST stay anchored to ext_started (5m), NOT reset to now!
+        _, queued_state = mgr.handle_get_messages({})
+        assert queued_state["running"] is True
+        assert queued_state["progress"] is None
+        assert abs(queued_state["busy_since"] - ext_started) < 0.001
+        assert queued_state["queued_ids"] == [msg_id]
+
+        snap_queued = mgr.snapshot_state()
+        assert snap_queued["progress"] is None
+        assert abs(snap_queued["busy_since"] - ext_started) < 0.001
+
+        # 3. User taps "Steer now" in QueuedRunsBar -> POST /pc/api/chat/queue/action (no targetRunId!).
+        c_act, r_act = mgr.handle_queue_action(
+            {"action": "promote_to_steer", "queuedRunId": "run-q-2"}
+        )
+        assert c_act == 200
+        assert r_act["ok"] is True
+        assert r_act["user_message"]["id"] == msg_id
+        assert r_act["user_message"]["queued"] is False
+        assert r_act["user_message"]["steered"] is True
+        assert len(queue_calls) == 1
+        assert queue_calls[0] == {
+            "action": "promote_to_steer",
+            "threadId": tid,
+            "queuedRunId": "run-q-2",
+            "targetRunId": "run-ext-1",
+        }
+
+        # Local message is immediately unqueued and progress timer preserves ext_started.
+        _, after_steer = mgr.handle_get_messages({})
+        assert after_steer["queued_ids"] == []
+        assert after_steer["progress"] is not None
+        assert abs(after_steer["progress"]["started"] - ext_started) < 0.001
+
+        # Complete external run and verify clean idle transition.
+        ext_done.set()
+        assert mgr.wait_idle(timeout=3.0)
+        _, final_state = mgr.handle_get_messages({})
+        assert final_state["running"] is False
+    finally:
+        ext_done.set()
+        promoted.set()
+        mgr.stop()
+
+
+def test_probe_keeps_busy_since_when_active_run_unchanged_despite_latest_run_change(tmp_path):
+    """Adding a queued run changes latestRunId while activeRunId stays the same; busy_since must not jump."""
+    tid = "mcp:active-stable-1"
+    tf = _write_thread_file(tmp_path / "gemini-thread.json", tid)
+    started_orig = chat_mod._extract_epoch_seconds("2026-12-07T21:00:00.000Z")
+    payload = {
+        "thread": {
+            "status": "running",
+            "activeRunId": "run-active-1",
+            "latestRunId": "run-active-1",
+            "updatedAt": "2026-12-07T21:00:00.000Z",
+        },
+        "recentRuns": [
+            {"runId": "run-active-1", "status": "running", "startedAt": "2026-12-07T21:00:00.000Z"},
+        ],
+        "items": [],
+    }
+    client = FakeBusyT3Client(lambda _args: payload)
+    adapter = chat_mod.T3GeminiAdapter(
+        client=client,
+        thread_file=tf,
+        settings_file=str(tmp_path / "none.json"),
+    )
+    mgr = chat_mod.ChatManager(
+        store=chat_mod.ChatHistoryStore(str(tmp_path / "hist.jsonl")),
+        engine_fn=lambda: "gemini",
+        gemini_adapter=adapter,
+        last_channel_file=str(tmp_path / "last-channel.json"),
+        delivery_state_file=str(tmp_path / "delivery.json"),
+        t3_busy_cache_ttl=0.0,
+    )
+    try:
+        _, res1 = mgr.handle_get_messages({})
+        assert abs(res1["busy_since"] - started_orig) < 0.001
+
+        # Queued run arrives: latestRunId changes and thread.updatedAt advances, but activeRunId is unchanged.
+        payload["thread"]["latestRunId"] = "run-queued-2"
+        payload["thread"]["updatedAt"] = "2026-12-07T21:03:00.000Z"
+        payload["recentRuns"] = []
+        _, res2 = mgr.handle_get_messages({})
+        assert abs(res2["busy_since"] - started_orig) < 0.001
+    finally:
+        mgr.stop()

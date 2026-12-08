@@ -719,9 +719,12 @@ data class ChatQueueActionRequest(
 data class ChatQueueActionResponse(
     val ok: Boolean = true,
     val action: String = "",
+    val status: String? = null,
     val threadId: String? = null,
     val engine: String? = null,
     val queuedRunId: String = "",
+    @SerialName("user_message") val userMessage: ChatMessage? = null,
+    val running: Boolean? = null,
     val result: JsonObject = JsonObject(emptyMap()),
     val ts: Long = 0L,
 )

@@ -677,6 +677,7 @@ class ChatViewModel(
                     _uiState.value = next
                     schedulePersistChatState(next.messages, next.engine, next.hasMore)
                     updatePollingLoop()
+                    updatePendingQueuePollingLoop()
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -752,24 +753,30 @@ class ChatViewModel(
                 )
                 _uiState.value = next
                 schedulePersistChatState(next.messages, next.engine, next.hasMore)
+                if (res.steered || res.status == "steered") {
+                    _events.tryEmit(ChatUiEvent.ShowToast("Steering active turn"))
+                }
                 updatePollingLoop()
                 updatePendingQueuePollingLoop()
+                refreshPendingRequestsAndQueue()
             } catch (e: CancellationException) {
                 optimisticSteeredIds.remove(msg.id)
                 throw e
             } catch (e: Exception) {
                 optimisticSteeredIds.remove(msg.id)
                 val errBody = (e as? ChatApiException)?.let { repository.parseSteerErrorBody(it.rawBody) }
+                val errMsg = e.message ?: "Failed to steer message"
                 val next = ChatReducer.onSteerFailure(
                     state = _uiState.value,
                     messageId = msg.id,
                     fallbackUserMessage = errBody?.userMessage,
                     serverRunning = errBody?.running,
-                    error = e.message ?: "Failed to send message now",
+                    error = errMsg,
                     optimisticSteeredIds = snapshotSteeredIds(),
                 )
                 _uiState.value = next
                 schedulePersistChatState(next.messages, next.engine, next.hasMore)
+                _events.tryEmit(ChatUiEvent.ShowToast(errMsg))
                 refreshMessages(silent = true, preferDelta = true)
             }
         }
@@ -1485,25 +1492,35 @@ class ChatViewModel(
         _uiState.update { it.copy(queueBusyIds = it.queueBusyIds + item.id) }
         viewModelScope.launch {
             try {
-                repository.performQueueAction(action = "promote_to_steer", queuedRunId = item.id)
-                _uiState.update { state ->
-                    state.copy(
-                        t3QueuedRuns = state.t3QueuedRuns.filterNot { it.id == item.id },
-                        queueBusyIds = state.queueBusyIds - item.id,
-                    )
-                }
+                val res = repository.performQueueAction(action = "promote_to_steer", queuedRunId = item.id)
+                val next = ChatReducer.onQueueSteerSuccess(
+                    state = _uiState.value,
+                    queuedRunId = item.id,
+                    itemText = item.text,
+                    responseUserMessage = res.userMessage,
+                    serverRunning = res.running,
+                    optimisticSteeredIds = snapshotSteeredIds(),
+                )
+                _uiState.value = next
+                schedulePersistChatState(next.messages, next.engine, next.hasMore)
                 _events.tryEmit(ChatUiEvent.ShowToast("Steering active turn"))
+                updatePollingLoop()
+                updatePendingQueuePollingLoop()
                 refreshMessages(silent = true, preferDelta = true)
+                refreshPendingRequestsAndQueue()
             } catch (e: CancellationException) {
                 _uiState.update { it.copy(queueBusyIds = it.queueBusyIds - item.id) }
                 throw e
             } catch (e: Exception) {
+                val errMsg = e.message ?: "Could not steer queued message"
                 _uiState.update {
                     it.copy(
                         queueBusyIds = it.queueBusyIds - item.id,
-                        error = e.message ?: "Could not steer queued message",
+                        error = errMsg,
                     )
                 }
+                _events.tryEmit(ChatUiEvent.ShowToast(errMsg))
+                refreshPendingRequestsAndQueue()
             }
         }
     }

@@ -3688,7 +3688,7 @@ class T3ThreadAdapter:
                                 pass
 
                     run_obj = sent.get("run") if isinstance(sent.get("run"), dict) else {}
-                    raw_qrid = sent.get("queuedRunId")
+                    raw_qrid = sent.get("queuedRunId") or run_obj.get("queuedRunId")
                     sent_queued_run_id = (
                         str(raw_qrid).strip() if isinstance(raw_qrid, str) and raw_qrid.strip() else None
                     )
@@ -3708,12 +3708,19 @@ class T3ThreadAdapter:
                         and prev_latest_run_id != run_id
                     ):
                         active_run_id = prev_latest_run_id
-                    if sent_queued_run_id and (
+                    effective_qrid = sent_queued_run_id or (
+                        sent_run_id if (sent_status == "queued" or bool(sent.get("queued"))) else None
+                    )
+                    if effective_qrid and (
                         sent_status == "queued"
                         or bool(sent.get("queued"))
-                        or (active_run_id is not None and active_run_id != sent_queued_run_id)
+                        or (
+                            sent_queued_run_id is not None
+                            and sent_status not in ("running", "in_progress", "completed", "done")
+                        )
+                        or (active_run_id is not None and active_run_id != effective_qrid)
                     ):
-                        queued_run_id = sent_queued_run_id
+                        queued_run_id = effective_qrid
                         is_t3_queued = True
                     if coordinator is not None and session is not None and run_id:
                         _record_submitted(run_id)
@@ -5368,10 +5375,14 @@ class ChatManager:
                     old_active = old.get("active_run_id")
                     new_latest = info.get("latest_run_id")
                     old_latest = old.get("latest_run_id")
-                    episode_changed = (
-                        (bool(new_active) and new_active != old_active)
-                        or (bool(new_latest) and old_latest is not None and new_latest != old_latest)
-                    )
+                    if new_active:
+                        episode_changed = old_active is not None and new_active != old_active
+                    else:
+                        episode_changed = (
+                            bool(new_latest)
+                            and old_latest is not None
+                            and new_latest != old_latest
+                        )
                     if episode_changed and isinstance(parsed_since, (int, float)) and float(parsed_since) > 0.0:
                         busy_since = float(parsed_since)
                     else:
@@ -5450,6 +5461,44 @@ class ChatManager:
                 },
             )
 
+    def _active_t3_queued_external_busy_locked(
+        self,
+        engine: str,
+        prog: dict[str, Any] | None,
+    ) -> tuple[bool, float | None, str | None]:
+        """When the active local job is waiting in T3's queue behind an external run,
+        return `(True, busy_since, busy_reason)` so callers preserve the external timer
+        instead of resetting elapsed time to when the follow-up was queued."""
+        active = self._active_job
+        if active is None or active.get("engine") != engine:
+            return False, None, None
+        has_steps = bool(prog and prog.get("steps"))
+        if has_steps:
+            return False, None, None
+        is_t3_queued = bool(active.get("t3_queued_run_id"))
+        is_awaiting_ext = (
+            bool(active.get("awaiting_t3_dispatch"))
+            and isinstance(active.get("t3_external_busy_since"), (int, float))
+            and float(active["t3_external_busy_since"]) > 0.0
+        )
+        if not is_t3_queued and not is_awaiting_ext:
+            return False, None, None
+        ext_since = active.get("t3_external_busy_since")
+        ext_reason = active.get("t3_external_busy_reason")
+        if not (isinstance(ext_since, (int, float)) and float(ext_since) > 0.0):
+            cached = self._t3_busy_cache.get(engine)
+            if isinstance(cached, dict) and cached.get("busy"):
+                cand = cached.get("busy_since")
+                if isinstance(cand, (int, float)) and float(cand) > 0.0:
+                    ext_since = float(cand)
+                    active["t3_external_busy_since"] = ext_since
+                if not ext_reason and isinstance(cached.get("reason"), str):
+                    ext_reason = cached["reason"]
+                    active["t3_external_busy_reason"] = ext_reason
+        since_val = float(ext_since) if isinstance(ext_since, (int, float)) and float(ext_since) > 0.0 else None
+        reason_val = ext_reason if isinstance(ext_reason, str) and ext_reason.strip() else "Agent is working…"
+        return True, since_val, reason_val
+
     def snapshot_state(self) -> dict[str, Any]:
         cur_engine = self._current_engine()
         with self._lock:
@@ -5466,6 +5515,7 @@ class ChatManager:
                 else None
             )
             streaming = self._snapshot_active_stream_locked()
+            ext_override, ext_since, ext_reason = self._active_t3_queued_external_busy_locked(cur_engine, prog)
         busy_reason: str | None = None
         busy_since: float | None = None
         running = local_running
@@ -5475,6 +5525,16 @@ class ChatManager:
                 running = True
                 busy_reason = probed["reason"]
                 busy_since = probed.get("busy_since")
+        elif ext_override:
+            prog = None
+            busy_reason = ext_reason
+            busy_since = ext_since
+            if busy_since is None:
+                probed = self._probe_t3_thread_busy(cur_engine, emit_on_change=False)
+                if probed["busy"]:
+                    busy_since = probed.get("busy_since")
+                    if probed.get("reason"):
+                        busy_reason = probed["reason"]
         return {
             "engine": cur_engine,
             "running": running,
@@ -5926,6 +5986,7 @@ class ChatManager:
                 _publish_progress()
 
         def on_t3_state(t3_state: dict[str, Any]) -> None:
+            nonlocal started_ts
             if job_finished.is_set() or job.get("stopped") or not isinstance(t3_state, dict):
                 return
             new_queued = bool(t3_state.get("queued"))
@@ -5934,6 +5995,8 @@ class ChatManager:
             with self._lock:
                 if self._active_job is not job:
                     return
+                was_t3_queued = bool(job.get("t3_queued_run_id"))
+                job["awaiting_t3_dispatch"] = False
                 if t3_state.get("thread_id"):
                     new_tid = str(t3_state["thread_id"])
                     job["t3_thread_id"] = new_tid
@@ -5944,6 +6007,32 @@ class ChatManager:
                 )
                 if t3_state.get("active_run_id"):
                     job["t3_active_run_id"] = str(t3_state["active_run_id"])
+                if new_queued:
+                    if not (
+                        isinstance(job.get("t3_external_busy_since"), (int, float))
+                        and float(job["t3_external_busy_since"]) > 0.0
+                    ):
+                        cached_busy = self._t3_busy_cache.get(engine)
+                        if isinstance(cached_busy, dict) and cached_busy.get("busy"):
+                            cand_since = cached_busy.get("busy_since")
+                            if isinstance(cand_since, (int, float)) and float(cand_since) > 0.0:
+                                job["t3_external_busy_since"] = float(cand_since)
+                            if not job.get("t3_external_busy_reason") and isinstance(cached_busy.get("reason"), str):
+                                job["t3_external_busy_reason"] = cached_busy["reason"]
+                else:
+                    ext_since = job.get("t3_external_busy_since")
+                    if (
+                        job.get("t3_promoted_target_run_id")
+                        and isinstance(ext_since, (int, float))
+                        and float(ext_since) > 0.0
+                    ):
+                        started_ts = min(started_ts, float(ext_since))
+                        if self._active_progress is not None:
+                            self._active_progress["started"] = started_ts
+                    elif was_t3_queued:
+                        started_ts = float(self.clock())
+                        if self._active_progress is not None:
+                            self._active_progress["started"] = started_ts
                 cur_msg = self.store.get_by_id(user_id) if user_id else None
                 if cur_msg is not None and user_id and bool(cur_msg.get("queued")) != new_queued:
                     if not new_queued:
@@ -5972,7 +6061,20 @@ class ChatManager:
                 val = job.get("t3_promoted_target_run_id")
                 return str(val) if isinstance(val, str) and val else None
 
+        accepts_t3_state = self._callable_accepts_param(getattr(adapter, "send", None), "on_t3_state")
         with self._lock:
+            cached_busy = self._t3_busy_cache.get(engine)
+            if (
+                isinstance(cached_busy, dict)
+                and cached_busy.get("busy")
+                and isinstance(cached_busy.get("busy_since"), (int, float))
+                and float(cached_busy["busy_since"]) > 0.0
+            ):
+                job["t3_external_busy_since"] = float(cached_busy["busy_since"])
+                if isinstance(cached_busy.get("reason"), str) and cached_busy["reason"].strip():
+                    job["t3_external_busy_reason"] = cached_busy["reason"]
+            if accepts_t3_state:
+                job["awaiting_t3_dispatch"] = True
             self._active_progress = {
                 "engine": engine,
                 "started": started_ts,
@@ -6104,7 +6206,9 @@ class ChatManager:
             with self._lock:
                 self._active_progress = None
                 self._active_stream = None
+                self._t3_busy_cache.pop(engine, None)
                 job["t3_queued_run_id"] = None
+                job["awaiting_t3_dispatch"] = False
                 cur_u = self.store.get_by_id(user_id) if user_id else None
                 if cur_u is not None and user_id and cur_u.get("queued"):
                     cleared_user = self.store.update(user_id, queued=False)
@@ -6361,6 +6465,7 @@ class ChatManager:
             )
             streaming = self._snapshot_active_stream_locked()
             event_seq = self._event_seq
+            ext_override, ext_since, ext_reason = self._active_t3_queued_external_busy_locked(cur_engine, prog)
         running = local_running
         busy_reason: str | None = None
         busy_since: float | None = None
@@ -6370,6 +6475,16 @@ class ChatManager:
                 running = True
                 busy_reason = probed["reason"]
                 busy_since = probed.get("busy_since")
+        elif ext_override:
+            prog = None
+            busy_reason = ext_reason
+            busy_since = ext_since
+            if busy_since is None:
+                probed = self._probe_t3_thread_busy(cur_engine, emit_on_change=False)
+                if probed["busy"]:
+                    busy_since = probed.get("busy_since")
+                    if probed.get("reason"):
+                        busy_reason = probed["reason"]
         if compact and len(messages) > COMPACT_FULL_STEPS_TAIL:
             cutoff = len(messages) - COMPACT_FULL_STEPS_TAIL
             pub_messages = [
@@ -6885,6 +7000,15 @@ class ChatManager:
                 active_job["t3_queued_run_id"] = None
                 if promoted_target:
                     active_job["t3_promoted_target_run_id"] = promoted_target
+                ext_since = active_job.get("t3_external_busy_since")
+                if (
+                    self._active_progress is not None
+                    and isinstance(ext_since, (int, float))
+                    and float(ext_since) > 0.0
+                ):
+                    cur_started = self._active_progress.get("started")
+                    if not isinstance(cur_started, (int, float)) or float(ext_since) < float(cur_started):
+                        self._active_progress["started"] = float(ext_since)
             updated = (
                 self.store.reposition_to_end(
                     msg_id,
@@ -7832,11 +7956,28 @@ class ChatManager:
         if not hasattr(client, "call_tool"):
             return 503, {"error": "T3 client unavailable"}
 
+        qrid = raw_qid.strip()
         call_args: dict[str, Any] = {
             "action": action,
             "threadId": tid,
-            "queuedRunId": raw_qid.strip(),
+            "queuedRunId": qrid,
         }
+        matched_active_job: dict[str, Any] | None = None
+        matched_user_id: str | None = None
+        active_target_run_id: str | None = None
+        with self._lock:
+            if (
+                self._active_job is not None
+                and self._active_job.get("t3_queued_run_id") == qrid
+                and (not self._active_job.get("t3_thread_id") or self._active_job.get("t3_thread_id") == tid)
+            ):
+                matched_active_job = self._active_job
+                uid = matched_active_job.get("user_id")
+                matched_user_id = str(uid) if isinstance(uid, str) and uid.strip() else None
+                cand_active = matched_active_job.get("t3_active_run_id")
+                if isinstance(cand_active, str) and cand_active.strip() and cand_active.strip() != qrid:
+                    active_target_run_id = cand_active.strip()
+
         if action == "edit":
             raw_text = body.get("text")
             if not isinstance(raw_text, str) or not raw_text.strip():
@@ -7844,20 +7985,126 @@ class ChatManager:
             call_args["text"] = raw_text.strip()
         elif action == "promote_to_steer":
             raw_target = body.get("targetRunId") or body.get("target_run_id")
-            if isinstance(raw_target, str) and raw_target.strip():
-                call_args["targetRunId"] = raw_target.strip()
+            resolved_target = (
+                raw_target.strip()
+                if isinstance(raw_target, str) and raw_target.strip()
+                else active_target_run_id
+            )
+            if not resolved_target:
+                try:
+                    head = client.call_tool(
+                        "t3_thread_read",
+                        {"threadId": tid, "view": "activity", "limit": 1},
+                    )
+                    head_thread = head.get("thread") if isinstance(head.get("thread"), dict) else {}
+                    cand = head_thread.get("activeRunId") or head_thread.get("latestRunId")
+                    if isinstance(cand, str) and cand.strip() and cand.strip() != qrid:
+                        resolved_target = cand.strip()
+                except Exception:
+                    pass
+            if resolved_target:
+                call_args["targetRunId"] = resolved_target
 
         try:
             res = client.call_tool("t3_queue", call_args)
         except Exception as exc:
+            if action == "promote_to_steer" and matched_active_job is not None and _is_not_running_steer_error(exc):
+                updated_msg: dict[str, Any] | None = None
+                with self._lock:
+                    if self._active_job is matched_active_job:
+                        matched_active_job["t3_queued_run_id"] = None
+                    if matched_user_id:
+                        updated_msg = self.store.reposition_to_end(
+                            matched_user_id,
+                            created_at=float(self.clock()),
+                            queued=False,
+                        )
+                    still_running = self._in_flight > 0 or bool(self._queue) or self.store.has_pending()
+                pub = _public_message(updated_msg) if updated_msg is not None else None
+                if pub is not None:
+                    self._emit(
+                        "message",
+                        {
+                            "message": pub,
+                            "running": still_running,
+                            "engine": eng,
+                            "ts": int(self.clock()),
+                        },
+                    )
+                return 200, {
+                    "ok": True,
+                    "action": action,
+                    "status": "already_running",
+                    "threadId": tid,
+                    "engine": eng,
+                    "queuedRunId": qrid,
+                    **({"user_message": pub} if pub is not None else {}),
+                    "running": still_running,
+                    "result": {},
+                    "ts": int(self.clock()),
+                }
             return 502, {"error": _clip(str(exc) or f"Failed to {action} queued run", 240)}
+
+        res_dict = res if isinstance(res, dict) else {}
+        pub_user: dict[str, Any] | None = None
+        still_running: bool | None = None
+        if action == "promote_to_steer" and matched_active_job is not None:
+            promoted_target = (
+                str(
+                    res_dict.get("targetRunId")
+                    or res_dict.get("runId")
+                    or call_args.get("targetRunId")
+                    or ""
+                ).strip()
+                or None
+            )
+            removed_pending_id: str | None = None
+            updated_msg = None
+            with self._lock:
+                if self._active_job is matched_active_job:
+                    matched_active_job["t3_queued_run_id"] = None
+                    if promoted_target:
+                        matched_active_job["t3_promoted_target_run_id"] = promoted_target
+                    ext_since = matched_active_job.get("t3_external_busy_since")
+                    if (
+                        self._active_progress is not None
+                        and isinstance(ext_since, (int, float))
+                        and float(ext_since) > 0.0
+                    ):
+                        cur_started = self._active_progress.get("started")
+                        if not isinstance(cur_started, (int, float)) or float(ext_since) < float(cur_started):
+                            self._active_progress["started"] = float(ext_since)
+                if matched_user_id:
+                    updated_msg = self.store.reposition_to_end(
+                        matched_user_id,
+                        created_at=float(self.clock()),
+                        queued=False,
+                        steered=True,
+                    )
+                    removed_pending_id = self.store.remove_pending_assistant_for(matched_user_id)
+                still_running = self._in_flight > 0 or bool(self._queue) or self.store.has_pending()
+            if updated_msg is not None:
+                pub_user = _public_message(updated_msg)
+                self._emit(
+                    "message",
+                    {
+                        "message": pub_user,
+                        "running": still_running,
+                        "engine": eng,
+                        "steered": True,
+                        **({"removed_message_id": removed_pending_id} if removed_pending_id else {}),
+                        "ts": int(self.clock()),
+                    },
+                )
 
         return 200, {
             "ok": True,
             "action": action,
             "threadId": tid,
             "engine": eng,
-            "queuedRunId": raw_qid.strip(),
-            "result": res if isinstance(res, dict) else {},
+            "queuedRunId": qrid,
+            **({"user_message": pub_user} if pub_user is not None else {}),
+            **({"running": still_running} if still_running is not None else {}),
+            "result": res_dict,
             "ts": int(self.clock()),
         }

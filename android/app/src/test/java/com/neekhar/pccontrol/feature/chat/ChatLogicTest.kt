@@ -1220,4 +1220,63 @@ class ChatLogicTest {
         )
         assertEquals(legacy1.busySince, legacy2.busySince)
     }
+
+    @Test
+    fun steerQueuedRun_clearsBothT3QueueAndMatchingLocalQueuedMessage() {
+        val localMsg = ChatMessage(
+            id = "u-local-1",
+            role = ChatRoles.USER,
+            engine = ChatEngines.GEMINI,
+            text = "steer this follow-up",
+            createdAt = 200.0,
+            status = ChatStatuses.DONE,
+            queued = true,
+        )
+        val t3Item = QueuedRunItem(
+            id = "run-q-2",
+            text = "steer this follow-up",
+            createdAt = 200.0,
+            source = QueuedRunSource.T3_QUEUE,
+        )
+        val initial = ChatUiState(
+            messages = listOf(localMsg),
+            queuedIds = setOf("u-local-1"),
+            t3QueuedRuns = listOf(t3Item),
+            queueBusyIds = setOf("run-q-2"),
+            running = true,
+        )
+        assertEquals(1, initial.displayQueuedRuns.size)
+
+        // When promote_to_steer succeeds via queue action, both t3QueuedRuns AND local queued state clear
+        // so displayQueuedRuns immediately becomes empty instead of re-showing the local message.
+        val afterQueueSteer = ChatReducer.onQueueSteerSuccess(
+            state = initial,
+            queuedRunId = "run-q-2",
+            itemText = "steer this follow-up",
+            responseUserMessage = localMsg.copy(queued = false, steered = true, createdAt = 205.0),
+            serverRunning = true,
+        )
+        assertTrue(afterQueueSteer.t3QueuedRuns.isEmpty())
+        assertTrue(afterQueueSteer.queuedIds.isEmpty())
+        assertTrue(afterQueueSteer.queueBusyIds.isEmpty())
+        assertTrue(afterQueueSteer.displayQueuedRuns.isEmpty())
+        assertTrue(afterQueueSteer.messages.single().steered)
+        assertFalse(afterQueueSteer.messages.single().queued)
+
+        // Fallback when server omits user_message: still clears matching local queued message by text.
+        val afterFallback = ChatReducer.onQueueSteerSuccess(
+            state = initial,
+            queuedRunId = "run-q-2",
+            itemText = "steer this follow-up",
+            responseUserMessage = null,
+            serverRunning = true,
+        )
+        assertTrue(afterFallback.displayQueuedRuns.isEmpty())
+        assertTrue(afterFallback.messages.single().steered)
+
+        // Optimistic local steer also strips matching t3QueuedRuns entry immediately.
+        val afterOptSteer = ChatReducer.onOptimisticSteer(initial, "u-local-1")
+        assertTrue(afterOptSteer.t3QueuedRuns.isEmpty())
+        assertTrue(afterOptSteer.displayQueuedRuns.isEmpty())
+    }
 }

@@ -1279,4 +1279,80 @@ class ChatLogicTest {
         assertTrue(afterOptSteer.t3QueuedRuns.isEmpty())
         assertTrue(afterOptSteer.displayQueuedRuns.isEmpty())
     }
+
+    @Test
+    fun parseChatSseBlocks_parsesBusyKindAndBackgroundTasksOnSnapshotAndState() {
+        val raw = buildString {
+            append("event: snapshot\n")
+            append(
+                """data: {"engine":"gemini","running":true,"busy_kind":"waiting_for_children","busy_reason":"Waiting on Stream live summaries","busy_since":1765141000.0,"background_tasks":[{"task_id":"t-1","title":"Stream live summaries","kind":"subagent","thread_id":"thread:delegated-task:abc","model":"gemini-4-neon"}],"queued_ids":[],"ts":100}"""
+            )
+            append("\n\n")
+            append("event: state\n")
+            append(
+                """data: {"engine":"gemini","running":true,"busy_kind":"waiting_for_children","busy_reason":"Waiting on Audit tests","busy_since":1765141000.0,"background_tasks":[{"task_id":"t-2","title":"Audit tests","kind":"subagent","thread_id":"thread:delegated-task:def"}],"queued_ids":[],"ts":105}"""
+            )
+            append("\n\n")
+        }
+
+        val parsed = ChatLogic.parseChatSseBlocks(raw)
+        assertEquals(2, parsed.events.size)
+
+        val snap = parsed.events[0] as ChatSseEvent.Snapshot
+        assertEquals(ChatBusyKinds.WAITING_FOR_CHILDREN, snap.busyKind)
+        assertEquals(1, snap.backgroundTasks.size)
+        assertEquals("Stream live summaries", snap.backgroundTasks[0].title)
+        assertEquals("thread:delegated-task:abc", snap.backgroundTasks[0].threadId)
+        assertEquals("gemini-4-neon", snap.backgroundTasks[0].model)
+
+        val stateEv = parsed.events[1] as ChatSseEvent.State
+        assertEquals(ChatBusyKinds.WAITING_FOR_CHILDREN, stateEv.busyKind)
+        assertEquals(1, stateEv.backgroundTasks.size)
+        assertEquals("Audit tests", stateEv.backgroundTasks[0].title)
+        assertEquals("thread:delegated-task:def", stateEv.backgroundTasks[0].threadId)
+    }
+
+    @Test
+    fun canQueueMessages_andOptimisticSend_avoidSteerFlashWhileWaitingForChildren() {
+        val bgTask = ChatBackgroundTask(
+            taskId = "t-1",
+            title = "Build release",
+            kind = "subagent",
+            threadId = "thread:delegated-task:build-1",
+        )
+        val waitingState = ChatUiState(
+            engine = ChatEngines.GEMINI,
+            running = true,
+            busyKind = ChatBusyKinds.WAITING_FOR_CHILDREN,
+            busyReason = "Waiting on Build release",
+            busySince = 1765140000.0,
+            backgroundTasks = listOf(bgTask),
+        )
+        assertFalse(waitingState.canQueueMessages)
+
+        val runningState = waitingState.copy(busyKind = ChatBusyKinds.RUNNING)
+        assertTrue(runningState.canQueueMessages)
+
+        val optUser = ChatMessage(
+            id = "opt-u-1",
+            role = ChatRoles.USER,
+            engine = ChatEngines.GEMINI,
+            text = "quick question",
+            createdAt = 1765140600.0,
+            status = ChatStatuses.DONE,
+            optimistic = true,
+            queued = waitingState.canQueueMessages,
+        )
+        val afterSend = ChatReducer.onOptimisticSend(
+            state = waitingState,
+            optUser = optUser,
+            clearComposer = true,
+        )
+        assertTrue(afterSend.queuedIds.isEmpty())
+        assertTrue(afterSend.displayQueuedRuns.isEmpty())
+        assertEquals(ChatBusyKinds.RUNNING, afterSend.busyKind)
+        assertNull(afterSend.busyReason)
+        assertTrue(afterSend.backgroundTasks.isEmpty())
+        assertEquals(1765140600.0, afterSend.activeProgress?.started)
+    }
 }

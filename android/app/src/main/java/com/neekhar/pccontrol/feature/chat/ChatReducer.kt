@@ -9,8 +9,10 @@ data class ChatUiState(
     val engine: String = ChatEngines.CLAUDE,
     val hasMore: Boolean = false,
     val running: Boolean = false,
+    val busyKind: String? = null,
     val busyReason: String? = null,
     val busySince: Double? = null,
+    val backgroundTasks: List<ChatBackgroundTask> = emptyList(),
     val activeProgress: ChatProgress? = null,
     val sseConnected: Boolean = false,
     val loadingInitial: Boolean = true,
@@ -164,6 +166,10 @@ data class ChatUiState(
         }
     }
 
+    /** True only when a parent turn is actively running (so a new message will queue behind it). */
+    val canQueueMessages: Boolean
+        get() = running && busyKind != ChatBusyKinds.WAITING_FOR_CHILDREN
+
     val canSend: Boolean
         get() = (draft.isNotBlank() || pendingAttachments.isNotEmpty() || quotedCitations.isNotEmpty()) && uploadingCount == 0
 
@@ -246,6 +252,7 @@ object ChatReducer {
             queuedIds = deriveQueuedIds(merged, response.running),
             engine = ChatEngines.normalize(response.engine),
             running = response.running,
+            busyKind = if (response.running) response.busyKind else null,
             busyReason = if (response.running) response.busyReason else null,
             busySince = resolveNextBusySince(
                 running = response.running,
@@ -254,6 +261,7 @@ object ChatReducer {
                 prevRunning = state.running,
                 prevBusySince = state.busySince,
             ),
+            backgroundTasks = if (response.running) response.backgroundTasks else emptyList(),
             activeProgress = nextProgress,
             hasMore = nextHasMore,
             loadingInitial = false,
@@ -276,7 +284,7 @@ object ChatReducer {
         optUser: ChatMessage,
         clearComposer: Boolean,
     ): ChatUiState {
-        val wasRunning = state.running
+        val startsNewTurnNow = !state.canQueueMessages
         val nextMessages = state.messages + optUser
         val nextSendingCount = state.sendingCount + 1
         return state.copy(
@@ -285,7 +293,10 @@ object ChatReducer {
             sending = true,
             sendingCount = nextSendingCount,
             running = true,
-            activeProgress = if (!wasRunning) {
+            busyKind = if (startsNewTurnNow) ChatBusyKinds.RUNNING else state.busyKind,
+            busyReason = if (startsNewTurnNow) null else state.busyReason,
+            backgroundTasks = if (startsNewTurnNow) emptyList() else state.backgroundTasks,
+            activeProgress = if (startsNewTurnNow) {
                 ChatProgress(engine = state.engine, started = optUser.createdAt, steps = emptyList())
             } else {
                 state.activeProgress
@@ -533,6 +544,7 @@ object ChatReducer {
             state.copy(
                 engine = ChatEngines.normalize(event.engine),
                 running = event.running,
+                busyKind = if (event.running) event.busyKind else null,
                 busyReason = if (event.running) event.busyReason else null,
                 busySince = resolveNextBusySince(
                     running = event.running,
@@ -541,6 +553,7 @@ object ChatReducer {
                     prevRunning = state.running,
                     prevBusySince = state.busySince,
                 ),
+                backgroundTasks = if (event.running) event.backgroundTasks else emptyList(),
                 activeProgress = mergedProgress,
                 messages = reconciled,
                 queuedIds = if (event.running) event.queuedIds.toSet() else emptySet(),
@@ -572,8 +585,10 @@ object ChatReducer {
             state.copy(
                 engine = nextEngine,
                 running = event.running,
+                busyKind = if (event.running) state.busyKind else null,
                 busyReason = if (event.running) state.busyReason else null,
                 busySince = if (event.running) state.busySince else null,
+                backgroundTasks = if (event.running) state.backgroundTasks else emptyList(),
                 activeProgress = nextProgress,
                 messages = nextMessages,
                 queuedIds = deriveQueuedIds(nextMessages, event.running),
@@ -624,8 +639,10 @@ object ChatReducer {
 
         is ChatSseEvent.Progress -> state.copy(
             running = event.running,
+            busyKind = if (event.running) state.busyKind else null,
             busyReason = if (event.running) state.busyReason else null,
             busySince = if (event.running) state.busySince else null,
+            backgroundTasks = if (event.running) state.backgroundTasks else emptyList(),
             activeProgress = if (event.running) {
                 ChatLogic.mergeProgress(state.activeProgress, event.progress)
             } else {
@@ -651,6 +668,7 @@ object ChatReducer {
             state.copy(
                 engine = event.engine?.let { ChatEngines.normalize(it) } ?: state.engine,
                 running = event.running,
+                busyKind = if (event.running) event.busyKind else null,
                 busyReason = if (event.running) event.busyReason else null,
                 busySince = resolveNextBusySince(
                     running = event.running,
@@ -659,6 +677,7 @@ object ChatReducer {
                     prevRunning = state.running,
                     prevBusySince = state.busySince,
                 ),
+                backgroundTasks = if (event.running) event.backgroundTasks else emptyList(),
                 activeProgress = nextProgress,
                 messages = reconciled,
                 queuedIds = if (event.running) event.queuedIds.toSet() else emptySet(),
@@ -678,8 +697,10 @@ object ChatReducer {
         return state.copy(
             engine = ChatEngines.normalize(response.engine),
             running = response.running,
+            busyKind = if (response.running) state.busyKind else null,
             busyReason = if (response.running) state.busyReason else null,
             busySince = if (response.running) state.busySince else null,
+            backgroundTasks = if (response.running) state.backgroundTasks else emptyList(),
             activeProgress = if (response.running) state.activeProgress else null,
             messages = nextMessages,
             resetting = false,

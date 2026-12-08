@@ -174,13 +174,32 @@ data class ChatMessage(
     }
 }
 
+object ChatBusyKinds {
+    const val RUNNING = "running"
+    const val WAITING_FOR_CHILDREN = "waiting_for_children"
+    const val WAITING_FOR_INPUT = "waiting_for_input"
+}
+
+@Serializable
+data class ChatBackgroundTask(
+    @SerialName("task_id") val taskId: String? = null,
+    val title: String = "",
+    val kind: String? = null,
+    @SerialName("thread_id") val threadId: String? = null,
+    val link: String? = null,
+    val model: String? = null,
+    @SerialName("started_at") val startedAt: Double? = null,
+)
+
 @Serializable
 data class ChatMessagesResponse(
     val messages: List<ChatMessage> = emptyList(),
     val engine: String = ChatEngines.CLAUDE,
     val running: Boolean = false,
+    @SerialName("busy_kind") val busyKind: String? = null,
     @SerialName("busy_reason") val busyReason: String? = null,
     @SerialName("busy_since") val busySince: Double? = null,
+    @SerialName("background_tasks") val backgroundTasks: List<ChatBackgroundTask> = emptyList(),
     val progress: ChatProgress? = null,
     val streaming: ChatMessage? = null,
     @SerialName("queued_ids") val queuedIds: List<String> = emptyList(),
@@ -269,8 +288,10 @@ sealed interface ChatSseEvent {
         val streaming: ChatMessage? = null,
         val lastEventId: Long? = null,
         val replayGap: Boolean = false,
+        val busyKind: String? = null,
         val busyReason: String? = null,
         val busySince: Double? = null,
+        val backgroundTasks: List<ChatBackgroundTask> = emptyList(),
     ) : ChatSseEvent
 
     data class Message(
@@ -312,8 +333,10 @@ sealed interface ChatSseEvent {
         val engine: String?,
         val queuedIds: List<String>,
         val ts: Long,
+        val busyKind: String? = null,
         val busyReason: String? = null,
         val busySince: Double? = null,
+        val backgroundTasks: List<ChatBackgroundTask> = emptyList(),
     ) : ChatSseEvent
 }
 

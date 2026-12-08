@@ -574,8 +574,13 @@ object ChatLogic {
                         ?: emptyList()
                     val lastEvId = (obj["last_event_id"] as? JsonPrimitive)?.longOrNull
                     val replayGap = (obj["replay_gap"] as? JsonPrimitive)?.booleanOrNull ?: false
+                    val busyKind = (obj["busy_kind"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
                     val busyReason = (obj["busy_reason"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
                     val busySince = normalizeEpochSeconds((obj["busy_since"] as? JsonPrimitive)?.doubleOrNull)
+                    val backgroundTasks = (obj["background_tasks"] as? JsonArray)
+                        ?.mapNotNull { el -> runCatching { json.decodeFromJsonElement<ChatBackgroundTask>(el) }.getOrNull() }
+                        ?.filter { it.title.isNotBlank() || !it.threadId.isNullOrBlank() }
+                        ?: emptyList()
                     val ts = (obj["ts"] as? JsonPrimitive)?.longOrNull ?: 0L
                     events.add(
                         ChatSseEvent.Snapshot(
@@ -587,8 +592,10 @@ object ChatLogic {
                             streaming = streaming,
                             lastEventId = lastEvId,
                             replayGap = replayGap,
+                            busyKind = busyKind,
                             busyReason = busyReason,
                             busySince = busySince,
+                            backgroundTasks = backgroundTasks,
                         )
                     )
                 }
@@ -696,8 +703,13 @@ object ChatLogic {
                     val queuedIds = (obj["queued_ids"] as? JsonArray)
                         ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
                         ?: emptyList()
+                    val busyKind = (obj["busy_kind"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
                     val busyReason = (obj["busy_reason"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
                     val busySince = normalizeEpochSeconds((obj["busy_since"] as? JsonPrimitive)?.doubleOrNull)
+                    val backgroundTasks = (obj["background_tasks"] as? JsonArray)
+                        ?.mapNotNull { el -> runCatching { json.decodeFromJsonElement<ChatBackgroundTask>(el) }.getOrNull() }
+                        ?.filter { it.title.isNotBlank() || !it.threadId.isNullOrBlank() }
+                        ?: emptyList()
                     val ts = (obj["ts"] as? JsonPrimitive)?.longOrNull ?: 0L
                     events.add(
                         ChatSseEvent.State(
@@ -705,8 +717,10 @@ object ChatLogic {
                             engine = engine,
                             queuedIds = queuedIds,
                             ts = ts,
+                            busyKind = busyKind,
                             busyReason = busyReason,
                             busySince = busySince,
+                            backgroundTasks = backgroundTasks,
                         )
                     )
                 }

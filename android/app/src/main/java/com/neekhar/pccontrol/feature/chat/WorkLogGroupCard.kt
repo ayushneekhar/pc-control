@@ -30,6 +30,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
@@ -123,6 +124,8 @@ fun LiveStreamingActivityCard(
     modifier: Modifier = Modifier,
     busyReason: String? = null,
     busySince: Double? = null,
+    backgroundTasks: List<ChatBackgroundTask> = emptyList(),
+    onPeekT3Thread: ((T3ThreadPeekTarget) -> Unit)? = null,
     onToggleExpand: ((Boolean) -> Unit)? = null,
     onCopyCommand: ((String) -> Unit)? = null,
 ) {
@@ -131,10 +134,16 @@ fun LiveStreamingActivityCard(
     var expanded by remember { mutableStateOf(false) }
     val steps = progress?.steps.orEmpty()
     val latestStep = steps.lastOrNull()
-    val currentStep = if (steps.isEmpty() && !busyReason.isNullOrBlank()) {
-        busyReason
-    } else {
-        ChatLogic.currentProgressStepText(progress)
+    val currentStep = when {
+        steps.isEmpty() && backgroundTasks.isNotEmpty() -> {
+            if (backgroundTasks.size == 1) {
+                "Waiting on background agent"
+            } else {
+                "Waiting on ${backgroundTasks.size} background agents"
+            }
+        }
+        steps.isEmpty() && !busyReason.isNullOrBlank() -> busyReason
+        else -> ChatLogic.currentProgressStepText(progress)
     }
     val stepAnnotated = remember(currentStep) {
         buildActivityStepAnnotatedString(
@@ -278,6 +287,91 @@ fun LiveStreamingActivityCard(
                     tint = colors.textFaint,
                     modifier = Modifier.size(16.dp),
                 )
+            }
+        }
+
+        if (steps.isEmpty() && backgroundTasks.isNotEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.surface)
+                    .border(0.5.dp, colors.hairline, RoundedCornerShape(12.dp)),
+            ) {
+                backgroundTasks.forEachIndexed { idx, task ->
+                    if (idx > 0) {
+                        HorizontalDivider(thickness = 0.5.dp, color = colors.hairline)
+                    }
+                    val tid = task.threadId?.takeIf { it.isNotBlank() }
+                    val canPeek = tid != null && onPeekT3Thread != null
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 38.dp)
+                            .then(
+                                if (canPeek) {
+                                    Modifier
+                                        .pcHoverHighlight()
+                                        .clickable {
+                                            onPeekT3Thread.invoke(
+                                                T3ThreadPeekTarget(
+                                                    label = task.title.ifBlank { "Background agent" },
+                                                    url = task.link.orEmpty(),
+                                                    threadId = tid,
+                                                ),
+                                            )
+                                        }
+                                } else {
+                                    Modifier
+                                },
+                            )
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(colors.accent),
+                        )
+                        Text(
+                            text = task.title.ifBlank { "Background agent" },
+                            color = colors.text,
+                            style = TextStyle(
+                                fontFamily = type.body.fontFamily,
+                                fontSize = 13.sp,
+                                lineHeight = 18.sp,
+                                fontWeight = FontWeight.Medium,
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        val modelLabel = task.model?.trim()?.takeIf { it.isNotEmpty() }
+                        if (modelLabel != null) {
+                            Text(
+                                text = modelLabel,
+                                style = type.micro,
+                                color = colors.textFaint,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(colors.surfaceRaised)
+                                    .padding(horizontal = 7.dp, vertical = 2.dp),
+                            )
+                        }
+                        if (tid != null) {
+                            Icon(
+                                imageVector = Icons.Rounded.ChevronRight,
+                                contentDescription = "Open background agent",
+                                tint = colors.textFaint,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                }
             }
         }
 

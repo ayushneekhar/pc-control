@@ -621,6 +621,7 @@ class ChatViewModel(
         val maxExistingTs = currentState.messages.maxOfOrNull { it.createdAt } ?: 0.0
         val nowSec = maxOf(System.currentTimeMillis() / 1000.0, maxExistingTs + 0.001)
         val wasRunning = currentState.running
+        val willQueue = currentState.canQueueMessages
         val optUser = ChatMessage(
             id = "opt-u-$clientId",
             role = ChatRoles.USER,
@@ -632,7 +633,7 @@ class ChatViewModel(
             replyTo = replyTo?.toJsonObject(),
             attachments = attachments.takeIf { it.isNotEmpty() },
             optimistic = true,
-            queued = wasRunning,
+            queued = willQueue,
         )
 
         isNearBottom = true

@@ -167,6 +167,7 @@ fun ChatMessageItem(
     isActiveSearchMatch: Boolean = false,
     busyReason: String? = null,
     busySince: Double? = null,
+    backgroundTasks: List<ChatBackgroundTask> = emptyList(),
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalPcColors.current
@@ -187,6 +188,8 @@ fun ChatMessageItem(
                 progress = msg.progress,
                 busyReason = busyReason,
                 busySince = busySince,
+                backgroundTasks = backgroundTasks,
+                onPeekT3Thread = onPeekT3Thread,
                 onToggleExpand = onToggleActivityExpand,
                 onCopyCommand = onCopyCode,
             )

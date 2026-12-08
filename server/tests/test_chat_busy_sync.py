@@ -546,3 +546,234 @@ def test_probe_keeps_busy_since_when_active_run_unchanged_despite_latest_run_cha
         assert abs(res2["busy_since"] - started_orig) < 0.001
     finally:
         mgr.stop()
+
+
+def test_pending_background_tasks_exposes_named_tasks_and_busy_kind(tmp_path):
+    """Named pendingBackgroundTasks populate busy_kind, background_tasks, named busy_reason,
+    and emit an SSE state update when a child completes even though running stays True."""
+    tid = "mcp:bg-named-1"
+    tf = _write_thread_file(tmp_path / "gemini-thread.json", tid)
+    bg_tasks = [
+        {
+            "taskId": "turn-item:delegated-task:1",
+            "kind": "subagent",
+            "description": "Stream live mid-turn assistant summaries in PC Control",
+            "childThreadId": "thread:delegated-task:child-1",
+            "model": "gemini-4-neon",
+        },
+        {
+            "taskId": "turn-item:delegated-task:2",
+            "kind": "subagent",
+            "description": "Audit Android chat tests",
+            "childThreadId": "thread:delegated-task:child-2",
+        },
+    ]
+    client = FakeBusyT3Client(
+        lambda _args: {
+            "thread": {
+                "status": "waiting",
+                "activeRunId": None,
+                "pendingBackgroundTasks": list(bg_tasks),
+            },
+            "items": [],
+        }
+    )
+    adapter = chat_mod.T3GeminiAdapter(
+        client=client,
+        thread_file=tf,
+        settings_file=str(tmp_path / "none.json"),
+    )
+    mgr = chat_mod.ChatManager(
+        store=chat_mod.ChatHistoryStore(str(tmp_path / "hist.jsonl")),
+        engine_fn=lambda: "gemini",
+        gemini_adapter=adapter,
+        last_channel_file=str(tmp_path / "last-channel.json"),
+        delivery_state_file=str(tmp_path / "delivery.json"),
+        t3_busy_cache_ttl=0.0,
+    )
+    try:
+        code, res = mgr.handle_get_messages({})
+        assert code == 200
+        assert res["running"] is True
+        assert res["busy_kind"] == "waiting_for_children"
+        assert res["busy_reason"] == "Waiting on 2 background agents · Stream live mid-turn assistant summaries in PC Control"
+        assert len(res["background_tasks"]) == 2
+        assert res["background_tasks"][0] == {
+            "task_id": "turn-item:delegated-task:1",
+            "title": "Stream live mid-turn assistant summaries in PC Control",
+            "kind": "subagent",
+            "thread_id": "thread:delegated-task:child-1",
+            "link": None,
+            "model": "gemini-4-neon",
+            "started_at": None,
+        }
+
+        snap = mgr.snapshot_state()
+        assert snap["busy_kind"] == "waiting_for_children"
+        assert len(snap["background_tasks"]) == 2
+
+        sub = mgr.subscribe()
+        try:
+            # First task completes -> running stays True, but SSE state must fire with updated task list.
+            bg_tasks.pop(0)
+            _, res2 = mgr.handle_get_messages({})
+            assert res2["running"] is True
+            assert res2["busy_kind"] == "waiting_for_children"
+            assert res2["busy_reason"] == "Waiting on Audit Android chat tests"
+            assert len(res2["background_tasks"]) == 1
+            assert res2["background_tasks"][0]["thread_id"] == "thread:delegated-task:child-2"
+
+            ev_name, ev_payload = sub.get(timeout=2.0)
+            assert ev_name == "state"
+            assert ev_payload["running"] is True
+            assert ev_payload["busy_kind"] == "waiting_for_children"
+            assert ev_payload["busy_reason"] == "Waiting on Audit Android chat tests"
+            assert len(ev_payload["background_tasks"]) == 1
+            assert ev_payload["background_tasks"][0]["title"] == "Audit Android chat tests"
+        finally:
+            mgr.unsubscribe(sub)
+    finally:
+        mgr.stop()
+
+
+def test_active_run_with_pending_bg_tasks_reports_busy_kind_running(tmp_path):
+    """When activeRunId is non-null alongside pendingBackgroundTasks, busy_kind is 'running'."""
+    tid = "mcp:bg-active-run-1"
+    tf = _write_thread_file(tmp_path / "gemini-thread.json", tid)
+    client = FakeBusyT3Client(
+        lambda _args: {
+            "thread": {
+                "status": "running",
+                "activeRunId": "run-parent-9",
+                "workState": "waiting_for_children",
+                "pendingBackgroundTasks": [
+                    {
+                        "taskId": "bg-1",
+                        "kind": "subagent",
+                        "description": "Background worker",
+                        "childThreadId": "thread:delegated-task:bg-1",
+                    }
+                ],
+            },
+            "items": [],
+        }
+    )
+    adapter = chat_mod.T3GeminiAdapter(
+        client=client,
+        thread_file=tf,
+        settings_file=str(tmp_path / "none.json"),
+    )
+    mgr = chat_mod.ChatManager(
+        store=chat_mod.ChatHistoryStore(str(tmp_path / "hist.jsonl")),
+        engine_fn=lambda: "gemini",
+        gemini_adapter=adapter,
+        last_channel_file=str(tmp_path / "last-channel.json"),
+        delivery_state_file=str(tmp_path / "delivery.json"),
+        t3_busy_cache_ttl=0.0,
+    )
+    try:
+        _, res = mgr.handle_get_messages({})
+        assert res["running"] is True
+        assert res["busy_kind"] == "running"
+        assert res["busy_reason"] == "Agent is working…"
+        assert res["background_tasks"] == []
+    finally:
+        mgr.stop()
+
+
+def test_send_while_waiting_for_children_does_not_inherit_external_waiting_timer(tmp_path):
+    """Sending a new message while waiting_for_children starts a fresh turn immediately
+    without inheriting the old waiting_for_children busy_since or busy_reason."""
+    tid = "mcp:bg-send-fresh-1"
+    tf = _write_thread_file(tmp_path / "gemini-thread.json", tid)
+    bg_started = 1765140000.0
+    now_clock = [bg_started + 600.0]  # 10 minutes into waiting on a child
+    send_started = threading.Event()
+    release_send = threading.Event()
+
+    class FakeWaitingThenRunningClient:
+        def call_tool(self, name: str, args=None):
+            args = args or {}
+            if name == "t3_thread_read" and args.get("limit") == 1:
+                return {
+                    "thread": {
+                        "status": "waiting",
+                        "activeRunId": None,
+                        "pendingBackgroundTasks": [
+                            {
+                                "taskId": "bg-1",
+                                "kind": "subagent",
+                                "description": "Long running child",
+                                "childThreadId": "thread:delegated-task:long-1",
+                                "startedAt": bg_started,
+                            }
+                        ],
+                    },
+                    "items": [],
+                }
+            if name == "t3_thread_send":
+                send_started.set()
+                release_send.wait(timeout=3.0)
+                return {"runId": "run-fresh-1", "status": "running"}
+            if name == "t3_thread_wait":
+                return {"status": "completed", "runId": "run-fresh-1"}
+            if name == "t3_thread_read":
+                return {
+                    "items": [
+                        {
+                            "itemId": "it-fresh-1",
+                            "type": "assistant_message",
+                            "runId": "run-fresh-1",
+                            "text": "Fresh reply",
+                            "textTruncated": False,
+                        }
+                    ],
+                    "hasMore": False,
+                }
+            return {}
+
+    adapter = chat_mod.T3GeminiAdapter(
+        client=FakeWaitingThenRunningClient(),
+        thread_file=tf,
+        settings_file=str(tmp_path / "none.json"),
+        poll_wait_ms=50,
+        retry_delay=0.0,
+    )
+    mgr = chat_mod.ChatManager(
+        store=chat_mod.ChatHistoryStore(str(tmp_path / "hist.jsonl")),
+        engine_fn=lambda: "gemini",
+        gemini_adapter=adapter,
+        last_channel_file=str(tmp_path / "last-channel.json"),
+        delivery_state_file=str(tmp_path / "delivery.json"),
+        clock=lambda: now_clock[0],
+        t3_busy_cache_ttl=10.0,
+    )
+    try:
+        # 1. Prime cache with waiting_for_children (started 10m ago).
+        _, initial = mgr.handle_get_messages({})
+        assert initial["running"] is True
+        assert initial["busy_kind"] == "waiting_for_children"
+        assert abs(initial["busy_since"] - bg_started) < 0.001
+
+        # 2. User sends a message -> starts immediately (queued=False), no waiting timer inherited.
+        code, send_res = mgr.handle_send({"text": "quick question"})
+        assert code == 202
+        assert send_res["user_message"]["queued"] is False
+        assert send_started.wait(timeout=3.0)
+
+        # While the fresh turn is in-flight, snapshot_state must report busy_kind='running',
+        # empty background_tasks, and NOT inherit bg_started or the waiting busy_reason.
+        snap = mgr.snapshot_state()
+        assert snap["running"] is True
+        assert snap["busy_kind"] == "running"
+        assert snap["busy_reason"] is None
+        assert snap["busy_since"] is None
+        assert snap["background_tasks"] == []
+        assert snap["progress"] is not None
+        assert abs(snap["progress"]["started"] - now_clock[0]) < 0.001
+
+        release_send.set()
+        assert mgr.wait_idle(timeout=3.0)
+    finally:
+        release_send.set()
+        mgr.stop()

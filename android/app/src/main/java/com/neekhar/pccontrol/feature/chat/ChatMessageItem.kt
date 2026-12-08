@@ -2,7 +2,7 @@ package com.neekhar.pccontrol.feature.chat
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
@@ -10,6 +10,8 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -57,6 +59,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -65,8 +68,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -123,7 +124,6 @@ import com.neekhar.pccontrol.core.ui.pcHorizontalWheelScroll
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import com.neekhar.pccontrol.core.ui.pcPointerHand
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlin.math.ceil
 import kotlin.math.max
@@ -548,11 +548,11 @@ fun ChatMessageItem(
                         }
                     }
                     if (hasText) {
-                        val displayText = rememberStreamingDisplayText(
+                        val revealState = rememberStreamingRevealState(
                             messageId = msg.id,
                             status = msg.status,
                             fullText = msg.text,
-                            onRevealGrow = if (msg.isStreaming) onStreamingRevealGrow else null,
+                            onRevealGrow = onStreamingRevealGrow,
                         )
                         val parsedPlan = remember(msg.id, msg.status, msg.text) {
                             if (!msg.isStreaming && !msg.isError && !msg.isPending) {
@@ -599,9 +599,9 @@ fun ChatMessageItem(
                                     isActiveSearchMatch = isActiveSearchMatch,
                                 )
                             }
-                        } else if (displayText.isNotEmpty()) {
+                        } else if (revealState.displayText.isNotEmpty()) {
                             MarkdownMessageBody(
-                                text = displayText,
+                                text = revealState.displayText,
                                 isUser = false,
                                 muted = false,
                                 resolveAttachmentSource = resolveAttachmentSource,
@@ -612,7 +612,8 @@ fun ChatMessageItem(
                                 onNotify = onNotify,
                                 searchQuery = searchQuery,
                                 isActiveSearchMatch = isActiveSearchMatch,
-                                isStreaming = msg.isStreaming,
+                                isStreaming = revealState.isRevealingOrFading,
+                                fadeSession = revealState.fadeSession,
                             )
                         }
 
@@ -638,8 +639,14 @@ fun ChatMessageItem(
                             }
                         }
 
-                        if (msg.isStreaming) {
-                            StreamingCursorIndicator()
+                        if (revealState.wasEverStreaming) {
+                            AnimatedVisibility(
+                                visible = msg.isStreaming,
+                                enter = fadeIn(tween(durationMillis = 160)),
+                                exit = fadeOut(tween(durationMillis = 180)),
+                            ) {
+                                StreamingCursorIndicator()
+                            }
                         }
 
                         if (previewUrl != null && !ChatLogic.isT3ThreadWebUrl(previewUrl)) {
@@ -768,132 +775,37 @@ private fun SwipeableMessageRow(
 
 // ---------------------------------------------------------------- Live Activity Shimmer & Completed Progress
 
-internal fun computeStreamingRevealCharsPerSec(remainingChars: Int): Float = when {
-    remainingChars <= 0 -> 0f
-    remainingChars <= 40 -> 120f
-    remainingChars <= 300 -> max(120f, remainingChars / 0.36f)
-    else -> max(840f, remainingChars / 0.22f)
-}
-
-internal fun nextStreamingRevealLength(
-    targetText: String,
-    currentLength: Int,
-    stepChars: Int,
-): Int {
-    val len = targetText.length
-    if (len <= 0 || currentLength >= len) return len
-    val step = stepChars.coerceAtLeast(1)
-    var next = (currentLength + step).coerceAtMost(len)
-    if (next < len && step >= 2) {
-        val lookaheadEnd = (next + 5).coerceAtMost(len)
-        var boundary = -1
-        for (i in next until lookaheadEnd) {
-            val ch = targetText[i]
-            if (ch == ' ' || ch == '\n' || ch == '\t') {
-                boundary = i + 1
-                break
-            }
-        }
-        if (boundary > currentLength) {
-            next = boundary
-        }
-    }
-    if (next in 1 until len && targetText[next - 1].isHighSurrogate()) {
-        next += 1
-    }
-    return next.coerceAtMost(len)
-}
-
-@Composable
-private fun rememberStreamingDisplayText(
-    messageId: String,
-    status: String,
-    fullText: String,
-    onRevealGrow: (() -> Unit)? = null,
-): String {
-    val isStreaming = status == ChatStatuses.STREAMING
-    val latestText by rememberUpdatedState(fullText)
-    val latestOnRevealGrow by rememberUpdatedState(onRevealGrow)
-
-    var displayedLength by remember(messageId) {
-        mutableIntStateOf(
-            if (isStreaming && fullText.length <= 400) 0 else fullText.length,
-        )
-    }
-
-    LaunchedEffect(messageId, status) {
-        if (!isStreaming) {
-            displayedLength = latestText.length
-            return@LaunchedEffect
-        }
-        var lastNotifiedLen = displayedLength
-        while (true) {
-            val target = latestText
-            if (displayedLength > target.length) {
-                displayedLength = target.length
-                lastNotifiedLen = displayedLength
-            }
-            if (displayedLength >= target.length) {
-                snapshotFlow { latestText.length }
-                    .first { it != displayedLength }
-                continue
-            }
-            var lastFrameNs = 0L
-            var charAccumulator = 0f
-            while (true) {
-                val frameNs = withFrameNanos { it }
-                val curTarget = latestText
-                if (displayedLength > curTarget.length) {
-                    displayedLength = curTarget.length
-                    lastNotifiedLen = displayedLength
-                }
-                val remaining = curTarget.length - displayedLength
-                if (remaining <= 0) break
-
-                val dtSec = if (lastFrameNs == 0L) {
-                    1f / 60f
-                } else {
-                    ((frameNs - lastFrameNs) / 1_000_000_000f).coerceIn(0.004f, 0.05f)
-                }
-                lastFrameNs = frameNs
-
-                val charsPerSec = computeStreamingRevealCharsPerSec(remaining)
-                charAccumulator += charsPerSec * dtSec
-                val wholeChars = charAccumulator.toInt()
-                if (wholeChars > 0) {
-                    charAccumulator -= wholeChars
-                    val prevLen = displayedLength
-                    val nextLen = nextStreamingRevealLength(curTarget, prevLen, wholeChars)
-                    if (nextLen != prevLen) {
-                        displayedLength = nextLen
-                        val crossedNewline = curTarget.indexOf('\n', startIndex = prevLen) in prevLen until nextLen
-                        if (crossedNewline || (nextLen - lastNotifiedLen) >= 48 || nextLen == curTarget.length) {
-                            lastNotifiedLen = nextLen
-                            latestOnRevealGrow?.invoke()
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if (!isStreaming) return fullText
-    val clamped = displayedLength.coerceIn(0, fullText.length)
-    return if (clamped >= fullText.length) fullText else fullText.substring(0, clamped)
-}
-
 @Composable
 private fun StreamingCursorIndicator(
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalPcColors.current
     val accent = colors.accent
+    val animScale = rememberAnimationDurationScale()
+    val animated = animScale > 0.01f
+
+    if (!animated) {
+        Box(
+            modifier = modifier
+                .padding(top = 2.dp)
+                .size(width = 16.dp, height = 10.dp)
+                .drawBehind {
+                    drawCircle(
+                        color = accent.copy(alpha = 0.65f),
+                        radius = 3.2.dp.toPx(),
+                        center = Offset(5.dp.toPx(), size.height / 2f),
+                    )
+                },
+        )
+        return
+    }
+
     val transition = rememberInfiniteTransition(label = "streamingCursor")
     val pulseState = transition.animateFloat(
-        initialValue = 0.25f,
-        targetValue = 1.0f,
+        initialValue = 0.28f,
+        targetValue = 0.88f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 650, easing = LinearEasing),
+            animation = tween(durationMillis = 800, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse,
         ),
         label = "streamingPulse",
@@ -901,13 +813,20 @@ private fun StreamingCursorIndicator(
     Box(
         modifier = modifier
             .padding(top = 2.dp)
-            .size(width = 16.dp, height = 8.dp)
+            .size(width = 16.dp, height = 10.dp)
             .drawBehind {
                 val alpha = pulseState.value
+                val normalized = ((alpha - 0.28f) / 0.60f).coerceIn(0f, 1f)
+                val center = Offset(5.dp.toPx(), size.height / 2f)
+                drawCircle(
+                    color = accent.copy(alpha = alpha * 0.16f),
+                    radius = (5.0f + normalized * 1.2f).dp.toPx(),
+                    center = center,
+                )
                 drawCircle(
                     color = accent.copy(alpha = alpha),
-                    radius = 3.5.dp.toPx(),
-                    center = Offset(4.dp.toPx(), size.height / 2f),
+                    radius = (2.8f + normalized * 0.5f).dp.toPx(),
+                    center = center,
                 )
             },
     )
@@ -929,6 +848,8 @@ private fun MarkdownMessageBody(
     searchQuery: String = "",
     isActiveSearchMatch: Boolean = false,
     isStreaming: Boolean = false,
+    fadeSession: StreamingFadeSession? = null,
+    keyPrefix: String = "root",
 ) {
     val segments = remember(text, isStreaming) { ChatMarkdownCache.segments(text, cacheable = !isStreaming) }
     if (segments.isEmpty()) return
@@ -937,7 +858,8 @@ private fun MarkdownMessageBody(
         verticalArrangement = Arrangement.spacedBy(if (segments.size > 1) 10.dp else 0.dp),
         modifier = if (isUser) Modifier else Modifier.fillMaxWidth(),
     ) {
-        segments.forEach { seg ->
+        segments.forEachIndexed { segIdx, seg ->
+            val segKey = "$keyPrefix:s$segIdx"
             when (seg) {
                 is MessageSegment.CodeBlock -> {
                     if (seg.lang.equals("mermaid", ignoreCase = true)) {
@@ -947,6 +869,7 @@ private fun MarkdownMessageBody(
                             onCopyCode = onCopyCode,
                             onLongPress = onLongPress,
                             onNotify = onNotify,
+                            modifier = Modifier.streamingFadeAlpha("$segKey:mermaid", fadeSession),
                         )
                     } else {
                         CodeBlockCard(
@@ -958,6 +881,8 @@ private fun MarkdownMessageBody(
                             searchQuery = searchQuery,
                             isActiveSearchMatch = isActiveSearchMatch,
                             isStreaming = isStreaming,
+                            fadeKey = "$segKey:code",
+                            fadeSession = fadeSession,
                         )
                     }
                 }
@@ -971,6 +896,8 @@ private fun MarkdownMessageBody(
                     onLongPress = onLongPress,
                     searchQuery = searchQuery,
                     isActiveSearchMatch = isActiveSearchMatch,
+                    fadeKey = "$segKey:table",
+                    fadeSession = fadeSession,
                 )
 
                 is MessageSegment.Image -> MarkdownImageCard(
@@ -981,6 +908,7 @@ private fun MarkdownMessageBody(
                     resolveAttachmentSource = resolveAttachmentSource,
                     onPressImage = onPressImage,
                     onLongPress = onLongPress,
+                    modifier = Modifier.streamingFadeAlpha("$segKey:img", fadeSession),
                 )
 
                 is MessageSegment.Details -> DetailsBlockCard(
@@ -998,6 +926,8 @@ private fun MarkdownMessageBody(
                     searchQuery = searchQuery,
                     isActiveSearchMatch = isActiveSearchMatch,
                     isStreaming = isStreaming,
+                    keyPrefix = "$segKey:details",
+                    fadeSession = fadeSession,
                 )
 
                 is MessageSegment.Text -> MarkdownTextBlock(
@@ -1008,8 +938,16 @@ private fun MarkdownMessageBody(
                     searchQuery = searchQuery,
                     isActiveSearchMatch = isActiveSearchMatch,
                     isStreaming = isStreaming,
+                    segmentKey = segKey,
+                    fadeSession = fadeSession,
                 )
             }
+        }
+    }
+
+    if (fadeSession != null && fadeSession.isCapturingBaseline && keyPrefix == "root") {
+        SideEffect {
+            fadeSession.finishBaselineCapture()
         }
     }
 }
@@ -1030,6 +968,8 @@ private fun DetailsBlockCard(
     searchQuery: String = "",
     isActiveSearchMatch: Boolean = false,
     isStreaming: Boolean = false,
+    keyPrefix: String = "details",
+    fadeSession: StreamingFadeSession? = null,
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
@@ -1042,6 +982,7 @@ private fun DetailsBlockCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .streamingFadeAlpha("$keyPrefix:card", fadeSession)
             .clip(RoundedCornerShape(12.dp))
             .background(if (isUser) colors.bg else colors.surface)
             .border(0.5.dp, colors.hairline, RoundedCornerShape(12.dp)),
@@ -1091,6 +1032,8 @@ private fun DetailsBlockCard(
                         searchQuery = searchQuery,
                         isActiveSearchMatch = isActiveSearchMatch,
                         isStreaming = isStreaming,
+                        fadeSession = fadeSession,
+                        keyPrefix = "$keyPrefix:body",
                     )
                 }
             }
@@ -1254,6 +1197,8 @@ private fun MarkdownTextBlock(
     searchQuery: String = "",
     isActiveSearchMatch: Boolean = false,
     isStreaming: Boolean = false,
+    segmentKey: String = "t0",
+    fadeSession: StreamingFadeSession? = null,
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
@@ -1385,8 +1330,12 @@ private fun MarkdownTextBlock(
                         else -> 14.5.sp
                     }
                     val weight = if (block.level <= 4) FontWeight.SemiBold else FontWeight.Medium
-                    Text(
-                        text = annotated ?: AnnotatedString(block.text),
+                    val headingColor = if (block.level == 6) colors.textDim else textColor
+                    StreamingFadeText(
+                        baseText = annotated ?: AnnotatedString(block.text),
+                        defaultColor = headingColor,
+                        blockKey = "$segmentKey:h:$idx",
+                        fadeSession = fadeSession,
                         style = type.cardTitle.copy(
                             fontSize = fontSize,
                             lineHeight = (fontSize.value + 6f).sp,
@@ -1399,13 +1348,19 @@ private fun MarkdownTextBlock(
                     HorizontalDivider(
                         color = colors.hairline,
                         thickness = 0.5.dp,
-                        modifier = Modifier.padding(vertical = 4.dp),
+                        modifier = Modifier
+                            .padding(vertical = 4.dp)
+                            .streamingFadeAlpha("$segmentKey:hr:$idx", fadeSession),
                     )
                 }
 
                 is MdBlock.Blockquote -> {
-                    val barColor = if (muted) colors.textFaint else colors.accent.copy(alpha = 0.65f)
-                    val nestedBarColor = if (muted) colors.textFaint.copy(alpha = 0.6f) else colors.accent.copy(alpha = 0.35f)
+                    val chromeAlpha = rememberStreamingContainerAlpha("$segmentKey:bq:$idx", fadeSession)
+                    val baseBg = if (isUser) colors.bg else colors.surface
+                    val barColor = (if (muted) colors.textFaint else colors.accent.copy(alpha = 0.65f))
+                        .let { it.copy(alpha = it.alpha * chromeAlpha) }
+                    val nestedBarColor = (if (muted) colors.textFaint.copy(alpha = 0.6f) else colors.accent.copy(alpha = 0.35f))
+                        .let { it.copy(alpha = it.alpha * chromeAlpha) }
                     val startPad = ((block.indent * 14) + ((block.depth - 1).coerceAtLeast(0) * 10)).dp
                     Row(
                         modifier = Modifier
@@ -1413,7 +1368,7 @@ private fun MarkdownTextBlock(
                             .padding(start = startPad)
                             .height(IntrinsicSize.Min)
                             .clip(BlockquoteShape)
-                            .background(if (isUser) colors.bg else colors.surface),
+                            .background(baseBg.copy(alpha = baseBg.alpha * chromeAlpha)),
                     ) {
                         Box(
                             modifier = Modifier
@@ -1432,8 +1387,11 @@ private fun MarkdownTextBlock(
                                 )
                             }
                         }
-                        Text(
-                            text = annotated ?: AnnotatedString(block.lines.joinToString("\n")),
+                        StreamingFadeText(
+                            baseText = annotated ?: AnnotatedString(block.lines.joinToString("\n")),
+                            defaultColor = colors.textDim,
+                            blockKey = "$segmentKey:bqt:$idx",
+                            fadeSession = fadeSession,
                             style = type.body.copy(fontSize = 14.5.sp, lineHeight = 21.5.sp),
                             modifier = Modifier
                                 .weight(1f, fill = !isUser)
@@ -1443,6 +1401,7 @@ private fun MarkdownTextBlock(
                 }
 
                 is MdBlock.BulletItem -> {
+                    val markerAlpha = rememberStreamingContainerAlpha("$segmentKey:bm:$idx", fadeSession)
                     Row(
                         verticalAlignment = Alignment.Top,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1455,10 +1414,13 @@ private fun MarkdownTextBlock(
                                 .padding(top = 8.dp)
                                 .size(5.dp)
                                 .clip(CircleShape)
-                                .background(bulletColor),
+                                .background(bulletColor.copy(alpha = bulletColor.alpha * markerAlpha)),
                         )
-                        Text(
-                            text = annotated ?: AnnotatedString(block.text),
+                        StreamingFadeText(
+                            baseText = annotated ?: AnnotatedString(block.text),
+                            defaultColor = textColor,
+                            blockKey = "$segmentKey:bt:$idx",
+                            fadeSession = fadeSession,
                             style = bodyStyle,
                             modifier = Modifier.weight(1f, fill = !isUser),
                         )
@@ -1466,6 +1428,7 @@ private fun MarkdownTextBlock(
                 }
 
                 is MdBlock.OrderedItem -> {
+                    val markerAlpha = rememberStreamingContainerAlpha("$segmentKey:om:$idx", fadeSession)
                     Row(
                         verticalAlignment = Alignment.Top,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1480,11 +1443,14 @@ private fun MarkdownTextBlock(
                                 lineHeight = lineHeight,
                                 fontWeight = FontWeight.Medium,
                             ),
-                            color = bulletColor,
+                            color = bulletColor.copy(alpha = bulletColor.alpha * markerAlpha),
                             modifier = Modifier.widthIn(min = 20.dp),
                         )
-                        Text(
-                            text = annotated ?: AnnotatedString(block.text),
+                        StreamingFadeText(
+                            baseText = annotated ?: AnnotatedString(block.text),
+                            defaultColor = textColor,
+                            blockKey = "$segmentKey:ot:$idx",
+                            fadeSession = fadeSession,
                             style = bodyStyle,
                             modifier = Modifier.weight(1f, fill = !isUser),
                         )
@@ -1492,8 +1458,11 @@ private fun MarkdownTextBlock(
                 }
 
                 is MdBlock.Paragraph -> {
-                    Text(
-                        text = annotated ?: AnnotatedString(block.text),
+                    StreamingFadeText(
+                        baseText = annotated ?: AnnotatedString(block.text),
+                        defaultColor = textColor,
+                        blockKey = "$segmentKey:p:$idx",
+                        fadeSession = fadeSession,
                         style = bodyStyle,
                     )
                 }
@@ -1793,10 +1762,15 @@ private fun CodeBlockCard(
     searchQuery: String = "",
     isActiveSearchMatch: Boolean = false,
     isStreaming: Boolean = false,
+    fadeKey: String = "code",
+    fadeSession: StreamingFadeSession? = null,
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
     var justCopied by remember(code) { mutableStateOf(false) }
+    val cardJustEntered = remember(fadeKey, fadeSession) {
+        fadeSession?.registerContainer("$fadeKey:card") == true
+    }
 
     val lines = remember(code) { code.split('\n') }
     val totalLines = lines.size
@@ -1842,6 +1816,7 @@ private fun CodeBlockCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .streamingFadeAlpha("$fadeKey:card", fadeSession)
             .clip(CodeCardShape)
             .background(if (isUser) colors.bg else colors.surface)
             .border(0.5.dp, colors.hairline, CodeCardShape),
@@ -1937,9 +1912,12 @@ private fun CodeBlockCard(
                 )
                 .padding(horizontal = 10.dp, vertical = 9.dp),
         ) {
-            Text(
-                text = codeAnnotated,
-                color = colors.text,
+            StreamingFadeText(
+                baseText = codeAnnotated,
+                defaultColor = colors.text,
+                blockKey = "$fadeKey:body",
+                fadeSession = fadeSession,
+                settleIfNew = cardJustEntered,
                 style = MonoTextStyle.copy(
                     fontSize = 12.5.sp,
                     lineHeight = 18.sp,
@@ -1989,8 +1967,11 @@ private fun MarkdownTableCard(
     onLongPress: (() -> Unit)?,
     searchQuery: String = "",
     isActiveSearchMatch: Boolean = false,
+    fadeKey: String = "table",
+    fadeSession: StreamingFadeSession? = null,
 ) {
     val colors = LocalPcColors.current
+    val initialRowCount = remember(fadeKey, fadeSession) { rows.size }
     val surfaceBg = if (isUser) colors.bg else colors.surface
     val headerBg = if (isUser) colors.surface else colors.surfaceRaised
     val inlineCodeBg = if (isUser) colors.surface else colors.surfaceRaised
@@ -2047,6 +2028,7 @@ private fun MarkdownTableCard(
     Box(
         modifier = Modifier
             .fillMaxWidth()
+            .streamingFadeAlpha("$fadeKey:card", fadeSession)
             .clip(CodeCardShape)
             .background(surfaceBg)
             .border(0.5.dp, colors.hairline, CodeCardShape),
@@ -2094,9 +2076,22 @@ private fun MarkdownTableCard(
             }
 
             // Data rows
-            rowAnnotated.forEach { cells ->
-                HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
-                Row(modifier = Modifier.height(IntrinsicSize.Min)) {
+            rowAnnotated.forEachIndexed { rowIdx, cells ->
+                val rowFadeMod = if (fadeSession != null && rowIdx >= initialRowCount) {
+                    Modifier.streamingFadeAlpha("$fadeKey:row:$rowIdx", fadeSession)
+                } else {
+                    Modifier
+                }
+                HorizontalDivider(
+                    color = colors.hairline,
+                    thickness = 0.5.dp,
+                    modifier = rowFadeMod,
+                )
+                Row(
+                    modifier = Modifier
+                        .height(IntrinsicSize.Min)
+                        .then(rowFadeMod),
+                ) {
                     headers.indices.forEach { colIdx ->
                         val align = alignments.getOrElse(colIdx) { TableAlignment.LEFT }
                         if (colIdx > 0) {
@@ -2148,6 +2143,7 @@ private fun MarkdownImageCard(
     resolveAttachmentSource: (String) -> ChatAttachmentSource,
     onPressImage: (PreviewImageItem) -> Unit,
     onLongPress: (() -> Unit)?,
+    modifier: Modifier = Modifier,
 ) {
     val colors = LocalPcColors.current
     val context = LocalContext.current
@@ -2175,7 +2171,7 @@ private fun MarkdownImageCard(
             .build()
     }
 
-    BoxWithConstraints(modifier = if (isUser) Modifier else Modifier.fillMaxWidth()) {
+    BoxWithConstraints(modifier = modifier.then(if (isUser) Modifier else Modifier.fillMaxWidth())) {
         val containerDp = maxWidth.value.roundToInt().coerceAtLeast(160)
         val boxSize = remember(naturalW, naturalH, containerDp) {
             ChatLogic.computeInlineImageSize(naturalW, naturalH, containerDp, INLINE_IMAGE_MAX_HEIGHT_DP)

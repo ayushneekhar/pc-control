@@ -785,7 +785,6 @@ fun ChatScreen(
                                     item.isPending -> "pending"
                                     item.isUser -> "user"
                                     item.isError -> "assistant_error"
-                                    item.isStreaming -> "assistant_streaming"
                                     else -> "assistant"
                                 }
                             },
@@ -861,7 +860,11 @@ fun ChatScreen(
                                         onPressReplyQuote = onItemPressReplyQuote,
                                         onPressImage = onItemPressImage,
                                         onToggleActivityExpand = onItemToggleActivityExpand,
-                                        onStreamingRevealGrow = if (item.isStreaming) onItemStreamingRevealGrow else null,
+                                        onStreamingRevealGrow = if (item.isAssistant && !item.isPending && !item.isError) {
+                                            onItemStreamingRevealGrow
+                                        } else {
+                                            null
+                                        },
                                         t3ThreadPeeks = itemT3Peeks,
                                         onRequestT3ThreadPeek = viewModel::requestT3ThreadPeek,
                                         onPeekT3Thread = onItemPeekT3Thread,

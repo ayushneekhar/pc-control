@@ -1,16 +1,28 @@
 package com.neekhar.pccontrol.feature.chat
 
-import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,13 +41,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Build
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
-import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.KeyboardArrowRight
@@ -45,9 +54,12 @@ import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -55,7 +67,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
@@ -78,10 +89,15 @@ import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.MonoTextStyle
 import com.neekhar.pccontrol.core.theme.tabular
+import com.neekhar.pccontrol.core.ui.BreathingDot
+import com.neekhar.pccontrol.core.ui.PcMotion
 import com.neekhar.pccontrol.core.ui.pcHorizontalWheelScroll
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
+import com.neekhar.pccontrol.core.ui.pcPressScale
+import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 import kotlinx.coroutines.delay
 import java.util.Locale
+import kotlin.math.roundToInt
 
 internal fun iconForStepCategory(step: ChatProgressStep): ImageVector {
     if (step.isReasoning) return Icons.Rounded.AutoAwesome
@@ -114,6 +130,12 @@ internal fun formatElapsedMillisCompact(elapsedMs: Long): String {
     return ChatLogic.formatProgressDuration(elapsedMs / 1000.0)
 }
 
+@Immutable
+private data class ActiveStepLabelState(
+    val text: String,
+    val icon: ImageVector?,
+)
+
 /**
  * Live streaming work-log bar with pulsing status dot, per-tool category icon,
  * draw-phase shimmer, live ticking elapsed timer (`14s`), step counter, and expandable step timeline.
@@ -131,6 +153,7 @@ fun LiveStreamingActivityCard(
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val reducedMotion = rememberReducedMotion()
     var expanded by remember { mutableStateOf(false) }
     val steps = progress?.steps.orEmpty()
     val latestStep = steps.lastOrNull()
@@ -145,29 +168,35 @@ fun LiveStreamingActivityCard(
         steps.isEmpty() && !busyReason.isNullOrBlank() -> busyReason
         else -> ChatLogic.currentProgressStepText(progress)
     }
-    val stepAnnotated = remember(currentStep) {
-        buildActivityStepAnnotatedString(
-            raw = currentStep,
-            textColor = null,
-            codeColor = Color.Unspecified,
-            codeFontSize = 12.5.sp,
+    val activeStepState = remember(currentStep, latestStep) {
+        ActiveStepLabelState(
+            text = currentStep,
+            icon = latestStep?.let { iconForStepCategory(it) },
         )
     }
 
     val startedSec = ChatLogic.resolveActivityStartedSec(progress, busySince)
 
-    val transition = rememberInfiniteTransition(label = "activityShimmer")
-    val shimmerPhaseState = transition.animateFloat(
-        initialValue = -0.4f,
-        targetValue = 1.4f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1500, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "shimmerPhase",
-    )
-    val accentColor = colors.accent
+    val shimmerPhaseState = if (!reducedMotion) {
+        val transition = rememberInfiniteTransition(label = "activityShimmer")
+        transition.animateFloat(
+            initialValue = -0.4f,
+            targetValue = 1.4f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1500, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "shimmerPhase",
+        )
+    } else {
+        null
+    }
     val shimmerHighlight = colors.text
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = PcMotion.snappySpec(reducedMotion),
+        label = "liveWorkLogChevron",
+    )
 
     Column(
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -195,56 +224,115 @@ fun LiveStreamingActivityCard(
                 )
                 .padding(vertical = 4.dp),
         ) {
-            // Subtle pulsing status dot (draw-phase only)
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .drawBehind {
-                        val phase = shimmerPhaseState.value
-                        val alpha = 0.65f + 0.35f * (1f - kotlin.math.abs(phase - 0.5f).coerceIn(0f, 1f))
-                        drawCircle(color = accentColor.copy(alpha = alpha))
-                    },
+            // Subtle breathing status dot (automatically static under reduced motion)
+            BreathingDot(
+                color = colors.accent,
+                size = 7.dp,
+                breathing = true,
             )
 
-            if (latestStep != null) {
-                Icon(
-                    imageVector = iconForStepCategory(latestStep),
-                    contentDescription = null,
-                    tint = colors.textDim,
-                    modifier = Modifier.size(14.dp),
-                )
-            }
-
-            Text(
-                text = stepAnnotated,
-                color = colors.textDim,
-                style = TextStyle(
-                    fontFamily = type.body.fontFamily,
-                    fontSize = 14.sp,
-                    lineHeight = 20.sp,
-                    fontWeight = FontWeight.Medium,
-                ),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .weight(1f, fill = false)
-                    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                    .drawWithContent {
-                        drawContent()
-                        val phase = shimmerPhaseState.value
-                        val w = size.width.coerceAtLeast(120f)
-                        val center = phase * w
-                        val half = (w * 0.32f).coerceAtLeast(64f)
-                        drawRect(
-                            brush = Brush.horizontalGradient(
-                                colors = listOf(Color.Transparent, shimmerHighlight, Color.Transparent),
-                                startX = center - half,
-                                endX = center + half,
-                            ),
-                            blendMode = BlendMode.SrcAtop,
+            AnimatedContent(
+                targetState = activeStepState,
+                transitionSpec = {
+                    if (reducedMotion) {
+                        ContentTransform(
+                            targetContentEnter = EnterTransition.None,
+                            initialContentExit = ExitTransition.None,
+                            sizeTransform = SizeTransform(clip = true),
                         )
-                    },
-            )
+                    } else {
+                        ContentTransform(
+                            targetContentEnter = slideInVertically(
+                                animationSpec = tween(
+                                    durationMillis = PcMotion.FadeStandard,
+                                    easing = PcMotion.EaseOut,
+                                ),
+                                initialOffsetY = { (it * 0.45f).roundToInt().coerceAtLeast(1) },
+                            ) + fadeIn(
+                                animationSpec = tween(
+                                    durationMillis = PcMotion.FadeFast,
+                                    easing = PcMotion.EaseOut,
+                                ),
+                            ),
+                            initialContentExit = slideOutVertically(
+                                animationSpec = tween(
+                                    durationMillis = PcMotion.FadeFast,
+                                    easing = PcMotion.EaseIn,
+                                ),
+                                targetOffsetY = { -(it * 0.45f).roundToInt().coerceAtLeast(1) },
+                            ) + fadeOut(
+                                animationSpec = tween(
+                                    durationMillis = PcMotion.FadeFast,
+                                    easing = PcMotion.EaseIn,
+                                ),
+                            ),
+                            sizeTransform = SizeTransform(clip = true),
+                        )
+                    }
+                },
+                contentAlignment = Alignment.CenterStart,
+                label = "activeWorkLogStepLabel",
+                modifier = Modifier.weight(1f, fill = false),
+            ) { target ->
+                val stepAnnotated = remember(target.text) {
+                    buildActivityStepAnnotatedString(
+                        raw = target.text,
+                        textColor = null,
+                        codeColor = Color.Unspecified,
+                        codeFontSize = 12.5.sp,
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    if (target.icon != null) {
+                        Icon(
+                            imageVector = target.icon,
+                            contentDescription = null,
+                            tint = colors.textDim,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                    Text(
+                        text = stepAnnotated,
+                        color = colors.textDim,
+                        style = TextStyle(
+                            fontFamily = type.body.fontFamily,
+                            fontSize = 14.sp,
+                            lineHeight = 20.sp,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .then(
+                                if (shimmerPhaseState != null) {
+                                    Modifier
+                                        .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                                        .drawWithContent {
+                                            drawContent()
+                                            val phase = shimmerPhaseState.value
+                                            val w = size.width.coerceAtLeast(120f)
+                                            val center = phase * w
+                                            val half = (w * 0.32f).coerceAtLeast(64f)
+                                            drawRect(
+                                                brush = Brush.horizontalGradient(
+                                                    colors = listOf(Color.Transparent, shimmerHighlight, Color.Transparent),
+                                                    startX = center - half,
+                                                    endX = center + half,
+                                                ),
+                                                blendMode = BlendMode.SrcAtop,
+                                            )
+                                        }
+                                } else {
+                                    Modifier
+                                },
+                            ),
+                    )
+                }
+            }
 
             LiveElapsedTimerText(startedSec = startedSec)
 
@@ -259,10 +347,12 @@ fun LiveStreamingActivityCard(
                         .padding(horizontal = 7.dp, vertical = 1.dp),
                 )
                 Icon(
-                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    imageVector = Icons.Rounded.ExpandMore,
                     contentDescription = if (expanded) "Hide steps" else "Show steps",
                     tint = colors.textFaint,
-                    modifier = Modifier.size(16.dp),
+                    modifier = Modifier
+                        .size(16.dp)
+                        .graphicsLayer { rotationZ = chevronRotation },
                 )
             }
         }
@@ -306,11 +396,10 @@ fun LiveStreamingActivityCard(
                             )
                             .padding(horizontal = 12.dp, vertical = 8.dp),
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(colors.accent),
+                        BreathingDot(
+                            color = colors.accent,
+                            size = 7.dp,
+                            breathing = true,
                         )
                         Text(
                             text = task.title.ifBlank { "Background agent" },
@@ -352,7 +441,10 @@ fun LiveStreamingActivityCard(
             }
         }
 
-        AnimatedVisibility(visible = expanded && steps.isNotEmpty()) {
+        WorkLogExpandVisibility(
+            visible = expanded && steps.isNotEmpty(),
+            label = "liveWorkLogSteps",
+        ) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -416,8 +508,15 @@ fun CompletedProgressBlock(
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val reducedMotion = rememberReducedMotion()
     var expanded by remember(messageId) { mutableStateOf(false) }
     val summary = remember(progress) { ChatLogic.formatProgressSummary(progress) } ?: return
+    val pillInteraction = remember { MutableInteractionSource() }
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 90f else 0f,
+        animationSpec = PcMotion.snappySpec(reducedMotion),
+        label = "completedWorkLogChevron",
+    )
     val distinctIcons = remember(progress.steps) {
         val seen = LinkedHashSet<ImageVector>()
         for (step in progress.steps) {
@@ -442,11 +541,15 @@ fun CompletedProgressBlock(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier
+                .pcPressScale(interactionSource = pillInteraction, pressedScale = 0.97f)
                 .clip(RoundedCornerShape(999.dp))
                 .background(colors.surface)
                 .border(0.5.dp, colors.hairline, RoundedCornerShape(999.dp))
                 .pcHoverHighlight()
-                .clickable { expanded = !expanded }
+                .clickable(
+                    interactionSource = pillInteraction,
+                    indication = ripple(),
+                ) { expanded = !expanded }
                 .padding(start = 10.dp, end = 8.dp, top = 5.dp, bottom = 5.dp),
         ) {
             Row(
@@ -470,13 +573,18 @@ fun CompletedProgressBlock(
                 overflow = TextOverflow.Ellipsis,
             )
             Icon(
-                imageVector = if (expanded) Icons.Rounded.ExpandMore else Icons.Rounded.KeyboardArrowRight,
+                imageVector = Icons.Rounded.KeyboardArrowRight,
                 contentDescription = if (expanded) "Hide work log" else "Show work log",
                 tint = colors.textFaint,
-                modifier = Modifier.size(15.dp),
+                modifier = Modifier
+                    .size(15.dp)
+                    .graphicsLayer { rotationZ = chevronRotation },
             )
         }
-        AnimatedVisibility(visible = expanded) {
+        WorkLogExpandVisibility(
+            visible = expanded,
+            label = "completedWorkLogSteps",
+        ) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -620,12 +728,15 @@ fun ShellCommandBlock(
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val reducedMotion = rememberReducedMotion()
     var outputExpanded by remember(command, output) { mutableStateOf(defaultExpanded) }
     var justCopied by remember(command) { mutableStateOf(false) }
+    var copyNonce by remember(command) { mutableIntStateOf(0) }
 
-    LaunchedEffect(justCopied) {
-        if (justCopied) {
-            delay(1200L)
+    LaunchedEffect(copyNonce) {
+        if (copyNonce > 0) {
+            justCopied = true
+            delay(ChatMotionDefaults.CODE_COPY_RESET_MS)
             justCopied = false
         }
     }
@@ -674,22 +785,35 @@ fun ShellCommandBlock(
                 }
 
                 if (onCopyCommand != null) {
+                    val copyInteraction = remember { MutableInteractionSource() }
+                    val copyBg by animateColorAsState(
+                        targetValue = if (justCopied) colors.accentSoft else colors.surfaceRaised,
+                        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                        label = "shellCopyBg",
+                    )
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .size(22.dp)
+                            .pcPressScale(interactionSource = copyInteraction, pressedScale = 0.92f)
                             .clip(CircleShape)
-                            .background(colors.surfaceRaised)
-                            .clickable {
+                            .background(copyBg)
+                            .clickable(
+                                interactionSource = copyInteraction,
+                                indication = ripple(),
+                            ) {
                                 onCopyCommand(cleanCmd)
-                                justCopied = true
+                                copyNonce += 1
                             },
                     ) {
-                        Icon(
-                            imageVector = if (justCopied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                            contentDescription = "Copy command",
-                            tint = if (justCopied) colors.accent else colors.textFaint,
-                            modifier = Modifier.size(11.dp),
+                        CopyCheckmarkIcon(
+                            copied = justCopied,
+                            copyTint = colors.textFaint,
+                            copiedTint = colors.accent,
+                            iconSize = 11.dp,
+                            copyContentDescription = "Copy command",
+                            copiedContentDescription = "Copied command",
+                            label = "shellCopyMorph",
                         )
                     }
                 }
@@ -711,6 +835,7 @@ fun ShellCommandBlock(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .animateContentSize(animationSpec = PcMotion.gentleSpec(reducedMotion))
                     .then(
                         if (isLong) Modifier.clickable { outputExpanded = !outputExpanded } else Modifier,
                     )

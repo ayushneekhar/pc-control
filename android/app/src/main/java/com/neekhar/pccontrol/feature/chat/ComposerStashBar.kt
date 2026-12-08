@@ -1,13 +1,10 @@
 package com.neekhar.pccontrol.feature.chat
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,12 +18,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -35,6 +32,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
@@ -43,7 +41,10 @@ import androidx.compose.ui.unit.dp
 import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.tabular
+import com.neekhar.pccontrol.core.ui.PcMotion
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
+import com.neekhar.pccontrol.core.ui.pcPressScale
+import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 
 /**
  * Subtle draft stash badge & expandable tray above the composer so users can stash a longer
@@ -60,22 +61,28 @@ fun ComposerStashBar(
     val colors = LocalPcColors.current
     val type = LocalPcType.current
     val haptic = LocalHapticFeedback.current
+    val reducedMotion = rememberReducedMotion()
 
     var expanded by remember(stashedDrafts.size) { mutableStateOf(false) }
     val latest = stashedDrafts.first()
 
     if (stashedDrafts.size == 1 && !expanded) {
+        val restoreInteraction = remember { MutableInteractionSource() }
         // Ultra-compact single-stash pill bar
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = modifier
                 .fillMaxWidth()
+                .pcPressScale(interactionSource = restoreInteraction, pressedScale = 0.98f)
                 .clip(RoundedCornerShape(14.dp))
                 .background(colors.surface)
                 .border(0.5.dp, colors.hairline, RoundedCornerShape(14.dp))
                 .pcHoverHighlight()
-                .clickable {
+                .clickable(
+                    interactionSource = restoreInteraction,
+                    indication = ripple(),
+                ) {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     onRestore(latest)
                 }
@@ -176,18 +183,24 @@ fun ComposerStashBar(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            val arrowRotation by animateFloatAsState(
+                targetValue = if (expanded) 180f else 0f,
+                animationSpec = PcMotion.snappySpec(reducedMotion),
+                label = "stashExpandArrowRotation",
+            )
             Icon(
-                imageVector = if (expanded) Icons.Rounded.KeyboardArrowDown else Icons.Rounded.KeyboardArrowUp,
+                imageVector = Icons.Rounded.KeyboardArrowUp,
                 contentDescription = if (expanded) "Collapse stashed drafts" else "Expand stashed drafts",
                 tint = colors.textDim,
-                modifier = Modifier.size(16.dp),
+                modifier = Modifier
+                    .size(16.dp)
+                    .graphicsLayer { rotationZ = arrowRotation },
             )
         }
 
-        AnimatedVisibility(
+        WorkLogExpandVisibility(
             visible = expanded,
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut(),
+            label = "composerStashExpand",
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 for (entry in stashedDrafts) {

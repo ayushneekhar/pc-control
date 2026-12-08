@@ -1,11 +1,5 @@
 package com.neekhar.pccontrol.feature.chat
 
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -41,7 +35,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -52,6 +45,7 @@ import com.neekhar.pccontrol.R
 import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.tabular
+import com.neekhar.pccontrol.core.ui.BreathingDot
 import com.neekhar.pccontrol.core.ui.PcBottomSheet
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import java.util.Locale
@@ -173,17 +167,6 @@ private fun T3ThreadStatusBadge(status: String?) {
     val type = LocalPcType.current
     when (status) {
         "working", "running" -> {
-            val transition = rememberInfiniteTransition(label = "t3ChipPulse")
-            val pulse = transition.animateFloat(
-                initialValue = 0.35f,
-                targetValue = 1.0f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(durationMillis = 750, easing = LinearEasing),
-                    repeatMode = RepeatMode.Reverse,
-                ),
-                label = "t3DotAlpha",
-            )
-            val accent = colors.accent
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -192,12 +175,10 @@ private fun T3ThreadStatusBadge(status: String?) {
                     .background(colors.accentSoft)
                     .padding(horizontal = 7.dp, vertical = 2.dp),
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(6.dp)
-                        .drawBehind {
-                            drawCircle(color = accent.copy(alpha = pulse.value))
-                        },
+                BreathingDot(
+                    color = colors.accent,
+                    size = 6.dp,
+                    breathing = true,
                 )
                 Text(
                     text = "Working",

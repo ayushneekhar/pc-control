@@ -10,7 +10,6 @@ import android.speech.SpeechRecognizer
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -55,7 +54,9 @@ import androidx.core.content.ContextCompat
 import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.tabular
+import com.neekhar.pccontrol.core.ui.PcMotion
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
+import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 import kotlinx.coroutines.delay
 import java.util.Locale
 
@@ -309,6 +310,7 @@ fun VoiceInputPill(
     if (!controller.listening) return
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val reducedMotion = rememberReducedMotion()
     val barScales = remember { floatArrayOf(0.45f, 0.78f, 1.0f, 0.86f, 0.62f, 0.92f, 0.50f) }
 
     Row(
@@ -347,7 +349,10 @@ fun VoiceInputPill(
                 val targetHeight = (4f + 16f * (controller.audioLevel * factor).coerceIn(0.1f, 1f))
                 val animHeight by animateFloatAsState(
                     targetValue = targetHeight,
-                    animationSpec = tween(durationMillis = 90 + idx * 14),
+                    animationSpec = PcMotion.floatSpec(
+                        durationMillis = 90 + idx * 14,
+                        reducedMotion = reducedMotion,
+                    ),
                     label = "voiceBar$idx",
                 )
                 Box(

@@ -8,16 +8,21 @@ import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.draganddrop.dragAndDropTarget
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -70,6 +75,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -79,6 +85,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -117,16 +124,25 @@ import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.tabular
 import com.neekhar.pccontrol.core.ui.AdaptiveLayoutMetrics
+import com.neekhar.pccontrol.core.ui.BreathingDot
 import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
+import com.neekhar.pccontrol.core.ui.PcAnimatedVisibility
+import com.neekhar.pccontrol.core.ui.PcBannerVisibility
 import com.neekhar.pccontrol.core.ui.PcBottomSheet
 import com.neekhar.pccontrol.core.ui.PcConfirmDialog
 import com.neekhar.pccontrol.core.ui.PcContextDropdownMenu
 import com.neekhar.pccontrol.core.ui.PcContextMenuItem
+import com.neekhar.pccontrol.core.ui.PcMotion
 import com.neekhar.pccontrol.core.ui.PcStatusBarScrim
+import com.neekhar.pccontrol.core.ui.RollingNumberText
 import com.neekhar.pccontrol.core.ui.onSecondaryClick
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
+import com.neekhar.pccontrol.core.ui.pcPressScale
+import com.neekhar.pccontrol.core.ui.rememberReducedMotion
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 private data class ChatViewportPinSnapshot(
     val viewportHeight: Int,
@@ -151,9 +167,15 @@ fun ChatScreen(
     val keyboard = LocalSoftwareKeyboardController.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
+    val reducedMotion = rememberReducedMotion()
+    val latestReducedMotion by rememberUpdatedState(reducedMotion)
 
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val listItems = state.listItems
+    val entranceTracker = remember { ChatMessageEntranceTracker() }
+    remember(listItems, state.loadingInitial) {
+        entranceTracker.sync(listItems, loadingInitial = state.loadingInitial)
+    }
     val listState = rememberLazyListState()
     val useTwoPane = windowInfo.useTwoPane
     val sessions = remember(listItems, useTwoPane) {
@@ -185,9 +207,18 @@ fun ChatScreen(
     var previewImage by remember { mutableStateOf<PreviewImageItem?>(null) }
     var annotatingAttachment by remember { mutableStateOf<ChatAttachment?>(null) }
     var toastText by remember { mutableStateOf<String?>(null) }
+    var lastToastText by remember { mutableStateOf("") }
     var toastNonce by remember { mutableIntStateOf(0) }
+    var highlightedMessageId by remember { mutableStateOf<String?>(null) }
+    var highlightNonce by remember { mutableIntStateOf(0) }
+    var jumpScrollJob by remember { mutableStateOf<Job?>(null) }
     var focusTrigger by remember { mutableIntStateOf(0) }
     var hasInitialScrolled by remember { mutableStateOf(false) }
+
+    fun triggerMessageHighlight(messageId: String) {
+        highlightedMessageId = messageId
+        highlightNonce += 1
+    }
 
     BackHandler(enabled = state.searchActive) {
         keyboard?.hide()
@@ -270,7 +301,7 @@ fun ChatScreen(
             isManualJumpingToBottom = true
         }
         try {
-            if (animated) {
+            if (animated && !latestReducedMotion) {
                 listState.animateScrollToItem(index = targetIndex)
             } else {
                 listState.scrollToItem(index = targetIndex)
@@ -296,8 +327,18 @@ fun ChatScreen(
         }
     }
 
+    val streamingTextLen = remember(state.messages) {
+        state.messages.lastOrNull { it.isStreaming }?.text?.length ?: 0
+    }
+    var hasUnreadStreamActivity by remember { mutableStateOf(false) }
+    var lastObservedStreamLen by remember { mutableIntStateOf(streamingTextLen) }
+    var lastObservedStepCount by remember { mutableIntStateOf(state.activeProgress?.steps?.size ?: 0) }
+
     LaunchedEffect(isNearBottom) {
         viewModel.onNearBottomChanged(isNearBottom)
+        if (isNearBottom) {
+            hasUnreadStreamActivity = false
+        }
     }
 
     // Keep the chat pinned at 0px from bottom whenever the viewport shrinks (IME open, bottom
@@ -353,11 +394,20 @@ fun ChatScreen(
         }
     }
 
-    // Keep live shimmer/activity steps and live streaming tokens anchored at bottom when near bottom
-    val streamingTextLen = remember(state.messages) {
-        state.messages.lastOrNull { it.isStreaming }?.text?.length ?: 0
-    }
-    LaunchedEffect(state.activeProgress?.steps?.size, streamingTextLen) {
+    // Keep live shimmer/activity steps and live streaming tokens anchored at bottom when near bottom,
+    // and illuminate the scroll-to-bottom FAB's breathing indicator when streaming arrives while scrolled up.
+    LaunchedEffect(streamingTextLen, state.activeProgress?.steps?.size, state.running) {
+        val stepCount = state.activeProgress?.steps?.size ?: 0
+        val streamGrew = streamingTextLen > lastObservedStreamLen || stepCount > lastObservedStepCount
+        lastObservedStreamLen = streamingTextLen
+        lastObservedStepCount = stepCount
+
+        if (!isNearBottom && state.running && streamGrew) {
+            hasUnreadStreamActivity = true
+        } else if (!state.running && isNearBottom) {
+            hasUnreadStreamActivity = false
+        }
+
         if (listItems.isNotEmpty() && isNearBottom && !isManualJumpingToBottom && !state.searchActive) {
             scrollToAbsoluteBottom(animated = streamingTextLen == 0)
         }
@@ -376,17 +426,27 @@ fun ChatScreen(
                 }
 
                 is ChatUiEvent.ScrollToMessageIndex -> {
-                    withFrameNanos { }
-                    val cur = viewModel.uiState.value
-                    val size = cur.listItems.size
-                    if (ev.index in 0 until size) {
-                        val lazyIdx = ev.index + if (cur.hasMore) 1 else 0
-                        listState.animateScrollToItem(lazyIdx)
+                    jumpScrollJob?.cancel()
+                    jumpScrollJob = scope.launch {
+                        withFrameNanos { }
+                        val cur = viewModel.uiState.value
+                        val size = cur.listItems.size
+                        if (ev.index in 0 until size) {
+                            val targetId = cur.listItems[ev.index].id
+                            val lazyIdx = ev.index + if (cur.hasMore) 1 else 0
+                            if (latestReducedMotion) {
+                                listState.scrollToItem(lazyIdx)
+                            } else {
+                                listState.animateScrollToItem(lazyIdx)
+                            }
+                            triggerMessageHighlight(targetId)
+                        }
                     }
                 }
 
                 is ChatUiEvent.ShowToast -> {
                     toastText = ev.message
+                    lastToastText = ev.message
                     toastNonce += 1
                 }
 
@@ -394,6 +454,14 @@ fun ChatScreen(
                     focusTrigger += 1
                 }
             }
+        }
+    }
+
+    // Auto-clear jump/search highlight target after the flash settles
+    LaunchedEffect(highlightNonce) {
+        if (highlightNonce > 0 && highlightedMessageId != null) {
+            delay(750L)
+            highlightedMessageId = null
         }
     }
 
@@ -832,6 +900,11 @@ fun ChatScreen(
                             val showNewDividerAfter = state.newDividerAfterMessageId != null &&
                                 state.newDividerAfterMessageId == item.id &&
                                 index < listItems.lastIndex
+                            val itemKey = ChatLogic.getChatMessageKey(item)
+                            val animateEntrance = remember(itemKey) {
+                                item.isUser && !reducedMotion && entranceTracker.claimEntrance(itemKey)
+                            }
+                            val itemHighlightTrigger = if (highlightedMessageId == item.id) highlightNonce else 0
 
                             Column(modifier = Modifier.fillMaxWidth()) {
                                 Box(
@@ -880,6 +953,8 @@ fun ChatScreen(
                                         precomputedPreviewUrl = itemPreviewUrl,
                                         hasPrecomputedPreviewUrl = true,
                                         precomputedT3Links = itemT3Links,
+                                        animateEntrance = animateEntrance,
+                                        highlightTrigger = itemHighlightTrigger,
                                     )
 
                                 if (contextMenuMsgId == item.id) {
@@ -1025,10 +1100,11 @@ fun ChatScreen(
                     val errMsg = state.error?.takeIf { it.isNotBlank() }
                     val showOfflinePill = errMsg == null && !state.sseConnected && !state.loadingInitial
 
-                    androidx.compose.animation.AnimatedVisibility(
+                    PcAnimatedVisibility(
                         visible = errMsg != null || showOfflinePill,
-                        enter = fadeIn(),
-                        exit = fadeOut(),
+                        enter = fadeIn(tween(durationMillis = PcMotion.FadeFast, easing = PcMotion.EaseOut)),
+                        exit = fadeOut(tween(durationMillis = PcMotion.FadeFast, easing = PcMotion.EaseIn)),
+                        label = "chatTopStatusPill",
                         modifier = Modifier
                             .align(Alignment.Center)
                             .padding(start = 12.dp, end = 92.dp),
@@ -1083,11 +1159,10 @@ fun ChatScreen(
                                     .border(0.5.dp, colors.hairline, RoundedCornerShape(999.dp))
                                     .padding(horizontal = 12.dp, vertical = 6.dp),
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(colors.warn),
+                                BreathingDot(
+                                    color = colors.warn,
+                                    size = 6.dp,
+                                    breathing = true,
                                 )
                                 Text(
                                     text = "Reconnecting…",
@@ -1176,11 +1251,37 @@ fun ChatScreen(
                 }
             }
 
-            // Floating transparent attachment preview strip above the floating composer
+            // Floating transparent attachment preview strip sliding smoothly up from behind the composer
+            var lastPendingAttachments by remember { mutableStateOf(state.pendingAttachments) }
+            var lastUploadingCount by remember { mutableIntStateOf(state.uploadingCount) }
             if (hasFloatingAttachments) {
+                lastPendingAttachments = state.pendingAttachments
+                lastUploadingCount = state.uploadingCount
+            }
+            PcAnimatedVisibility(
+                visible = hasFloatingAttachments,
+                enter = slideInVertically(
+                    animationSpec = PcMotion.springGentle(),
+                    initialOffsetY = { (it * 0.70f).roundToInt() },
+                ) + fadeIn(
+                    animationSpec = tween(durationMillis = PcMotion.FadeStandard, easing = PcMotion.EaseOut),
+                ),
+                exit = slideOutVertically(
+                    animationSpec = PcMotion.springGentle(),
+                    targetOffsetY = { (it * 0.70f).roundToInt() },
+                ) + fadeOut(
+                    animationSpec = tween(durationMillis = PcMotion.FadeFast, easing = PcMotion.EaseIn),
+                ),
+                label = "chatPendingAttachmentsOverlay",
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .widthIn(max = composerMaxWidth)
+                    .fillMaxWidth()
+                    .padding(start = 14.dp, end = 14.dp, bottom = overlayClearance),
+            ) {
                 PendingAttachmentsOverlay(
-                    pendingAttachments = state.pendingAttachments,
-                    uploadingCount = state.uploadingCount,
+                    pendingAttachments = lastPendingAttachments,
+                    uploadingCount = lastUploadingCount,
                     resolveAttachmentSource = viewModel::resolveAttachmentSource,
                     onPressImage = { img ->
                         keyboard?.hide()
@@ -1191,20 +1292,55 @@ fun ChatScreen(
                         keyboard?.hide()
                         annotatingAttachment = att
                     },
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .widthIn(max = composerMaxWidth)
-                        .fillMaxWidth()
-                        .padding(start = 14.dp, end = 14.dp, bottom = overlayClearance),
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
 
-            // Floating jump-to-bottom pill with unread badge
+            // Floating jump-to-bottom FAB with spring-in/out & BreathingDot unread/streaming indicator
             val showJumpPill = !isNearBottom && listItems.isNotEmpty()
-            androidx.compose.animation.AnimatedVisibility(
+            val hasUnreadBadge = state.unreadCount > 0
+            val showUnreadBreathing = hasUnreadBadge || hasUnreadStreamActivity
+            val jumpPillInteraction = remember { MutableInteractionSource() }
+            val jumpPillBg by animateColorAsState(
+                targetValue = if (hasUnreadBadge) colors.accent else colors.surfaceRaised,
+                animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                label = "chatJumpPillBg",
+            )
+            val jumpPillBorder by animateColorAsState(
+                targetValue = when {
+                    hasUnreadBadge -> colors.accent
+                    hasUnreadStreamActivity -> colors.accent.copy(alpha = 0.55f)
+                    else -> colors.hairline
+                },
+                animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                label = "chatJumpPillBorder",
+            )
+            val jumpPillIconTint by animateColorAsState(
+                targetValue = if (hasUnreadBadge) colors.onAccent else colors.text,
+                animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                label = "chatJumpPillTint",
+            )
+            PcAnimatedVisibility(
                 visible = showJumpPill,
-                enter = fadeIn() + scaleIn(initialScale = 0.85f),
-                exit = fadeOut() + scaleOut(targetScale = 0.85f),
+                enter = fadeIn(
+                    animationSpec = tween(durationMillis = PcMotion.FadeFast, easing = PcMotion.EaseOut),
+                ) + scaleIn(
+                    initialScale = 0.82f,
+                    animationSpec = PcMotion.SpringSnappy,
+                ) + slideInVertically(
+                    animationSpec = PcMotion.springSnappy(),
+                    initialOffsetY = { (it * 0.35f).roundToInt() },
+                ),
+                exit = fadeOut(
+                    animationSpec = tween(durationMillis = PcMotion.FadeFast, easing = PcMotion.EaseIn),
+                ) + scaleOut(
+                    targetScale = 0.84f,
+                    animationSpec = PcMotion.SpringSnappy,
+                ) + slideOutVertically(
+                    animationSpec = PcMotion.springSnappy(),
+                    targetOffsetY = { (it * 0.35f).roundToInt() },
+                ),
+                label = "chatJumpToBottomFab",
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(
@@ -1216,16 +1352,22 @@ fun ChatScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                     modifier = Modifier
+                        .pcPressScale(interactionSource = jumpPillInteraction, pressedScale = 0.94f)
+                        .animateContentSize(animationSpec = PcMotion.snappySpec(reducedMotion))
                         .clip(RoundedCornerShape(999.dp))
-                        .background(if (state.unreadCount > 0) colors.accent else colors.surfaceRaised)
+                        .background(jumpPillBg)
                         .border(
-                            width = 0.5.dp,
-                            color = if (state.unreadCount > 0) colors.accent else colors.hairline,
+                            width = if (showUnreadBreathing) 0.75.dp else 0.5.dp,
+                            color = jumpPillBorder,
                             shape = RoundedCornerShape(999.dp),
                         )
                         .pcHoverHighlight()
-                        .clickable {
+                        .clickable(
+                            interactionSource = jumpPillInteraction,
+                            indication = ripple(),
+                        ) {
                             if (!isManualJumpingToBottom) {
+                                hasUnreadStreamActivity = false
                                 viewModel.onNearBottomChanged(true)
                                 scope.launch {
                                     scrollToAbsoluteBottom(animated = true, manual = true)
@@ -1233,31 +1375,39 @@ fun ChatScreen(
                             }
                         }
                         .padding(
-                            horizontal = if (state.unreadCount > 0) 12.dp else 9.dp,
+                            horizontal = if (showUnreadBreathing) 12.dp else 9.dp,
                             vertical = 9.dp,
                         ),
                 ) {
-                    if (state.unreadCount > 0) {
-                        Text(
+                    if (showUnreadBreathing) {
+                        BreathingDot(
+                            color = if (hasUnreadBadge) colors.onAccent else colors.accent,
+                            size = 7.dp,
+                            breathing = true,
+                        )
+                    }
+                    if (hasUnreadBadge) {
+                        RollingNumberText(
                             text = "${state.unreadCount}",
                             color = colors.onAccent,
-                            style = type.caption.tabular().copy(fontWeight = FontWeight.SemiBold),
+                            style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                            label = "chatUnreadBadgeCount",
                         )
                     }
                     Icon(
                         imageVector = Icons.Rounded.KeyboardArrowDown,
                         contentDescription = "Jump to latest message",
-                        tint = if (state.unreadCount > 0) colors.onAccent else colors.text,
+                        tint = jumpPillIconTint,
                         modifier = Modifier.size(20.dp),
                     )
                 }
             }
 
             // Transient Copy / Save toast pill
-            androidx.compose.animation.AnimatedVisibility(
+            PcBannerVisibility(
                 visible = toastText != null,
-                enter = fadeIn(),
-                exit = fadeOut(),
+                floatingBottom = true,
+                label = "chatToastPill",
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .padding(bottom = overlayClearance + if (hasFloatingAttachments) 72.dp else 4.dp),
@@ -1278,7 +1428,7 @@ fun ChatScreen(
                         modifier = Modifier.size(14.dp),
                     )
                     Text(
-                        text = toastText.orEmpty(),
+                        text = toastText ?: lastToastText,
                         color = colors.text,
                         style = type.caption.copy(fontWeight = FontWeight.Medium),
                     )
@@ -1341,10 +1491,11 @@ fun ChatScreen(
             )
 
             // Drag-and-drop overlay indicator (DeX / multi-window file & image drop)
-            androidx.compose.animation.AnimatedVisibility(
+            PcAnimatedVisibility(
                 visible = isDragTargetOver,
-                enter = fadeIn(),
-                exit = fadeOut(),
+                enter = fadeIn(tween(durationMillis = PcMotion.FadeFast, easing = PcMotion.EaseOut)),
+                exit = fadeOut(tween(durationMillis = PcMotion.FadeFast, easing = PcMotion.EaseIn)),
+                label = "chatDragTargetOverlay",
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(16.dp),
@@ -1592,9 +1743,19 @@ fun ChatScreen(
                 turns = turnJumpItems,
                 currentVisibleListIndex = visibleListIndex,
                 onJumpToTurn = { turn ->
-                    scope.launch {
-                        val lazyIdx = turn.listIndex + if (state.hasMore) 1 else 0
-                        listState.animateScrollToItem(lazyIdx)
+                    jumpScrollJob?.cancel()
+                    jumpScrollJob = scope.launch {
+                        val cur = viewModel.uiState.value
+                        val targetId = cur.listItems.getOrNull(turn.listIndex)?.id
+                        val lazyIdx = turn.listIndex + if (cur.hasMore) 1 else 0
+                        if (reducedMotion) {
+                            listState.scrollToItem(lazyIdx)
+                        } else {
+                            listState.animateScrollToItem(lazyIdx)
+                        }
+                        if (targetId != null) {
+                            triggerMessageHighlight(targetId)
+                        }
                     }
                 },
                 onDismiss = { showMinimap = false },

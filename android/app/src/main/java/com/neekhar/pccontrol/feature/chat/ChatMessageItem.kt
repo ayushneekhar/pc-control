@@ -1,11 +1,18 @@
 package com.neekhar.pccontrol.feature.chat
 
-import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
@@ -20,6 +27,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -42,20 +50,17 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.BrokenImage
-import androidx.compose.material.icons.rounded.Build
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Reply
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
@@ -75,11 +80,10 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.BlendMode
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -120,9 +124,13 @@ import com.neekhar.pccontrol.core.theme.MonoTextStyle
 import com.neekhar.pccontrol.core.theme.PcMonoFontFamily
 import com.neekhar.pccontrol.core.theme.TabularNumStyle
 import com.neekhar.pccontrol.core.theme.tabular
+import com.neekhar.pccontrol.core.ui.PcAnimatedVisibility
+import com.neekhar.pccontrol.core.ui.PcMotion
 import com.neekhar.pccontrol.core.ui.pcHorizontalWheelScroll
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import com.neekhar.pccontrol.core.ui.pcPointerHand
+import com.neekhar.pccontrol.core.ui.pcPressScale
+import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.ceil
@@ -181,10 +189,33 @@ fun ChatMessageItem(
     precomputedPreviewUrl: String? = null,
     hasPrecomputedPreviewUrl: Boolean = false,
     precomputedT3Links: List<Pair<String, String>>? = null,
+    animateEntrance: Boolean = false,
+    highlightTrigger: Int = 0,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val reducedMotion = rememberReducedMotion()
+
+    val highlightFlashAlpha = remember(msg.id) { Animatable(0f) }
+    LaunchedEffect(highlightTrigger, reducedMotion) {
+        if (highlightTrigger > 0) {
+            if (reducedMotion) {
+                highlightFlashAlpha.snapTo(1f)
+                delay(ChatMotionDefaults.JUMP_HIGHLIGHT_REDUCED_HOLD_MS)
+                highlightFlashAlpha.snapTo(0f)
+            } else {
+                highlightFlashAlpha.snapTo(1f)
+                highlightFlashAlpha.animateTo(
+                    targetValue = 0f,
+                    animationSpec = tween(
+                        durationMillis = ChatMotionDefaults.JUMP_HIGHLIGHT_DURATION_MS,
+                        easing = PcMotion.EaseOut,
+                    ),
+                )
+            }
+        }
+    }
 
     if (msg.isSystem) {
         SystemBoundaryRow(text = msg.text, modifier = modifier)
@@ -254,11 +285,34 @@ fun ChatMessageItem(
     if (msg.isUser) {
         val queuedBg = colors.surface
         val queuedBorder = colors.textFaint.copy(alpha = 0.55f)
+        val itemKey = remember(msg.id, msg.clientId) { ChatLogic.getChatMessageKey(msg) }
+        val playEntrance = remember(itemKey) { animateEntrance && !reducedMotion }
+        val entranceProgress = remember(itemKey) { Animatable(if (playEntrance) 0f else 1f) }
+        LaunchedEffect(itemKey, playEntrance, reducedMotion) {
+            if (playEntrance && !reducedMotion) {
+                entranceProgress.animateTo(
+                    targetValue = 1f,
+                    animationSpec = PcMotion.springGentle(),
+                )
+            } else if (entranceProgress.value != 1f) {
+                entranceProgress.snapTo(1f)
+            }
+        }
+        val entranceModifier = if (playEntrance) {
+            Modifier.graphicsLayer {
+                val p = entranceProgress.value
+                alpha = (p * 1.25f).coerceIn(0f, 1f)
+                translationY = (1f - p) * ChatMotionDefaults.MESSAGE_ENTRANCE_SLIDE_DP.dp.toPx()
+            }
+        } else {
+            Modifier
+        }
+        val accentFlashColor = colors.accent
 
         SwipeableMessageRow(
             enabled = canSwipeReply,
             onSwipeReply = onSwipeReply,
-            modifier = modifier,
+            modifier = modifier.then(entranceModifier),
         ) {
             Column(
                 horizontalAlignment = Alignment.End,
@@ -276,6 +330,28 @@ fun ChatMessageItem(
                             .widthIn(min = 44.dp, max = bubbleMaxWidth)
                             .clip(UserBubbleShape)
                             .background(if (isQueued) queuedBg else colors.surfaceRaised)
+                            .drawBehind {
+                                val flash = highlightFlashAlpha.value
+                                if (flash > 0.005f) {
+                                    val outline = UserBubbleShape.createOutline(size, layoutDirection, this)
+                                    drawOutline(
+                                        outline = outline,
+                                        color = accentFlashColor.copy(alpha = 0.20f * flash),
+                                    )
+                                }
+                            }
+                            .drawWithContent {
+                                drawContent()
+                                val flash = highlightFlashAlpha.value
+                                if (flash > 0.005f) {
+                                    val outline = UserBubbleShape.createOutline(size, layoutDirection, this)
+                                    drawOutline(
+                                        outline = outline,
+                                        color = accentFlashColor.copy(alpha = 0.85f * flash),
+                                        style = Stroke(width = 1.5.dp.toPx()),
+                                    )
+                                }
+                            }
                             .then(
                                 if (isQueued) {
                                     Modifier.drawBehind {
@@ -405,11 +481,35 @@ fun ChatMessageItem(
     val hasCompletedProgress = remember(msg.progress) {
         ChatLogic.formatProgressSummary(msg.progress) != null
     }
+    val accentFlashColor = colors.accent
 
     Column(
         verticalArrangement = Arrangement.spacedBy(6.dp),
         modifier = modifier
             .fillMaxWidth()
+            .drawBehind {
+                val flash = highlightFlashAlpha.value
+                if (flash > 0.005f) {
+                    val radius = CornerRadius(12.dp.toPx(), 12.dp.toPx())
+                    val insetX = if (isActiveSearchMatch) 0f else -6.dp.toPx()
+                    val insetY = if (isActiveSearchMatch) 0f else -4.dp.toPx()
+                    val topLeft = Offset(insetX, insetY)
+                    val rectSize = Size(size.width - insetX * 2f, size.height - insetY * 2f)
+                    drawRoundRect(
+                        color = accentFlashColor.copy(alpha = 0.14f * flash),
+                        topLeft = topLeft,
+                        size = rectSize,
+                        cornerRadius = radius,
+                    )
+                    drawRoundRect(
+                        color = accentFlashColor.copy(alpha = 0.80f * flash),
+                        topLeft = topLeft,
+                        size = rectSize,
+                        cornerRadius = radius,
+                        style = Stroke(width = 1.25.dp.toPx()),
+                    )
+                }
+            }
             .then(
                 if (isActiveSearchMatch) {
                     Modifier
@@ -640,10 +740,11 @@ fun ChatMessageItem(
                         }
 
                         if (revealState.wasEverStreaming) {
-                            AnimatedVisibility(
+                            PcAnimatedVisibility(
                                 visible = msg.isStreaming,
-                                enter = fadeIn(tween(durationMillis = 160)),
-                                exit = fadeOut(tween(durationMillis = 180)),
+                                enter = fadeIn(tween(durationMillis = PcMotion.FadeFast, easing = PcMotion.EaseOut)),
+                                exit = fadeOut(tween(durationMillis = 180, easing = PcMotion.EaseIn)),
+                                label = "streamingCursorVisibility",
                             ) {
                                 StreamingCursorIndicator()
                             }
@@ -681,6 +782,8 @@ private fun SwipeableMessageRow(
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
+    val reducedMotion = rememberReducedMotion()
+    val latestReducedMotion by rememberUpdatedState(reducedMotion)
 
     val dragDp = remember { Animatable(0f) }
     var thresholdReached by remember { mutableStateOf(false) }
@@ -716,20 +819,28 @@ private fun SwipeableMessageRow(
                                 val triggered = thresholdReached
                                 thresholdReached = false
                                 scope.launch {
-                                    dragDp.animateTo(
-                                        0f,
-                                        spring(
-                                            dampingRatio = Spring.DampingRatioMediumBouncy,
-                                            stiffness = Spring.StiffnessMedium,
-                                        ),
-                                    )
+                                    if (latestReducedMotion) {
+                                        dragDp.snapTo(0f)
+                                    } else {
+                                        dragDp.animateTo(
+                                            0f,
+                                            spring(
+                                                dampingRatio = Spring.DampingRatioMediumBouncy,
+                                                stiffness = Spring.StiffnessMedium,
+                                            ),
+                                        )
+                                    }
                                 }
                                 if (triggered) currentOnSwipeReply()
                             },
                             onDragCancel = {
                                 thresholdReached = false
                                 scope.launch {
-                                    dragDp.animateTo(0f, spring(stiffness = Spring.StiffnessMedium))
+                                    if (latestReducedMotion) {
+                                        dragDp.snapTo(0f)
+                                    } else {
+                                        dragDp.animateTo(0f, spring(stiffness = Spring.StiffnessMedium))
+                                    }
                                 }
                             },
                         )
@@ -781,8 +892,9 @@ private fun StreamingCursorIndicator(
 ) {
     val colors = LocalPcColors.current
     val accent = colors.accent
+    val reducedMotion = rememberReducedMotion()
     val animScale = rememberAnimationDurationScale()
-    val animated = animScale > 0.01f
+    val animated = !reducedMotion && animScale > 0.01f
 
     if (!animated) {
         Box(
@@ -973,11 +1085,17 @@ private fun DetailsBlockCard(
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val reducedMotion = rememberReducedMotion()
     val hasSearchHitInside = remember(body, searchQuery) {
         searchQuery.isNotBlank() && body.contains(searchQuery, ignoreCase = true)
     }
     var expanded by remember(summary, body, initiallyOpen) { mutableStateOf(initiallyOpen) }
     val isExpanded = expanded || hasSearchHitInside
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (isExpanded) 90f else 0f,
+        animationSpec = PcMotion.snappySpec(reducedMotion),
+        label = "detailsChevronRotation",
+    )
 
     Column(
         modifier = Modifier
@@ -997,10 +1115,12 @@ private fun DetailsBlockCard(
                 .padding(horizontal = 12.dp, vertical = 10.dp),
         ) {
             Icon(
-                imageVector = if (isExpanded) Icons.Rounded.ExpandMore else Icons.Rounded.KeyboardArrowRight,
+                imageVector = Icons.Rounded.KeyboardArrowRight,
                 contentDescription = if (isExpanded) "Collapse details" else "Expand details",
                 tint = colors.accent,
-                modifier = Modifier.size(16.dp),
+                modifier = Modifier
+                    .size(16.dp)
+                    .graphicsLayer { rotationZ = chevronRotation },
             )
             Text(
                 text = summary.ifBlank { "Details" },
@@ -1011,7 +1131,10 @@ private fun DetailsBlockCard(
                 modifier = Modifier.weight(1f),
             )
         }
-        AnimatedVisibility(visible = isExpanded && body.isNotBlank()) {
+        WorkLogExpandVisibility(
+            visible = isExpanded && body.isNotBlank(),
+            label = "detailsBlockExpand",
+        ) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
                 Box(
@@ -1767,7 +1890,9 @@ private fun CodeBlockCard(
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val reducedMotion = rememberReducedMotion()
     var justCopied by remember(code) { mutableStateOf(false) }
+    var copyNonce by remember(code) { mutableIntStateOf(0) }
     val cardJustEntered = remember(fadeKey, fadeSession) {
         fadeSession?.registerContainer("$fadeKey:card") == true
     }
@@ -1806,12 +1931,25 @@ private fun CodeBlockCard(
         )
     }
 
-    LaunchedEffect(justCopied) {
-        if (justCopied) {
-            delay(1500L)
+    LaunchedEffect(copyNonce) {
+        if (copyNonce > 0) {
+            justCopied = true
+            delay(ChatMotionDefaults.CODE_COPY_RESET_MS)
             justCopied = false
         }
     }
+
+    val copyInteraction = remember { MutableInteractionSource() }
+    val copyPillBg by animateColorAsState(
+        targetValue = if (justCopied) colors.accentSoft else colors.surfaceRaised,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "codeCopyBg",
+    )
+    val copyLabelColor by animateColorAsState(
+        targetValue = if (justCopied) colors.accent else colors.textDim,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "codeCopyTextColor",
+    )
 
     Column(
         modifier = Modifier
@@ -1873,26 +2011,58 @@ private fun CodeBlockCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 modifier = Modifier
+                    .pcPressScale(interactionSource = copyInteraction, pressedScale = 0.94f)
+                    .animateContentSize(animationSpec = PcMotion.snappySpec(reducedMotion))
                     .clip(RoundedCornerShape(999.dp))
-                    .background(colors.surfaceRaised)
-                    .clickable {
+                    .background(copyPillBg)
+                    .clickable(
+                        interactionSource = copyInteraction,
+                        indication = ripple(),
+                    ) {
                         onCopyCode(code)
-                        justCopied = true
+                        copyNonce += 1
                     }
                     .padding(horizontal = 8.dp, vertical = 3.dp),
             ) {
-                Icon(
-                    imageVector = if (justCopied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                    contentDescription = if (justCopied) "Copied" else "Copy code",
-                    tint = if (justCopied) colors.accent else colors.textDim,
-                    modifier = Modifier.size(12.dp),
+                CopyCheckmarkIcon(
+                    copied = justCopied,
+                    copyTint = colors.textDim,
+                    copiedTint = colors.accent,
+                    iconSize = 12.dp,
+                    copyContentDescription = "Copy code",
+                    copiedContentDescription = "Copied",
+                    label = "codeCopyIconMorph",
                 )
-                Text(
-                    text = if (justCopied) "Copied" else "Copy",
-                    color = if (justCopied) colors.accent else colors.textDim,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                )
+                AnimatedContent(
+                    targetState = justCopied,
+                    transitionSpec = {
+                        if (reducedMotion) {
+                            ContentTransform(
+                                targetContentEnter = EnterTransition.None,
+                                initialContentExit = ExitTransition.None,
+                                sizeTransform = SizeTransform(clip = false),
+                            )
+                        } else {
+                            ContentTransform(
+                                targetContentEnter = fadeIn(
+                                    animationSpec = tween(durationMillis = PcMotion.FadeFast, easing = PcMotion.EaseOut),
+                                ),
+                                initialContentExit = fadeOut(
+                                    animationSpec = tween(durationMillis = 110, easing = PcMotion.EaseIn),
+                                ),
+                                sizeTransform = SizeTransform(clip = false),
+                            )
+                        }
+                    },
+                    label = "codeCopyLabelMorph",
+                ) { copied ->
+                    Text(
+                        text = if (copied) "Copied" else "Copy",
+                        color = copyLabelColor,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
             }
         }
         HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
@@ -1906,7 +2076,7 @@ private fun CodeBlockCard(
                 .combinedClickable(
                     onClick = {
                         onCopyCode(code)
-                        justCopied = true
+                        copyNonce += 1
                     },
                     onLongClick = onLongPress,
                 )

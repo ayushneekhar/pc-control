@@ -1,10 +1,5 @@
 package com.neekhar.pccontrol.feature.chat
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -287,10 +282,9 @@ fun PendingQuestionCard(
 
                     // Custom "Other" or free-form answer field
                     val showTextField = q.options.isEmpty() || otherActive[q.key] == true
-                    AnimatedVisibility(
+                    WorkLogExpandVisibility(
                         visible = showTextField,
-                        enter = expandVertically() + fadeIn(),
-                        exit = shrinkVertically() + fadeOut(),
+                        label = "pendingQuestionOtherInput",
                     ) {
                         val curText = otherTexts[q.key].orEmpty()
                         Box(

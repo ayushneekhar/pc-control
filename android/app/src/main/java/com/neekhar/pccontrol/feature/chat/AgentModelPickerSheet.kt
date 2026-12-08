@@ -1,10 +1,5 @@
 package com.neekhar.pccontrol.feature.chat
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -579,10 +574,9 @@ private fun ProviderAccordionSection(
         }
 
         // Expanded grouped card of radio-button model rows
-        AnimatedVisibility(
+        WorkLogExpandVisibility(
             visible = expanded && group.signedIn && models.isNotEmpty(),
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut(),
+            label = "modelPickerGroupExpand",
         ) {
             Column(
                 modifier = Modifier

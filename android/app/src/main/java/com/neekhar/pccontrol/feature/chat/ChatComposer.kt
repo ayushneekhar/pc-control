@@ -6,11 +6,17 @@ import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -59,6 +65,7 @@ import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -97,18 +104,28 @@ import com.neekhar.pccontrol.core.storage.ChatBusySendMode
 import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.tabular
+import com.neekhar.pccontrol.core.ui.PcMotion
 import com.neekhar.pccontrol.core.ui.ProviderBrandIcon
 import com.neekhar.pccontrol.core.ui.onSecondaryClick
 import com.neekhar.pccontrol.core.ui.pcHorizontalWheelScroll
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import com.neekhar.pccontrol.core.ui.pcPointerHand
+import com.neekhar.pccontrol.core.ui.pcPressScale
 import com.neekhar.pccontrol.core.ui.pcTextCursor
+import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import java.io.ByteArrayOutputStream
+
+private enum class ComposerActionMode {
+    STOP,
+    SENDING,
+    STEER,
+    SEND,
+}
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -168,6 +185,7 @@ fun ChatComposer(
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val focusRequester = remember { FocusRequester() }
+    val reducedMotion = rememberReducedMotion()
 
     val textFieldState = rememberTextFieldState(initialText = draft)
     var lastObservedText by remember { mutableStateOf(draft) }
@@ -292,6 +310,44 @@ fun ChatComposer(
         SlashCommands.match(draft, running)
     }
 
+    // Preserve last non-empty tray payloads so slide-down exit animations render complete content.
+    var lastSlashCommands by remember { mutableStateOf(matchedSlashCommands) }
+    if (matchedSlashCommands.isNotEmpty()) lastSlashCommands = matchedSlashCommands
+
+    var lastPendingSecret by remember { mutableStateOf(pendingSecret) }
+    if (pendingSecret != null) lastPendingSecret = pendingSecret
+
+    var lastPendingQuestion by remember { mutableStateOf(pendingQuestion) }
+    if (pendingQuestion != null) lastPendingQuestion = pendingQuestion
+
+    var lastQueuedRuns by remember { mutableStateOf(queuedRuns) }
+    if (queuedRuns.isNotEmpty()) lastQueuedRuns = queuedRuns
+
+    var lastQuota by remember { mutableStateOf(activeQuota) }
+    if (activeQuota != null) lastQuota = activeQuota
+
+    var lastStashedDrafts by remember { mutableStateOf(stashedDrafts) }
+    if (stashedDrafts.isNotEmpty()) lastStashedDrafts = stashedDrafts
+
+    var lastQuotedCitations by remember { mutableStateOf(quotedCitations) }
+    if (quotedCitations.isNotEmpty()) lastQuotedCitations = quotedCitations
+
+    var lastReplyTo by remember { mutableStateOf(replyTo) }
+    if (replyTo != null) lastReplyTo = replyTo
+
+    var lastEditingState by remember { mutableStateOf(editingState) }
+    var lastEditingQueued by remember { mutableStateOf(editingQueued) }
+    if (editingState != null) {
+        lastEditingState = editingState
+        lastEditingQueued = editingQueued
+    }
+
+    val composerBorderColor by animateColorAsState(
+        targetValue = if (editingState != null) colors.accent else glassBorder,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "composerBorderColor",
+    )
+
     Column(
         verticalArrangement = Arrangement.spacedBy(8.dp),
         modifier = modifier
@@ -306,24 +362,22 @@ fun ChatComposer(
             .padding(start = 14.dp, end = 14.dp, top = 16.dp, bottom = 8.dp),
     ) {
         // Wave 2: Slash command picker when draft starts with '/'
-        AnimatedVisibility(
+        ComposerTrayVisibility(
             visible = matchedSlashCommands.isNotEmpty(),
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut(),
+            label = "composerSlashMenu",
         ) {
             SlashCommandMenu(
-                commands = matchedSlashCommands,
-                onSelect = onSelectSlashCommand,
+                commands = lastSlashCommands,
+                onSelect = { if (matchedSlashCommands.isNotEmpty()) onSelectSlashCommand(it) },
             )
         }
 
         // Wave 2: Private secret input card (highest priority interactive card)
-        AnimatedVisibility(
+        ComposerTrayVisibility(
             visible = pendingSecret != null,
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut(),
+            label = "composerSecretCard",
         ) {
-            pendingSecret?.let { secReq ->
+            lastPendingSecret?.let { secReq ->
                 SecretRequestCard(
                     request = secReq,
                     submitting = secReq.requestId in submittingRequestIds,
@@ -334,12 +388,11 @@ fun ChatComposer(
         }
 
         // Wave 2: Interactive T3 pending question card
-        AnimatedVisibility(
+        ComposerTrayVisibility(
             visible = pendingQuestion != null && pendingSecret == null,
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut(),
+            label = "composerQuestionCard",
         ) {
-            pendingQuestion?.let { qReq ->
+            lastPendingQuestion?.let { qReq ->
                 PendingQuestionCard(
                     request = qReq,
                     submitting = qReq.requestId in submittingRequestIds,
@@ -350,13 +403,12 @@ fun ChatComposer(
         }
 
         // Wave 2: Stacked queued follow-up controls
-        AnimatedVisibility(
+        ComposerTrayVisibility(
             visible = queuedRuns.isNotEmpty(),
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut(),
+            label = "composerQueuedRuns",
         ) {
             QueuedRunsBar(
-                items = queuedRuns,
+                items = lastQueuedRuns,
                 busyIds = queueBusyIds,
                 onEditRun = onEditQueuedRun,
                 onCancelRun = onCancelQueuedRun,
@@ -365,12 +417,11 @@ fun ChatComposer(
         }
 
         // Wave 2: Near/at limit instance-switch banner
-        AnimatedVisibility(
+        ComposerTrayVisibility(
             visible = showQuotaBanner && activeQuota != null,
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut(),
+            label = "composerQuotaBanner",
         ) {
-            activeQuota?.let { quota ->
+            lastQuota?.let { quota ->
                 QuotaSwitchBanner(
                     quota = quota,
                     onSwitchSuggested = onSwitchSuggestedQuota,
@@ -381,28 +432,29 @@ fun ChatComposer(
         }
 
         // Wave 2: Live voice dictation pill with animated audio-level bars
-        AnimatedVisibility(
+        ComposerTrayVisibility(
             visible = voiceController.listening,
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut(),
+            label = "composerVoicePill",
         ) {
             VoiceInputPill(controller = voiceController)
         }
 
         // Wave 2: Stashed drafts restore/delete bar
-        AnimatedVisibility(
+        ComposerTrayVisibility(
             visible = stashedDrafts.isNotEmpty(),
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut(),
+            label = "composerStashBar",
         ) {
             ComposerStashBar(
-                stashedDrafts = stashedDrafts,
-                onRestore = onRestoreStash,
+                stashedDrafts = lastStashedDrafts,
+                onRestore = { if (stashedDrafts.isNotEmpty()) onRestoreStash(it) },
                 onDelete = onDeleteStash,
             )
         }
         // Select-to-Quote removable citation chips
-        if (quotedCitations.isNotEmpty()) {
+        ComposerTrayVisibility(
+            visible = quotedCitations.isNotEmpty(),
+            label = "composerQuotedCitations",
+        ) {
             val citScroll = rememberScrollState()
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -412,7 +464,7 @@ fun ChatComposer(
                     .pcHorizontalWheelScroll(citScroll)
                     .horizontalScroll(citScroll),
             ) {
-                for (citation in quotedCitations) {
+                for (citation in lastQuotedCitations) {
                     val cleanExcerpt = remember(citation.excerpt) {
                         MarkdownStripper.stripToSingleLine(citation.excerpt)
                             .ifBlank { citation.excerpt.replace('\n', ' ').trim() }
@@ -473,114 +525,124 @@ fun ChatComposer(
         }
 
         // Reply-to quote bar
-        if (replyTo != null) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(glassSurface)
-                    .border(0.75.dp, glassBorder, RoundedCornerShape(14.dp)),
-            ) {
-                Box(
+        ComposerTrayVisibility(
+            visible = replyTo != null,
+            label = "composerReplyBar",
+        ) {
+            lastReplyTo?.let { activeReply ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
-                        .width(3.dp)
-                        .height(44.dp)
-                        .background(colors.accent),
-                )
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(1.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(glassSurface)
+                        .border(0.75.dp, glassBorder, RoundedCornerShape(14.dp)),
                 ) {
-                    Text(
-                        text = "Replying to ${ChatLogic.replySenderLabel(replyTo)}",
-                        color = colors.accent,
-                        style = type.caption.copy(fontWeight = FontWeight.SemiBold),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    Box(
+                        modifier = Modifier
+                            .width(3.dp)
+                            .height(44.dp)
+                            .background(colors.accent),
                     )
-                    val cleanReplyText = remember(replyTo.text) {
-                        MarkdownStripper.stripToSingleLine(replyTo.text).ifBlank { replyTo.text.trim() }
-                    }
-                    if (cleanReplyText.isNotBlank()) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(1.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                    ) {
                         Text(
-                            text = cleanReplyText,
-                            color = colors.textDim,
-                            style = type.caption,
+                            text = "Replying to ${ChatLogic.replySenderLabel(activeReply)}",
+                            color = colors.accent,
+                            style = type.caption.copy(fontWeight = FontWeight.SemiBold),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        val cleanReplyText = remember(activeReply.text) {
+                            MarkdownStripper.stripToSingleLine(activeReply.text).ifBlank { activeReply.text.trim() }
+                        }
+                        if (cleanReplyText.isNotBlank()) {
+                            Text(
+                                text = cleanReplyText,
+                                color = colors.textDim,
+                                style = type.caption,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
-                }
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .pcHoverHighlight()
-                        .clickable(onClick = onCancelReply),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Cancel reply",
-                        tint = colors.textDim,
-                        modifier = Modifier.size(16.dp),
-                    )
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .pcHoverHighlight()
+                            .clickable(onClick = onCancelReply),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Cancel reply",
+                            tint = colors.textDim,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
                 }
             }
         }
 
         // Editing message bar
-        if (editingState != null) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(glassSurface)
-                    .border(0.75.dp, colors.accent.copy(alpha = 0.6f), RoundedCornerShape(14.dp))
-                    .padding(start = 12.dp, end = 2.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Edit,
-                    contentDescription = null,
-                    tint = colors.accent,
-                    modifier = Modifier.size(15.dp),
-                )
-                Text(
-                    text = if (editingQueued) "Editing queued message" else "Editing",
-                    color = colors.accent,
-                    style = type.caption.copy(fontWeight = FontWeight.SemiBold),
-                )
-                if (editingState.previewText.isNotBlank()) {
-                    Text(
-                        text = "· ${editingState.previewText}",
-                        color = colors.textFaint,
-                        style = type.caption,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                } else {
-                    Spacer(Modifier.weight(1f))
-                }
-                Box(
-                    contentAlignment = Alignment.Center,
+        ComposerTrayVisibility(
+            visible = editingState != null,
+            label = "composerEditBar",
+        ) {
+            lastEditingState?.let { activeEdit ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .pcHoverHighlight()
-                        .clickable(onClick = onCancelEdit),
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(glassSurface)
+                        .border(0.75.dp, colors.accent.copy(alpha = 0.6f), RoundedCornerShape(14.dp))
+                        .padding(start = 12.dp, end = 2.dp),
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Cancel edit",
-                        tint = colors.textDim,
-                        modifier = Modifier.size(16.dp),
+                        imageVector = Icons.Rounded.Edit,
+                        contentDescription = null,
+                        tint = colors.accent,
+                        modifier = Modifier.size(15.dp),
                     )
+                    Text(
+                        text = if (lastEditingQueued) "Editing queued message" else "Editing",
+                        color = colors.accent,
+                        style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                    )
+                    if (activeEdit.previewText.isNotBlank()) {
+                        Text(
+                            text = "· ${activeEdit.previewText}",
+                            color = colors.textFaint,
+                            style = type.caption,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    } else {
+                        Spacer(Modifier.weight(1f))
+                    }
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .pcHoverHighlight()
+                            .clickable(onClick = onCancelEdit),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Cancel edit",
+                            tint = colors.textDim,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
                 }
             }
         }
@@ -641,7 +703,7 @@ fun ChatComposer(
                 .background(glassSurface)
                 .border(
                     width = if (editingState != null) 1.dp else 0.75.dp,
-                    color = if (editingState != null) colors.accent else glassBorder,
+                    color = composerBorderColor,
                     shape = RoundedCornerShape(26.dp),
                 )
                 .clickable(
@@ -806,103 +868,163 @@ fun ChatComposer(
                 }
             }
 
-            // Send / Queue / Stop button (44dp touch target)
-            when {
-                showStopAction -> {
-                    Box(
+            // Send / Queue / Stop button (44dp touch target) with smooth scale + crossfade morph & tactile press
+            val isBusySteerDefault = canSteerOrQueue && busySendMode == ChatBusySendMode.STEER
+            val actionMode = when {
+                showStopAction -> ComposerActionMode.STOP
+                sending && !canSend -> ComposerActionMode.SENDING
+                isBusySteerDefault -> ComposerActionMode.STEER
+                else -> ComposerActionMode.SEND
+            }
+            val actionEnabled = showStopAction || canSend
+            val actionInteraction = remember { MutableInteractionSource() }
+            val actionBg by animateColorAsState(
+                targetValue = when {
+                    showStopAction -> colors.badSoft
+                    canSend -> colors.accent
+                    else -> innerButtonBg
+                },
+                animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                label = "composerActionBg",
+            )
+            val sendIconTint by animateColorAsState(
+                targetValue = if (canSend) colors.onAccent else colors.textFaint,
+                animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                label = "composerSendTint",
+            )
+            val actionClickLabel = when {
+                showStopAction -> "Stop generation"
+                !canSteerOrQueue -> "Send message"
+                isBusySteerDefault -> "Steer active turn"
+                else -> "Queue message"
+            }
+            val actionLongClickLabel = when {
+                showStopAction -> null
+                !canSteerOrQueue -> "Stash draft"
+                isBusySteerDefault -> "Queue message"
+                else -> "Steer active turn"
+            }
+            val sendContentDescription = when {
+                !canSteerOrQueue -> "Send message"
+                isBusySteerDefault -> "Steer active turn (hold to queue)"
+                else -> "Queue message (hold to steer)"
+            }
+
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(44.dp)
+                    .pcPressScale(
+                        interactionSource = actionInteraction,
+                        pressedScale = 0.94f,
+                        enabled = actionEnabled,
+                    )
+                    .clip(CircleShape)
+                    .pcHoverHighlight(enabled = actionEnabled)
+                    .onSecondaryClick(enabled = !showStopAction && canSend && canSteerOrQueue) {
+                        if (voiceController.listening) voiceController.finish()
+                        onSend(busySendMode.opposite)
+                    }
+                    .combinedClickable(
+                        interactionSource = actionInteraction,
+                        indication = ripple(),
+                        enabled = actionEnabled,
+                        onClickLabel = actionClickLabel,
+                        onLongClickLabel = actionLongClickLabel,
+                        onClick = {
+                            if (showStopAction) {
+                                onStopGeneration()
+                            } else {
+                                if (voiceController.listening) voiceController.finish()
+                                onSend(if (canSteerOrQueue) busySendMode else null)
+                            }
+                        },
+                        onLongClick = if (showStopAction) {
+                            null
+                        } else {
+                            {
+                                if (canSteerOrQueue) {
+                                    if (voiceController.listening) voiceController.finish()
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onSend(busySendMode.opposite)
+                                } else if (draft.isNotBlank()) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onStashDraft()
+                                }
+                            }
+                        },
+                    ),
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(actionBg),
+                ) {
+                    AnimatedContent(
+                        targetState = actionMode,
+                        transitionSpec = {
+                            if (reducedMotion) {
+                                ContentTransform(
+                                    targetContentEnter = EnterTransition.None,
+                                    initialContentExit = ExitTransition.None,
+                                    sizeTransform = SizeTransform(clip = false),
+                                )
+                            } else {
+                                ContentTransform(
+                                    targetContentEnter = scaleIn(
+                                        initialScale = 0.72f,
+                                        animationSpec = PcMotion.SpringSnappy,
+                                    ) + fadeIn(
+                                        animationSpec = tween(
+                                            durationMillis = PcMotion.FadeFast,
+                                            easing = PcMotion.EaseOut,
+                                        ),
+                                    ),
+                                    initialContentExit = scaleOut(
+                                        targetScale = 0.72f,
+                                        animationSpec = PcMotion.SpringSnappy,
+                                    ) + fadeOut(
+                                        animationSpec = tween(
+                                            durationMillis = PcMotion.FadeFast,
+                                            easing = PcMotion.EaseIn,
+                                        ),
+                                    ),
+                                    sizeTransform = SizeTransform(clip = false),
+                                )
+                            }
+                        },
                         contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(CircleShape)
-                            .pcHoverHighlight()
-                            .clickable(onClick = onStopGeneration),
-                    ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(CircleShape)
-                                .background(colors.badSoft),
-                        ) {
-                            Icon(
+                        label = "composerActionMorph",
+                    ) { mode ->
+                        when (mode) {
+                            ComposerActionMode.STOP -> Icon(
                                 imageVector = Icons.Rounded.Stop,
                                 contentDescription = "Stop generation",
                                 tint = colors.bad,
                                 modifier = Modifier.size(18.dp),
                             )
-                        }
-                    }
-                }
 
-                else -> {
-                    val isBusySteerDefault = canSteerOrQueue && busySendMode == ChatBusySendMode.STEER
-                    val sendClickLabel = when {
-                        !canSteerOrQueue -> "Send message"
-                        isBusySteerDefault -> "Steer active turn"
-                        else -> "Queue message"
-                    }
-                    val sendLongClickLabel = when {
-                        !canSteerOrQueue -> "Stash draft"
-                        isBusySteerDefault -> "Queue message"
-                        else -> "Steer active turn"
-                    }
-                    val sendContentDescription = when {
-                        !canSteerOrQueue -> "Send message"
-                        isBusySteerDefault -> "Steer active turn (hold to queue)"
-                        else -> "Queue message (hold to steer)"
-                    }
-                    val sendIcon = if (isBusySteerDefault) Icons.Rounded.Bolt else Icons.Rounded.ArrowUpward
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(CircleShape)
-                            .pcHoverHighlight(enabled = canSend)
-                            .onSecondaryClick(enabled = canSend && canSteerOrQueue) {
-                                if (voiceController.listening) voiceController.finish()
-                                onSend(busySendMode.opposite)
-                            }
-                            .combinedClickable(
-                                enabled = canSend,
-                                onClickLabel = sendClickLabel,
-                                onLongClickLabel = sendLongClickLabel,
-                                onClick = {
-                                    if (voiceController.listening) voiceController.finish()
-                                    onSend(if (canSteerOrQueue) busySendMode else null)
-                                },
-                                onLongClick = {
-                                    if (canSteerOrQueue) {
-                                        if (voiceController.listening) voiceController.finish()
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        onSend(busySendMode.opposite)
-                                    } else if (draft.isNotBlank()) {
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        onStashDraft()
-                                    }
-                                },
-                            ),
-                    ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(CircleShape)
-                                .background(if (canSend) colors.accent else innerButtonBg),
-                        ) {
-                            if (sending && !canSend) {
-                                CircularProgressIndicator(
-                                    color = colors.accent,
-                                    strokeWidth = 2.dp,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = sendIcon,
-                                    contentDescription = sendContentDescription,
-                                    tint = if (canSend) colors.onAccent else colors.textFaint,
-                                    modifier = Modifier.size(19.dp),
-                                )
-                            }
+                            ComposerActionMode.SENDING -> CircularProgressIndicator(
+                                color = colors.accent,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp),
+                            )
+
+                            ComposerActionMode.STEER -> Icon(
+                                imageVector = Icons.Rounded.Bolt,
+                                contentDescription = sendContentDescription,
+                                tint = sendIconTint,
+                                modifier = Modifier.size(19.dp),
+                            )
+
+                            ComposerActionMode.SEND -> Icon(
+                                imageVector = Icons.Rounded.ArrowUpward,
+                                contentDescription = sendContentDescription,
+                                tint = sendIconTint,
+                                modifier = Modifier.size(19.dp),
+                            )
                         }
                     }
                 }

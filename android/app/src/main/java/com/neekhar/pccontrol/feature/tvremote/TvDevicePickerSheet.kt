@@ -2,6 +2,7 @@ package com.neekhar.pccontrol.feature.tvremote
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,7 +13,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
@@ -26,6 +26,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -44,11 +45,13 @@ import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.PcDimens
+import com.neekhar.pccontrol.core.ui.BreathingDot
 import com.neekhar.pccontrol.core.ui.PcBottomSheet
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcEmptyState
 import com.neekhar.pccontrol.core.ui.PcIconButton
+import com.neekhar.pccontrol.core.ui.pcPressScale
 import kotlinx.coroutines.launch
 
 /**
@@ -332,11 +335,16 @@ fun TvDevicePickerSheet(
                         }.joinToString(" · ")
                     }
 
+                    val rowInteraction = remember(device.sessionId, device.deviceName) { MutableInteractionSource() }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .pcPressScale(interactionSource = rowInteraction, pressedScale = 0.98f)
                             .heightIn(min = 58.dp)
-                            .clickable { onSelect(device) }
+                            .clickable(
+                                interactionSource = rowInteraction,
+                                indication = ripple(),
+                            ) { onSelect(device) }
                             .padding(horizontal = 14.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -378,11 +386,10 @@ fun TvDevicePickerSheet(
                                     modifier = Modifier.weight(1f, fill = false),
                                 )
                                 if (device.isPlaying) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(6.dp)
-                                            .clip(CircleShape)
-                                            .background(colors.accent),
+                                    BreathingDot(
+                                        color = colors.accent,
+                                        size = 6.dp,
+                                        breathing = true,
                                     )
                                 }
                             }

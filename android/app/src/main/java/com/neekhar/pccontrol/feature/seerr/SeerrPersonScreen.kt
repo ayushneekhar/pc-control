@@ -3,6 +3,7 @@ package com.neekhar.pccontrol.feature.seerr
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,6 +37,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -68,6 +70,7 @@ import com.neekhar.pccontrol.core.ui.PcSegmentedControl
 import com.neekhar.pccontrol.core.ui.PcTone
 import com.neekhar.pccontrol.core.ui.PcTwoPaneLayout
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
+import com.neekhar.pccontrol.core.ui.pcPressScale
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -234,11 +237,17 @@ fun SeerrPersonScreen(
                                             label = "Filmography (${state.filteredCredits.size})",
                                             trailing = if (state.credits.size > 1) {
                                                 {
+                                                    val sortInteraction = remember { MutableInteractionSource() }
                                                     Row(
                                                         modifier = Modifier
+                                                            .pcPressScale(interactionSource = sortInteraction, pressedScale = 0.95f)
                                                             .clip(RoundedCornerShape(8.dp))
                                                             .pcHoverHighlight()
-                                                            .clickable(onClick = viewModel::toggleSortMode)
+                                                            .clickable(
+                                                                interactionSource = sortInteraction,
+                                                                indication = ripple(),
+                                                                onClick = viewModel::toggleSortMode,
+                                                            )
                                                             .padding(horizontal = 6.dp, vertical = 4.dp),
                                                         verticalAlignment = Alignment.CenterVertically,
                                                         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -431,11 +440,17 @@ fun SeerrPersonScreen(
                                     label = "Filmography (${state.filteredCredits.size})",
                                     trailing = if (state.credits.size > 1) {
                                         {
+                                            val sortInteraction = remember { MutableInteractionSource() }
                                             Row(
                                                 modifier = Modifier
+                                                    .pcPressScale(interactionSource = sortInteraction, pressedScale = 0.95f)
                                                     .clip(RoundedCornerShape(8.dp))
                                                     .pcHoverHighlight()
-                                                    .clickable(onClick = viewModel::toggleSortMode)
+                                                    .clickable(
+                                                        interactionSource = sortInteraction,
+                                                        indication = ripple(),
+                                                        onClick = viewModel::toggleSortMode,
+                                                    )
                                                     .padding(horizontal = 6.dp, vertical = 4.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -633,13 +648,19 @@ private fun PersonKnownForCard(
     val colors = LocalPcColors.current
     val type = LocalPcType.current
     val badge = SeerrHelpers.statusBadge(credit.status)
+    val interactionSource = remember { MutableInteractionSource() }
     Column(
         modifier = Modifier
             .width(106.dp)
+            .pcPressScale(interactionSource = interactionSource, pressedScale = 0.965f)
             .clip(RoundedCornerShape(12.dp))
             .background(colors.surface)
             .pcHoverHighlight()
-            .clickable(onClick = onClick),
+            .clickable(
+                interactionSource = interactionSource,
+                indication = ripple(),
+                onClick = onClick,
+            ),
     ) {
         Box(
             modifier = Modifier

@@ -14,18 +14,28 @@ import android.util.Rational
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
@@ -94,6 +104,7 @@ import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -195,8 +206,12 @@ import com.neekhar.pccontrol.core.ui.HiddenPointerIcon
 import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
+import com.neekhar.pccontrol.core.ui.PcMotion
+import com.neekhar.pccontrol.core.ui.RollingNumberText
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import com.neekhar.pccontrol.core.ui.pcPointerHand
+import com.neekhar.pccontrol.core.ui.pcPressScale
+import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -234,6 +249,7 @@ fun WatchPlayerScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val windowInfo = LocalPcWindowInfo.current
+    val reducedMotion = rememberReducedMotion()
     val scope = rememberCoroutineScope()
     val playerFocusRequester = remember { FocusRequester() }
     var exoAudioSessionId by remember { mutableIntStateOf(C.AUDIO_SESSION_ID_UNSET) }
@@ -1256,14 +1272,34 @@ fun WatchPlayerScreen(
         }
 
         // 4. Gesture HUD indicator (Brightness / Volume / ±10s seek)
+        var lastGestureOverlay by remember { mutableStateOf<GestureOverlayState?>(null) }
+        if (gestureOverlay != null) {
+            lastGestureOverlay = gestureOverlay
+        }
         if (!isInPictureInPictureMode) {
             AnimatedVisibility(
                 visible = gestureOverlay != null,
-                enter = fadeIn(),
-                exit = fadeOut(),
+                enter = if (reducedMotion) {
+                    EnterTransition.None
+                } else {
+                    fadeIn(tween(PcMotion.FadeFast, easing = PcMotion.EaseOut)) +
+                        scaleIn(
+                            initialScale = 0.92f,
+                            animationSpec = tween(PcMotion.FadeFast, easing = PcMotion.EaseOut),
+                        )
+                },
+                exit = if (reducedMotion) {
+                    ExitTransition.None
+                } else {
+                    fadeOut(tween(PcMotion.FadeFast, easing = PcMotion.EaseIn)) +
+                        scaleOut(
+                            targetScale = 0.94f,
+                            animationSpec = tween(PcMotion.FadeFast, easing = PcMotion.EaseIn),
+                        )
+                },
                 modifier = Modifier.align(Alignment.Center),
             ) {
-                gestureOverlay?.let { g ->
+                (gestureOverlay ?: lastGestureOverlay)?.let { g ->
                     PlayerGesturePill(overlay = g)
                 }
             }
@@ -1273,19 +1309,38 @@ fun WatchPlayerScreen(
         if (!isInPictureInPictureMode && state.isLocked && state.error == null) {
             AnimatedVisibility(
                 visible = state.controlsVisible,
-                enter = fadeIn(),
-                exit = fadeOut(),
+                enter = if (reducedMotion) {
+                    EnterTransition.None
+                } else {
+                    fadeIn(tween(PcMotion.FadeStandard, easing = PcMotion.EaseOut)) +
+                        slideInVertically(tween(PcMotion.FadeStandard, easing = PcMotion.EaseOut)) {
+                            (it * 0.45f).roundToInt()
+                        }
+                },
+                exit = if (reducedMotion) {
+                    ExitTransition.None
+                } else {
+                    fadeOut(tween(PcMotion.FadeFast, easing = PcMotion.EaseIn)) +
+                        slideOutVertically(tween(PcMotion.FadeFast, easing = PcMotion.EaseIn)) {
+                            (it * 0.45f).roundToInt()
+                        }
+                },
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .safeDrawingPadding()
                     .padding(bottom = 24.dp),
             ) {
+                val unlockInteraction = remember { MutableInteractionSource() }
                 Row(
                     modifier = Modifier
+                        .pcPressScale(interactionSource = unlockInteraction, pressedScale = 0.95f)
                         .clip(RoundedCornerShape(999.dp))
                         .background(DarkPcColors.surface.copy(alpha = 0.92f))
                         .border(0.5.dp, DarkPcColors.hairline, RoundedCornerShape(999.dp))
-                        .clickable {
+                        .clickable(
+                            interactionSource = unlockInteraction,
+                            indication = ripple(),
+                        ) {
                             viewModel.toggleLock()
                             bumpHud()
                         }
@@ -1313,10 +1368,42 @@ fun WatchPlayerScreen(
         if (!isInPictureInPictureMode && !state.isLocked && state.error == null && !state.loading) {
             AnimatedVisibility(
                 visible = state.controlsVisible,
-                enter = fadeIn(),
-                exit = fadeOut(),
+                enter = if (reducedMotion) {
+                    EnterTransition.None
+                } else {
+                    fadeIn(tween(PcMotion.FadeStandard, easing = PcMotion.EaseOut))
+                },
+                exit = if (reducedMotion) {
+                    ExitTransition.None
+                } else {
+                    fadeOut(tween(PcMotion.FadeFast, easing = PcMotion.EaseIn))
+                },
                 modifier = Modifier.fillMaxSize(),
             ) {
+                val topSlideModifier = if (reducedMotion) {
+                    Modifier
+                } else {
+                    Modifier.animateEnterExit(
+                        enter = slideInVertically(tween(PcMotion.FadeStandard, easing = PcMotion.EaseOut)) {
+                            -(it * 0.30f).roundToInt()
+                        },
+                        exit = slideOutVertically(tween(PcMotion.FadeFast, easing = PcMotion.EaseIn)) {
+                            -(it * 0.30f).roundToInt()
+                        },
+                    )
+                }
+                val bottomSlideModifier = if (reducedMotion) {
+                    Modifier
+                } else {
+                    Modifier.animateEnterExit(
+                        enter = slideInVertically(tween(PcMotion.FadeStandard, easing = PcMotion.EaseOut)) {
+                            (it * 0.30f).roundToInt()
+                        },
+                        exit = slideOutVertically(tween(PcMotion.FadeFast, easing = PcMotion.EaseIn)) {
+                            (it * 0.30f).roundToInt()
+                        },
+                    )
+                }
                 Box(modifier = Modifier.fillMaxSize()) {
                     // Subtle top scrim for HUD legibility
                     Box(
@@ -1349,6 +1436,7 @@ fun WatchPlayerScreen(
                     Row(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
+                            .then(topSlideModifier)
                             .fillMaxWidth()
                             .safeDrawingPadding()
                             .padding(horizontal = 16.dp, vertical = 10.dp),
@@ -1514,31 +1602,55 @@ fun WatchPlayerScreen(
                             iconSizeDp = 28,
                             onClick = { seekByMs(-10_000L) },
                         )
+                        val centerPlayInteraction = remember { MutableInteractionSource() }
                         Box(
                             modifier = Modifier
                                 .size(66.dp)
+                                .pcPressScale(interactionSource = centerPlayInteraction, pressedScale = 0.92f)
                                 .clip(CircleShape)
                                 .background(Color.Black.copy(alpha = 0.56f))
                                 .border(1.dp, Color.White.copy(alpha = 0.24f), CircleShape)
                                 .pcHoverHighlight()
-                                .clickable {
+                                .clickable(
+                                    interactionSource = centerPlayInteraction,
+                                    indication = ripple(),
+                                ) {
                                     togglePlayPause()
                                 },
                             contentAlignment = Alignment.Center,
                         ) {
-                            if (state.isBuffering) {
-                                CircularProgressIndicator(
-                                    color = DarkPcColors.accent,
-                                    strokeWidth = 3.dp,
-                                    modifier = Modifier.size(30.dp),
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                    contentDescription = if (state.isPlaying) "Pause" else "Play",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(38.dp),
-                                )
+                            AnimatedContent(
+                                targetState = state.isBuffering to state.isPlaying,
+                                transitionSpec = {
+                                    if (reducedMotion) {
+                                        EnterTransition.None togetherWith ExitTransition.None
+                                    } else {
+                                        (scaleIn(
+                                            initialScale = 0.78f,
+                                            animationSpec = PcMotion.springSnappy(),
+                                        ) + fadeIn(tween(PcMotion.FadeFast))) togetherWith
+                                            (scaleOut(
+                                                targetScale = 0.82f,
+                                                animationSpec = tween(100),
+                                            ) + fadeOut(tween(100)))
+                                    }
+                                },
+                                label = "playerCenterPlayPause",
+                            ) { (buffering, playing) ->
+                                if (buffering) {
+                                    CircularProgressIndicator(
+                                        color = DarkPcColors.accent,
+                                        strokeWidth = 3.dp,
+                                        modifier = Modifier.size(30.dp),
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                        contentDescription = if (playing) "Pause" else "Play",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(38.dp),
+                                    )
+                                }
                             }
                         }
                         PlayerIconCircle(
@@ -1564,6 +1676,7 @@ fun WatchPlayerScreen(
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
+                            .then(bottomSlideModifier)
                             .fillMaxWidth()
                             .safeDrawingPadding()
                             .onGloballyPositioned { coords ->
@@ -1790,13 +1903,27 @@ fun WatchPlayerScreen(
             activeSeg.key !in state.dismissedSegmentKeys
         val skipBottomPad by animateDpAsState(
             targetValue = if (state.controlsVisible) 104.dp else 28.dp,
-            animationSpec = tween(durationMillis = 220),
+            animationSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, reducedMotion),
             label = "skip_pill_bottom_pad",
         )
         AnimatedVisibility(
             visible = showSkipPill,
-            enter = fadeIn(tween(220)) + slideInHorizontally(tween(240)) { it / 2 },
-            exit = fadeOut(tween(180)) + slideOutHorizontally(tween(200)) { it / 2 },
+            enter = if (reducedMotion) {
+                EnterTransition.None
+            } else {
+                fadeIn(tween(PcMotion.FadeStandard, easing = PcMotion.EaseOut)) +
+                    slideInHorizontally(tween(PcMotion.FadeStandard, easing = PcMotion.EaseOut)) {
+                        (it * 0.45f).roundToInt()
+                    }
+            },
+            exit = if (reducedMotion) {
+                ExitTransition.None
+            } else {
+                fadeOut(tween(PcMotion.FadeFast, easing = PcMotion.EaseIn)) +
+                    slideOutHorizontally(tween(PcMotion.FadeFast, easing = PcMotion.EaseIn)) {
+                        (it * 0.45f).roundToInt()
+                    }
+            },
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .safeDrawingPadding()
@@ -1824,91 +1951,167 @@ fun WatchPlayerScreen(
         }
 
         // 8. Next Episode auto-play overlay (final 15s, Outro segment, or ended)
-        if (!isInPictureInPictureMode && state.showNextEpisodeCard && state.activeSheet == WatchPlayerSheet.NONE) {
-            state.nextEpisode?.let { nextEp ->
+        var lastNextEpisode by remember(state.jellyfinItemId) { mutableStateOf<WatchNextEpisode?>(null) }
+        if (state.nextEpisode != null) {
+            lastNextEpisode = state.nextEpisode
+        }
+        val showNextEp = !isInPictureInPictureMode &&
+            state.showNextEpisodeCard &&
+            state.activeSheet == WatchPlayerSheet.NONE &&
+            state.nextEpisode != null
+        val nextEpBottomPad by animateDpAsState(
+            targetValue = if (state.controlsVisible) 100.dp else 24.dp,
+            animationSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, reducedMotion),
+            label = "next_ep_bottom_pad",
+        )
+        AnimatedVisibility(
+            visible = showNextEp,
+            enter = if (reducedMotion) {
+                EnterTransition.None
+            } else {
+                fadeIn(tween(PcMotion.FadeStandard, easing = PcMotion.EaseOut)) +
+                    slideInHorizontally(tween(PcMotion.FadeStandard, easing = PcMotion.EaseOut)) {
+                        (it * 0.35f).roundToInt()
+                    }
+            },
+            exit = if (reducedMotion) {
+                ExitTransition.None
+            } else {
+                fadeOut(tween(PcMotion.FadeFast, easing = PcMotion.EaseIn)) +
+                    slideOutHorizontally(tween(PcMotion.FadeFast, easing = PcMotion.EaseIn)) {
+                        (it * 0.35f).roundToInt()
+                    }
+            },
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .safeDrawingPadding()
+                .padding(end = 20.dp, bottom = nextEpBottomPad),
+        ) {
+            (state.nextEpisode ?: lastNextEpisode)?.let { nextEp ->
                 NextEpisodeOverlayCard(
                     nextEpisode = nextEp,
                     countdownSec = state.nextEpisodeCountdownSec,
                     onPlayNow = viewModel::playNextEpisodeNow,
                     onCancel = viewModel::dismissNextEpisode,
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .safeDrawingPadding()
-                        .padding(end = 20.dp, bottom = if (state.controlsVisible) 100.dp else 24.dp),
                 )
             }
         }
 
         // 9. Transient Toast message (e.g. HLS fallback or Cast error)
-        if (!isInPictureInPictureMode && !state.toastMessage.isNullOrBlank()) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .safeDrawingPadding()
-                    .padding(top = 64.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(DarkPcColors.surface.copy(alpha = 0.94f))
-                    .border(0.5.dp, DarkPcColors.hairline, RoundedCornerShape(999.dp))
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-            ) {
-                Text(
-                    text = state.toastMessage!!,
-                    color = DarkPcColors.text,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                )
+        var lastToastMessage by remember { mutableStateOf<String?>(null) }
+        if (!state.toastMessage.isNullOrBlank()) {
+            lastToastMessage = state.toastMessage
+        }
+        AnimatedVisibility(
+            visible = !isInPictureInPictureMode && !state.toastMessage.isNullOrBlank(),
+            enter = if (reducedMotion) {
+                EnterTransition.None
+            } else {
+                fadeIn(tween(PcMotion.FadeFast, easing = PcMotion.EaseOut)) +
+                    slideInVertically(tween(PcMotion.FadeStandard, easing = PcMotion.EaseOut)) {
+                        -(it * 0.45f).roundToInt()
+                    }
+            },
+            exit = if (reducedMotion) {
+                ExitTransition.None
+            } else {
+                fadeOut(tween(PcMotion.FadeFast, easing = PcMotion.EaseIn)) +
+                    slideOutVertically(tween(PcMotion.FadeFast, easing = PcMotion.EaseIn)) {
+                        -(it * 0.45f).roundToInt()
+                    }
+            },
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .safeDrawingPadding()
+                .padding(top = 64.dp),
+        ) {
+            (state.toastMessage ?: lastToastMessage)?.let { msg ->
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(DarkPcColors.surface.copy(alpha = 0.94f))
+                        .border(0.5.dp, DarkPcColors.hairline, RoundedCornerShape(999.dp))
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                ) {
+                    Text(
+                        text = msg,
+                        color = DarkPcColors.text,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
             }
         }
 
         // 10. Landscape-friendly Bottom/Overlay Sheets (Quality / Audio & Subtitles / Chapters / Controls / SyncPlay)
-        if (!isInPictureInPictureMode && state.activeSheet != WatchPlayerSheet.NONE) {
-            PlayerSelectionOverlay(
-                sheet = state.activeSheet,
-                state = state,
-                playbackTickFlow = viewModel.playbackTick,
-                syncPlayState = syncPlayState,
-                onSelectQuality = viewModel::selectQuality,
-                onSelectMediaSource = viewModel::selectMediaSource,
-                onSelectAudio = viewModel::selectAudioTrack,
-                onSelectSubtitle = viewModel::selectSubtitleTrack,
-                onAdjustSubtitleOffset = viewModel::adjustSubtitleOffset,
-                onNudgeSubtitleOffsetMs = viewModel::nudgeSubtitleOffsetMs,
-                onResetSubtitleOffset = viewModel::resetSubtitleOffset,
-                onOpenSubtitleSync = viewModel::openSubtitleSync,
-                onCloseSubtitleSync = viewModel::closeSubtitleSync,
-                onRefreshSubtitleCues = viewModel::refreshSubtitleCues,
-                onApplyHeardItNowCue = viewModel::applyHeardItNowCue,
-                onAutoSyncSubtitle = viewModel::autoSyncCurrentSubtitle,
-                onSaveSubtitleOffset = viewModel::saveSubtitleOffsetToFile,
-                onRestoreSubtitleBackup = viewModel::restoreSubtitleBackup,
-                onSelectSubtitleFontSize = viewModel::setSubtitleFontSize,
-                onSelectSubtitleBgOpacity = viewModel::setSubtitleBgOpacity,
-                onSelectChapter = { startMs ->
-                    val dur = state.durationMs.takeIf { it > 0L } ?: state.runtimeMs
-                    val target = if (dur > 0L) startMs.coerceIn(0L, dur) else startMs.coerceAtLeast(0L)
-                    if (latestSyncPlayState.joined) {
-                        viewModel.requestSyncPlaySeek(target)
-                    } else {
-                        exoPlayer.seekTo(target)
-                        viewModel.onUserSeek(target)
-                    }
-                    viewModel.closeSheet()
-                    bumpHud()
-                },
-                onOpenSubtitleSearch = viewModel::openSubtitleSearch,
-                onCloseSubtitleSearch = viewModel::closeSubtitleSearch,
-                onDownloadRemoteSubtitle = viewModel::downloadRemoteSubtitle,
-                onSelectSpeed = viewModel::selectPlaybackSpeed,
-                onSelectAspectMode = viewModel::setAspectMode,
-                onSelectAudioBoostDb = viewModel::setAudioBoostDb,
-                onSelectSleepTimer = viewModel::setSleepTimer,
-                onRefreshSyncPlayGroups = viewModel::refreshSyncPlayGroups,
-                onCreateSyncPlayGroup = viewModel::createSyncPlayGroup,
-                onJoinSyncPlayGroup = viewModel::joinSyncPlayGroup,
-                onQueueCurrentItemInSyncPlay = viewModel::queueCurrentItemInSyncPlay,
-                onLeaveSyncPlayGroup = { viewModel.leaveSyncPlayGroup(showToast = true) },
-                onDismiss = viewModel::closeSheet,
-            )
+        var lastActiveSheet by remember { mutableStateOf(WatchPlayerSheet.NONE) }
+        if (state.activeSheet != WatchPlayerSheet.NONE) {
+            lastActiveSheet = state.activeSheet
+        }
+        AnimatedVisibility(
+            visible = !isInPictureInPictureMode && state.activeSheet != WatchPlayerSheet.NONE,
+            enter = if (reducedMotion) {
+                EnterTransition.None
+            } else {
+                fadeIn(tween(PcMotion.FadeStandard, easing = PcMotion.EaseOut))
+            },
+            exit = if (reducedMotion) {
+                ExitTransition.None
+            } else {
+                fadeOut(tween(PcMotion.FadeFast, easing = PcMotion.EaseIn))
+            },
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            val renderedSheet = if (state.activeSheet != WatchPlayerSheet.NONE) state.activeSheet else lastActiveSheet
+            if (renderedSheet != WatchPlayerSheet.NONE) {
+                PlayerSelectionOverlay(
+                    sheet = renderedSheet,
+                    state = state,
+                    playbackTickFlow = viewModel.playbackTick,
+                    syncPlayState = syncPlayState,
+                    onSelectQuality = viewModel::selectQuality,
+                    onSelectMediaSource = viewModel::selectMediaSource,
+                    onSelectAudio = viewModel::selectAudioTrack,
+                    onSelectSubtitle = viewModel::selectSubtitleTrack,
+                    onAdjustSubtitleOffset = viewModel::adjustSubtitleOffset,
+                    onNudgeSubtitleOffsetMs = viewModel::nudgeSubtitleOffsetMs,
+                    onResetSubtitleOffset = viewModel::resetSubtitleOffset,
+                    onOpenSubtitleSync = viewModel::openSubtitleSync,
+                    onCloseSubtitleSync = viewModel::closeSubtitleSync,
+                    onRefreshSubtitleCues = viewModel::refreshSubtitleCues,
+                    onApplyHeardItNowCue = viewModel::applyHeardItNowCue,
+                    onAutoSyncSubtitle = viewModel::autoSyncCurrentSubtitle,
+                    onSaveSubtitleOffset = viewModel::saveSubtitleOffsetToFile,
+                    onRestoreSubtitleBackup = viewModel::restoreSubtitleBackup,
+                    onSelectSubtitleFontSize = viewModel::setSubtitleFontSize,
+                    onSelectSubtitleBgOpacity = viewModel::setSubtitleBgOpacity,
+                    onSelectChapter = { startMs ->
+                        val dur = state.durationMs.takeIf { it > 0L } ?: state.runtimeMs
+                        val target = if (dur > 0L) startMs.coerceIn(0L, dur) else startMs.coerceAtLeast(0L)
+                        if (latestSyncPlayState.joined) {
+                            viewModel.requestSyncPlaySeek(target)
+                        } else {
+                            exoPlayer.seekTo(target)
+                            viewModel.onUserSeek(target)
+                        }
+                        viewModel.closeSheet()
+                        bumpHud()
+                    },
+                    onOpenSubtitleSearch = viewModel::openSubtitleSearch,
+                    onCloseSubtitleSearch = viewModel::closeSubtitleSearch,
+                    onDownloadRemoteSubtitle = viewModel::downloadRemoteSubtitle,
+                    onSelectSpeed = viewModel::selectPlaybackSpeed,
+                    onSelectAspectMode = viewModel::setAspectMode,
+                    onSelectAudioBoostDb = viewModel::setAudioBoostDb,
+                    onSelectSleepTimer = viewModel::setSleepTimer,
+                    onRefreshSyncPlayGroups = viewModel::refreshSyncPlayGroups,
+                    onCreateSyncPlayGroup = viewModel::createSyncPlayGroup,
+                    onJoinSyncPlayGroup = viewModel::joinSyncPlayGroup,
+                    onQueueCurrentItemInSyncPlay = viewModel::queueCurrentItemInSyncPlay,
+                    onLeaveSyncPlayGroup = { viewModel.leaveSyncPlayGroup(showToast = true) },
+                    onDismiss = viewModel::closeSheet,
+                )
+            }
         }
     }
 }
@@ -2331,8 +2534,11 @@ private fun SkipSegmentPill(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val skipInteraction = remember { MutableInteractionSource() }
+    val dismissInteraction = remember { MutableInteractionSource() }
     Row(
         modifier = modifier
+            .pcPressScale(interactionSource = skipInteraction, pressedScale = 0.96f)
             .clip(RoundedCornerShape(999.dp))
             .background(DarkPcColors.surface.copy(alpha = 0.92f))
             .border(1.dp, DarkPcColors.accent, RoundedCornerShape(999.dp)),
@@ -2341,7 +2547,11 @@ private fun SkipSegmentPill(
         Row(
             modifier = Modifier
                 .pcHoverHighlight()
-                .clickable(onClick = onSkip)
+                .clickable(
+                    interactionSource = skipInteraction,
+                    indication = ripple(),
+                    onClick = onSkip,
+                )
                 .padding(start = 16.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(7.dp),
@@ -2368,8 +2578,13 @@ private fun SkipSegmentPill(
         )
         Box(
             modifier = Modifier
+                .pcPressScale(interactionSource = dismissInteraction, pressedScale = 0.92f)
                 .pcHoverHighlight()
-                .clickable(onClick = onDismiss)
+                .clickable(
+                    interactionSource = dismissInteraction,
+                    indication = ripple(),
+                    onClick = onDismiss,
+                )
                 .padding(start = 9.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
             contentAlignment = Alignment.Center,
         ) {
@@ -2530,13 +2745,24 @@ private fun PlayerIconCircle(
     iconSizeDp: Int = 22,
     busy: Boolean = false,
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
     Box(
         modifier = Modifier
             .size(sizeDp.dp)
+            .pcPressScale(
+                interactionSource = interactionSource,
+                pressedScale = 0.92f,
+                enabled = !busy,
+            )
             .clip(CircleShape)
             .background(Color.Black.copy(alpha = 0.46f))
             .pcHoverHighlight(enabled = !busy)
-            .clickable(enabled = !busy, onClick = onClick),
+            .clickable(
+                enabled = !busy,
+                interactionSource = interactionSource,
+                indication = ripple(),
+                onClick = onClick,
+            ),
         contentAlignment = Alignment.Center,
     ) {
         if (busy) {
@@ -2562,14 +2788,20 @@ private fun PlayerTopPill(
     label: String,
     onClick: () -> Unit,
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
     Row(
         modifier = Modifier
+            .pcPressScale(interactionSource = interactionSource, pressedScale = 0.95f)
             .height(34.dp)
             .clip(RoundedCornerShape(999.dp))
             .background(Color.Black.copy(alpha = 0.56f))
             .border(0.5.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(999.dp))
             .pcHoverHighlight()
-            .clickable(onClick = onClick)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = ripple(),
+                onClick = onClick,
+            )
             .padding(horizontal = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -2595,11 +2827,17 @@ private fun PlayerBottomAction(
     highlighted: Boolean = false,
     onClick: () -> Unit,
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
     Row(
         modifier = Modifier
+            .pcPressScale(interactionSource = interactionSource, pressedScale = 0.95f)
             .clip(RoundedCornerShape(10.dp))
             .pcHoverHighlight()
-            .clickable(onClick = onClick)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = ripple(),
+                onClick = onClick,
+            )
             .padding(horizontal = 12.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -2623,6 +2861,7 @@ private fun PlayerBottomAction(
 private fun PlayerGesturePill(
     overlay: GestureOverlayState,
 ) {
+    val reducedMotion = rememberReducedMotion()
     val icon = when (overlay.kind) {
         GestureOverlayKind.BRIGHTNESS -> Icons.Rounded.WbSunny
         GestureOverlayKind.VOLUME -> Icons.AutoMirrored.Rounded.VolumeUp
@@ -2651,6 +2890,11 @@ private fun PlayerGesturePill(
             style = TabularNumStyle.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
         )
         overlay.fraction?.let { frac ->
+            val animatedFrac by animateFloatAsState(
+                targetValue = frac.coerceIn(0f, 1f),
+                animationSpec = PcMotion.floatSpec(PcMotion.FadeFast, reducedMotion),
+                label = "playerGestureFrac",
+            )
             Box(
                 modifier = Modifier
                     .width(96.dp)
@@ -2660,7 +2904,7 @@ private fun PlayerGesturePill(
             ) {
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth(frac.coerceIn(0f, 1f))
+                        .fillMaxWidth(animatedFrac)
                         .fillMaxHeight()
                         .background(DarkPcColors.accent),
                 )
@@ -2691,11 +2935,30 @@ private fun NextEpisodeOverlayCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text(
-                text = if (countdownSec != null) "Next episode in ${countdownSec}s" else "Up next",
-                color = DarkPcColors.accent,
-                style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
-            )
+            if (countdownSec != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = "Next episode in",
+                        color = DarkPcColors.accent,
+                        style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                    )
+                    RollingNumberText(
+                        text = "${countdownSec}s",
+                        color = DarkPcColors.accent,
+                        style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+                        label = "nextEpisodeCountdown",
+                    )
+                }
+            } else {
+                Text(
+                    text = "Up next",
+                    color = DarkPcColors.accent,
+                    style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                )
+            }
             Icon(
                 imageVector = Icons.Rounded.Close,
                 contentDescription = "Dismiss",
@@ -2808,14 +3071,20 @@ private fun SyncPlayStatusPill(
         SyncPlayChipTone.BAD -> DarkPcColors.bad
         SyncPlayChipTone.NEUTRAL -> DarkPcColors.textDim
     }
+    val interactionSource = remember { MutableInteractionSource() }
     Row(
         modifier = modifier
+            .pcPressScale(interactionSource = interactionSource, pressedScale = 0.95f)
             .height(34.dp)
             .clip(RoundedCornerShape(999.dp))
             .background(DarkPcColors.surface.copy(alpha = 0.88f))
             .border(0.5.dp, DarkPcColors.hairline, RoundedCornerShape(999.dp))
             .pcHoverHighlight()
-            .clickable(onClick = onClick)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = ripple(),
+                onClick = onClick,
+            )
             .padding(horizontal = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(7.dp),

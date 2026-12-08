@@ -1,8 +1,11 @@
 package com.neekhar.pccontrol.feature.seerr
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,6 +37,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,9 +45,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -60,9 +64,12 @@ import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcCard
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
+import com.neekhar.pccontrol.core.ui.PcMotion
 import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcTone
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
+import com.neekhar.pccontrol.core.ui.pcPressScale
+import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 import com.neekhar.pccontrol.feature.watch.player.WatchPlayerHelpers
 import com.neekhar.pccontrol.feature.watch.player.WatchRemoteSubtitle
 
@@ -456,25 +463,53 @@ fun SeerrFilterChip(
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val reducedMotion = rememberReducedMotion()
+    val interactionSource = remember { MutableInteractionSource() }
+    val bg by animateColorAsState(
+        targetValue = if (selected) colors.accentSoft else colors.surface,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "seerrFilterChipBg",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (selected) Color.Transparent else colors.hairline,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "seerrFilterChipBorder",
+    )
+    val labelColor by animateColorAsState(
+        targetValue = if (selected) colors.accent else colors.textDim,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "seerrFilterChipLabel",
+    )
+    val countColor by animateColorAsState(
+        targetValue = if (selected) colors.accent else colors.textFaint,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "seerrFilterChipCount",
+    )
+
     Row(
         modifier = modifier
+            .pcPressScale(interactionSource = interactionSource, pressedScale = 0.96f)
             .height(34.dp)
             .clip(RoundedCornerShape(999.dp))
-            .background(if (selected) colors.accentSoft else colors.surface)
+            .background(bg)
             .border(
                 width = if (selected) 0.dp else 0.5.dp,
-                color = if (selected) Color.Transparent else colors.hairline,
+                color = borderColor,
                 shape = RoundedCornerShape(999.dp),
             )
             .pcHoverHighlight()
-            .clickable(onClick = onClick)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = ripple(),
+                onClick = onClick,
+            )
             .padding(horizontal = 13.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Text(
             text = label,
-            color = if (selected) colors.accent else colors.textDim,
+            color = labelColor,
             style = type.caption.copy(
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             ),
@@ -483,7 +518,7 @@ fun SeerrFilterChip(
         if (count != null) {
             Text(
                 text = count.toString(),
-                color = if (selected) colors.accent else colors.textFaint,
+                color = countColor,
                 style = type.micro.tabular(),
                 maxLines = 1,
             )
@@ -506,22 +541,29 @@ fun WatchClearLogoTitle(
     fallbackMaxLines: Int = 2,
     modifier: Modifier = Modifier,
 ) {
+    val reducedMotion = rememberReducedMotion()
     val cleanLogo = logoUrl?.trim()?.takeIf { it.isNotEmpty() }
     var logoLoaded by remember(cleanLogo) { mutableStateOf(false) }
     var logoFailed by remember(cleanLogo) { mutableStateOf(false) }
 
     if (cleanLogo != null && !logoFailed) {
+        val logoAlpha by animateFloatAsState(
+            targetValue = if (logoLoaded) 1f else 0f,
+            animationSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, reducedMotion),
+            label = "clearLogoAlpha",
+        )
         Box(
             modifier = modifier,
             contentAlignment = Alignment.CenterStart,
         ) {
-            if (!logoLoaded) {
+            if (logoAlpha < 0.99f) {
                 Text(
                     text = title,
                     color = fallbackColor,
                     style = fallbackStyle,
                     maxLines = fallbackMaxLines,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.graphicsLayer { alpha = (1f - logoAlpha).coerceIn(0f, 1f) },
                 )
             }
             AsyncImage(
@@ -534,7 +576,7 @@ fun WatchClearLogoTitle(
                 modifier = Modifier
                     .widthIn(max = maxWidth)
                     .heightIn(max = maxHeight)
-                    .alpha(if (logoLoaded) 1f else 0f),
+                    .graphicsLayer { alpha = logoAlpha },
             )
         }
     } else {

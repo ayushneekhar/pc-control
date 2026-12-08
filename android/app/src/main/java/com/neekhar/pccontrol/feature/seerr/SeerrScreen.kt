@@ -2,10 +2,13 @@ package com.neekhar.pccontrol.feature.seerr
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -17,6 +20,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -70,6 +74,7 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -93,6 +98,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
@@ -118,6 +124,7 @@ import com.neekhar.pccontrol.core.theme.PcDimens
 import com.neekhar.pccontrol.core.theme.tabular
 import com.neekhar.pccontrol.core.ui.AdaptiveLayoutMetrics
 import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
+import com.neekhar.pccontrol.core.ui.PcAnimatedVisibility
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcCard
@@ -128,16 +135,20 @@ import com.neekhar.pccontrol.core.ui.PcDesktopHorizontalCarousel
 import com.neekhar.pccontrol.core.ui.PcEmptyState
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcIconButton
+import com.neekhar.pccontrol.core.ui.PcMotion
 import com.neekhar.pccontrol.core.ui.PcProgressBar
 import com.neekhar.pccontrol.core.ui.PcScaffold
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
 import com.neekhar.pccontrol.core.ui.PcSwitch
 import com.neekhar.pccontrol.core.ui.PcTone
+import com.neekhar.pccontrol.core.ui.RollingNumberText
 import com.neekhar.pccontrol.core.ui.onSecondaryClick
 import com.neekhar.pccontrol.core.ui.pcHorizontalWheelScroll
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import com.neekhar.pccontrol.core.ui.pcPointerHand
+import com.neekhar.pccontrol.core.ui.pcPressScale
 import com.neekhar.pccontrol.core.ui.pcTextCursor
+import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 import com.neekhar.pccontrol.feature.tvremote.TvNowPlayingBar
 import com.neekhar.pccontrol.feature.tvremote.TvRemoteUiState
 import com.neekhar.pccontrol.feature.tvremote.TvRemoteViewModel
@@ -149,6 +160,7 @@ import com.neekhar.pccontrol.feature.watch.downloads.WatchOfflineHelpers
 import java.io.File
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -272,10 +284,24 @@ fun SeerrScreen(
         }
     }
 
+    val tvPlayingNow = tvRemoteViewModel != null && tvState != null && tvState.isPlaying
+    val reducedMotion = rememberReducedMotion()
+    var showNowPlayingSlot by remember { mutableStateOf(tvPlayingNow) }
+    LaunchedEffect(tvPlayingNow, reducedMotion) {
+        if (tvPlayingNow) {
+            showNowPlayingSlot = true
+        } else if (showNowPlayingSlot) {
+            if (!reducedMotion) {
+                delay(PcMotion.FadeStandard.toLong() + 60L)
+            }
+            showNowPlayingSlot = false
+        }
+    }
+
     val searchBarIndex =
         (if (!state.tailscaleNotice.isNullOrBlank()) 1 else 0) +
             (if (!state.error.isNullOrBlank()) 1 else 0) +
-            (if (tvRemoteViewModel != null && tvState != null && tvState.isPlaying) 1 else 0)
+            (if (showNowPlayingSlot && tvRemoteViewModel != null && tvState != null) 1 else 0)
 
     LaunchedEffect(state.isSearchMode) {
         if (state.isSearchMode && !wasSearchMode) {
@@ -426,7 +452,7 @@ fun SeerrScreen(
                     }
                 }
 
-                if (tvRemoteViewModel != null && tvState != null && tvState.isPlaying) {
+                if (showNowPlayingSlot && tvRemoteViewModel != null && tvState != null) {
                     item(key = "tv_now_playing_bar") {
                         Box(modifier = Modifier.padding(horizontal = PcDimens.ScreenPad)) {
                             TvNowPlayingBar(
@@ -1451,6 +1477,7 @@ private fun WatchHeroCarousel(
 
     val colors = LocalPcColors.current
     val context = LocalContext.current
+    val reducedMotion = rememberReducedMotion()
     var currentIndex by rememberSaveable { mutableIntStateOf(0) }
     LaunchedEffect(items.size) {
         if (currentIndex !in items.indices) {
@@ -1553,25 +1580,58 @@ private fun WatchHeroCarousel(
             }
             .clickable { onOpenDetail(currentItem) },
     ) {
-        // 1. Full-bleed Backdrop Artwork crossfade
+        // 1. Full-bleed Backdrop Artwork crossfade + subtle Ken Burns slow scale drift
         AnimatedContent(
             targetState = currentItem,
             contentKey = { "${it.mediaType}:${it.id}" },
             transitionSpec = {
-                fadeIn(tween(550, easing = FastOutSlowInEasing)) togetherWith
-                    fadeOut(tween(450, easing = FastOutSlowInEasing))
+                if (reducedMotion) {
+                    EnterTransition.None togetherWith ExitTransition.None
+                } else {
+                    fadeIn(tween(620, easing = PcMotion.EaseOut)) togetherWith
+                        fadeOut(tween(480, easing = PcMotion.EaseIn))
+                }
             },
             label = "hero_backdrop",
             modifier = Modifier.fillMaxSize(),
         ) { slideItem ->
             val artUrl = resolveImageUrl(slideItem.backdrop ?: slideItem.poster)
-            Box(modifier = Modifier.fillMaxSize()) {
+            val slideKey = "${slideItem.mediaType}:${slideItem.id}"
+            val kenBurnsScale = remember(slideKey) { Animatable(1f) }
+            LaunchedEffect(slideKey, isUserInteracting, reducedMotion) {
+                if (reducedMotion) {
+                    kenBurnsScale.snapTo(1f)
+                    return@LaunchedEffect
+                }
+                if (isUserInteracting) return@LaunchedEffect
+                val remainingMs = SeerrHelpers.heroKenBurnsRemainingMs(
+                    currentScale = kenBurnsScale.value,
+                    reducedMotion = false,
+                )
+                if (remainingMs > 0) {
+                    kenBurnsScale.animateTo(
+                        targetValue = SeerrHelpers.HERO_KEN_BURNS_MAX_SCALE,
+                        animationSpec = tween(durationMillis = remainingMs, easing = LinearEasing),
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(RoundedCornerShape(0.dp)),
+            ) {
                 if (!artUrl.isNullOrBlank()) {
                     AsyncImage(
                         model = artUrl,
                         contentDescription = slideItem.title,
                         contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                val s = if (reducedMotion) 1f else kenBurnsScale.value
+                                scaleX = s
+                                scaleY = s
+                            },
                     )
                 } else {
                     Icon(
@@ -1606,9 +1666,13 @@ private fun WatchHeroCarousel(
             targetState = currentItem,
             contentKey = { "${it.mediaType}:${it.id}" },
             transitionSpec = {
-                (fadeIn(tween(420, delayMillis = 90, easing = FastOutSlowInEasing)) +
-                    slideInVertically(tween(420, delayMillis = 90, easing = FastOutSlowInEasing)) { 18 }) togetherWith
-                    fadeOut(tween(200, easing = FastOutSlowInEasing))
+                if (reducedMotion) {
+                    EnterTransition.None togetherWith ExitTransition.None
+                } else {
+                    (fadeIn(tween(420, delayMillis = 80, easing = PcMotion.EaseOut)) +
+                        slideInVertically(tween(420, delayMillis = 80, easing = PcMotion.EaseOut)) { 18 }) togetherWith
+                        fadeOut(tween(200, easing = PcMotion.EaseIn))
+                }
             },
             label = "hero_foreground",
             modifier = Modifier.fillMaxSize(),
@@ -1643,7 +1707,7 @@ private fun WatchHeroCarousel(
                     val active = safeIndex == idx
                     val pillWidth by animateDpAsState(
                         targetValue = if (active) 28.dp else 5.dp,
-                        animationSpec = tween(durationMillis = 260),
+                        animationSpec = PcMotion.fadeSpec(durationMillis = 260, reducedMotion = reducedMotion),
                         label = "hero_pill_width_$idx",
                     )
                     Box(
@@ -1856,14 +1920,21 @@ private fun WatchHeroSlideForeground(
 
                 // Compact Phone Play icon button when primary Play targets the projector
                 if (projectorPrimary) {
+                    val phoneInteraction = remember { MutableInteractionSource() }
                     Box(
                         modifier = Modifier
                             .size(38.dp)
+                            .pcPressScale(interactionSource = phoneInteraction, pressedScale = 0.93f)
                             .clip(RoundedCornerShape(PcDimens.RadiusSm))
                             .background(colors.mediaChip)
                             .border(0.5.dp, colors.mediaChipBorder, RoundedCornerShape(PcDimens.RadiusSm))
                             .pcHoverHighlight()
-                            .clickable(role = Role.Button, onClick = onPlayOnPhone),
+                            .clickable(
+                                role = Role.Button,
+                                interactionSource = phoneInteraction,
+                                indication = ripple(),
+                                onClick = onPlayOnPhone,
+                            ),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
@@ -1877,13 +1948,21 @@ private fun WatchHeroSlideForeground(
 
                 // Info icon button when primary button is Play or Request
                 if (showPlayPrimary || showRequestPrimary) {
+                    val infoInteraction = remember { MutableInteractionSource() }
                     Box(
                         modifier = Modifier
                             .size(38.dp)
+                            .pcPressScale(interactionSource = infoInteraction, pressedScale = 0.93f)
                             .clip(RoundedCornerShape(PcDimens.RadiusSm))
                             .background(colors.mediaChip)
                             .border(0.5.dp, colors.mediaChipBorder, RoundedCornerShape(PcDimens.RadiusSm))
-                            .clickable(onClick = onOpenDetail),
+                            .pcHoverHighlight()
+                            .clickable(
+                                role = Role.Button,
+                                interactionSource = infoInteraction,
+                                indication = ripple(),
+                                onClick = onOpenDetail,
+                            ),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
@@ -1911,9 +1990,15 @@ private fun WatchHeroPrimaryTvPlayButton(
     val colors = LocalPcColors.current
     val isClickable = !busy
     val shape = RoundedCornerShape(PcDimens.RadiusSm)
+    val interactionSource = remember { MutableInteractionSource() }
 
     Row(
         modifier = modifier
+            .pcPressScale(
+                interactionSource = interactionSource,
+                pressedScale = 0.97f,
+                enabled = isClickable,
+            )
             .height(38.dp)
             .clip(shape)
             .background(colors.accent)
@@ -1923,6 +2008,8 @@ private fun WatchHeroPrimaryTvPlayButton(
             .combinedClickable(
                 enabled = isClickable,
                 role = Role.Button,
+                interactionSource = interactionSource,
+                indication = ripple(),
                 onClick = onClick,
                 onLongClick = onOpenPicker,
             )
@@ -1968,6 +2055,7 @@ private fun WatchContinueCard(
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val reducedMotion = rememberReducedMotion()
     val artUrl = resolveImageUrl(item.backdrop ?: item.poster)
     val remaining = SeerrHelpers.formatRemainingMinutes(item.remainingMinutes)
     val subLine = buildList {
@@ -1980,10 +2068,15 @@ private fun WatchContinueCard(
             add(item.episodeTitle)
         }
     }.joinToString(" · ")
+    val thumbInteraction = remember { MutableInteractionSource() }
+    val castInteraction = remember { MutableInteractionSource() }
+    val detailInteraction = remember { MutableInteractionSource() }
 
     Column(
         modifier = Modifier
             .width(214.dp)
+            .pcPressScale(interactionSource = thumbInteraction, pressedScale = 0.975f)
+            .pcPressScale(interactionSource = detailInteraction, pressedScale = 0.985f)
             .clip(RoundedCornerShape(12.dp))
             .background(colors.surface),
     ) {
@@ -1992,7 +2085,11 @@ private fun WatchContinueCard(
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
                 .background(colors.surfaceRaised)
-                .clickable(onClick = onPlayOnPhone),
+                .clickable(
+                    interactionSource = thumbInteraction,
+                    indication = ripple(),
+                    onClick = onPlayOnPhone,
+                ),
         ) {
             if (!artUrl.isNullOrBlank()) {
                 AsyncImage(
@@ -2075,6 +2172,11 @@ private fun WatchContinueCard(
                     .align(Alignment.TopEnd)
                     .padding(7.dp)
                     .size(28.dp)
+                    .pcPressScale(
+                        interactionSource = castInteraction,
+                        pressedScale = 0.92f,
+                        enabled = !busyPlayOnTv,
+                    )
                     .clip(CircleShape)
                     .background(colors.mediaChip)
                     .border(0.5.dp, colors.mediaChipBorder, CircleShape)
@@ -2082,6 +2184,8 @@ private fun WatchContinueCard(
                     .onSecondaryClick(enabled = !busyPlayOnTv) { onPlayOnTv(true) }
                     .combinedClickable(
                         enabled = !busyPlayOnTv,
+                        interactionSource = castInteraction,
+                        indication = ripple(),
                         onClick = { onPlayOnTv(false) },
                         onLongClick = { onPlayOnTv(true) },
                     ),
@@ -2105,7 +2209,12 @@ private fun WatchContinueCard(
 
             // Mint progress bar pinned to bottom of thumbnail
             if (item.progressPct > 0.0) {
-                val frac = (item.progressPct / 100.0).toFloat().coerceIn(0.03f, 1f)
+                val targetFrac = (item.progressPct / 100.0).toFloat().coerceIn(0.03f, 1f)
+                val animatedFrac by animateFloatAsState(
+                    targetValue = targetFrac,
+                    animationSpec = PcMotion.floatSpec(PcMotion.MeterDuration, reducedMotion),
+                    label = "cwProgressFrac",
+                )
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
@@ -2115,7 +2224,7 @@ private fun WatchContinueCard(
                 ) {
                     Box(
                         modifier = Modifier
-                            .fillMaxWidth(frac)
+                            .fillMaxWidth(animatedFrac)
                             .fillMaxHeight()
                             .background(colors.accent),
                     )
@@ -2126,7 +2235,11 @@ private fun WatchContinueCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable(onClick = onOpenDetail)
+                .clickable(
+                    interactionSource = detailInteraction,
+                    indication = ripple(),
+                    onClick = onOpenDetail,
+                )
                 .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
@@ -2163,10 +2276,11 @@ private fun WatchOfflineActiveCard(
     val isQueued = item.status == OfflineDownloadStatus.QUEUED
     val isFailed = item.status == OfflineDownloadStatus.FAILED
     val barColor = if (isFailed) colors.bad else colors.accent
+    val showRollingPct = (item.isTranscoding && item.progressPercent > 0) ||
+        (!item.isTranscoding && item.totalBytes > 0L)
     val statusLine = if (item.isTranscoding) {
         val prof = item.profileBadgeLabel ?: "NVENC"
-        val pct = item.progressPercent
-        if (pct > 0) "Encoding $prof on PC · $pct%" else "Encoding $prof on PC…"
+        if (item.progressPercent > 0) "Encoding $prof on PC" else "Encoding $prof on PC…"
     } else {
         buildList {
             when (item.status) {
@@ -2181,7 +2295,6 @@ private fun WatchOfflineActiveCard(
                 OfflineDownloadStatus.COMPLETED -> add("Downloaded")
             }
             if (item.totalBytes > 0L) {
-                add("${item.progressPercent}%")
                 add("${WatchOfflineHelpers.formatBytes(item.downloadedBytes)} / ${WatchOfflineHelpers.formatBytes(item.totalBytes)}")
             } else if (item.downloadedBytes > 0L) {
                 add(WatchOfflineHelpers.formatBytes(item.downloadedBytes))
@@ -2227,6 +2340,14 @@ private fun WatchOfflineActiveCard(
                         style = type.micro.tabular(),
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (showRollingPct) {
+                    RollingNumberText(
+                        text = "${item.progressPercent}%",
+                        color = if (isFailed) colors.bad else colors.accent,
+                        style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                        label = "offlineDlPct",
                     )
                 }
             }
@@ -2399,9 +2520,8 @@ private fun WatchDownloadRailCard(
     val type = LocalPcType.current
     val pct = item.percent.roundToInt().coerceIn(0, 100)
     val barColor = if (item.status == "warning") colors.warn else colors.accent
-    val subLine = buildList {
+    val metaSuffix = buildList {
         if (!item.episodeLabel.isNullOrBlank()) add(item.episodeLabel)
-        add("$pct%")
         if (!item.eta.isNullOrBlank()) add(item.eta)
     }.joinToString(" · ")
 
@@ -2441,13 +2561,21 @@ private fun WatchDownloadRailCard(
                         tint = barColor,
                         modifier = Modifier.size(13.dp),
                     )
-                    Text(
-                        text = subLine,
-                        color = colors.textDim,
-                        style = type.micro.tabular(),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    RollingNumberText(
+                        text = "$pct%",
+                        color = barColor,
+                        style = type.micro.copy(fontWeight = FontWeight.SemiBold),
+                        label = "dlRailPct",
                     )
+                    if (metaSuffix.isNotEmpty()) {
+                        Text(
+                            text = "· $metaSuffix",
+                            color = colors.textDim,
+                            style = type.micro.tabular(),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
                 PcProgressBar(
                     progress = (item.percent / 100.0).toFloat().coerceIn(0f, 1f),
@@ -2477,18 +2605,24 @@ private fun WatchPosterRailCard(
     }.joinToString(" · ")
     var menuExpanded by remember { mutableStateOf(false) }
     var menuAnchor by remember { mutableStateOf(Offset.Zero) }
+    val interactionSource = remember { MutableInteractionSource() }
 
     Box(modifier = Modifier.width(108.dp)) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .pcPressScale(interactionSource = interactionSource, pressedScale = 0.965f)
                 .clip(RoundedCornerShape(10.dp))
                 .pcHoverHighlight()
                 .onSecondaryClick { offset ->
                     menuAnchor = offset
                     menuExpanded = true
                 }
-                .clickable(onClick = onClick),
+                .clickable(
+                    interactionSource = interactionSource,
+                    indication = ripple(),
+                    onClick = onClick,
+                ),
         ) {
             WatchPosterBox(
                 posterUrl = posterUrl,
@@ -2578,18 +2712,24 @@ private fun WatchPosterGridCard(
     }.joinToString(" · ")
     var menuExpanded by remember { mutableStateOf(false) }
     var menuAnchor by remember { mutableStateOf(Offset.Zero) }
+    val interactionSource = remember { MutableInteractionSource() }
 
     Box(modifier = modifier) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .pcPressScale(interactionSource = interactionSource, pressedScale = 0.965f)
                 .clip(RoundedCornerShape(10.dp))
                 .pcHoverHighlight()
                 .onSecondaryClick { offset ->
                     menuAnchor = offset
                     menuExpanded = true
                 }
-                .clickable(onClick = onClick),
+                .clickable(
+                    interactionSource = interactionSource,
+                    indication = ripple(),
+                    onClick = onClick,
+                ),
         ) {
             WatchPosterBox(
                 posterUrl = posterUrl,
@@ -2756,13 +2896,19 @@ private fun WatchRailSeeAllButton(
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val interactionSource = remember { MutableInteractionSource() }
     Text(
         text = label,
         color = colors.accent,
         style = type.sectionLabel.copy(fontWeight = FontWeight.Medium),
         modifier = Modifier
+            .pcPressScale(interactionSource = interactionSource, pressedScale = 0.95f)
             .clip(RoundedCornerShape(6.dp))
-            .clickable(onClick = onClick)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = ripple(),
+                onClick = onClick,
+            )
             .padding(horizontal = 6.dp, vertical = 2.dp),
     )
 }
@@ -2931,12 +3077,18 @@ private fun SeerrPosterGridCard(
         item.year?.let { add(it.toString()) }
         if (item.isTv) add("TV")
     }.joinToString(" · ")
+    val interactionSource = remember { MutableInteractionSource() }
 
     Column(
         modifier = modifier
+            .pcPressScale(interactionSource = interactionSource, pressedScale = 0.965f)
             .clip(RoundedCornerShape(10.dp))
             .pcHoverHighlight()
-            .clickable(onClick = onClick),
+            .clickable(
+                interactionSource = interactionSource,
+                indication = ripple(),
+                onClick = onClick,
+            ),
     ) {
         Box(
             modifier = Modifier
@@ -3104,13 +3256,24 @@ private fun WatchSurpriseChip(
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val interactionSource = remember { MutableInteractionSource() }
     Row(
         modifier = modifier
+            .pcPressScale(
+                interactionSource = interactionSource,
+                pressedScale = 0.96f,
+                enabled = !loading,
+            )
             .height(34.dp)
             .clip(RoundedCornerShape(999.dp))
             .background(colors.surface)
             .border(0.5.dp, colors.hairline, RoundedCornerShape(999.dp))
-            .clickable(enabled = !loading, onClick = onClick)
+            .clickable(
+                enabled = !loading,
+                interactionSource = interactionSource,
+                indication = ripple(),
+                onClick = onClick,
+            )
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -3148,12 +3311,18 @@ private fun WatchBoxSetRailCard(
     val colors = LocalPcColors.current
     val type = LocalPcType.current
     val posterUrl = resolveImageUrl(boxSet.poster ?: boxSet.backdrop)
+    val interactionSource = remember { MutableInteractionSource() }
 
     Column(
         modifier = modifier
             .width(114.dp)
+            .pcPressScale(interactionSource = interactionSource, pressedScale = 0.965f)
             .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick),
+            .clickable(
+                interactionSource = interactionSource,
+                indication = ripple(),
+                onClick = onClick,
+            ),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Box(
@@ -3276,7 +3445,11 @@ private fun SmartDownloadsCard(
                 )
             }
 
-            if (enabled) {
+            PcAnimatedVisibility(
+                visible = enabled,
+                label = "smartDownloadsOptions",
+            ) {
+                val reducedMotion = rememberReducedMotion()
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -3292,16 +3465,31 @@ private fun SmartDownloadsCard(
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf(1, 2, 3).forEach { n ->
                                 val sel = keepCount == n
+                                val chipInteraction = remember { MutableInteractionSource() }
+                                val chipBg by animateColorAsState(
+                                    targetValue = if (sel) colors.accentSoft else colors.surfaceRaised,
+                                    animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                                    label = "smartDlKeepBg",
+                                )
+                                val chipFg by animateColorAsState(
+                                    targetValue = if (sel) colors.accent else colors.textDim,
+                                    animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                                    label = "smartDlKeepFg",
+                                )
                                 Box(
                                     modifier = Modifier
+                                        .pcPressScale(interactionSource = chipInteraction, pressedScale = 0.95f)
                                         .clip(RoundedCornerShape(999.dp))
-                                        .background(if (sel) colors.accentSoft else colors.surfaceRaised)
-                                        .clickable { onSelectKeepCount(n) }
+                                        .background(chipBg)
+                                        .clickable(
+                                            interactionSource = chipInteraction,
+                                            indication = ripple(),
+                                        ) { onSelectKeepCount(n) }
                                         .padding(horizontal = 10.dp, vertical = 5.dp),
                                 ) {
                                     Text(
                                         text = "$n",
-                                        color = if (sel) colors.accent else colors.textDim,
+                                        color = chipFg,
                                         style = type.caption.tabular(),
                                     )
                                 }
@@ -3323,16 +3511,31 @@ private fun SmartDownloadsCard(
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf(0 to "Off", 3 to "3d", 7 to "7d").forEach { (days, lbl) ->
                                 val sel = autoDeleteDays == days
+                                val chipInteraction = remember { MutableInteractionSource() }
+                                val chipBg by animateColorAsState(
+                                    targetValue = if (sel) colors.accentSoft else colors.surfaceRaised,
+                                    animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                                    label = "smartDlAutoBg",
+                                )
+                                val chipFg by animateColorAsState(
+                                    targetValue = if (sel) colors.accent else colors.textDim,
+                                    animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                                    label = "smartDlAutoFg",
+                                )
                                 Box(
                                     modifier = Modifier
+                                        .pcPressScale(interactionSource = chipInteraction, pressedScale = 0.95f)
                                         .clip(RoundedCornerShape(999.dp))
-                                        .background(if (sel) colors.accentSoft else colors.surfaceRaised)
-                                        .clickable { onSelectAutoDeleteDays(days) }
+                                        .background(chipBg)
+                                        .clickable(
+                                            interactionSource = chipInteraction,
+                                            indication = ripple(),
+                                        ) { onSelectAutoDeleteDays(days) }
                                         .padding(horizontal = 10.dp, vertical = 5.dp),
                                 ) {
                                     Text(
                                         text = lbl,
-                                        color = if (sel) colors.accent else colors.textDim,
+                                        color = chipFg,
                                         style = type.caption.tabular(),
                                     )
                                 }
@@ -3359,16 +3562,31 @@ private fun SmartDownloadsCard(
                                     WatchDownloadProfile.P720 -> "720p"
                                     WatchDownloadProfile.ORIGINAL -> "Original"
                                 }
+                                val chipInteraction = remember { MutableInteractionSource() }
+                                val chipBg by animateColorAsState(
+                                    targetValue = if (sel) colors.accentSoft else colors.surfaceRaised,
+                                    animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                                    label = "smartDlProfBg",
+                                )
+                                val chipFg by animateColorAsState(
+                                    targetValue = if (sel) colors.accent else colors.textDim,
+                                    animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                                    label = "smartDlProfFg",
+                                )
                                 Box(
                                     modifier = Modifier
+                                        .pcPressScale(interactionSource = chipInteraction, pressedScale = 0.95f)
                                         .clip(RoundedCornerShape(999.dp))
-                                        .background(if (sel) colors.accentSoft else colors.surfaceRaised)
-                                        .clickable { onSelectProfile(prof.wire) }
+                                        .background(chipBg)
+                                        .clickable(
+                                            interactionSource = chipInteraction,
+                                            indication = ripple(),
+                                        ) { onSelectProfile(prof.wire) }
                                         .padding(horizontal = 10.dp, vertical = 5.dp),
                                 ) {
                                     Text(
                                         text = shortLabel,
-                                        color = if (sel) colors.accent else colors.textDim,
+                                        color = chipFg,
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Medium,
                                     )

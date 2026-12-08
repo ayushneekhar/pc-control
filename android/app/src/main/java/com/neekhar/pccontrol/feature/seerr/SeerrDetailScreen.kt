@@ -2,13 +2,27 @@ package com.neekhar.pccontrol.feature.seerr
 
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -74,6 +88,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -107,23 +122,29 @@ import com.neekhar.pccontrol.R
 import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.TabularNumStyle
+import com.neekhar.pccontrol.core.ui.BreathingDot
 import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcBottomSheet
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcCard
 import com.neekhar.pccontrol.core.ui.PcConfirmDialog
+import com.neekhar.pccontrol.core.ui.PcContentCrossfade
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcListCard
 import com.neekhar.pccontrol.core.ui.PcListRow
+import com.neekhar.pccontrol.core.ui.PcMotion
 import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcProgressBar
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
 import com.neekhar.pccontrol.core.ui.PcStatusBarScrim
 import com.neekhar.pccontrol.core.ui.PcTone
+import com.neekhar.pccontrol.core.ui.RollingNumberText
 import com.neekhar.pccontrol.core.ui.onSecondaryClick
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
+import com.neekhar.pccontrol.core.ui.pcPressScale
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
+import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 import com.neekhar.pccontrol.feature.space.TransferJob
 import com.neekhar.pccontrol.feature.tvremote.TvRemoteUiState
 import com.neekhar.pccontrol.feature.tvremote.TvRemoteViewModel
@@ -262,6 +283,21 @@ fun SeerrDetailScreen(
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val listState = rememberLazyListState()
     val density = LocalDensity.current
+    val reducedMotion = rememberReducedMotion()
+    val entranceProgress = remember(state.mediaType, state.tmdbId) {
+        Animatable(if (reducedMotion) 1f else 0f)
+    }
+    LaunchedEffect(state.mediaType, state.tmdbId, reducedMotion) {
+        if (reducedMotion) {
+            entranceProgress.snapTo(1f)
+        } else {
+            entranceProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = PcMotion.FadeStandard + 40, easing = PcMotion.EaseOut),
+            )
+        }
+    }
+    val heroSlidePx = remember(density) { with(density) { 12.dp.toPx() } }
     val backdropFadePx = remember(density) { with(density) { 140.dp.toPx() } }
     val statusBarScrimTarget by remember(hasBackdrop, listState, backdropFadePx) {
         derivedStateOf {
@@ -276,6 +312,7 @@ fun SeerrDetailScreen(
     }
     val statusBarScrimAlpha by animateFloatAsState(
         targetValue = statusBarScrimTarget,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
         label = "seerrDetailStatusScrim",
     )
 
@@ -297,29 +334,44 @@ fun SeerrDetailScreen(
         ) {
             // Top backdrop or plain top bar
             item(key = "header") {
+                val backInteraction = remember { MutableInteractionSource() }
                 if (hasBackdrop) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(216.dp)
+                            .clip(RoundedCornerShape(0.dp))
                             .background(colors.surfaceRaised),
                     ) {
                         AsyncImage(
                             model = viewModel.resolveImageUrl(item!!.backdrop),
                             contentDescription = item.title,
                             contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize(),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    val p = if (reducedMotion) 1f else entranceProgress.value
+                                    alpha = p
+                                    val s = 1f + (1f - p) * 0.03f
+                                    scaleX = s
+                                    scaleY = s
+                                },
                         )
                         Box(
                             modifier = Modifier
                                 .statusBarsPadding()
                                 .padding(start = 18.dp, top = 12.dp)
                                 .size(38.dp)
+                                .pcPressScale(interactionSource = backInteraction, pressedScale = 0.93f)
                                 .clip(CircleShape)
                                 .background(colors.mediaChip)
                                 .border(0.5.dp, colors.mediaChipBorder, CircleShape)
                                 .pcHoverHighlight()
-                                .clickable(onClick = onBack),
+                                .clickable(
+                                    interactionSource = backInteraction,
+                                    indication = ripple(),
+                                    onClick = onBack,
+                                ),
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
@@ -342,9 +394,14 @@ fun SeerrDetailScreen(
                         Box(
                             modifier = Modifier
                                 .size(48.dp)
+                                .pcPressScale(interactionSource = backInteraction, pressedScale = 0.93f)
                                 .clip(CircleShape)
                                 .pcHoverHighlight()
-                                .clickable(onClick = onBack),
+                                .clickable(
+                                    interactionSource = backInteraction,
+                                    indication = ripple(),
+                                    onClick = onBack,
+                                ),
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
@@ -378,6 +435,11 @@ fun SeerrDetailScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .offset(y = overlapOffset)
+                        .graphicsLayer {
+                            val p = if (reducedMotion) 1f else entranceProgress.value
+                            alpha = p
+                            translationY = (1f - p) * heroSlidePx
+                        }
                         .padding(horizontal = 18.dp),
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
                     verticalAlignment = Alignment.Top,
@@ -544,21 +606,41 @@ fun SeerrDetailScreen(
                         ) {
                             items(item.mediaSources, key = { "ms:${it.id}" }) { src ->
                                 val selected = src.id == (state.selectedMediaSourceId ?: item.mediaSources.first().id)
+                                val chipInteraction = remember { MutableInteractionSource() }
+                                val chipBg by animateColorAsState(
+                                    targetValue = if (selected) colors.accentSoft else colors.surface,
+                                    animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                                    label = "mediaVerBg",
+                                )
+                                val chipBorder by animateColorAsState(
+                                    targetValue = if (selected) colors.accent else colors.hairline,
+                                    animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                                    label = "mediaVerBorder",
+                                )
+                                val chipText by animateColorAsState(
+                                    targetValue = if (selected) colors.accent else colors.text,
+                                    animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                                    label = "mediaVerText",
+                                )
                                 Box(
                                     modifier = Modifier
+                                        .pcPressScale(interactionSource = chipInteraction, pressedScale = 0.96f)
                                         .clip(RoundedCornerShape(10.dp))
-                                        .background(if (selected) colors.accentSoft else colors.surface)
+                                        .background(chipBg)
                                         .border(
                                             width = 0.5.dp,
-                                            color = if (selected) colors.accent else colors.hairline,
+                                            color = chipBorder,
                                             shape = RoundedCornerShape(10.dp),
                                         )
-                                        .clickable { viewModel.selectMediaSource(src.id) }
+                                        .clickable(
+                                            interactionSource = chipInteraction,
+                                            indication = ripple(),
+                                        ) { viewModel.selectMediaSource(src.id) }
                                         .padding(horizontal = 11.dp, vertical = 7.dp),
                                 ) {
                                     Text(
                                         text = src.label.ifBlank { src.name },
-                                        color = if (selected) colors.accent else colors.text,
+                                        color = chipText,
                                         style = TabularNumStyle.copy(
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.Medium,
@@ -678,9 +760,15 @@ fun SeerrDetailScreen(
                                         },
                                         modifier = Modifier.weight(1f),
                                     )
+                                    val phoneBtnInteraction = remember { MutableInteractionSource() }
                                     Box(
                                         modifier = Modifier
                                             .size(48.dp)
+                                            .pcPressScale(
+                                                interactionSource = phoneBtnInteraction,
+                                                pressedScale = 0.94f,
+                                                enabled = !state.loading,
+                                            )
                                             .clip(RoundedCornerShape(12.dp))
                                             .background(colors.surface)
                                             .border(0.5.dp, colors.hairline, RoundedCornerShape(12.dp))
@@ -688,6 +776,8 @@ fun SeerrDetailScreen(
                                             .clickable(
                                                 enabled = !state.loading,
                                                 role = Role.Button,
+                                                interactionSource = phoneBtnInteraction,
+                                                indication = ripple(),
                                                 onClick = playOnPhoneAction,
                                             ),
                                         contentAlignment = Alignment.Center,
@@ -871,6 +961,7 @@ fun SeerrDetailScreen(
                                         active = item.played,
                                         busy = state.togglingWatched,
                                         enabled = !state.togglingWatched,
+                                        mintPopFeedback = true,
                                         onClick = viewModel::toggleWatched,
                                         modifier = Modifier.weight(1f),
                                     )
@@ -967,56 +1058,50 @@ fun SeerrDetailScreen(
                 }
             }
 
-            // Loading indicator before rich detail arrives
-            if (state.loading && item?.cast.isNullOrEmpty() && item?.ratings == null) {
-                item(key = "loading_detail") {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 20.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        CircularProgressIndicator(
-                            color = colors.accent,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(22.dp),
-                        )
-                    }
-                }
-            }
-
-            // Overview
+            // Skeleton-to-content crossfade for rich detail arrival & Overview
+            val showDetailSkeleton = state.loading && item?.cast.isNullOrEmpty() && item?.ratings == null
             val overviewText = item?.overview?.trim().orEmpty()
-            if (overviewText.isNotEmpty()) {
-                item(key = "overview") {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 18.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        PcSectionLabel(label = "Overview")
-                        PcCard(modifier = Modifier.fillMaxWidth()) {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text(
-                                    text = overviewText,
-                                    color = colors.textDim,
-                                    fontSize = 14.sp,
-                                    lineHeight = 21.sp,
-                                    maxLines = if (state.overviewExpanded) Int.MAX_VALUE else 5,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                if (overviewText.length > 260) {
-                                    Text(
-                                        text = if (state.overviewExpanded) "Show less" else "Read more",
-                                        color = colors.accent,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .clickable(onClick = viewModel::toggleOverviewExpanded)
-                                            .padding(horizontal = 4.dp, vertical = 2.dp),
-                                    )
+            if (showDetailSkeleton || overviewText.isNotEmpty()) {
+                item(key = "overview_or_skeleton") {
+                    PcContentCrossfade(
+                        targetState = showDetailSkeleton,
+                        label = "seerrDetailOverviewCrossfade",
+                    ) { isSkeleton ->
+                        if (isSkeleton) {
+                            SeerrDetailContentSkeleton(
+                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp),
+                            )
+                        } else if (overviewText.isNotEmpty()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 18.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                PcSectionLabel(label = "Overview")
+                                PcCard(modifier = Modifier.fillMaxWidth()) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text(
+                                            text = overviewText,
+                                            color = colors.textDim,
+                                            fontSize = 14.sp,
+                                            lineHeight = 21.sp,
+                                            maxLines = if (state.overviewExpanded) Int.MAX_VALUE else 5,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (overviewText.length > 260) {
+                                            Text(
+                                                text = if (state.overviewExpanded) "Show less" else "Read more",
+                                                color = colors.accent,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .clickable(onClick = viewModel::toggleOverviewExpanded)
+                                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1075,92 +1160,92 @@ fun SeerrDetailScreen(
                     }
                 }
 
-                when {
-                    state.loadingEpisodes && epData == null -> {
-                        item(key = "episodes_loading") {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 20.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                CircularProgressIndicator(
-                                    color = colors.accent,
-                                    strokeWidth = 2.dp,
-                                    modifier = Modifier.size(22.dp),
-                                )
-                            }
-                        }
-                    }
-                    !state.episodesError.isNullOrBlank() && epData == null -> {
-                        item(key = "episodes_error") {
-                            Box(modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp)) {
-                                PcErrorBanner(
-                                    title = "Episodes",
-                                    message = state.episodesError,
-                                    tone = PcTone.Warn,
-                                    actionLabel = "Retry",
-                                    onAction = viewModel::retrySeasonEpisodes,
-                                )
-                            }
-                        }
-                    }
-                    epData != null && epData.episodes.isNotEmpty() -> {
-                        item(key = "episodes_list_${epData.seasonNumber}") {
-                            PcListCard(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 18.dp, vertical = 8.dp),
-                            ) {
-                                epData.episodes.forEachIndexed { idx, ep ->
-                                    val epOffline = ep.jellyfinItemId?.let { offlineById[it] }
-                                    WatchEpisodeRow(
-                                        episode = ep,
-                                        offlineItem = epOffline,
-                                        enqueuingDownload = ep.jellyfinItemId != null && state.enqueuingDownloadKey == ep.jellyfinItemId,
-                                        togglingWatched = ep.jellyfinItemId != null && state.busyEpisodeWatchedId == ep.jellyfinItemId,
-                                        resolveImageUrl = viewModel::resolveImageUrl,
-                                        playingOnTv = state.playingEpisodeId == ep.jellyfinItemId,
-                                        playEnabled = state.playingEpisodeId == null && !state.playingOnTv,
-                                        onPlayOnPhone = {
-                                            launchPhonePlayer(
-                                                ep.jellyfinItemId,
-                                                state.tmdbId,
-                                                "episode",
-                                                ep.seasonNumber,
-                                                ep.episodeNumber,
+                val episodesCrossfadeKey = when {
+                    state.loadingEpisodes && epData == null -> "loading"
+                    !state.episodesError.isNullOrBlank() && epData == null -> "error"
+                    epData != null && epData.episodes.isNotEmpty() -> "season:${epData.seasonNumber}"
+                    else -> "empty"
+                }
+                if (episodesCrossfadeKey != "empty") {
+                    item(key = "episodes_content") {
+                        PcContentCrossfade(
+                            targetState = episodesCrossfadeKey,
+                            label = "seerrEpisodesCrossfade",
+                        ) { contentState ->
+                            when {
+                                contentState == "loading" -> {
+                                    SeerrEpisodesSkeleton(
+                                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp),
+                                    )
+                                }
+                                contentState == "error" -> {
+                                    Box(modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp)) {
+                                        PcErrorBanner(
+                                            title = "Episodes",
+                                            message = state.episodesError,
+                                            tone = PcTone.Warn,
+                                            actionLabel = "Retry",
+                                            onAction = viewModel::retrySeasonEpisodes,
+                                        )
+                                    }
+                                }
+                                epData != null && epData.episodes.isNotEmpty() -> {
+                                    PcListCard(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 18.dp, vertical = 8.dp),
+                                    ) {
+                                        epData.episodes.forEachIndexed { idx, ep ->
+                                            val epOffline = ep.jellyfinItemId?.let { offlineById[it] }
+                                            WatchEpisodeRow(
+                                                episode = ep,
+                                                offlineItem = epOffline,
+                                                enqueuingDownload = ep.jellyfinItemId != null && state.enqueuingDownloadKey == ep.jellyfinItemId,
+                                                togglingWatched = ep.jellyfinItemId != null && state.busyEpisodeWatchedId == ep.jellyfinItemId,
+                                                resolveImageUrl = viewModel::resolveImageUrl,
+                                                playingOnTv = state.playingEpisodeId == ep.jellyfinItemId,
+                                                playEnabled = state.playingEpisodeId == null && !state.playingOnTv,
+                                                onPlayOnPhone = {
+                                                    launchPhonePlayer(
+                                                        ep.jellyfinItemId,
+                                                        state.tmdbId,
+                                                        "episode",
+                                                        ep.seasonNumber,
+                                                        ep.episodeNumber,
+                                                    )
+                                                },
+                                                onToggleWatched = { viewModel.toggleEpisodeWatched(ep) },
+                                                onDownloadAction = {
+                                                    when (epOffline?.status) {
+                                                        OfflineDownloadStatus.COMPLETED -> pendingDeleteOffline = epOffline
+                                                        OfflineDownloadStatus.DOWNLOADING, OfflineDownloadStatus.QUEUED ->
+                                                            viewModel.pauseOfflineDownload(epOffline.jellyfinItemId)
+                                                        OfflineDownloadStatus.PAUSED, OfflineDownloadStatus.FAILED ->
+                                                            viewModel.resumeOfflineDownload(epOffline.jellyfinItemId)
+                                                        null -> pendingDownloadEpisode = ep
+                                                    }
+                                                },
+                                                onPlayOnTv = { forcePicker ->
+                                                    smartCast.castWithSyncPlay(forcePicker = forcePicker) { picked, withSyncPlay ->
+                                                        val matchingGroup = if (withSyncPlay) state.matchingSyncPlayGroups.firstOrNull()?.groupId else null
+                                                        viewModel.playEpisodeOnTv(
+                                                            episode = ep,
+                                                            sessionId = picked?.sessionId,
+                                                            deviceName = picked?.deviceName,
+                                                            startSyncPlay = withSyncPlay,
+                                                            syncPlayGroupId = matchingGroup,
+                                                        )
+                                                    }
+                                                },
                                             )
-                                        },
-                                        onToggleWatched = { viewModel.toggleEpisodeWatched(ep) },
-                                        onDownloadAction = {
-                                            when (epOffline?.status) {
-                                                OfflineDownloadStatus.COMPLETED -> pendingDeleteOffline = epOffline
-                                                OfflineDownloadStatus.DOWNLOADING, OfflineDownloadStatus.QUEUED ->
-                                                    viewModel.pauseOfflineDownload(epOffline.jellyfinItemId)
-                                                OfflineDownloadStatus.PAUSED, OfflineDownloadStatus.FAILED ->
-                                                    viewModel.resumeOfflineDownload(epOffline.jellyfinItemId)
-                                                null -> pendingDownloadEpisode = ep
-                                            }
-                                        },
-                                        onPlayOnTv = { forcePicker ->
-                                            smartCast.castWithSyncPlay(forcePicker = forcePicker) { picked, withSyncPlay ->
-                                                val matchingGroup = if (withSyncPlay) state.matchingSyncPlayGroups.firstOrNull()?.groupId else null
-                                                viewModel.playEpisodeOnTv(
-                                                    episode = ep,
-                                                    sessionId = picked?.sessionId,
-                                                    deviceName = picked?.deviceName,
-                                                    startSyncPlay = withSyncPlay,
-                                                    syncPlayGroupId = matchingGroup,
+                                            if (idx < epData.episodes.lastIndex) {
+                                                HorizontalDivider(
+                                                    thickness = 0.5.dp,
+                                                    color = colors.hairline,
+                                                    modifier = Modifier.padding(horizontal = 14.dp),
                                                 )
                                             }
-                                        },
-                                    )
-                                    if (idx < epData.episodes.lastIndex) {
-                                        HorizontalDivider(
-                                            thickness = 0.5.dp,
-                                            color = colors.hairline,
-                                            modifier = Modifier.padding(horizontal = 14.dp),
-                                        )
+                                        }
                                     }
                                 }
                             }
@@ -1224,16 +1309,35 @@ fun SeerrDetailScreen(
                                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                             ) {
                                                 SeerrStatusPill(status = season.status)
-                                                Icon(
-                                                    imageVector = if (checked) {
-                                                        Icons.Rounded.CheckBox
-                                                    } else {
-                                                        Icons.Rounded.CheckBoxOutlineBlank
+                                                AnimatedContent(
+                                                    targetState = checked,
+                                                    transitionSpec = {
+                                                        if (reducedMotion) {
+                                                            EnterTransition.None togetherWith ExitTransition.None
+                                                        } else {
+                                                            (scaleIn(
+                                                                initialScale = 0.78f,
+                                                                animationSpec = PcMotion.springSnappy(),
+                                                            ) + fadeIn(tween(PcMotion.FadeFast))) togetherWith
+                                                                (scaleOut(
+                                                                    targetScale = 0.82f,
+                                                                    animationSpec = tween(100),
+                                                                ) + fadeOut(tween(100)))
+                                                        }
                                                     },
-                                                    contentDescription = null,
-                                                    tint = if (checked) colors.accent else colors.textFaint,
-                                                    modifier = Modifier.size(22.dp),
-                                                )
+                                                    label = "seasonCheckbox",
+                                                ) { isChecked ->
+                                                    Icon(
+                                                        imageVector = if (isChecked) {
+                                                            Icons.Rounded.CheckBox
+                                                        } else {
+                                                            Icons.Rounded.CheckBoxOutlineBlank
+                                                        },
+                                                        contentDescription = null,
+                                                        tint = if (isChecked) colors.accent else colors.textFaint,
+                                                        modifier = Modifier.size(22.dp),
+                                                    )
+                                                }
                                             }
                                         }
                                     },
@@ -1815,12 +1919,19 @@ private fun SeerrCastCard(
     onClick: () -> Unit,
 ) {
     val colors = LocalPcColors.current
+    val interactionSource = remember { MutableInteractionSource() }
     Column(
         modifier = Modifier
             .width(108.dp)
+            .pcPressScale(interactionSource = interactionSource, pressedScale = 0.965f)
             .clip(RoundedCornerShape(12.dp))
             .background(colors.surface)
-            .clickable(onClick = onClick),
+            .pcHoverHighlight()
+            .clickable(
+                interactionSource = interactionSource,
+                indication = ripple(),
+                onClick = onClick,
+            ),
     ) {
         Box(
             modifier = Modifier
@@ -1877,12 +1988,19 @@ private fun SeerrRecommendationCard(
 ) {
     val colors = LocalPcColors.current
     val badge = SeerrHelpers.statusBadge(item.status)
+    val interactionSource = remember { MutableInteractionSource() }
     Column(
         modifier = Modifier
             .width(114.dp)
+            .pcPressScale(interactionSource = interactionSource, pressedScale = 0.965f)
             .clip(RoundedCornerShape(12.dp))
             .background(colors.surface)
-            .clickable(onClick = onClick),
+            .pcHoverHighlight()
+            .clickable(
+                interactionSource = interactionSource,
+                indication = ripple(),
+                onClick = onClick,
+            ),
     ) {
         Box(
             modifier = Modifier
@@ -1971,6 +2089,7 @@ private fun SeerrSeasonPickerSheet(
     onDismiss: () -> Unit,
 ) {
     val colors = LocalPcColors.current
+    val reducedMotion = rememberReducedMotion()
 
     PcBottomSheet(
         onDismissRequest = { if (!submitting) onDismiss() },
@@ -2045,16 +2164,35 @@ private fun SeerrSeasonPickerSheet(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
                                     SeerrStatusPill(status = season.status)
-                                    Icon(
-                                        imageVector = if (checked) {
-                                            Icons.Rounded.CheckBox
-                                        } else {
-                                            Icons.Rounded.CheckBoxOutlineBlank
+                                    AnimatedContent(
+                                        targetState = checked,
+                                        transitionSpec = {
+                                            if (reducedMotion) {
+                                                EnterTransition.None togetherWith ExitTransition.None
+                                            } else {
+                                                (scaleIn(
+                                                    initialScale = 0.78f,
+                                                    animationSpec = PcMotion.springSnappy(),
+                                                ) + fadeIn(tween(PcMotion.FadeFast))) togetherWith
+                                                    (scaleOut(
+                                                        targetScale = 0.82f,
+                                                        animationSpec = tween(100),
+                                                    ) + fadeOut(tween(100)))
+                                            }
                                         },
-                                        contentDescription = null,
-                                        tint = if (checked) colors.accent else colors.textFaint,
-                                        modifier = Modifier.size(22.dp),
-                                    )
+                                        label = "sheetSeasonCheckbox",
+                                    ) { isChecked ->
+                                        Icon(
+                                            imageVector = if (isChecked) {
+                                                Icons.Rounded.CheckBox
+                                            } else {
+                                                Icons.Rounded.CheckBoxOutlineBlank
+                                            },
+                                            contentDescription = null,
+                                            tint = if (isChecked) colors.accent else colors.textFaint,
+                                            modifier = Modifier.size(22.dp),
+                                        )
+                                    }
                                 }
                             }
                         },
@@ -2098,7 +2236,9 @@ private fun WatchActiveDownloadCard(
     val colors = LocalPcColors.current
     val pct = download.percent.roundToInt().coerceIn(0, 100)
     val barColor = if (download.status == "warning") colors.warn else colors.accent
-    val statusLabel = when (download.status.lowercase()) {
+    val statusLower = download.status.lowercase()
+    val isLiveDownloading = statusLower == "downloading" || statusLower == "importing"
+    val statusLabel = when (statusLower) {
         "importing" -> "Importing"
         "queued" -> "Queued"
         "paused" -> "Paused"
@@ -2112,8 +2252,7 @@ private fun WatchActiveDownloadCard(
             append(download.episodeLabel)
         }
     }
-    val subParts = buildList {
-        add("$pct%")
+    val subSuffix = buildList {
         if (!download.eta.isNullOrBlank()) add("${download.eta} left")
         if (download.sizeLeft > 0L) add("${SeerrHelpers.formatDownloadBytes(download.sizeLeft)} remaining")
     }.joinToString(" · ")
@@ -2138,21 +2277,50 @@ private fun WatchActiveDownloadCard(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    Text(
-                        text = headerTitle,
-                        color = colors.text,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = subParts,
-                        color = colors.textDim,
-                        style = TabularNumStyle.copy(fontSize = 12.sp),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = headerTitle,
+                            color = colors.text,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (isLiveDownloading) {
+                            BreathingDot(
+                                color = barColor,
+                                size = 6.dp,
+                                breathing = true,
+                            )
+                        }
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        RollingNumberText(
+                            text = "$pct%",
+                            color = barColor,
+                            style = TabularNumStyle.copy(
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            label = "activeDownloadPct",
+                        )
+                        if (subSuffix.isNotEmpty()) {
+                            Text(
+                                text = "· $subSuffix",
+                                color = colors.textDim,
+                                style = TabularNumStyle.copy(fontSize = 12.sp),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                 }
             }
             PcProgressBar(
@@ -2180,6 +2348,7 @@ private fun WatchEpisodeRow(
     onPlayOnTv: (forcePicker: Boolean) -> Unit,
 ) {
     val colors = LocalPcColors.current
+    val reducedMotion = rememberReducedMotion()
     val stillUrl = resolveImageUrl(episode.still)
     val runtimeStr = SeerrHelpers.formatRuntime(episode.runtimeMinutes)
     val isOfflineReady = offlineItem?.isCompleted == true
@@ -2201,13 +2370,20 @@ private fun WatchEpisodeRow(
             else -> SeerrHelpers.formatDate(episode.airDate)?.let { add(it) }
         }
     }.joinToString(" · ")
+    val rowInteraction = remember { MutableInteractionSource() }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .then(
                 if (canPlay) {
-                    Modifier.clickable(onClick = onPlayOnPhone)
+                    Modifier
+                        .pcPressScale(interactionSource = rowInteraction, pressedScale = 0.985f)
+                        .clickable(
+                            interactionSource = rowInteraction,
+                            indication = ripple(),
+                            onClick = onPlayOnPhone,
+                        )
                 } else {
                     Modifier
                 },
@@ -2262,43 +2438,75 @@ private fun WatchEpisodeRow(
                         )
                     }
                 }
-                if (episode.played) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(4.dp)
-                            .size(18.dp)
-                            .clip(CircleShape)
-                            .background(colors.mediaChip),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.CheckCircle,
-                            contentDescription = "Watched",
-                            tint = colors.ok,
-                            modifier = Modifier.size(14.dp),
-                        )
-                    }
-                } else if (episode.available) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(5.dp)
-                            .size(12.dp)
-                            .clip(CircleShape)
-                            .background(colors.mediaChip),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(6.dp)
-                                .clip(CircleShape)
-                                .background(colors.ok),
-                        )
+                val epBadgeState = when {
+                    episode.played -> 2
+                    episode.available -> 1
+                    else -> 0
+                }
+                AnimatedContent(
+                    targetState = epBadgeState,
+                    transitionSpec = {
+                        if (reducedMotion) {
+                            EnterTransition.None togetherWith ExitTransition.None
+                        } else {
+                            (scaleIn(
+                                initialScale = 0.7f,
+                                animationSpec = PcMotion.springSnappy(),
+                            ) + fadeIn(tween(PcMotion.FadeFast))) togetherWith
+                                (scaleOut(
+                                    targetScale = 0.75f,
+                                    animationSpec = tween(100),
+                                ) + fadeOut(tween(100)))
+                        }
+                    },
+                    label = "episodeThumbBadge",
+                    modifier = Modifier.align(Alignment.TopEnd),
+                ) { badgeKind ->
+                    when (badgeKind) {
+                        2 -> {
+                            Box(
+                                modifier = Modifier
+                                    .padding(4.dp)
+                                    .size(18.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.mediaChip),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CheckCircle,
+                                    contentDescription = "Watched",
+                                    tint = colors.ok,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
+                        }
+                        1 -> {
+                            Box(
+                                modifier = Modifier
+                                    .padding(5.dp)
+                                    .size(12.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.mediaChip),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(colors.ok),
+                                )
+                            }
+                        }
+                        else -> Unit
                     }
                 }
                 if (episode.progressPct > 0.0 && !episode.played) {
-                    val frac = (episode.progressPct / 100.0).toFloat().coerceIn(0.04f, 1f)
+                    val targetFrac = (episode.progressPct / 100.0).toFloat().coerceIn(0.04f, 1f)
+                    val animatedFrac by animateFloatAsState(
+                        targetValue = targetFrac,
+                        animationSpec = PcMotion.floatSpec(PcMotion.MeterDuration, reducedMotion),
+                        label = "episodeProgressFrac",
+                    )
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomStart)
@@ -2308,7 +2516,7 @@ private fun WatchEpisodeRow(
                     ) {
                         Box(
                             modifier = Modifier
-                                .fillMaxWidth(frac)
+                                .fillMaxWidth(animatedFrac)
                                 .fillMaxHeight()
                                 .background(colors.accent),
                         )
@@ -2349,42 +2557,119 @@ private fun WatchEpisodeRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     if (episode.available && !episode.jellyfinItemId.isNullOrBlank()) {
+                        val watchedInteraction = remember { MutableInteractionSource() }
+                        var prevPlayed by remember(episode.jellyfinItemId) { mutableStateOf(episode.played) }
+                        val watchedPopScale = remember(episode.jellyfinItemId) { Animatable(1f) }
+                        LaunchedEffect(episode.played, reducedMotion) {
+                            if (episode.played && !prevPlayed && !reducedMotion) {
+                                watchedPopScale.snapTo(0.86f)
+                                watchedPopScale.animateTo(
+                                    targetValue = 1.18f,
+                                    animationSpec = spring(
+                                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                                        stiffness = Spring.StiffnessMedium,
+                                    ),
+                                )
+                                watchedPopScale.animateTo(
+                                    targetValue = 1f,
+                                    animationSpec = PcMotion.SpringSnappy,
+                                )
+                            } else if (reducedMotion) {
+                                watchedPopScale.snapTo(1f)
+                            }
+                            prevPlayed = episode.played
+                        }
+                        val watchedBg by animateColorAsState(
+                            targetValue = if (episode.played) colors.okSoft else colors.surfaceRaised,
+                            animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                            label = "epWatchedBg",
+                        )
+                        val watchedTint by animateColorAsState(
+                            targetValue = if (episode.played) colors.ok else colors.textDim,
+                            animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                            label = "epWatchedTint",
+                        )
                         Box(
                             modifier = Modifier
                                 .size(34.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (episode.played) colors.accentSoft else colors.surfaceRaised,
+                                .pcPressScale(
+                                    interactionSource = watchedInteraction,
+                                    pressedScale = 0.90f,
+                                    enabled = !togglingWatched,
                                 )
-                                .clickable(enabled = !togglingWatched, onClick = onToggleWatched),
+                                .graphicsLayer {
+                                    scaleX = watchedPopScale.value
+                                    scaleY = watchedPopScale.value
+                                }
+                                .clip(CircleShape)
+                                .background(watchedBg)
+                                .clickable(
+                                    enabled = !togglingWatched,
+                                    interactionSource = watchedInteraction,
+                                    indication = ripple(),
+                                    onClick = onToggleWatched,
+                                ),
                             contentAlignment = Alignment.Center,
                         ) {
-                            if (togglingWatched) {
-                                CircularProgressIndicator(
-                                    color = colors.accent,
-                                    strokeWidth = 2.dp,
-                                    modifier = Modifier.size(15.dp),
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Rounded.CheckCircle,
-                                    contentDescription = if (episode.played) "Mark unwatched" else "Mark watched",
-                                    tint = if (episode.played) colors.ok else colors.textDim,
-                                    modifier = Modifier.size(17.dp),
-                                )
+                            AnimatedContent(
+                                targetState = togglingWatched to episode.played,
+                                transitionSpec = {
+                                    if (reducedMotion) {
+                                        EnterTransition.None togetherWith ExitTransition.None
+                                    } else {
+                                        (scaleIn(
+                                            initialScale = 0.72f,
+                                            animationSpec = PcMotion.springSnappy(),
+                                        ) + fadeIn(tween(PcMotion.FadeFast))) togetherWith
+                                            (scaleOut(
+                                                targetScale = 0.78f,
+                                                animationSpec = tween(100),
+                                            ) + fadeOut(tween(100)))
+                                    }
+                                },
+                                label = "epWatchedIcon",
+                            ) { (isBusy, isPlayed) ->
+                                if (isBusy) {
+                                    CircularProgressIndicator(
+                                        color = colors.accent,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = if (isPlayed) Icons.Rounded.CheckCircle else Icons.Rounded.Check,
+                                        contentDescription = if (isPlayed) "Mark unwatched" else "Mark watched",
+                                        tint = watchedTint,
+                                        modifier = Modifier.size(17.dp),
+                                    )
+                                }
                             }
                         }
                     }
 
                     // Download / Progress / Downloaded action button
+                    val dlInteraction = remember { MutableInteractionSource() }
+                    val dlBg by animateColorAsState(
+                        targetValue = if (isOfflineReady) colors.accentSoft else colors.surfaceRaised,
+                        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                        label = "epDlBg",
+                    )
                     Box(
                         modifier = Modifier
                             .size(34.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (isOfflineReady) colors.accentSoft else colors.surfaceRaised,
+                            .pcPressScale(
+                                interactionSource = dlInteraction,
+                                pressedScale = 0.90f,
+                                enabled = !enqueuingDownload,
                             )
-                            .clickable(enabled = !enqueuingDownload, onClick = onDownloadAction),
+                            .clip(CircleShape)
+                            .background(dlBg)
+                            .clickable(
+                                enabled = !enqueuingDownload,
+                                interactionSource = dlInteraction,
+                                indication = ripple(),
+                                onClick = onDownloadAction,
+                            ),
                         contentAlignment = Alignment.Center,
                     ) {
                         when {
@@ -2447,15 +2732,23 @@ private fun WatchEpisodeRow(
 
                     // Play on TV action button (tap = smart cast, long-press / right-click = pick TV)
                     if (episode.available && !episode.jellyfinItemId.isNullOrBlank()) {
+                        val tvInteraction = remember { MutableInteractionSource() }
                         Box(
                             modifier = Modifier
                                 .size(34.dp)
+                                .pcPressScale(
+                                    interactionSource = tvInteraction,
+                                    pressedScale = 0.90f,
+                                    enabled = playEnabled,
+                                )
                                 .clip(CircleShape)
                                 .background(colors.surfaceRaised)
                                 .pcHoverHighlight(enabled = playEnabled)
                                 .onSecondaryClick(enabled = playEnabled) { onPlayOnTv(true) }
                                 .combinedClickable(
                                     enabled = playEnabled,
+                                    interactionSource = tvInteraction,
+                                    indication = ripple(),
                                     onClick = { onPlayOnTv(false) },
                                     onLongClick = { onPlayOnTv(true) },
                                 ),
@@ -2514,13 +2807,20 @@ private fun WatchTogetherJoinRow(
         add(group.state)
     }.joinToString(" · ")
 
+    val interactionSource = remember { MutableInteractionSource() }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .pcPressScale(interactionSource = interactionSource, pressedScale = 0.98f)
             .clip(RoundedCornerShape(16.dp))
             .background(colors.surface)
             .pcHoverHighlight()
-            .clickable(onClick = onClick)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = ripple(),
+                onClick = onClick,
+            )
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -2539,11 +2839,10 @@ private fun WatchTogetherJoinRow(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(dotColor),
+                BreathingDot(
+                    color = dotColor,
+                    size = 7.dp,
+                    breathing = group.parsedState == SyncPlayGroupState.PLAYING,
                 )
                 Text(
                     text = "Watch together",
@@ -2644,7 +2943,44 @@ private fun GDriveArchiveRestoreCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (subtitle.isNotBlank()) {
+                    if (activeJob != null && activeJob.status != "queued") {
+                        val restorePct = activeJob.pct.roundToInt().coerceIn(0, 100)
+                        val restoreSuffix = buildList {
+                            if (activeJob.speedBps > 0L) add(WatchOfflineHelpers.formatSpeed(activeJob.speedBps))
+                            activeJob.etaS?.takeIf { it > 0L }?.let { sec ->
+                                val mins = (sec + 59L) / 60L
+                                add("${mins}m left")
+                            }
+                        }.joinToString(" · ")
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = "Restoring",
+                                color = colors.textDim,
+                                style = TabularNumStyle.copy(fontSize = 12.5.sp),
+                            )
+                            RollingNumberText(
+                                text = "$restorePct%",
+                                color = colors.accent,
+                                style = TabularNumStyle.copy(
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                                label = "gdriveRestorePct",
+                            )
+                            if (restoreSuffix.isNotEmpty()) {
+                                Text(
+                                    text = "· $restoreSuffix",
+                                    color = colors.textDim,
+                                    style = TabularNumStyle.copy(fontSize = 12.5.sp),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    } else if (subtitle.isNotBlank()) {
                         Text(
                             text = subtitle,
                             color = colors.textDim,
@@ -2721,11 +3057,16 @@ private fun DownloadQualitySheet(
             ) {
                 WatchDownloadProfile.entries.forEachIndexed { idx, prof ->
                     val isDefault = prof.wire.equals(preferredProfile, ignoreCase = true)
+                    val profInteraction = remember { MutableInteractionSource() }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .pcPressScale(interactionSource = profInteraction, pressedScale = 0.98f)
                             .heightIn(min = 56.dp)
-                            .clickable { onSelect(prof) }
+                            .clickable(
+                                interactionSource = profInteraction,
+                                indication = ripple(),
+                            ) { onSelect(prof) }
                             .padding(horizontal = 14.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -2787,13 +3128,21 @@ private fun DetailPrimaryTvPlayButton(
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalPcColors.current
+    val reducedMotion = rememberReducedMotion()
     val isClickable = enabled && !busy
     val bg = if (enabled) colors.accent else colors.surfaceRaised
     val fg = if (enabled) colors.onAccent else colors.textFaint
     val shape = RoundedCornerShape(12.dp)
+    val playInteraction = remember { MutableInteractionSource() }
+    val switcherInteraction = remember { MutableInteractionSource() }
 
     Row(
         modifier = modifier
+            .pcPressScale(
+                interactionSource = playInteraction,
+                pressedScale = 0.97f,
+                enabled = isClickable,
+            )
             .height(48.dp)
             .clip(shape)
             .background(bg)
@@ -2809,6 +3158,8 @@ private fun DetailPrimaryTvPlayButton(
                 .combinedClickable(
                     enabled = isClickable,
                     role = Role.Button,
+                    interactionSource = playInteraction,
+                    indication = ripple(),
                     onClick = onClick,
                     onLongClick = onOpenPicker,
                 )
@@ -2816,19 +3167,38 @@ private fun DetailPrimaryTvPlayButton(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
         ) {
-            if (busy) {
-                CircularProgressIndicator(
-                    color = fg,
-                    strokeWidth = 2.dp,
-                    modifier = Modifier.size(18.dp),
-                )
-            } else {
-                Icon(
-                    imageVector = if (sentStatus) Icons.Rounded.Check else Icons.Rounded.Tv,
-                    contentDescription = null,
-                    tint = fg,
-                    modifier = Modifier.size(19.dp),
-                )
+            AnimatedContent(
+                targetState = busy to sentStatus,
+                transitionSpec = {
+                    if (reducedMotion) {
+                        EnterTransition.None togetherWith ExitTransition.None
+                    } else {
+                        (scaleIn(
+                            initialScale = 0.78f,
+                            animationSpec = PcMotion.springSnappy(),
+                        ) + fadeIn(tween(PcMotion.FadeFast))) togetherWith
+                            (scaleOut(
+                                targetScale = 0.82f,
+                                animationSpec = tween(100),
+                            ) + fadeOut(tween(100)))
+                    }
+                },
+                label = "detailPrimaryTvIcon",
+            ) { (isBusy, isSent) ->
+                if (isBusy) {
+                    CircularProgressIndicator(
+                        color = fg,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(18.dp),
+                    )
+                } else {
+                    Icon(
+                        imageVector = if (isSent) Icons.Rounded.Check else Icons.Rounded.Tv,
+                        contentDescription = null,
+                        tint = fg,
+                        modifier = Modifier.size(19.dp),
+                    )
+                }
             }
             Text(
                 text = label,
@@ -2850,10 +3220,17 @@ private fun DetailPrimaryTvPlayButton(
                 modifier = Modifier
                     .width(42.dp)
                     .fillMaxHeight()
+                    .pcPressScale(
+                        interactionSource = switcherInteraction,
+                        pressedScale = 0.94f,
+                        enabled = isClickable,
+                    )
                     .pcHoverHighlight(enabled = isClickable)
                     .clickable(
                         enabled = isClickable,
                         role = Role.Button,
+                        interactionSource = switcherInteraction,
+                        indication = ripple(),
                         onClick = onOpenPicker,
                     ),
                 contentAlignment = Alignment.Center,
@@ -2869,6 +3246,13 @@ private fun DetailPrimaryTvPlayButton(
     }
 }
 
+private data class DetailActionIconVisual(
+    val busy: Boolean,
+    val hasProgress: Boolean,
+    val icon: ImageVector,
+    val active: Boolean,
+)
+
 @Composable
 private fun DetailActionStripItem(
     label: String,
@@ -2879,26 +3263,75 @@ private fun DetailActionStripItem(
     busy: Boolean = false,
     progressFraction: Float? = null,
     enabled: Boolean = true,
+    mintPopFeedback: Boolean = false,
 ) {
     val colors = LocalPcColors.current
-    val iconTint = when {
+    val reducedMotion = rememberReducedMotion()
+    val interactionSource = remember { MutableInteractionSource() }
+    val activeColor = if (mintPopFeedback) colors.ok else colors.accent
+    val targetIconTint = when {
         !enabled -> colors.textFaint
-        active -> colors.accent
+        active -> activeColor
         else -> colors.text
     }
-    val labelColor = when {
+    val targetLabelColor = when {
         !enabled -> colors.textFaint
-        active -> colors.accent
+        active -> activeColor
         else -> colors.textDim
     }
+    val iconTint by animateColorAsState(
+        targetValue = targetIconTint,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "detailActionIconTint",
+    )
+    val labelColor by animateColorAsState(
+        targetValue = targetLabelColor,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "detailActionLabelColor",
+    )
+
+    var prevActive by remember { mutableStateOf(active) }
+    val popScale = remember { Animatable(1f) }
+    LaunchedEffect(active, mintPopFeedback, reducedMotion) {
+        if (mintPopFeedback && active && !prevActive && !reducedMotion) {
+            popScale.snapTo(0.84f)
+            popScale.animateTo(
+                targetValue = 1.20f,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                    stiffness = Spring.StiffnessMedium,
+                ),
+            )
+            popScale.animateTo(
+                targetValue = 1f,
+                animationSpec = PcMotion.SpringSnappy,
+            )
+        } else if (reducedMotion) {
+            popScale.snapTo(1f)
+        }
+        prevActive = active
+    }
+
+    val haloBg by animateColorAsState(
+        targetValue = if (mintPopFeedback && active) colors.okSoft else Color.Transparent,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, reducedMotion),
+        label = "detailActionHalo",
+    )
 
     Column(
         modifier = modifier
+            .pcPressScale(
+                interactionSource = interactionSource,
+                pressedScale = 0.94f,
+                enabled = enabled && !busy,
+            )
             .clip(RoundedCornerShape(10.dp))
             .pcHoverHighlight(enabled = enabled && !busy)
             .clickable(
                 enabled = enabled && !busy,
                 role = Role.Button,
+                interactionSource = interactionSource,
+                indication = ripple(),
                 onClick = onClick,
             )
             .padding(vertical = 8.dp, horizontal = 4.dp),
@@ -2906,39 +3339,80 @@ private fun DetailActionStripItem(
         verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
         Box(
-            modifier = Modifier.size(24.dp),
+            modifier = Modifier
+                .size(28.dp)
+                .graphicsLayer {
+                    scaleX = popScale.value
+                    scaleY = popScale.value
+                }
+                .clip(CircleShape)
+                .background(haloBg),
             contentAlignment = Alignment.Center,
         ) {
-            when {
-                busy -> {
-                    CircularProgressIndicator(
-                        color = colors.accent,
-                        strokeWidth = 2.dp,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-                progressFraction != null -> {
-                    CircularProgressIndicator(
-                        progress = { progressFraction.coerceIn(0.05f, 1f) },
-                        color = colors.accent,
-                        trackColor = colors.meterTrack,
-                        strokeWidth = 2.dp,
-                        modifier = Modifier.size(22.dp),
-                    )
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = null,
-                        tint = colors.accent,
-                        modifier = Modifier.size(12.dp),
-                    )
-                }
-                else -> {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = null,
-                        tint = iconTint,
-                        modifier = Modifier.size(22.dp),
-                    )
+            val iconVisual = DetailActionIconVisual(
+                busy = busy,
+                hasProgress = progressFraction != null,
+                icon = icon,
+                active = active,
+            )
+            AnimatedContent(
+                targetState = iconVisual,
+                contentKey = { v ->
+                    when {
+                        v.busy -> "busy"
+                        v.hasProgress -> "progress"
+                        else -> "icon:${v.icon.name}:${v.active}"
+                    }
+                },
+                transitionSpec = {
+                    if (reducedMotion) {
+                        EnterTransition.None togetherWith ExitTransition.None
+                    } else {
+                        (scaleIn(
+                            initialScale = 0.72f,
+                            animationSpec = PcMotion.springSnappy(),
+                        ) + fadeIn(tween(PcMotion.FadeFast))) togetherWith
+                            (scaleOut(
+                                targetScale = 0.78f,
+                                animationSpec = tween(100),
+                            ) + fadeOut(tween(100)))
+                    }
+                },
+                label = "detailActionIconMorph",
+            ) { visual ->
+                when {
+                    visual.busy -> {
+                        CircularProgressIndicator(
+                            color = colors.accent,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    visual.hasProgress -> {
+                        Box(contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator(
+                                progress = { (progressFraction ?: 0.05f).coerceIn(0.05f, 1f) },
+                                color = colors.accent,
+                                trackColor = colors.meterTrack,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(22.dp),
+                            )
+                            Icon(
+                                imageVector = visual.icon,
+                                contentDescription = null,
+                                tint = colors.accent,
+                                modifier = Modifier.size(12.dp),
+                            )
+                        }
+                    }
+                    else -> {
+                        Icon(
+                            imageVector = visual.icon,
+                            contentDescription = null,
+                            tint = iconTint,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
                 }
             }
         }
@@ -2952,5 +3426,101 @@ private fun DetailActionStripItem(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+    }
+}
+
+@Composable
+private fun SeerrDetailContentSkeleton(
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalPcColors.current
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .width(74.dp)
+                .height(12.dp)
+                .clip(RoundedCornerShape(4.dp))
+                .background(colors.surfaceRaised),
+        )
+        PcCard(modifier = Modifier.fillMaxWidth()) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(0.95f)
+                        .height(12.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(colors.surfaceRaised),
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(0.88f)
+                        .height(12.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(colors.surfaceRaised),
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(0.64f)
+                        .height(12.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(colors.surfaceRaised),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SeerrEpisodesSkeleton(
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalPcColors.current
+    PcListCard(modifier = modifier.fillMaxWidth()) {
+        repeat(3) { idx ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(114.dp)
+                        .aspectRatio(16f / 9f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.surfaceRaised),
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(0.75f)
+                            .height(13.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(colors.surfaceRaised),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(0.45f)
+                            .height(10.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(colors.surfaceRaised),
+                    )
+                }
+            }
+            if (idx < 2) {
+                HorizontalDivider(
+                    thickness = 0.5.dp,
+                    color = colors.hairline,
+                    modifier = Modifier.padding(horizontal = 14.dp),
+                )
+            }
+        }
     }
 }

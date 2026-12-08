@@ -1,10 +1,16 @@
 package com.neekhar.pccontrol.feature.tvremote
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -12,6 +18,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -56,6 +64,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -70,6 +79,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -88,18 +98,24 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.PcDimens
+import com.neekhar.pccontrol.core.ui.PcAnimatedVisibility
+import com.neekhar.pccontrol.core.ui.PcBannerVisibility
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcCard
 import com.neekhar.pccontrol.core.ui.PcCompactTextField
 import com.neekhar.pccontrol.core.ui.PcConfirmDialog
+import com.neekhar.pccontrol.core.ui.PcContentCrossfade
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
+import com.neekhar.pccontrol.core.ui.PcMotion
 import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
 import com.neekhar.pccontrol.core.ui.PcSegmentedControl
 import com.neekhar.pccontrol.core.ui.PcStatusDot
 import com.neekhar.pccontrol.core.ui.PcTone
 import com.neekhar.pccontrol.core.ui.pcPointerHand
+import com.neekhar.pccontrol.core.ui.pcPressScale
+import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -203,12 +219,17 @@ fun ProjectorRemotePanel(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        if (!errorMessage.isNullOrBlank()) {
-            PcErrorBanner(
-                title = "Projector remote",
-                message = errorMessage,
-                tone = PcTone.Warn,
-            )
+        PcBannerVisibility(
+            visible = !errorMessage.isNullOrBlank(),
+            label = "projectorRemoteError",
+        ) {
+            if (!errorMessage.isNullOrBlank()) {
+                PcErrorBanner(
+                    title = "Projector remote",
+                    message = errorMessage,
+                    tone = PcTone.Warn,
+                )
+            }
         }
 
         // 1. Inline Pairing Card (shown only when not yet paired; connected status lives in the top-right TV header)
@@ -248,14 +269,19 @@ fun ProjectorRemotePanel(
         )
 
         // 3. Tactile D-pad or Trackpad surface
-        if (inputMode == ProjectorRemoteInputMode.DPAD) {
-            ProjectorDpadCard(
-                onSendKey = onSendKey,
-            )
-        } else {
-            ProjectorTrackpadCard(
-                onSendKey = onSendKey,
-            )
+        PcContentCrossfade(
+            targetState = inputMode,
+            label = "projectorInputModeCrossfade",
+        ) { mode ->
+            if (mode == ProjectorRemoteInputMode.DPAD) {
+                ProjectorDpadCard(
+                    onSendKey = onSendKey,
+                )
+            } else {
+                ProjectorTrackpadCard(
+                    onSendKey = onSendKey,
+                )
+            }
         }
 
         // 4. Navigation & Hardware Controls
@@ -270,10 +296,9 @@ fun ProjectorRemotePanel(
         )
 
         // 5. Expandable Phone Keyboard bar
-        AnimatedVisibility(
+        PcAnimatedVisibility(
             visible = showKeyboard,
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut(),
+            label = "projectorKeyboardBar",
         ) {
             ProjectorKeyboardBar(
                 value = textInput,
@@ -305,24 +330,47 @@ fun ProjectorRemotePanel(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                val reducedMotion = rememberReducedMotion()
                 val activePkg = remoteStatus?.currentApp?.trim()?.lowercase()
                 QUICK_LAUNCH_APPS.forEach { app ->
                     val isActive = activePkg != null && app.packages.any { it.equals(activePkg, ignoreCase = true) }
                     val isLaunching = launchingApp == app.id
-                    val bg = if (isActive) colors.accentSoft else colors.surface
-                    val borderColor = if (isActive) colors.accent.copy(alpha = 0.45f) else colors.hairline
-                    val contentTint = if (isActive) colors.accent else colors.text
+                    val appInteraction = remember(app.id) { MutableInteractionSource() }
+                    val appPressed by appInteraction.collectIsPressedAsState()
+                    val bg by animateColorAsState(
+                        targetValue = if (isActive) colors.accentSoft else colors.surface,
+                        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                        label = "quickLaunchBg",
+                    )
+                    val borderColor by animateColorAsState(
+                        targetValue = if (isActive) colors.accent.copy(alpha = 0.45f) else colors.hairline,
+                        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                        label = "quickLaunchBorder",
+                    )
+                    val contentTint by animateColorAsState(
+                        targetValue = if (isActive) colors.accent else colors.text,
+                        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                        label = "quickLaunchTint",
+                    )
                     Row(
                         modifier = Modifier
                             .weight(1f)
+                            .pcPressScale(
+                                interactionSource = appInteraction,
+                                pressedScale = 0.96f,
+                                enabled = launchingApp == null,
+                            )
                             .defaultMinSize(minHeight = 48.dp)
                             .clip(RoundedCornerShape(PcDimens.RadiusLg))
                             .background(bg)
+                            .tvRadialPressOverlay(pressed = appPressed, color = colors.accent, maxAlpha = 0.16f)
                             .border(0.5.dp, borderColor, RoundedCornerShape(PcDimens.RadiusLg))
                             .pcPointerHand()
                             .clickable(
                                 enabled = launchingApp == null,
                                 role = Role.Button,
+                                interactionSource = appInteraction,
+                                indication = ripple(),
                             ) {
                                 onLaunchApp(app.id)
                             }
@@ -636,13 +684,53 @@ private fun DpadDirectionTarget(
 ) {
     val colors = LocalPcColors.current
     val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val reducedMotion = rememberReducedMotion()
     val currentOnSendKey by rememberUpdatedState(onSendKey)
     var pressed by remember { mutableStateOf(false) }
 
+    val pressScale by animateFloatAsState(
+        targetValue = if (pressed && !reducedMotion) 0.93f else 1f,
+        animationSpec = PcMotion.snappySpec(reducedMotion),
+        label = "dpadDirScale",
+    )
+    val (nudgeX, nudgeY) = TvRemoteMotionMath.dpadPressNudgeDp(
+        keyCode = keyCode,
+        pressed = pressed,
+        reducedMotion = reducedMotion,
+    )
+    val animNudgeX by animateFloatAsState(
+        targetValue = nudgeX,
+        animationSpec = PcMotion.snappySpec(reducedMotion),
+        label = "dpadNudgeX",
+    )
+    val animNudgeY by animateFloatAsState(
+        targetValue = nudgeY,
+        animationSpec = PcMotion.snappySpec(reducedMotion),
+        label = "dpadNudgeY",
+    )
+    val iconTint by animateColorAsState(
+        targetValue = if (pressed) colors.accent else colors.text,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "dpadDirTint",
+    )
+    val pressBg by animateColorAsState(
+        targetValue = if (pressed) colors.text.copy(alpha = 0.08f) else colors.surfaceRaised.copy(alpha = 0f),
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "dpadDirBg",
+    )
+
     Box(
         modifier = modifier
+            .graphicsLayer {
+                scaleX = pressScale
+                scaleY = pressScale
+                translationX = with(density) { animNudgeX.dp.toPx() }
+                translationY = with(density) { animNudgeY.dp.toPx() }
+            }
             .clip(RoundedCornerShape(24.dp))
-            .background(if (pressed) colors.text.copy(alpha = 0.10f) else colors.surfaceRaised.copy(alpha = 0f))
+            .background(pressBg)
+            .tvRadialPressOverlay(pressed = pressed, color = colors.accent, maxAlpha = 0.24f)
             .pcPointerHand()
             .pointerInput(keyCode) {
                 awaitEachGesture {
@@ -675,7 +763,7 @@ private fun DpadDirectionTarget(
         Icon(
             imageVector = icon,
             contentDescription = contentDescription,
-            tint = if (pressed) colors.accent else colors.text,
+            tint = iconTint,
             modifier = Modifier.size(32.dp),
         )
     }
@@ -688,16 +776,43 @@ private fun DpadCenterOkButton(
 ) {
     val colors = LocalPcColors.current
     val haptic = LocalHapticFeedback.current
+    val reducedMotion = rememberReducedMotion()
     val currentOnSendKey by rememberUpdatedState(onSendKey)
     var pressed by remember { mutableStateOf(false) }
 
+    val pressScale by animateFloatAsState(
+        targetValue = if (pressed && !reducedMotion) 0.92f else 1f,
+        animationSpec = PcMotion.snappySpec(reducedMotion),
+        label = "dpadOkScale",
+    )
+    val bgColor by animateColorAsState(
+        targetValue = if (pressed) colors.accentSoft else colors.surface,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "dpadOkBg",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (pressed) colors.accent else colors.hairline,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "dpadOkBorder",
+    )
+    val labelColor by animateColorAsState(
+        targetValue = if (pressed) colors.accent else colors.text,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "dpadOkLabel",
+    )
+
     Box(
         modifier = modifier
+            .graphicsLayer {
+                scaleX = pressScale
+                scaleY = pressScale
+            }
             .clip(CircleShape)
-            .background(if (pressed) colors.accentSoft else colors.surface)
+            .background(bgColor)
+            .tvRadialPressOverlay(pressed = pressed, color = colors.accent, maxAlpha = 0.28f)
             .border(
                 width = if (pressed) 1.dp else 0.75.dp,
-                color = if (pressed) colors.accent else colors.hairline,
+                color = borderColor,
                 shape = CircleShape,
             )
             .pcPointerHand()
@@ -731,7 +846,7 @@ private fun DpadCenterOkButton(
     ) {
         Text(
             text = "OK",
-            color = if (pressed) colors.accent else colors.text,
+            color = labelColor,
             fontSize = 16.sp,
             fontWeight = FontWeight.SemiBold,
         )
@@ -932,24 +1047,62 @@ private fun ProjectorHardwareRow(
                     thickness = 0.5.dp,
                     color = colors.hairline,
                 )
+                val muteInteraction = remember { MutableInteractionSource() }
+                val mutePressed by muteInteraction.collectIsPressedAsState()
+                val reducedMotion = rememberReducedMotion()
+                val muteBg by animateColorAsState(
+                    targetValue = if (isMuted) colors.accentSoft else colors.surface,
+                    animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                    label = "projMuteBg",
+                )
+                val muteTint by animateColorAsState(
+                    targetValue = if (isMuted) colors.accent else colors.textDim,
+                    animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                    label = "projMuteTint",
+                )
                 Box(
                     modifier = Modifier
                         .weight(0.9f)
                         .fillMaxHeight()
-                        .background(if (isMuted) colors.accentSoft else colors.surface)
+                        .pcPressScale(interactionSource = muteInteraction, pressedScale = 0.94f)
+                        .background(muteBg)
+                        .tvRadialPressOverlay(pressed = mutePressed, color = colors.accent, maxAlpha = 0.22f)
                         .pcPointerHand()
-                        .clickable(role = Role.Button) {
+                        .clickable(
+                            role = Role.Button,
+                            interactionSource = muteInteraction,
+                            indication = ripple(),
+                        ) {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onSendKey("MUTE", "SHORT")
                         },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(
-                        imageVector = if (isMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
-                        contentDescription = if (isMuted) "Unmute" else "Mute",
-                        tint = if (isMuted) colors.accent else colors.textDim,
-                        modifier = Modifier.size(20.dp),
-                    )
+                    AnimatedContent(
+                        targetState = isMuted,
+                        transitionSpec = {
+                            if (reducedMotion) {
+                                EnterTransition.None togetherWith ExitTransition.None
+                            } else {
+                                (scaleIn(
+                                    initialScale = 0.78f,
+                                    animationSpec = PcMotion.springSnappy(),
+                                ) + fadeIn(tween(PcMotion.FadeFast))) togetherWith
+                                    (scaleOut(
+                                        targetScale = 0.82f,
+                                        animationSpec = tween(100),
+                                    ) + fadeOut(tween(100)))
+                            }
+                        },
+                        label = "projMuteIcon",
+                    ) { muted ->
+                        Icon(
+                            imageVector = if (muted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                            contentDescription = if (muted) "Unmute" else "Mute",
+                            tint = muteTint,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
                 }
                 VerticalDivider(
                     modifier = Modifier.height(24.dp),
@@ -1000,18 +1153,45 @@ private fun RemoteCompactIconButton(
     busy: Boolean = false,
 ) {
     val colors = LocalPcColors.current
-    val bg = if (highlighted) colors.accentSoft else colors.surface
-    val border = if (highlighted) colors.accent.copy(alpha = 0.45f) else colors.hairline
-    val tint = if (highlighted) colors.accent else colors.text
+    val reducedMotion = rememberReducedMotion()
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val bg by animateColorAsState(
+        targetValue = if (highlighted) colors.accentSoft else colors.surface,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "remoteCompactBg",
+    )
+    val border by animateColorAsState(
+        targetValue = if (highlighted) colors.accent.copy(alpha = 0.45f) else colors.hairline,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "remoteCompactBorder",
+    )
+    val tint by animateColorAsState(
+        targetValue = if (highlighted) colors.accent else colors.text,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "remoteCompactTint",
+    )
 
     Box(
         modifier = Modifier
             .size(54.dp)
+            .pcPressScale(
+                interactionSource = interactionSource,
+                pressedScale = 0.93f,
+                enabled = !busy,
+            )
             .clip(RoundedCornerShape(PcDimens.RadiusLg))
             .background(bg)
+            .tvRadialPressOverlay(pressed = pressed, color = colors.accent, maxAlpha = 0.22f)
             .border(0.5.dp, border, RoundedCornerShape(PcDimens.RadiusLg))
             .pcPointerHand()
-            .clickable(enabled = !busy, role = Role.Button, onClick = onClick),
+            .clickable(
+                enabled = !busy,
+                role = Role.Button,
+                interactionSource = interactionSource,
+                indication = ripple(),
+                onClick = onClick,
+            ),
         contentAlignment = Alignment.Center,
     ) {
         if (busy) {
@@ -1041,19 +1221,50 @@ private fun RemoteActionTile(
     busy: Boolean = false,
 ) {
     val colors = LocalPcColors.current
-    val bg = if (highlighted) colors.accentSoft else colors.surface
-    val border = if (highlighted) colors.accent.copy(alpha = 0.4f) else colors.hairline
-    val iconTint = if (highlighted) colors.accent else colors.text
-    val textTint = if (highlighted) colors.accent else colors.textDim
+    val reducedMotion = rememberReducedMotion()
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val bg by animateColorAsState(
+        targetValue = if (highlighted) colors.accentSoft else colors.surface,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "remoteTileBg",
+    )
+    val border by animateColorAsState(
+        targetValue = if (highlighted) colors.accent.copy(alpha = 0.4f) else colors.hairline,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "remoteTileBorder",
+    )
+    val iconTint by animateColorAsState(
+        targetValue = if (highlighted) colors.accent else colors.text,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "remoteTileIconTint",
+    )
+    val textTint by animateColorAsState(
+        targetValue = if (highlighted) colors.accent else colors.textDim,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "remoteTileTextTint",
+    )
 
     Column(
         modifier = modifier
+            .pcPressScale(
+                interactionSource = interactionSource,
+                pressedScale = 0.95f,
+                enabled = !busy,
+            )
             .defaultMinSize(minHeight = 60.dp)
             .clip(RoundedCornerShape(PcDimens.RadiusLg))
             .background(bg)
+            .tvRadialPressOverlay(pressed = pressed, color = colors.accent, maxAlpha = 0.20f)
             .border(0.5.dp, border, RoundedCornerShape(PcDimens.RadiusLg))
             .pcPointerHand()
-            .clickable(enabled = !busy, role = Role.Button, onClick = onClick)
+            .clickable(
+                enabled = !busy,
+                role = Role.Button,
+                interactionSource = interactionSource,
+                indication = ripple(),
+                onClick = onClick,
+            )
             .padding(vertical = 10.dp, horizontal = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
@@ -1093,13 +1304,31 @@ private fun VolumePillRepeatableSegment(
 ) {
     val colors = LocalPcColors.current
     val haptic = LocalHapticFeedback.current
+    val reducedMotion = rememberReducedMotion()
     val scope = rememberCoroutineScope()
     val currentOnSendKey by rememberUpdatedState(onSendKey)
     var pressed by remember { mutableStateOf(false) }
 
+    val pressScale by animateFloatAsState(
+        targetValue = if (pressed && !reducedMotion) 0.93f else 1f,
+        animationSpec = PcMotion.snappySpec(reducedMotion),
+        label = "volSegmentScale",
+    )
+    val bgColor by animateColorAsState(
+        targetValue = if (pressed) colors.surfaceRaised else colors.surface,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "volSegmentBg",
+    )
+    val iconTint by animateColorAsState(
+        targetValue = if (pressed) colors.accent else colors.text,
+        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+        label = "volSegmentTint",
+    )
+
     Box(
         modifier = modifier
-            .background(if (pressed) colors.surfaceRaised else colors.surface)
+            .background(bgColor)
+            .tvRadialPressOverlay(pressed = pressed, color = colors.accent, maxAlpha = 0.24f)
             .pcPointerHand()
             .pointerInput(keyCode) {
                 awaitEachGesture {
@@ -1128,8 +1357,13 @@ private fun VolumePillRepeatableSegment(
         Icon(
             imageVector = icon,
             contentDescription = contentDescription,
-            tint = if (pressed) colors.accent else colors.text,
-            modifier = Modifier.size(21.dp),
+            tint = iconTint,
+            modifier = Modifier
+                .size(21.dp)
+                .graphicsLayer {
+                    scaleX = pressScale
+                    scaleY = pressScale
+                },
         )
     }
 }

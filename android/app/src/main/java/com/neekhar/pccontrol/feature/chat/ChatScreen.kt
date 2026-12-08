@@ -1170,6 +1170,8 @@ fun ChatScreen(
                 engine = state.engine,
                 modelChipLabel = state.modelChipLabel,
                 running = state.running,
+                canSteerOrQueue = state.canQueueMessages,
+                busySendMode = state.busySendMode,
                 sending = state.sending,
                 pendingAttachmentsCount = state.pendingAttachments.size,
                 uploadingCount = state.uploadingCount,
@@ -1179,7 +1181,7 @@ fun ChatScreen(
                 editingQueued = state.editingQueuedMessageId != null,
                 focusTrigger = focusTrigger,
                 onDraftChange = viewModel::onDraftChanged,
-                onSend = viewModel::sendCurrentDraft,
+                onSend = { modeOverride -> viewModel.sendCurrentDraft(modeOverride) },
                 onStopGeneration = viewModel::stopGeneration,
                 onOpenModelPicker = {
                     keyboard?.hide()

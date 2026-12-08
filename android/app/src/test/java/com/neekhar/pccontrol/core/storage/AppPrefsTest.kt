@@ -112,4 +112,30 @@ class AppPrefsTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun chatBusySendMode_defaultsToQueueAndPersistsSteerToggle() = runTest {
+        val scope = CoroutineScope(SupervisorJob() + UnconfinedTestDispatcher(testScheduler))
+        try {
+            val prefs = AppPrefs(
+                dataStore = FakePreferencesDataStore(),
+                scope = scope,
+            )
+
+            val initial = prefs.awaitLoaded()
+            assertEquals(ChatBusySendMode.QUEUE, initial.chatBusySendMode)
+            assertEquals(ChatBusySendMode.STEER, ChatBusySendMode.QUEUE.opposite)
+            assertEquals(ChatBusySendMode.QUEUE, ChatBusySendMode.STEER.opposite)
+
+            prefs.setChatBusySendMode(ChatBusySendMode.STEER)
+            assertEquals(ChatBusySendMode.STEER, prefs.current.value.chatBusySendMode)
+            assertEquals(ChatBusySendMode.STEER, prefs.snapshot().chatBusySendMode)
+
+            prefs.setChatBusySendMode(ChatBusySendMode.QUEUE)
+            assertEquals(ChatBusySendMode.QUEUE, prefs.current.value.chatBusySendMode)
+            assertEquals(ChatBusySendMode.QUEUE, prefs.snapshot().chatBusySendMode)
+        } finally {
+            scope.cancel()
+        }
+    }
 }

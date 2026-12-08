@@ -777,3 +777,147 @@ def test_send_while_waiting_for_children_does_not_inherit_external_waiting_timer
     finally:
         release_send.set()
         mgr.stop()
+
+
+def test_handle_send_mode_steer_steers_active_local_turn_directly(tmp_path):
+    """POST /pc/api/chat/send with mode='steer' steers an active local turn directly without queueing."""
+    tid = "mcp:direct-steer-1"
+    tf = _write_thread_file(tmp_path / "gemini-thread.json", tid)
+    turn_started = threading.Event()
+    release_turn = threading.Event()
+    steer_calls: list[dict] = []
+
+    class FakeDirectSteerClient:
+        def call_tool(self, name: str, args=None):
+            args = args or {}
+            if name == "t3_thread_read" and args.get("limit") == 1:
+                return {"thread": {"status": "completed", "activeRunId": None}, "items": []}
+            if name == "t3_thread_send":
+                if args.get("mode") == "steer":
+                    steer_calls.append(dict(args))
+                    return {"threadId": tid, "runId": "run-steer-1", "status": "steered"}
+                turn_started.set()
+                return {"threadId": tid, "runId": "run-main-1", "status": "running"}
+            if name == "t3_thread_wait":
+                release_turn.wait(timeout=3.0)
+                return {"status": "completed", "runId": "run-main-1"}
+            if name == "t3_thread_read":
+                return {
+                    "items": [
+                        {
+                            "itemId": "it-main-1",
+                            "type": "assistant_message",
+                            "runId": "run-main-1",
+                            "text": "Steered reply",
+                            "textTruncated": False,
+                        }
+                    ],
+                    "hasMore": False,
+                }
+            return {}
+
+    adapter = chat_mod.T3GeminiAdapter(
+        client=FakeDirectSteerClient(),
+        thread_file=tf,
+        settings_file=str(tmp_path / "none.json"),
+        poll_wait_ms=50,
+        retry_delay=0.0,
+    )
+    mgr = chat_mod.ChatManager(
+        store=chat_mod.ChatHistoryStore(str(tmp_path / "hist.jsonl")),
+        engine_fn=lambda: "gemini",
+        gemini_adapter=adapter,
+        last_channel_file=str(tmp_path / "last-channel.json"),
+        delivery_state_file=str(tmp_path / "delivery.json"),
+        t3_busy_cache_ttl=0.0,
+    )
+    try:
+        # Invalid mode is rejected with 400.
+        bad_code, bad_res = mgr.handle_send({"text": "hi", "mode": "invalid"})
+        assert bad_code == 400
+        assert "mode" in bad_res["error"]
+
+        # Start an active local turn.
+        c1, r1 = mgr.handle_send({"text": "start long task", "client_id": "c-main"})
+        assert c1 == 202
+        assert r1["user_message"]["queued"] is False
+        assert turn_started.wait(timeout=3.0)
+
+        # Send a follow-up with mode='steer' -> steers directly without queueing.
+        c2, r2 = mgr.handle_send({"text": "actually do B instead", "client_id": "c-steer", "mode": "steer"})
+        assert c2 == 202
+        assert r2["user_message"]["steered"] is True
+        assert r2["user_message"]["queued"] is False
+        assert r2["running"] is True
+        assert len(steer_calls) == 1
+        assert steer_calls[0]["mode"] == "steer"
+        assert "actually do B instead" in steer_calls[0]["message"]
+
+        # Send a follow-up with default mode (queue) -> queued behind the active turn.
+        c3, r3 = mgr.handle_send({"text": "queued follow-up", "client_id": "c-queue"})
+        assert c3 == 202
+        assert r3["user_message"]["queued"] is True
+        assert r3["user_message"].get("steered", False) is False
+
+        release_turn.set()
+        assert mgr.wait_idle(timeout=3.0)
+    finally:
+        release_turn.set()
+        mgr.stop()
+
+
+def test_handle_send_mode_steer_when_idle_falls_back_to_normal_send(tmp_path):
+    """If mode='steer' is sent when the agent is already idle, it falls back cleanly to a normal send."""
+    tid = "mcp:direct-steer-idle-1"
+    tf = _write_thread_file(tmp_path / "gemini-thread.json", tid)
+    send_modes: list[str | None] = []
+
+    class FakeIdleClient:
+        def call_tool(self, name: str, args=None):
+            args = args or {}
+            if name == "t3_thread_read" and args.get("limit") == 1:
+                return {"thread": {"status": "completed", "activeRunId": None}, "items": []}
+            if name == "t3_thread_send":
+                send_modes.append(args.get("mode"))
+                return {"threadId": tid, "runId": "run-idle-1", "status": "running"}
+            if name == "t3_thread_wait":
+                return {"status": "completed", "runId": "run-idle-1"}
+            if name == "t3_thread_read":
+                return {
+                    "items": [
+                        {
+                            "itemId": "it-idle-1",
+                            "type": "assistant_message",
+                            "runId": "run-idle-1",
+                            "text": "Normal reply",
+                            "textTruncated": False,
+                        }
+                    ],
+                    "hasMore": False,
+                }
+            return {}
+
+    adapter = chat_mod.T3GeminiAdapter(
+        client=FakeIdleClient(),
+        thread_file=tf,
+        settings_file=str(tmp_path / "none.json"),
+        poll_wait_ms=50,
+        retry_delay=0.0,
+    )
+    mgr = chat_mod.ChatManager(
+        store=chat_mod.ChatHistoryStore(str(tmp_path / "hist.jsonl")),
+        engine_fn=lambda: "gemini",
+        gemini_adapter=adapter,
+        last_channel_file=str(tmp_path / "last-channel.json"),
+        delivery_state_file=str(tmp_path / "delivery.json"),
+        t3_busy_cache_ttl=0.0,
+    )
+    try:
+        code, res = mgr.handle_send({"text": "hello idle", "client_id": "c-idle", "mode": "steer"})
+        assert code == 202
+        assert res["user_message"]["queued"] is False
+        assert res["user_message"].get("steered", False) is False
+        assert mgr.wait_idle(timeout=3.0)
+        assert send_modes == ["queue"]
+    finally:
+        mgr.stop()

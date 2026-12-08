@@ -47,6 +47,7 @@ import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Brush
 import androidx.compose.material.icons.rounded.Close
@@ -92,6 +93,7 @@ import coil3.network.httpHeaders
 import coil3.request.ImageRequest
 import coil3.request.crossfade
 import com.neekhar.pccontrol.core.platform.MarkdownStripper
+import com.neekhar.pccontrol.core.storage.ChatBusySendMode
 import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.tabular
@@ -115,6 +117,8 @@ fun ChatComposer(
     engine: String,
     modelChipLabel: String,
     running: Boolean,
+    canSteerOrQueue: Boolean = running,
+    busySendMode: ChatBusySendMode = ChatBusySendMode.QUEUE,
     sending: Boolean,
     pendingAttachmentsCount: Int,
     uploadingCount: Int,
@@ -124,7 +128,7 @@ fun ChatComposer(
     editingQueued: Boolean = false,
     focusTrigger: Int,
     onDraftChange: (String) -> Unit,
-    onSend: () -> Unit,
+    onSend: (ChatBusySendMode?) -> Unit,
     onStopGeneration: () -> Unit,
     onOpenModelPicker: () -> Unit,
     onPrewarm: () -> Unit,
@@ -710,10 +714,13 @@ fun ChatComposer(
                     decorator = { innerTextField ->
                         Box(modifier = Modifier.fillMaxWidth()) {
                             if (textFieldState.text.isEmpty()) {
-                                val placeholder = if (running) {
-                                    "Queue follow-up for ${ChatLogic.formatEngineLabel(engine)}…"
-                                } else {
-                                    "Message ${ChatLogic.formatEngineLabel(engine)}"
+                                val placeholder = when {
+                                    canSteerOrQueue && busySendMode == ChatBusySendMode.STEER ->
+                                        "Steer ${ChatLogic.formatEngineLabel(engine)}…"
+                                    canSteerOrQueue ->
+                                        "Queue follow-up for ${ChatLogic.formatEngineLabel(engine)}…"
+                                    else ->
+                                        "Message ${ChatLogic.formatEngineLabel(engine)}"
                                 }
                                 Text(
                                     text = placeholder,
@@ -828,22 +835,47 @@ fun ChatComposer(
                 }
 
                 else -> {
+                    val isBusySteerDefault = canSteerOrQueue && busySendMode == ChatBusySendMode.STEER
+                    val sendClickLabel = when {
+                        !canSteerOrQueue -> "Send message"
+                        isBusySteerDefault -> "Steer active turn"
+                        else -> "Queue message"
+                    }
+                    val sendLongClickLabel = when {
+                        !canSteerOrQueue -> "Stash draft"
+                        isBusySteerDefault -> "Queue message"
+                        else -> "Steer active turn"
+                    }
+                    val sendContentDescription = when {
+                        !canSteerOrQueue -> "Send message"
+                        isBusySteerDefault -> "Steer active turn (hold to queue)"
+                        else -> "Queue message (hold to steer)"
+                    }
+                    val sendIcon = if (isBusySteerDefault) Icons.Rounded.Bolt else Icons.Rounded.ArrowUpward
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .size(44.dp)
                             .clip(CircleShape)
                             .pcHoverHighlight(enabled = canSend)
+                            .onSecondaryClick(enabled = canSend && canSteerOrQueue) {
+                                if (voiceController.listening) voiceController.finish()
+                                onSend(busySendMode.opposite)
+                            }
                             .combinedClickable(
                                 enabled = canSend,
-                                onClickLabel = if (running) "Queue message" else "Send message",
-                                onLongClickLabel = "Stash draft",
+                                onClickLabel = sendClickLabel,
+                                onLongClickLabel = sendLongClickLabel,
                                 onClick = {
                                     if (voiceController.listening) voiceController.finish()
-                                    onSend()
+                                    onSend(if (canSteerOrQueue) busySendMode else null)
                                 },
                                 onLongClick = {
-                                    if (draft.isNotBlank()) {
+                                    if (canSteerOrQueue) {
+                                        if (voiceController.listening) voiceController.finish()
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        onSend(busySendMode.opposite)
+                                    } else if (draft.isNotBlank()) {
                                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                         onStashDraft()
                                     }
@@ -865,8 +897,8 @@ fun ChatComposer(
                                 )
                             } else {
                                 Icon(
-                                    imageVector = Icons.Rounded.ArrowUpward,
-                                    contentDescription = if (running) "Queue message" else "Send message",
+                                    imageVector = sendIcon,
+                                    contentDescription = sendContentDescription,
                                     tint = if (canSend) colors.onAccent else colors.textFaint,
                                     modifier = Modifier.size(19.dp),
                                 )

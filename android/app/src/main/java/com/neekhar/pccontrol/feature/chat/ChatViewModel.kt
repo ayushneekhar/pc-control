@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.neekhar.pccontrol.core.storage.AppPrefs
+import com.neekhar.pccontrol.core.storage.ChatBusySendMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -93,6 +94,13 @@ class ChatViewModel(
                     }
                 }
             }
+            viewModelScope.launch {
+                prefs.chatBusySendMode.collect { mode ->
+                    _uiState.update { state ->
+                        if (state.busySendMode == mode) state else state.copy(busySendMode = mode)
+                    }
+                }
+            }
         }
     }
 
@@ -122,6 +130,7 @@ class ChatViewModel(
         val cachedSettings = repository.loadCachedAgentSettings()
         val cachedUsage = repository.loadCachedAgentUsage()
         val initialStash = appPrefs?.current?.value?.chatStashedDraftsJson?.let { decodeStashedDrafts(it) }.orEmpty()
+        val initialBusySendMode = appPrefs?.current?.value?.chatBusySendMode ?: ChatBusySendMode.QUEUE
         return ChatUiState(
             messages = cached?.messages.orEmpty(),
             engine = ChatEngines.normalize(cached?.engine),
@@ -130,6 +139,7 @@ class ChatViewModel(
             agentSettings = cachedSettings,
             agentUsage = cachedUsage,
             stashedDrafts = initialStash,
+            busySendMode = initialBusySendMode,
         )
     }
 
@@ -519,7 +529,7 @@ class ChatViewModel(
         }
     }
 
-    fun sendCurrentDraft() {
+    fun sendCurrentDraft(busyModeOverride: ChatBusySendMode? = null) {
         val state = _uiState.value
         val currentDraft = _draft.value
         val citations = state.quotedCitations
@@ -533,6 +543,12 @@ class ChatViewModel(
             val body = currentDraft.trim()
             if (body.isEmpty()) prefix else "$prefix\n\n$body"
         }
+        val effectiveBusyMode = if (state.canQueueMessages) {
+            busyModeOverride ?: state.busySendMode
+        } else {
+            null
+        }
+        val isAlternateBusyAction = busyModeOverride != null && busyModeOverride != state.busySendMode
         sendMessagePayload(
             text = composedText,
             attachments = state.pendingAttachments,
@@ -542,6 +558,8 @@ class ChatViewModel(
             replaceQueuedMessageId = state.editingQueuedMessageId,
             restoreDraftOverride = currentDraft,
             restoreCitationsOnError = citations,
+            busyMode = effectiveBusyMode,
+            isAlternateBusyAction = isAlternateBusyAction,
         )
     }
 
@@ -612,6 +630,8 @@ class ChatViewModel(
         replaceQueuedMessageId: String? = null,
         restoreDraftOverride: String? = null,
         restoreCitationsOnError: List<QuotedCitation> = emptyList(),
+        busyMode: ChatBusySendMode? = null,
+        isAlternateBusyAction: Boolean = false,
     ) {
         val trimmed = text.trim()
         if (trimmed.isEmpty() && attachments.isEmpty()) return
@@ -621,7 +641,8 @@ class ChatViewModel(
         val maxExistingTs = currentState.messages.maxOfOrNull { it.createdAt } ?: 0.0
         val nowSec = maxOf(System.currentTimeMillis() / 1000.0, maxExistingTs + 0.001)
         val wasRunning = currentState.running
-        val willQueue = currentState.canQueueMessages
+        val willSteer = currentState.canQueueMessages && busyMode == ChatBusySendMode.STEER
+        val willQueue = currentState.canQueueMessages && !willSteer
         val optUser = ChatMessage(
             id = "opt-u-$clientId",
             role = ChatRoles.USER,
@@ -634,6 +655,7 @@ class ChatViewModel(
             attachments = attachments.takeIf { it.isNotEmpty() },
             optimistic = true,
             queued = willQueue,
+            steered = willSteer,
         )
 
         isNearBottom = true
@@ -668,6 +690,7 @@ class ChatViewModel(
                         clientId = clientId,
                         attachments = attachments,
                         replyToId = replyTo?.id,
+                        mode = if (willSteer) ChatBusySendMode.STEER.storageValue else null,
                     )
                     val next = ChatReducer.onSendSuccess(
                         state = _uiState.value,
@@ -677,6 +700,16 @@ class ChatViewModel(
                     )
                     _uiState.value = next
                     schedulePersistChatState(next.messages, next.engine, next.hasMore)
+                    if (willSteer) {
+                        if (res.userMessage.steered) {
+                            _events.tryEmit(ChatUiEvent.ShowToast("Steering active turn"))
+                        } else if (res.userMessage.queued && res.userMessage.id.isNotBlank()) {
+                            // Fallback for servers that do not yet accept mode="steer" on /chat/send.
+                            steerQueuedMessage(res.userMessage)
+                        }
+                    } else if (isAlternateBusyAction && res.userMessage.queued) {
+                        _events.tryEmit(ChatUiEvent.ShowToast("Queued follow-up"))
+                    }
                     updatePollingLoop()
                     updatePendingQueuePollingLoop()
                 } catch (e: CancellationException) {

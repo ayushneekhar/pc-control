@@ -228,12 +228,14 @@ class ChatRepository(
         clientId: String,
         attachments: List<ChatAttachment> = emptyList(),
         replyToId: String? = null,
+        mode: String? = null,
     ): ChatSendResponse {
         val req = ChatSendRequest(
             text = text,
             clientId = clientId,
             attachments = attachments.takeIf { it.isNotEmpty() },
             replyToId = replyToId?.takeIf { it.isNotBlank() },
+            mode = mode?.takeIf { it.isNotBlank() },
         )
         val raw = executeRequest("POST", "/pc/api/chat/send", json.encodeToString(req))
         return json.decodeFromString(raw)

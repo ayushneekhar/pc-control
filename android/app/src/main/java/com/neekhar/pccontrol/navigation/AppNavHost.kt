@@ -301,7 +301,13 @@ fun PcAppShell(
     )
     val agentSettingsViewModel: AgentSettingsViewModel = viewModel(
         key = "pc_agent_settings_vm",
-        factory = simpleViewModelFactory { AgentSettingsViewModel(container.apiClient, autoLoad = false) },
+        factory = simpleViewModelFactory {
+            AgentSettingsViewModel(
+                api = container.apiClient,
+                autoLoad = false,
+                prefs = container.prefs,
+            )
+        },
     )
     val agentViewViewModel: AgentViewViewModel = viewModel(
         key = "pc_agent_view_vm",

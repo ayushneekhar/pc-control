@@ -8103,6 +8103,150 @@ class ChatManager:
             return 400, {"error": "origin must be 'app' or 'telegram'"}
         channel = "telegram" if origin == "telegram" else "app"
 
+        raw_mode = body.get("mode")
+        if raw_mode is None or (isinstance(raw_mode, str) and not raw_mode.strip()):
+            send_mode = "queue"
+        elif isinstance(raw_mode, str) and raw_mode.strip().lower() in ("queue", "steer"):
+            send_mode = raw_mode.strip().lower()
+        else:
+            return 400, {"error": "mode must be 'queue' or 'steer'"}
+
+        if send_mode == "steer":
+            steer_active_job: dict[str, Any] | None = None
+            steer_t3_thread_id: str | None = None
+            steer_ext_busy = False
+            steer_engine = ""
+            steer_adapter: Any = None
+            steer_dispatch_text = text
+            steer_reply_to_obj: dict[str, Any] | None = None
+            can_attempt_steer = False
+
+            with self._lock:
+                if client_id:
+                    existing = self.store.find_by_client_id(client_id)
+                    if existing is not None:
+                        user_msg, asst_msg = existing
+                        return 200, {
+                            "ok": True,
+                            "deduped": True,
+                            "user_message": _public_message(user_msg),
+                            "assistant_message": _public_message(asst_msg) if asst_msg is not None else None,
+                            "engine": self._current_engine(),
+                            "running": self._in_flight > 0 or self.store.has_pending(),
+                        }
+                steer_engine = self._current_engine()
+                steer_adapter = self.gemini_adapter if steer_engine == "gemini" else self.claude_adapter
+                fresh_pending = self._fresh_next.get(steer_engine, False)
+                reply_target = self.store.get_by_id(reply_to_id) if reply_to_id else None
+                steer_reply_to_obj = _build_reply_to(reply_target) if reply_target is not None else None
+                steer_dispatch_text = _prepend_reply_context(reply_target, text) if reply_target is not None else text
+                if not fresh_pending and hasattr(steer_adapter, "steer"):
+                    if self._active_job is not None and self._active_job.get("engine") == steer_engine:
+                        steer_active_job = self._active_job
+                        steer_t3_thread_id = steer_active_job.get("t3_thread_id")
+                        can_attempt_steer = True
+
+            if not can_attempt_steer and steer_adapter is not None and hasattr(steer_adapter, "steer"):
+                with self._lock:
+                    no_local_active = self._active_job is None and not self._fresh_next.get(steer_engine, False)
+                if no_local_active:
+                    probed = self._probe_t3_thread_busy(steer_engine, emit_on_change=False)
+                    if probed.get("busy") and probed.get("busy_kind") != "waiting_for_children":
+                        steer_ext_busy = True
+                        can_attempt_steer = True
+
+            if can_attempt_steer:
+                steer_succeeded = False
+                steer_res: Any = None
+                try:
+                    steer_kwargs: dict[str, Any] = {}
+                    if resolved_atts and self._callable_accepts_param(steer_adapter.steer, "attachments"):
+                        steer_kwargs["attachments"] = resolved_atts
+                    if steer_t3_thread_id and self._callable_accepts_param(steer_adapter.steer, "thread_id"):
+                        steer_kwargs["thread_id"] = steer_t3_thread_id
+                    steer_res = steer_adapter.steer(steer_dispatch_text, **steer_kwargs)
+                    steer_succeeded = True
+                except Exception as exc:
+                    if not _is_not_running_steer_error(exc):
+                        return 502, {"error": _clip(str(exc) or "Failed to steer message", 240)}
+
+                if steer_succeeded:
+                    with self._lock:
+                        if client_id:
+                            existing = self.store.find_by_client_id(client_id)
+                            if existing is not None:
+                                user_msg, asst_msg = existing
+                                return 200, {
+                                    "ok": True,
+                                    "deduped": True,
+                                    "user_message": _public_message(user_msg),
+                                    "assistant_message": _public_message(asst_msg) if asst_msg is not None else None,
+                                    "engine": self._current_engine(),
+                                    "running": self._in_flight > 0 or self.store.has_pending() or steer_ext_busy,
+                                }
+                        now = self._monotonic_now()
+                        user_id = self._new_id()
+                        user_msg = self.store.append(
+                            {
+                                "id": user_id,
+                                "role": "user",
+                                "engine": steer_engine,
+                                "text": text,
+                                "created_at": now,
+                                "status": "done",
+                                "error": None,
+                                "queued": False,
+                                "steered": True,
+                                "origin": origin,
+                                "channel": channel,
+                                **({"client_id": client_id} if client_id else {}),
+                                **({"attachments": resolved_atts} if resolved_atts else {}),
+                                **({"reply_to": steer_reply_to_obj} if steer_reply_to_obj is not None else {}),
+                            }
+                        )
+                        if steer_active_job is not None:
+                            steer_active_job.setdefault("steered_user_ids", []).append(user_id)
+                        still_running = self._in_flight > 0 or bool(self._queue) or self.store.has_pending() or steer_ext_busy
+
+                    if isinstance(steer_res, dict):
+                        steer_run_obj = steer_res.get("run") if isinstance(steer_res.get("run"), dict) else {}
+                        raw_srid = steer_res.get("runId") or steer_res.get("queuedRunId") or steer_run_obj.get("runId")
+                        steer_tid = steer_t3_thread_id or (
+                            steer_adapter.active_thread_id() if hasattr(steer_adapter, "active_thread_id") else None
+                        )
+                        active_rid = steer_active_job.get("t3_run_id") if steer_active_job is not None else None
+                        if (
+                            isinstance(steer_tid, str)
+                            and steer_tid.strip()
+                            and isinstance(raw_srid, str)
+                            and raw_srid.strip()
+                            and raw_srid.strip() != active_rid
+                        ):
+                            self.delivery_store.record_submitted(
+                                steer_tid.strip(), raw_srid.strip(), user_id=user_id
+                            )
+
+                    self._record_last_channel(now, channel=channel)
+                    pub_user = _public_message(user_msg)
+                    self._emit(
+                        "message",
+                        {
+                            "message": pub_user,
+                            "running": still_running,
+                            "engine": steer_engine,
+                            "steered": True,
+                            "ts": int(now),
+                        },
+                    )
+                    return 202, {
+                        "ok": True,
+                        "deduped": False,
+                        "user_message": pub_user,
+                        "assistant_message": None,
+                        "engine": steer_engine,
+                        "running": still_running,
+                    }
+
         with self._lock:
             if client_id:
                 existing = self.store.find_by_client_id(client_id)

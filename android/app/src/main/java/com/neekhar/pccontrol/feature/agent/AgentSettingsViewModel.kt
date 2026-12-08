@@ -4,6 +4,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.network.PcApiClient
+import com.neekhar.pccontrol.core.storage.AppPrefs
+import com.neekhar.pccontrol.core.storage.ChatBusySendMode
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -29,6 +31,7 @@ data class AgentSettingsUiState(
     val resetting: Boolean = false,
     val noticeMessage: String? = null,
     val isRefreshing: Boolean = false,
+    val busySendMode: ChatBusySendMode = ChatBusySendMode.QUEUE,
 ) {
     val selectedEngine: String
         get() = pendingEngine ?: agentState?.engine ?: "claude"
@@ -48,9 +51,14 @@ data class AgentSettingsUiState(
 class AgentSettingsViewModel(
     private val api: PcApiClient,
     autoLoad: Boolean = true,
+    private val prefs: AppPrefs? = null,
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(AgentSettingsUiState())
+    private val _uiState = MutableStateFlow(
+        AgentSettingsUiState(
+            busySendMode = prefs?.current?.value?.chatBusySendMode ?: ChatBusySendMode.QUEUE,
+        ),
+    )
     val uiState: StateFlow<AgentSettingsUiState> = _uiState.asStateFlow()
 
     private var refreshJob: Job? = null
@@ -59,8 +67,27 @@ class AgentSettingsViewModel(
     private var staleAttempts = 0
 
     init {
+        prefs?.let { appPrefs ->
+            viewModelScope.launch {
+                appPrefs.chatBusySendMode.collect { mode ->
+                    _uiState.update { state ->
+                        if (state.busySendMode == mode) state else state.copy(busySendMode = mode)
+                    }
+                }
+            }
+        }
         if (autoLoad) {
             refreshInternal(forceUsage = false, showPullIndicator = false)
+        }
+    }
+
+    fun setBusySendMode(mode: ChatBusySendMode) {
+        if (_uiState.value.busySendMode == mode) return
+        _uiState.update { it.copy(busySendMode = mode) }
+        prefs?.let { appPrefs ->
+            viewModelScope.launch {
+                appPrefs.setChatBusySendMode(mode)
+            }
         }
     }
 

@@ -53,6 +53,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import com.neekhar.pccontrol.core.storage.ChatBusySendMode
 import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.ui.PcBottomSheet
@@ -67,6 +68,7 @@ import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcScaffold
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
+import com.neekhar.pccontrol.core.ui.PcSegmentOption
 import com.neekhar.pccontrol.core.ui.PcSegmentedControl
 import com.neekhar.pccontrol.core.ui.PcSwitch
 import com.neekhar.pccontrol.core.ui.ProviderBrandIcon
@@ -373,6 +375,34 @@ fun AgentSettingsScreen(
                                     )
                                 }
                             }
+                        }
+                    }
+
+                    // ---- Chat send behavior while busy ----
+                    item(key = "section_busy_send_mode") {
+                        val busyModeOptions = remember {
+                            listOf(
+                                PcSegmentOption(id = ChatBusySendMode.QUEUE, label = ChatBusySendMode.QUEUE.label),
+                                PcSegmentOption(id = ChatBusySendMode.STEER, label = ChatBusySendMode.STEER.label),
+                            )
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            PcSectionLabel(label = "Send while busy")
+                            PcSegmentedControl(
+                                options = busyModeOptions,
+                                selected = state.busySendMode,
+                                onSelect = viewModel::setBusySendMode,
+                            )
+                            Text(
+                                text = if (state.busySendMode == ChatBusySendMode.STEER) {
+                                    "Tap Send to steer the active turn. Long-press Send to queue instead."
+                                } else {
+                                    "Tap Send to queue behind the active turn. Long-press Send to steer instead."
+                                },
+                                color = colors.textFaint,
+                                style = type.caption,
+                                modifier = Modifier.padding(horizontal = 4.dp),
+                            )
                         }
                     }
 

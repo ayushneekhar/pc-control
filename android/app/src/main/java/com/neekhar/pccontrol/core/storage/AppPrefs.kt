@@ -30,6 +30,25 @@ private val Context.pcControlDataStore: DataStore<Preferences> by preferencesDat
     name = "pc_control_prefs",
 )
 
+enum class ChatBusySendMode(
+    val storageValue: String,
+    val label: String,
+) {
+    QUEUE("queue", "Queue"),
+    STEER("steer", "Steer");
+
+    val opposite: ChatBusySendMode
+        get() = if (this == QUEUE) STEER else QUEUE
+
+    companion object {
+        fun fromStorage(raw: String?): ChatBusySendMode =
+            when (raw?.trim()?.lowercase()) {
+                STEER.storageValue -> STEER
+                else -> QUEUE
+            }
+    }
+}
+
 data class AppPrefsSnapshot(
     val serverUrl: String = AppPrefs.DEFAULT_SERVER_URL,
     val apiUrl: String = AppPrefs.DEFAULT_API_URL,
@@ -60,6 +79,7 @@ data class AppPrefsSnapshot(
     val smartDownloadsKeepCount: Int = 2,
     val smartDownloadsAutoDeleteDays: Int = 3,
     val chatStashedDraftsJson: String = "",
+    val chatBusySendMode: ChatBusySendMode = ChatBusySendMode.QUEUE,
 ) {
     /** True when the unified off-Tailscale Cloudflare Public API has both URL and Bearer token set. */
     val isPublicApiConfigured: Boolean
@@ -106,6 +126,7 @@ class AppPrefs internal constructor(
         val SMART_DOWNLOADS_KEEP_COUNT = intPreferencesKey("smart_downloads_keep_count")
         val SMART_DOWNLOADS_AUTO_DELETE_DAYS = intPreferencesKey("smart_downloads_auto_delete_days")
         val CHAT_STASHED_DRAFTS = stringPreferencesKey("chat_stashed_drafts")
+        val CHAT_BUSY_SEND_MODE = stringPreferencesKey("chat_busy_send_mode")
     }
 
     private val _current = MutableStateFlow(AppPrefsSnapshot())
@@ -140,6 +161,7 @@ class AppPrefs internal constructor(
     val pushError: Flow<String?> = snapshots.map { it.pushError }.distinctUntilChanged()
     val liveDismissedIds: Flow<Set<String>> = snapshots.map { it.liveDismissedIds }.distinctUntilChanged()
     val chatStashedDraftsJson: Flow<String> = snapshots.map { it.chatStashedDraftsJson }.distinctUntilChanged()
+    val chatBusySendMode: Flow<ChatBusySendMode> = snapshots.map { it.chatBusySendMode }.distinctUntilChanged()
 
     init {
         scope.launch {
@@ -367,6 +389,13 @@ class AppPrefs internal constructor(
         }
     }
 
+    suspend fun setChatBusySendMode(mode: ChatBusySendMode) {
+        _current.value = _current.value.copy(chatBusySendMode = mode)
+        dataStore.edit { prefs ->
+            prefs[Keys.CHAT_BUSY_SEND_MODE] = mode.storageValue
+        }
+    }
+
     private fun Preferences.toSnapshot(): AppPrefsSnapshot = AppPrefsSnapshot(
         serverUrl = normalizeServerUrl(this[Keys.SERVER_URL] ?: DEFAULT_SERVER_URL),
         apiUrl = normalizeApiUrl(this[Keys.API_URL] ?: DEFAULT_API_URL),
@@ -397,6 +426,7 @@ class AppPrefs internal constructor(
         smartDownloadsKeepCount = (this[Keys.SMART_DOWNLOADS_KEEP_COUNT] ?: 2).coerceIn(1, 5),
         smartDownloadsAutoDeleteDays = (this[Keys.SMART_DOWNLOADS_AUTO_DELETE_DAYS] ?: 3).coerceIn(0, 30),
         chatStashedDraftsJson = this[Keys.CHAT_STASHED_DRAFTS] ?: "",
+        chatBusySendMode = ChatBusySendMode.fromStorage(this[Keys.CHAT_BUSY_SEND_MODE]),
     )
 
     companion object {

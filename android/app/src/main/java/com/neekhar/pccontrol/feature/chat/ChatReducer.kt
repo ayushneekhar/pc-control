@@ -1,5 +1,6 @@
 package com.neekhar.pccontrol.feature.chat
 
+import com.neekhar.pccontrol.core.storage.ChatBusySendMode
 import com.neekhar.pccontrol.feature.agent.AgentUsageResponse
 import kotlinx.serialization.json.JsonPrimitive
 
@@ -54,6 +55,7 @@ data class ChatUiState(
     val agentUsage: AgentUsageResponse? = null,
     val dismissedQuotaBannerKey: String? = null,
     val redactedSecretClientIds: Set<String> = emptySet(),
+    val busySendMode: ChatBusySendMode = ChatBusySendMode.QUEUE,
 ) {
     val activeSearchMessageId: String?
         get() = searchHits.getOrNull(activeSearchHitIndex)?.messageId

@@ -216,6 +216,7 @@ data class ChatSendRequest(
     @SerialName("client_id") val clientId: String,
     val attachments: List<ChatAttachment>? = null,
     @SerialName("reply_to_id") val replyToId: String? = null,
+    val mode: String? = null,
 )
 
 @Serializable

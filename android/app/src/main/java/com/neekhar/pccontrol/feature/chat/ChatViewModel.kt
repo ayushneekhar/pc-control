@@ -1,5 +1,8 @@
 package com.neekhar.pccontrol.feature.chat
 
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.clearText
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -47,9 +50,14 @@ class ChatViewModel(
     private val _uiState = MutableStateFlow(buildInitialState())
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
 
-    /** Isolated draft flow so keystrokes in ChatComposer never recompose LazyColumn. */
-    private val _draft = MutableStateFlow("")
-    val draft: StateFlow<String> = _draft.asStateFlow()
+    /**
+     * Single source of truth for the Chat composer input buffer.
+     *
+     * Owned directly by [ChatViewModel] so IME transactions (swipe/glide typing, autocorrect,
+     * composing spans) mutate [draftState] synchronously with zero async round-trip echo loops,
+     * while keeping keystrokes completely isolated from [uiState] / `LazyColumn` recomposition.
+     */
+    val draftState: TextFieldState = TextFieldState()
 
     private val _events = MutableSharedFlow<ChatUiEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<ChatUiEvent> = _events.asSharedFlow()
@@ -454,9 +462,14 @@ class ChatViewModel(
 
     // ---------------------------------------------------------------- Composer state & sending
 
-    fun onDraftChanged(nextDraft: String) {
-        val wasEmpty = _draft.value.isEmpty()
-        _draft.value = nextDraft
+    /** Programmatically replace the composer draft (templates, share/drop, edit, rollback). */
+    fun setDraftText(nextDraft: String) {
+        val wasEmpty = draftState.text.isEmpty()
+        if (nextDraft.isEmpty()) {
+            draftState.clearText()
+        } else {
+            draftState.setTextAndPlaceCursorAtEnd(nextDraft)
+        }
         if (wasEmpty && nextDraft.isNotBlank()) {
             triggerPrewarm()
         }
@@ -531,7 +544,7 @@ class ChatViewModel(
 
     fun sendCurrentDraft(busyModeOverride: ChatBusySendMode? = null) {
         val state = _uiState.value
-        val currentDraft = _draft.value
+        val currentDraft = draftState.text.toString()
         val citations = state.quotedCitations
         if ((currentDraft.isBlank() && state.pendingAttachments.isEmpty() && citations.isEmpty()) || state.uploadingCount > 0) {
             return
@@ -660,7 +673,7 @@ class ChatViewModel(
 
         isNearBottom = true
         if (clearComposer) {
-            _draft.value = ""
+            draftState.clearText()
         }
         _uiState.update { ChatReducer.onOptimisticSend(it, optUser, clearComposer) }
         _events.tryEmit(ChatUiEvent.ScrollToBottom(animated = true))
@@ -716,9 +729,9 @@ class ChatViewModel(
                     throw e
                 } catch (e: Exception) {
                     val draftToRestore = restoreDraftOverride ?: trimmed
-                    val shouldRestoreDraft = clearComposer && _draft.value.isBlank()
+                    val shouldRestoreDraft = clearComposer && draftState.text.isBlank()
                     if (shouldRestoreDraft) {
-                        _draft.value = draftToRestore
+                        setDraftText(draftToRestore)
                     }
                     _uiState.update { cur ->
                         ChatReducer.onSendFailure(
@@ -821,7 +834,7 @@ class ChatViewModel(
     fun startReply(msg: ChatMessage) {
         val prevEdit = _uiState.value.editingState
         if (prevEdit != null) {
-            _draft.value = prevEdit.previousDraft
+            setDraftText(prevEdit.previousDraft)
         }
         _uiState.update { state ->
             val edit = state.editingState
@@ -840,8 +853,8 @@ class ChatViewModel(
     }
 
     fun startEditMessage(msg: ChatMessage) {
-        val currentDraft = _draft.value
-        _draft.value = msg.text
+        val currentDraft = draftState.text.toString()
+        setDraftText(msg.text)
         _uiState.update { state ->
             val prevEdit = state.editingState
             val isQueued = msg.isUser && !msg.optimistic && (msg.queued || msg.id in state.queuedIds)
@@ -862,7 +875,7 @@ class ChatViewModel(
 
     fun cancelEdit() {
         val edit = _uiState.value.editingState ?: return
-        _draft.value = edit.previousDraft
+        setDraftText(edit.previousDraft)
         _uiState.update { state ->
             state.copy(
                 pendingAttachments = edit.previousAttachments,
@@ -1600,7 +1613,7 @@ class ChatViewModel(
     }
 
     fun stashCurrentDraft() {
-        val current = _draft.value.trim()
+        val current = draftState.text.toString().trim()
         if (current.isEmpty()) return
         val entry = StashedDraft(
             id = "stash-${System.currentTimeMillis()}-${current.hashCode()}",
@@ -1609,14 +1622,14 @@ class ChatViewModel(
         )
         val next = (listOf(entry) + _uiState.value.stashedDrafts.filterNot { it.text == current })
             .take(MAX_STASHED_DRAFTS)
-        _draft.value = ""
+        draftState.clearText()
         _uiState.update { it.copy(stashedDrafts = next) }
         persistStashedDrafts(next)
         _events.tryEmit(ChatUiEvent.ShowToast("Draft stashed"))
     }
 
     fun restoreStashedDraft(entry: StashedDraft) {
-        val existing = _draft.value.trim()
+        val existing = draftState.text.toString().trim()
         val remaining = _uiState.value.stashedDrafts.filterNot { it.id == entry.id }
         val next = if (existing.isNotEmpty() && existing != entry.text) {
             val swapped = StashedDraft(
@@ -1628,7 +1641,7 @@ class ChatViewModel(
         } else {
             remaining
         }
-        _draft.value = entry.text
+        setDraftText(entry.text)
         _uiState.update { it.copy(stashedDrafts = next) }
         persistStashedDrafts(next)
         _events.tryEmit(ChatUiEvent.FocusComposer)
@@ -1728,7 +1741,7 @@ class ChatViewModel(
 
     fun quickSwitchEngine(targetEngine: String) {
         val norm = ChatEngines.normalize(targetEngine)
-        _draft.value = ""
+        draftState.clearText()
         if (_uiState.value.engine == norm) {
             _events.tryEmit(ChatUiEvent.ShowToast("Already using ${ChatLogic.formatEngineLabel(norm)}"))
             return
@@ -1745,7 +1758,7 @@ class ChatViewModel(
     fun sendSlashCommandLiteral(commandText: String) {
         val clean = commandText.trim()
         if (clean.isEmpty()) return
-        _draft.value = ""
+        draftState.clearText()
         sendMessagePayload(
             text = clean,
             attachments = emptyList(),

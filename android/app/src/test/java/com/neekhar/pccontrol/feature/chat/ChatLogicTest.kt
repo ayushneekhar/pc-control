@@ -466,6 +466,46 @@ class ChatLogicTest {
         assertTrue(disengaged.changed)
         assertEquals("1. a\n", disengaged.text)
         assertEquals(5, disengaged.selectionStart)
+
+        // Swipe typing, spaces, autocorrect replacements, and normal typing must never be altered
+        val swipeSpace = ChatLogic.applyChatListAutoFormat("hello", "hello ", 5, 5)
+        assertFalse(swipeSpace.changed)
+        assertEquals("hello ", swipeSpace.text)
+
+        val swipeWord = ChatLogic.applyChatListAutoFormat("hello ", "hello world", 6, 6)
+        assertFalse(swipeWord.changed)
+        assertEquals("hello world", swipeWord.text)
+
+        val autocorrect = ChatLogic.applyChatListAutoFormat("1. teh", "1. the", 6, 6)
+        assertFalse(autocorrect.changed)
+        assertEquals("1. the", autocorrect.text)
+
+        // Fast-path InputTransformation newline guard bails out on typing/swiping/autocorrect/deletions
+        assertFalse(ChatLogic.isLikelyNewlineInsertion(changeCount = 1, insertedStart = 5, insertedEnd = 6, buffer = "hello "))
+        assertFalse(ChatLogic.isLikelyNewlineInsertion(changeCount = 1, insertedStart = 6, insertedEnd = 11, buffer = "hello world"))
+        assertFalse(ChatLogic.isLikelyNewlineInsertion(changeCount = 1, insertedStart = 3, insertedEnd = 6, buffer = "1. the"))
+        assertFalse(ChatLogic.isLikelyNewlineInsertion(changeCount = 1, insertedStart = 4, insertedEnd = 4, buffer = "hell"))
+        assertFalse(ChatLogic.isLikelyNewlineInsertion(changeCount = 2, insertedStart = 8, insertedEnd = 9, buffer = "1. first\n"))
+        assertTrue(ChatLogic.isLikelyNewlineInsertion(changeCount = 1, insertedStart = 8, insertedEnd = 9, buffer = "1. first\n"))
+
+        // Minimal text diff produces minimal buffer replacements for list continuation & disengage
+        val contDiff = ChatLogic.computeMinimalTextDiff("1. first\n", "1. first\n2. ")
+        assertEquals(MinimalTextDiff(start = 9, end = 9, replacement = "2. "), contDiff)
+        assertEquals("1. first\n2. ", "1. first\n".replaceRange(contDiff!!.start, contDiff.end, contDiff.replacement))
+
+        val disDiff = ChatLogic.computeMinimalTextDiff("1. a\n2. \n", "1. a\n")
+        assertEquals(MinimalTextDiff(start = 5, end = 9, replacement = ""), disDiff)
+        assertEquals("1. a\n", "1. a\n2. \n".replaceRange(disDiff!!.start, disDiff.end, disDiff.replacement))
+
+        val midLine = ChatLogic.applyChatListAutoFormat("1. foo  bar", "1. foo\n  bar", 6, 6)
+        assertTrue(midLine.changed)
+        assertEquals("1. foo\n2. bar", midLine.text)
+        val midDiff = ChatLogic.computeMinimalTextDiff("1. foo\n  bar", midLine.text)
+        assertEquals(
+            midLine.text,
+            "1. foo\n  bar".replaceRange(midDiff!!.start, midDiff.end, midDiff.replacement),
+        )
+        assertNull(ChatLogic.computeMinimalTextDiff("unchanged", "unchanged"))
     }
 
     @Test

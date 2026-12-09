@@ -19,6 +19,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
@@ -40,6 +43,9 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.neekhar.pccontrol.core.theme.LocalPcColors
@@ -71,12 +77,14 @@ fun PendingQuestionCard(
     val selections = remember(request.requestId) { mutableStateMapOf<String, Set<String>>() }
     // Keyed by question.key -> whether custom "Other" text input is active
     val otherActive = remember(request.requestId) { mutableStateMapOf<String, Boolean>() }
-    // Keyed by question.key -> custom "Other" text
-    val otherTexts = remember(request.requestId) { mutableStateMapOf<String, String>() }
+    // Keyed by question.key -> custom "Other" text state (state-based for native IME swipe & autocorrect)
+    val otherStates = remember(request.requestId) {
+        request.questions.associate { it.key to TextFieldState() }
+    }
 
     fun answerFor(q: PendingQuestion): String {
         val picked = selections[q.key].orEmpty().toMutableList()
-        val custom = otherTexts[q.key]?.trim().orEmpty()
+        val custom = otherStates[q.key]?.text?.toString()?.trim().orEmpty()
         val useOther = otherActive[q.key] == true || q.options.isEmpty()
         if (useOther && custom.isNotEmpty()) {
             picked.add(custom)
@@ -286,7 +294,7 @@ fun PendingQuestionCard(
                         visible = showTextField,
                         label = "pendingQuestionOtherInput",
                     ) {
-                        val curText = otherTexts[q.key].orEmpty()
+                        val otherState = otherStates[q.key] ?: remember(request.requestId, q.key) { TextFieldState() }
                         Box(
                             contentAlignment = Alignment.CenterStart,
                             modifier = Modifier
@@ -296,19 +304,30 @@ fun PendingQuestionCard(
                                 .border(0.5.dp, colors.hairline, RoundedCornerShape(12.dp))
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                         ) {
-                            if (curText.isEmpty()) {
-                                Text(
-                                    text = if (q.options.isEmpty()) "Type your answer…" else "Type custom answer…",
-                                    color = colors.textFaint,
-                                    style = type.body,
-                                )
-                            }
                             BasicTextField(
-                                value = curText,
-                                onValueChange = { otherTexts[q.key] = it },
+                                state = otherState,
                                 enabled = !submitting,
                                 textStyle = type.body.copy(color = colors.text),
                                 cursorBrush = SolidColor(colors.accent),
+                                keyboardOptions = KeyboardOptions(
+                                    capitalization = KeyboardCapitalization.Sentences,
+                                    autoCorrectEnabled = true,
+                                    keyboardType = KeyboardType.Text,
+                                    imeAction = ImeAction.Default,
+                                ),
+                                lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 1, maxHeightInLines = 4),
+                                decorator = { innerTextField ->
+                                    Box(modifier = Modifier.fillMaxWidth()) {
+                                        if (otherState.text.isEmpty()) {
+                                            Text(
+                                                text = if (q.options.isEmpty()) "Type your answer…" else "Type custom answer…",
+                                                color = colors.textFaint,
+                                                style = type.body,
+                                            )
+                                        }
+                                        innerTextField()
+                                    }
+                                },
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }

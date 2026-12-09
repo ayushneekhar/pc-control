@@ -548,10 +548,10 @@ fun ChatScreen(
                 }
 
                 if (droppedTexts.isNotEmpty()) {
-                    val existing = viewModel.draft.value.trimEnd()
+                    val existing = viewModel.draftState.text.toString().trimEnd()
                     val joined = droppedTexts.joinToString("\n")
                     val merged = if (existing.isEmpty()) joined else "$existing\n$joined"
-                    viewModel.onDraftChanged(merged)
+                    viewModel.setDraftText(merged)
                     return true
                 }
 
@@ -656,7 +656,7 @@ fun ChatScreen(
         { spec: SlashCommandSpec ->
             when (spec.action) {
                 SlashCommandAction.NEW_CHAT -> {
-                    viewModel.onDraftChanged("")
+                    viewModel.setDraftText("")
                     showNewChatDialog = true
                 }
 
@@ -665,12 +665,12 @@ fun ChatScreen(
                 }
 
                 SlashCommandAction.INSERT_TEMPLATE -> {
-                    viewModel.onDraftChanged(spec.templateText)
+                    viewModel.setDraftText(spec.templateText)
                     focusTrigger += 1
                 }
 
                 SlashCommandAction.OPEN_USAGE -> {
-                    viewModel.onDraftChanged("")
+                    viewModel.setDraftText("")
                     keyboard?.hide()
                     viewModel.refreshAgentUsage(force = true)
                     if (onOpenAgentSettings != null) {
@@ -689,17 +689,17 @@ fun ChatScreen(
                 }
 
                 SlashCommandAction.OPEN_SEARCH -> {
-                    viewModel.onDraftChanged("")
+                    viewModel.setDraftText("")
                     viewModel.openSearch()
                 }
 
                 SlashCommandAction.STOP_GENERATION -> {
-                    viewModel.onDraftChanged("")
+                    viewModel.setDraftText("")
                     viewModel.stopGeneration()
                 }
 
                 SlashCommandAction.STASH_DRAFT -> {
-                    viewModel.onDraftChanged("")
+                    viewModel.setDraftText("")
                     viewModel.notifyCopied("Type a draft first, then tap Stash")
                 }
             }
@@ -1437,7 +1437,7 @@ fun ChatScreen(
 
             // Translucent floating Composer pill overlaid at the bottom with soft gradient fade
             ChatComposer(
-                draftFlow = viewModel.draft,
+                draftState = viewModel.draftState,
                 engine = state.engine,
                 modelChipLabel = state.modelChipLabel,
                 running = state.running,
@@ -1451,7 +1451,6 @@ fun ChatScreen(
                 editingState = state.editingState,
                 editingQueued = state.editingQueuedMessageId != null,
                 focusTrigger = focusTrigger,
-                onDraftChange = viewModel::onDraftChanged,
                 onSend = onComposerSend,
                 onStopGeneration = viewModel::stopGeneration,
                 onOpenModelPicker = onComposerOpenModelPicker,

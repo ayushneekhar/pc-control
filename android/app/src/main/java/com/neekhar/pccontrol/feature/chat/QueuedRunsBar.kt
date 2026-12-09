@@ -15,6 +15,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Check
@@ -27,7 +30,9 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -39,6 +44,9 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.neekhar.pccontrol.core.platform.MarkdownStripper
@@ -63,7 +71,6 @@ fun QueuedRunsBar(
 
     var expanded by remember { mutableStateOf(true) }
     var editingId by remember { mutableStateOf<String?>(null) }
-    var editDraft by remember { mutableStateOf("") }
 
     Column(
         modifier = modifier
@@ -118,17 +125,17 @@ fun QueuedRunsBar(
                             .padding(horizontal = 14.dp, vertical = 10.dp),
                     ) {
                         if (isInlineEditing) {
-                            QueuedInlineEditor(
-                                value = editDraft,
-                                busy = isBusy,
-                                onValueChange = { editDraft = it },
-                                onCancel = { editingId = null },
-                                onSave = {
-                                    val updated = editDraft.trim()
-                                    editingId = null
-                                    onEditRun(item, updated)
-                                },
-                            )
+                            key(item.id) {
+                                QueuedInlineEditor(
+                                    initialText = item.text,
+                                    busy = isBusy,
+                                    onCancel = { editingId = null },
+                                    onSave = { updated ->
+                                        editingId = null
+                                        onEditRun(item, updated)
+                                    },
+                                )
+                            }
                         } else {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -193,7 +200,6 @@ fun QueuedRunsBar(
                                     onClick = {
                                         if (item.source == QueuedRunSource.T3_QUEUE) {
                                             editingId = item.id
-                                            editDraft = item.text
                                         } else {
                                             onEditRun(item, null)
                                         }
@@ -222,15 +228,18 @@ fun QueuedRunsBar(
 
 @Composable
 private fun QueuedInlineEditor(
-    value: String,
+    initialText: String,
     busy: Boolean,
-    onValueChange: (String) -> Unit,
     onCancel: () -> Unit,
-    onSave: () -> Unit,
+    onSave: (String) -> Unit,
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
-    val canSave = !busy && value.isNotBlank()
+    val textFieldState = rememberTextFieldState(initialText = initialText)
+    val hasText by remember(textFieldState) {
+        derivedStateOf { textFieldState.text.isNotBlank() }
+    }
+    val canSave = !busy && hasText
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -247,12 +256,17 @@ private fun QueuedInlineEditor(
                 .padding(horizontal = 10.dp, vertical = 8.dp),
         ) {
             BasicTextField(
-                value = value,
-                onValueChange = onValueChange,
+                state = textFieldState,
                 enabled = !busy,
                 textStyle = type.body.copy(color = colors.text),
                 cursorBrush = SolidColor(colors.accent),
-                maxLines = 4,
+                keyboardOptions = KeyboardOptions(
+                    capitalization = KeyboardCapitalization.Sentences,
+                    autoCorrectEnabled = true,
+                    keyboardType = KeyboardType.Text,
+                    imeAction = ImeAction.Default,
+                ),
+                lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 1, maxHeightInLines = 4),
                 modifier = Modifier.fillMaxWidth(),
             )
         }
@@ -280,7 +294,9 @@ private fun QueuedInlineEditor(
                 .clip(CircleShape)
                 .background(if (canSave) colors.accent else colors.surfaceRaised)
                 .pcHoverHighlight(enabled = canSave)
-                .clickable(enabled = canSave, onClick = onSave),
+                .clickable(enabled = canSave) {
+                    onSave(textFieldState.text.toString().trim())
+                },
         ) {
             Icon(
                 imageVector = Icons.Rounded.Check,

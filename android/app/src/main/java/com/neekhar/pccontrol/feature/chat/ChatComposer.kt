@@ -47,8 +47,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.InputTransformation
 import androidx.compose.foundation.text.input.TextFieldLineLimits
-import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
@@ -68,12 +70,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -81,7 +83,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -91,7 +92,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
@@ -114,7 +117,6 @@ import com.neekhar.pccontrol.core.ui.pcPressScale
 import com.neekhar.pccontrol.core.ui.pcTextCursor
 import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
@@ -127,10 +129,47 @@ private enum class ComposerActionMode {
     SEND,
 }
 
+/**
+ * Synchronous [InputTransformation] for smart bullet/numbered list continuation and double-Enter
+ * disengage. Runs inside the IME's own edit transaction and bails out in O(1) on every edit that
+ * does not insert a newline, so normal typing, swipe/glide typing, and autocorrect composing spans
+ * are never interrupted or overwritten.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+private val ChatListAutoFormatTransformation = InputTransformation {
+    if (changes.changeCount != 1) return@InputTransformation
+    val insertedRange = changes.getRange(0)
+    val buf = asCharSequence()
+    if (!ChatLogic.isLikelyNewlineInsertion(
+            changeCount = changes.changeCount,
+            insertedStart = insertedRange.start,
+            insertedEnd = insertedRange.end,
+            buffer = buf,
+        )
+    ) {
+        return@InputTransformation
+    }
+
+    val prevText = originalText.toString()
+    val nextText = buf.toString()
+    val autoFormatted = ChatLogic.applyChatListAutoFormat(
+        prevText = prevText,
+        nextText = nextText,
+        prevSelectionStart = originalSelection.start,
+        prevSelectionEnd = originalSelection.end,
+    )
+    if (autoFormatted.changed) {
+        ChatLogic.computeMinimalTextDiff(nextText, autoFormatted.text)?.let { diff ->
+            replace(diff.start, diff.end, diff.replacement)
+        }
+        selection = TextRange(autoFormatted.selectionStart, autoFormatted.selectionEnd)
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ChatComposer(
-    draftFlow: StateFlow<String>,
+    draftState: TextFieldState,
     engine: String,
     modelChipLabel: String,
     running: Boolean,
@@ -144,7 +183,6 @@ fun ChatComposer(
     editingState: EditingMessageState?,
     editingQueued: Boolean = false,
     focusTrigger: Int,
-    onDraftChange: (String) -> Unit,
     onSend: (ChatBusySendMode?) -> Unit,
     onStopGeneration: () -> Unit,
     onOpenModelPicker: () -> Unit,
@@ -178,7 +216,6 @@ fun ChatComposer(
     onSteerQueuedRun: (QueuedRunItem) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
-    val draft by draftFlow.collectAsStateWithLifecycle()
     val colors = LocalPcColors.current
     val type = LocalPcType.current
     val context = LocalContext.current
@@ -187,48 +224,26 @@ fun ChatComposer(
     val focusRequester = remember { FocusRequester() }
     val reducedMotion = rememberReducedMotion()
 
-    val textFieldState = rememberTextFieldState(initialText = draft)
-    var lastObservedText by remember { mutableStateOf(draft) }
-    var lastSelection by remember { mutableStateOf(TextRange(draft.length)) }
-
-    // Sync external draft mutations (clear after send, edit & resend, rollback on failure) into TextFieldState.
-    LaunchedEffect(draft) {
-        val current = textFieldState.text.toString()
-        if (current != draft) {
-            lastObservedText = draft
-            lastSelection = TextRange(draft.length)
-            textFieldState.setTextAndPlaceCursorAtEnd(draft)
+    // Derive coarse boolean / slash-query signals so normal keystrokes & swipe commits never
+    // recompose the surrounding composer chrome or trigger any echo back into draftState.
+    val hasDraftText by remember(draftState) {
+        derivedStateOf { draftState.text.isNotBlank() }
+    }
+    val slashDraftQuery by remember(draftState) {
+        derivedStateOf {
+            val current = draftState.text
+            if (current.isNotEmpty() && current[0] == '/' && !current.contains(' ') && !current.contains('\n')) {
+                current.toString()
+            } else {
+                ""
+            }
         }
     }
 
-    // Observe user edits, apply smart list continuation on single newline, and forward to ViewModel.
-    LaunchedEffect(textFieldState) {
-        snapshotFlow { textFieldState.text.toString() to textFieldState.selection }
-            .collect { (nextText, nextSel) ->
-                if (nextText != lastObservedText) {
-                    val autoFormatted = ChatLogic.applyChatListAutoFormat(
-                        prevText = lastObservedText,
-                        nextText = nextText,
-                        prevSelectionStart = lastSelection.start,
-                        prevSelectionEnd = lastSelection.end,
-                    )
-                    if (autoFormatted.changed) {
-                        lastObservedText = autoFormatted.text
-                        lastSelection = TextRange(autoFormatted.selectionStart, autoFormatted.selectionEnd)
-                        textFieldState.edit {
-                            replace(0, length, autoFormatted.text)
-                            selection = TextRange(autoFormatted.selectionStart, autoFormatted.selectionEnd)
-                        }
-                        onDraftChange(autoFormatted.text)
-                    } else {
-                        lastObservedText = nextText
-                        lastSelection = nextSel
-                        onDraftChange(nextText)
-                    }
-                } else {
-                    lastSelection = nextSel
-                }
-            }
+    LaunchedEffect(hasDraftText) {
+        if (hasDraftText) {
+            onPrewarm()
+        }
     }
 
     LaunchedEffect(focusTrigger) {
@@ -293,21 +308,27 @@ fun ChatComposer(
         }
     }
 
-    val canSend = (draft.isNotBlank() || pendingAttachmentsCount > 0 || quotedCitations.isNotEmpty()) && uploadingCount == 0
+    val canSend = (hasDraftText || pendingAttachmentsCount > 0 || quotedCitations.isNotEmpty()) && uploadingCount == 0
     val canAddAttachment = (pendingAttachmentsCount + uploadingCount) < MAX_ATTACHMENTS
-    val showStopAction = running && draft.isBlank() && pendingAttachmentsCount == 0 && quotedCitations.isEmpty()
+    val showStopAction = running && !hasDraftText && pendingAttachmentsCount == 0 && quotedCitations.isEmpty()
     val glassSurface = colors.surface.copy(alpha = if (colors.isDark) 0.80f else 0.88f)
     val glassBorder = if (colors.isDark) Color.White.copy(alpha = 0.12f) else colors.hairline
     val innerButtonBg = colors.surfaceRaised.copy(alpha = if (colors.isDark) 0.82f else 0.90f)
     val pillTapInteraction = remember { MutableInteractionSource() }
 
     val voiceController = rememberVoiceInputController(
-        currentDraft = { textFieldState.text.toString() },
-        onTranscriptUpdate = { merged -> onDraftChange(merged) },
+        currentDraft = { draftState.text.toString() },
+        onTranscriptUpdate = { merged ->
+            if (merged.isEmpty()) {
+                draftState.clearText()
+            } else {
+                draftState.setTextAndPlaceCursorAtEnd(merged)
+            }
+        },
         onError = onError,
     )
-    val matchedSlashCommands = remember(draft, running) {
-        SlashCommands.match(draft, running)
+    val matchedSlashCommands = remember(slashDraftQuery, running) {
+        if (slashDraftQuery.isEmpty()) emptyList() else SlashCommands.match(slashDraftQuery, running)
     }
 
     // Preserve last non-empty tray payloads so slide-down exit animations render complete content.
@@ -648,7 +669,7 @@ fun ChatComposer(
         }
 
         // Compact inline quota pill with 1-tap draft Stash pill when draft is non-empty
-        if (activeQuota != null || draft.isNotBlank()) {
+        if (activeQuota != null || hasDraftText) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -662,7 +683,7 @@ fun ChatComposer(
                         )
                     }
                 }
-                if (draft.isNotBlank() && !voiceController.listening) {
+                if (hasDraftText && !voiceController.listening) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -765,17 +786,21 @@ fun ChatComposer(
                     .padding(horizontal = 4.dp, vertical = 10.dp),
             ) {
                 BasicTextField(
-                    state = textFieldState,
+                    state = draftState,
                     enabled = true,
+                    inputTransformation = ChatListAutoFormatTransformation,
                     textStyle = type.body.copy(color = colors.text),
                     keyboardOptions = KeyboardOptions(
                         capitalization = KeyboardCapitalization.Sentences,
+                        autoCorrectEnabled = true,
+                        keyboardType = KeyboardType.Text,
+                        imeAction = ImeAction.Default,
                     ),
                     lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 1, maxHeightInLines = 6),
                     cursorBrush = SolidColor(colors.accent),
                     decorator = { innerTextField ->
                         Box(modifier = Modifier.fillMaxWidth()) {
-                            if (textFieldState.text.isEmpty()) {
+                            if (draftState.text.isEmpty()) {
                                 val placeholder = when {
                                     canSteerOrQueue && busySendMode == ChatBusySendMode.STEER ->
                                         "Steer ${ChatLogic.formatEngineLabel(engine)}…"
@@ -947,7 +972,7 @@ fun ChatComposer(
                                     if (voiceController.listening) voiceController.finish()
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     onSend(busySendMode.opposite)
-                                } else if (draft.isNotBlank()) {
+                                } else if (hasDraftText) {
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     onStashDraft()
                                 }

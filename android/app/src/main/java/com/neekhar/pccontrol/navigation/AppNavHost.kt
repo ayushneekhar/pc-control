@@ -866,7 +866,7 @@ fun PcAppShell(
                 onShareConsumed()
                 navController.navigateToDeepLink(PcRoute.Chat)
                 val sharedText = buildString {
-                    val existing = chatViewModel.uiState.value.draft.trim()
+                    val existing = chatViewModel.draftState.text.toString().trim()
                     if (existing.isNotEmpty()) append(existing).append("\n")
                     val incoming = when (val t = payload.target) {
                         is SharedTarget.WebUrl -> t.url
@@ -879,7 +879,7 @@ fun PcAppShell(
                     if (incoming.isNotEmpty()) append(incoming)
                 }
                 if (sharedText.isNotEmpty()) {
-                    chatViewModel.onDraftChanged(sharedText)
+                    chatViewModel.setDraftText(sharedText)
                 }
                 if (payload.attachments.isNotEmpty()) {
                     val files = readSharedAttachments(context, payload.attachments)

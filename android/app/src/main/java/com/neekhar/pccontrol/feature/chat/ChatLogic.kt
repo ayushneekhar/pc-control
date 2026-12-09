@@ -137,6 +137,12 @@ data class ChatListAutoFormatResult(
     val changed: Boolean,
 )
 
+data class MinimalTextDiff(
+    val start: Int,
+    val end: Int,
+    val replacement: String,
+)
+
 object ChatLogic {
 
     private val chatJson = Json {
@@ -2115,6 +2121,49 @@ object ChatLogic {
         if (prefixLen + suffixLen != prevText.length) return null
         if (nextText[prefixLen] != '\n') return null
         return prefixLen to prefixLen
+    }
+
+    /**
+     * Fast-path O(1) check used by `InputTransformation` to immediately skip normal typing,
+     * swipe/glide typing, autocorrect replacements, and deletions without allocating strings
+     * or touching the IME composing buffer.
+     */
+    fun isLikelyNewlineInsertion(
+        changeCount: Int,
+        insertedStart: Int,
+        insertedEnd: Int,
+        buffer: CharSequence,
+    ): Boolean {
+        if (changeCount != 1) return false
+        val start = min(insertedStart, insertedEnd)
+        val end = max(insertedStart, insertedEnd)
+        if (end <= start || end > buffer.length) return false
+        return buffer[end - 1] == '\n'
+    }
+
+    /**
+     * Computes the smallest `[start, end)` span in [current] that needs to be replaced with
+     * `replacement` to produce [target], or `null` when both strings are already identical.
+     */
+    fun computeMinimalTextDiff(current: String, target: String): MinimalTextDiff? {
+        if (current == target) return null
+        val minLen = min(current.length, target.length)
+        var prefix = 0
+        while (prefix < minLen && current[prefix] == target[prefix]) {
+            prefix += 1
+        }
+        var suffix = 0
+        val maxSuffix = minLen - prefix
+        while (suffix < maxSuffix &&
+            current[current.length - 1 - suffix] == target[target.length - 1 - suffix]
+        ) {
+            suffix += 1
+        }
+        return MinimalTextDiff(
+            start = prefix,
+            end = current.length - suffix,
+            replacement = target.substring(prefix, target.length - suffix),
+        )
     }
 
     /**

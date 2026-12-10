@@ -121,27 +121,31 @@ fun UsageAccountDetailScreen(
     }
 
     val listState = rememberLazyListState()
+    val pullState = rememberPullToRefreshState()
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
     PcScaffold(
         title = "Account",
-        statusText = if (summary?.account?.error != null) "Error" else null,
+        statusText = when {
+            summary?.account?.error != null -> "Error"
+            state.usageUpdating -> "Updating…"
+            else -> null
+        },
         statusColor = if (summary?.account?.error != null) colors.bad else null,
         onBack = onBack,
         listState = listState,
         applyNavigationBarPadding = false,
     ) { innerPadding ->
         val topPad = innerPadding.calculateTopPadding()
-        val pullState = rememberPullToRefreshState()
         Box(modifier = Modifier.fillMaxSize()) {
             PullToRefreshBox(
-                isRefreshing = state.isRefreshing || state.usageLoading,
-                onRefresh = { viewModel.loadUsage(force = true) },
+                isRefreshing = state.isRefreshing,
+                onRefresh = { viewModel.refreshAll(forceUsage = true) },
                 state = pullState,
                 indicator = {
                     PullToRefreshDefaults.Indicator(
                         state = pullState,
-                        isRefreshing = state.isRefreshing || state.usageLoading,
+                        isRefreshing = state.isRefreshing,
                         containerColor = colors.surfaceRaised,
                         color = colors.accent,
                         modifier = Modifier

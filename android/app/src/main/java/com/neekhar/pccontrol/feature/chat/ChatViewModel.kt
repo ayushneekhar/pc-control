@@ -82,6 +82,7 @@ class ChatViewModel(
     private var lastDeltaMessageId: String? = null
     private var searchJob: Job? = null
     private var searchJumpJob: Job? = null
+    private var agentSettingsJob: Job? = null
     private var lastServerSearchQuery: String = ""
     private var lastServerSearchMatches: List<ChatSearchMatchItem> = emptyList()
     private val sendMutex = Mutex()
@@ -1133,15 +1134,38 @@ class ChatViewModel(
 
     // ---------------------------------------------------------------- Model & Effort picker
 
-    fun refreshAgentSettings(force: Boolean = true) {
+    private fun isAgentSettingsCacheIncomplete(settings: ChatAgentSettings?): Boolean =
+        settings == null ||
+            settings.claude.models.isEmpty() ||
+            settings.gemini.models.isEmpty() ||
+            settings.kiro.models.isEmpty()
+
+    fun refreshAgentSettingsOnPickerOpen() {
+        val cur = _uiState.value.agentSettings
+        val incomplete = isAgentSettingsCacheIncomplete(cur)
+        refreshAgentSettings(
+            force = incomplete,
+            maxAgeMs = if (incomplete) 0L else MODEL_PICKER_REFRESH_TTL_MS,
+        )
+    }
+
+    fun refreshAgentSettings(
+        force: Boolean = true,
+        maxAgeMs: Long = AGENT_SETTINGS_TTL_MS,
+    ) {
+        val cur = _uiState.value.agentSettings
+        val incomplete = isAgentSettingsCacheIncomplete(cur)
         val now = System.currentTimeMillis()
         if (!force &&
-            _uiState.value.agentSettings != null &&
-            (now - lastAgentSettingsFetchMs) < AGENT_SETTINGS_TTL_MS
+            !incomplete &&
+            (now - lastAgentSettingsFetchMs) < maxAgeMs
         ) {
             return
         }
-        viewModelScope.launch {
+        if (agentSettingsJob?.isActive == true) {
+            return
+        }
+        agentSettingsJob = viewModelScope.launch {
             _uiState.update { it.copy(settingsLoading = true, settingsError = null) }
             try {
                 val settings = repository.getAgentSettings()
@@ -1795,6 +1819,7 @@ class ChatViewModel(
         deltaFlushJob?.cancel()
         searchJob?.cancel()
         searchJumpJob?.cancel()
+        agentSettingsJob?.cancel()
         super.onCleared()
     }
 
@@ -1803,6 +1828,7 @@ class ChatViewModel(
         private const val PENDING_QUEUE_POLL_MS = 3_500L
         private const val PAUSE_SSE_GRACE_MS = 30_000L
         private const val AGENT_SETTINGS_TTL_MS = 5L * 60L * 1000L
+        private const val MODEL_PICKER_REFRESH_TTL_MS = 15_000L
         private const val AGENT_USAGE_TTL_MS = 90_000L
         private const val CACHE_PERSIST_DEBOUNCE_MS = 500L
         private const val DELTA_UI_BATCH_MS = 40L

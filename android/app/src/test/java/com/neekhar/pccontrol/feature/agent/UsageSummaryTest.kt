@@ -1,5 +1,6 @@
 package com.neekhar.pccontrol.feature.agent
 
+import com.neekhar.pccontrol.core.network.PcApiClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -417,5 +418,64 @@ class UsageSummaryTest {
         assertEquals(90.0, detail.monthly!!.remainingPct!!, 0.01)
         assertEquals("10.5k", UsageSummary.formatCompactCredits(10500.0))
         assertEquals("993", UsageSummary.formatCompactCredits(993.0))
+    }
+
+    @Test
+    fun formatCompactTokensAndGoogleAiUltraDeserializationWork() {
+        assertEquals("0", UsageSummary.formatCompactTokens(0L))
+        assertEquals("850", UsageSummary.formatCompactTokens(850L))
+        assertEquals("12.4k", UsageSummary.formatCompactTokens(12_400L))
+        assertEquals("20k", UsageSummary.formatCompactTokens(20_000L))
+        assertEquals("1.5M", UsageSummary.formatCompactTokens(1_520_000L))
+
+        val payload = """
+            {
+              "ts": 1796904119,
+              "cached": true,
+              "stale": true,
+              "refreshing": true,
+              "accounts": [
+                {
+                  "id": "opencode",
+                  "harness": "opencode",
+                  "label": "OpenCode / DeepSeek",
+                  "signed_in": true,
+                  "google_ai_plan": {
+                    "connected": true,
+                    "plan": "Google AI Ultra",
+                    "account": "billlangston64@gmail.com",
+                    "window_days": 30,
+                    "seven_day": {
+                      "days": 7,
+                      "sessions": 2,
+                      "messages": 18,
+                      "tokens": { "input": 12000, "output": 4000, "reasoning": 1000, "cache_read": 95000, "cache_write": 0, "total": 112000 },
+                      "models": [{ "model": "google-ai-plan/gemini-4-neon", "messages": 18, "tokens": 112000 }]
+                    },
+                    "monthly": {
+                      "days": 30,
+                      "sessions": 5,
+                      "messages": 42,
+                      "tokens": { "input": 28000, "output": 11000, "reasoning": 3000, "cache_read": 210000, "cache_write": 0, "total": 252000 },
+                      "models": [{ "model": "google-ai-plan/gemini-4-neon", "messages": 42, "tokens": 252000 }]
+                    }
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val decoded = PcApiClient.DefaultJson.decodeFromString(AgentUsageResponse.serializer(), payload)
+        assertEquals(true, decoded.refreshing)
+        assertEquals(true, decoded.stale)
+        val gap = decoded.accounts.first().googleAiPlan
+        assertNotNull(gap)
+        assertTrue(gap!!.connected)
+        assertEquals("Google AI Ultra", gap.plan)
+        assertEquals("billlangston64@gmail.com", gap.account)
+        assertEquals(18, gap.sevenDay?.messages)
+        assertEquals(112_000L, gap.sevenDay?.tokens?.total)
+        assertEquals(42, gap.monthly?.messages)
+        assertEquals("google-ai-plan/gemini-4-neon", gap.monthly?.models?.firstOrNull()?.model)
     }
 }

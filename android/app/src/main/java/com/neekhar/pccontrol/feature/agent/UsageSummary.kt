@@ -50,6 +50,42 @@ data class AgentUsageZen(
 )
 
 @Serializable
+data class AgentUsageTokenCounts(
+    val input: Long = 0L,
+    val output: Long = 0L,
+    val reasoning: Long = 0L,
+    @SerialName("cache_read") val cacheRead: Long = 0L,
+    @SerialName("cache_write") val cacheWrite: Long = 0L,
+    val total: Long = 0L,
+)
+
+@Serializable
+data class AgentUsagePlanModel(
+    val model: String,
+    val messages: Int = 0,
+    val tokens: Long = 0L,
+)
+
+@Serializable
+data class AgentUsagePlanWindow(
+    val days: Int = 7,
+    val sessions: Int = 0,
+    val messages: Int = 0,
+    val tokens: AgentUsageTokenCounts = AgentUsageTokenCounts(),
+    val models: List<AgentUsagePlanModel> = emptyList(),
+)
+
+@Serializable
+data class AgentUsageGoogleAiPlan(
+    val connected: Boolean = false,
+    val plan: String = "Google AI Ultra",
+    val account: String? = null,
+    @SerialName("window_days") val windowDays: Int = 30,
+    @SerialName("seven_day") val sevenDay: AgentUsagePlanWindow? = null,
+    val monthly: AgentUsagePlanWindow? = null,
+)
+
+@Serializable
 data class AgentUsageGroup(
     val id: String,
     val label: String,
@@ -102,6 +138,7 @@ data class AgentUsageAccount(
     val groups: List<AgentUsageGroup>? = null,
     val deepseek: AgentUsageDeepSeek? = null,
     val zen: AgentUsageZen? = null,
+    @SerialName("google_ai_plan") val googleAiPlan: AgentUsageGoogleAiPlan? = null,
     val kiro: AgentUsageKiro? = null,
 )
 
@@ -110,6 +147,7 @@ data class AgentUsageResponse(
     val ts: Double = 0.0,
     val cached: Boolean = false,
     val stale: Boolean? = null,
+    val refreshing: Boolean? = null,
     val accounts: List<AgentUsageAccount> = emptyList(),
 )
 
@@ -286,6 +324,21 @@ object UsageSummary {
             }
             abs(v - v.roundToInt()) < 0.05 -> java.text.NumberFormat.getIntegerInstance(java.util.Locale.US).format(v.roundToInt())
             else -> String.format(java.util.Locale.US, "%,.1f", v)
+        }
+    }
+
+    fun formatCompactTokens(tokens: Long): String {
+        val n = tokens.coerceAtLeast(0L)
+        return when {
+            n >= 1_000_000L -> {
+                val m = n / 1_000_000.0
+                if (abs(m - m.roundToInt()) < 0.05) "${m.roundToInt()}M" else String.format(java.util.Locale.US, "%.1fM", m)
+            }
+            n >= 1_000L -> {
+                val k = n / 1_000.0
+                if (abs(k - k.roundToInt()) < 0.05) "${k.roundToInt()}k" else String.format(java.util.Locale.US, "%.1fk", k)
+            }
+            else -> n.toString()
         }
     }
 

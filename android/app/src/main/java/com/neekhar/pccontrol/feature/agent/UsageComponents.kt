@@ -44,6 +44,7 @@ import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.tabular
 import com.neekhar.pccontrol.core.ui.PcCard
 import com.neekhar.pccontrol.core.ui.PcListCard
+import com.neekhar.pccontrol.core.ui.PcStatusDot
 import com.neekhar.pccontrol.core.ui.ProviderBrandIcon
 import kotlin.math.roundToInt
 
@@ -670,6 +671,7 @@ private fun OpenCodeUsageCard(acc: AgentUsageAccount) {
     val type = LocalPcType.current
     val ds = acc.deepseek
     val zen = acc.zen
+    val gap = acc.googleAiPlan
 
     PcListCard {
         if (!acc.error.isNullOrBlank()) {
@@ -680,6 +682,141 @@ private fun OpenCodeUsageCard(acc: AgentUsageAccount) {
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
             )
         } else {
+            // Unified quota row 0: Google AI Ultra plan status & local 7d/30d usage
+            if (gap != null) {
+                val w7 = gap.sevenDay
+                val w30 = gap.monthly
+                val hasUsage = (w7?.messages ?: 0) > 0 || (w30?.messages ?: 0) > 0
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(1.dp),
+                        ) {
+                            Text(
+                                text = gap.plan.ifBlank { "Google AI Ultra" },
+                                color = colors.text,
+                                style = type.cardTitle,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (!gap.account.isNullOrBlank()) {
+                                Text(
+                                    text = gap.account,
+                                    color = colors.textFaint,
+                                    style = type.caption,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(if (gap.connected) colors.accentSoft else colors.surfaceRaised)
+                                .padding(horizontal = 9.dp, vertical = 4.dp),
+                        ) {
+                            PcStatusDot(
+                                color = if (gap.connected) colors.accent else colors.textFaint,
+                                size = 7.dp,
+                            )
+                            Text(
+                                text = if (gap.connected) "Connected" else "Disconnected",
+                                color = if (gap.connected) colors.accent else colors.textFaint,
+                                style = type.micro,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+
+                    if (!hasUsage) {
+                        Text(
+                            text = "No local usage yet · ${gap.windowDays}d pilot",
+                            color = colors.textFaint,
+                            style = type.caption.tabular(),
+                        )
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (w7 != null) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "Last ${w7.days}d",
+                                        color = colors.textDim,
+                                        style = type.caption.tabular(),
+                                    )
+                                    Text(
+                                        text = "${w7.sessions} sess · ${w7.messages} msgs · ${UsageSummary.formatCompactTokens(w7.tokens.total)} tok",
+                                        color = colors.text,
+                                        style = type.caption.tabular().copy(fontWeight = FontWeight.Medium),
+                                    )
+                                }
+                            }
+                            if (w30 != null) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "Last ${w30.days}d",
+                                        color = colors.textDim,
+                                        style = type.caption.tabular(),
+                                    )
+                                    Text(
+                                        text = "${w30.sessions} sess · ${w30.messages} msgs · ${UsageSummary.formatCompactTokens(w30.tokens.total)} tok",
+                                        color = colors.textDim,
+                                        style = type.caption.tabular().copy(fontWeight = FontWeight.Medium),
+                                    )
+                                }
+                            }
+                            w30?.models?.take(4)?.forEach { m ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = m.model.substringAfter('/'),
+                                        color = colors.textFaint,
+                                        style = type.caption,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "${m.messages} msgs · ${UsageSummary.formatCompactTokens(m.tokens)} tok",
+                                        color = colors.textDim,
+                                        style = type.caption.tabular(),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                HorizontalDivider(
+                    modifier = Modifier.padding(start = 16.dp),
+                    color = colors.hairline,
+                    thickness = 0.5.dp,
+                )
+            }
+
             // Unified quota row 1: DeepSeek balance
             Row(
                 modifier = Modifier

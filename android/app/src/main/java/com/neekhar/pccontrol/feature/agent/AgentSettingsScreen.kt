@@ -171,6 +171,7 @@ fun AgentSettingsScreen(
     val selectedHarnessIdx = harnessOptions.indexOfFirst { it.id == state.selectedEngine }.coerceAtLeast(0)
 
     val listState = rememberLazyListState()
+    val pullState = rememberPullToRefreshState()
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
     PcScaffold(
@@ -182,7 +183,6 @@ fun AgentSettingsScreen(
         applyNavigationBarPadding = false,
     ) { innerPadding ->
         val topPad = innerPadding.calculateTopPadding()
-        val pullState = rememberPullToRefreshState()
         Box(modifier = Modifier.fillMaxSize()) {
             PullToRefreshBox(
                 isRefreshing = state.isRefreshing,

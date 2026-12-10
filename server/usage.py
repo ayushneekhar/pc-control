@@ -65,7 +65,7 @@ T3_TOOLS_DIR = os.environ.get(
     "PCAPI_T3_TOOLS_DIR",
     os.path.join(os.path.expanduser("~"), ".t3", "tools"),
 )
-DEFAULT_AGY_PROBE_TIMEOUT_S = 30.0
+DEFAULT_AGY_PROBE_TIMEOUT_S = 20.0
 AGY_REMOVED_ENV_KEYS = frozenset({
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
@@ -1308,6 +1308,229 @@ def parse_opencode_stats_json(data: dict[str, Any], days: int = 7) -> dict[str, 
 
 
 DEFAULT_OPENCODE_DB = Path.home() / ".local/share/opencode/opencode.db"
+GOOGLE_AI_PLAN_PROVIDER_ID = "google-ai-plan"
+GOOGLE_AI_PLAN_DISPLAY_NAME = "Google AI Ultra"
+
+
+def _fmt_compact_tokens(tokens: int | float) -> str:
+    n = max(0, int(tokens))
+    if n >= 1_000_000:
+        val = n / 1_000_000.0
+        return f"{val:.0f}M" if abs(val - round(val)) < 0.05 else f"{val:.1f}M"
+    if n >= 1_000:
+        val = n / 1_000.0
+        return f"{val:.0f}k" if abs(val - round(val)) < 0.05 else f"{val:.1f}k"
+    return str(n)
+
+
+def _extract_opencode_message_tokens(d: dict[str, Any]) -> dict[str, int]:
+    tok = d.get("tokens")
+    if not isinstance(tok, dict):
+        return {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 0}
+    inp = max(0, int(_num(tok.get("input"), 0.0)))
+    out = max(0, int(_num(tok.get("output"), 0.0)))
+    reas = max(0, int(_num(tok.get("reasoning"), 0.0)))
+    cache = tok.get("cache") if isinstance(tok.get("cache"), dict) else {}
+    c_read = max(0, int(_num(cache.get("read"), 0.0)))
+    c_write = max(0, int(_num(cache.get("write"), 0.0)))
+    return {
+        "input": inp,
+        "output": out,
+        "reasoning": reas,
+        "cache_read": c_read,
+        "cache_write": c_write,
+        "total": inp + out + reas + c_read + c_write,
+    }
+
+
+def _build_plan_window(
+    days: int,
+    sessions: set[str],
+    messages: int,
+    tokens: dict[str, int],
+    model_agg: dict[str, dict[str, Any]],
+    limit: int = 5,
+) -> dict[str, Any]:
+    models_sorted = sorted(
+        model_agg.values(),
+        key=lambda e: (-int(e["messages"]), -int(e["tokens"]), str(e["model"])),
+    )
+    if limit > 0:
+        models_sorted = models_sorted[:limit]
+    return {
+        "days": days,
+        "sessions": len(sessions),
+        "messages": messages,
+        "tokens": dict(tokens),
+        "models": [
+            {
+                "model": str(m["model"]),
+                "messages": int(m["messages"]),
+                "tokens": int(m["tokens"]),
+            }
+            for m in models_sorted
+        ],
+    }
+
+
+def fetch_opencode_google_ai_plan_from_db(
+    db_path: Path | str | None = None,
+    *,
+    now: datetime.datetime | None = None,
+    limit: int = 5,
+) -> dict[str, Any] | None:
+    """Read OpenCode Google AI Ultra (`google-ai-plan`) connection status and local 7d/30d
+    session/message/token usage directly from `opencode.db` (read-only, zero CLI daemon spawn)."""
+    raw_path = db_path if db_path is not None else os.environ.get("AI_USAGE_OPENCODE_DB", str(DEFAULT_OPENCODE_DB))
+    if not raw_path:
+        return None
+    p = Path(str(raw_path)).expanduser()
+    if not p.is_file():
+        return None
+
+    cur_dt = now if now is not None else datetime.datetime.now().astimezone()
+    if cur_dt.tzinfo is None:
+        cur_dt = cur_dt.astimezone()
+    today_start = cur_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    from_7d_ms = int((today_start - datetime.timedelta(days=6)).timestamp() * 1000)
+    from_30d_ms = int((today_start - datetime.timedelta(days=29)).timestamp() * 1000)
+    to_ms = int(cur_dt.timestamp() * 1000)
+
+    conn: sqlite3.Connection | None = None
+    cred_row: tuple[Any, ...] | None = None
+    msg_rows: list[tuple[Any, ...]] = []
+    use_v2 = False
+    try:
+        real_path = os.path.realpath(str(p))
+        uri = f"file:{urllib.parse.quote(real_path)}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA busy_timeout = 1000")
+        conn.execute("PRAGMA temp_store = MEMORY")
+        tables = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "credential" in tables:
+            cred_row = conn.execute(
+                "SELECT label, value, active FROM credential "
+                "WHERE integration_id = ? ORDER BY active DESC, time_updated DESC LIMIT 1",
+                (GOOGLE_AI_PLAN_PROVIDER_ID,),
+            ).fetchone()
+        if "session_message" in tables:
+            msg_rows = conn.execute(
+                "SELECT session_id, type, time_created, data FROM session_message "
+                "WHERE time_created >= ? AND time_created <= ?",
+                (from_30d_ms, to_ms),
+            ).fetchall()
+            use_v2 = True
+        elif "message" in tables:
+            msg_rows = conn.execute(
+                "SELECT session_id, NULL, time_created, data FROM message "
+                "WHERE time_created >= ? AND time_created <= ?",
+                (from_30d_ms, to_ms),
+            ).fetchall()
+            use_v2 = False
+    except sqlite3.Error:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    connected = False
+    account_email: str | None = None
+    if cred_row is not None:
+        raw_label, raw_val, raw_active = cred_row
+        if isinstance(raw_label, str) and raw_label.strip():
+            account_email = raw_label.strip()
+        has_token = False
+        if isinstance(raw_val, str) and raw_val.strip():
+            try:
+                val_obj = json.loads(raw_val)
+            except ValueError:
+                val_obj = None
+            if isinstance(val_obj, dict):
+                has_token = bool(
+                    str(val_obj.get("refresh") or val_obj.get("refresh_token") or "").strip()
+                    or str(val_obj.get("access") or val_obj.get("access_token") or "").strip()
+                )
+                if not account_email:
+                    meta = val_obj.get("metadata") if isinstance(val_obj.get("metadata"), dict) else {}
+                    meta_email = meta.get("email")
+                    if isinstance(meta_email, str) and meta_email.strip():
+                        account_email = meta_email.strip()
+        connected = bool(raw_active) and (has_token or cred_row is not None and bool(raw_val))
+
+    def _empty_tokens() -> dict[str, int]:
+        return {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0, "total": 0}
+
+    s7: set[str] = set()
+    m7 = 0
+    t7 = _empty_tokens()
+    models7: dict[str, dict[str, Any]] = {}
+
+    s30: set[str] = set()
+    m30 = 0
+    t30 = _empty_tokens()
+    models30: dict[str, dict[str, Any]] = {}
+
+    for sid, msg_type, time_created, raw_json in msg_rows:
+        try:
+            d = json.loads(raw_json) if isinstance(raw_json, str) else None
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        role = (str(msg_type) if (use_v2 and msg_type) else str(d.get("role") or "")).lower()
+        if role != "assistant":
+            continue
+        m_obj = d.get("model")
+        if isinstance(m_obj, dict):
+            pid = str(m_obj.get("providerID") or "").strip()
+            mid = str(m_obj.get("id") or "").strip()
+        else:
+            pid = str(d.get("providerID") or "").strip()
+            mid = str(d.get("modelID") or "").strip()
+        if pid != GOOGLE_AI_PLAN_PROVIDER_ID:
+            continue
+
+        model_name = f"{pid}/{mid}" if mid else pid
+        toks = _extract_opencode_message_tokens(d)
+        tc_ms = int(time_created or 0)
+
+        if sid:
+            s30.add(str(sid))
+        m30 += 1
+        for k in t30:
+            t30[k] += toks[k]
+        e30 = models30.setdefault(model_name, {"model": model_name, "messages": 0, "tokens": 0})
+        e30["messages"] += 1
+        e30["tokens"] += toks["total"]
+
+        if tc_ms >= from_7d_ms:
+            if sid:
+                s7.add(str(sid))
+            m7 += 1
+            for k in t7:
+                t7[k] += toks[k]
+            e7 = models7.setdefault(model_name, {"model": model_name, "messages": 0, "tokens": 0})
+            e7["messages"] += 1
+            e7["tokens"] += toks["total"]
+
+    if cred_row is None and m30 == 0:
+        return None
+
+    return {
+        "connected": connected,
+        "plan": GOOGLE_AI_PLAN_DISPLAY_NAME,
+        "account": account_email,
+        "window_days": 30,
+        "seven_day": _build_plan_window(7, s7, m7, t7, models7, limit=limit),
+        "monthly": _build_plan_window(30, s30, m30, t30, models30, limit=limit),
+    }
 
 
 def fetch_opencode_zen_from_db(
@@ -1471,6 +1694,7 @@ def fetch_opencode_usage(
     deepseek_key_path: Path,
     deepseek_url: str = DEFAULT_DEEPSEEK_BALANCE_URL,
     opencode_bin: str | None = None,
+    opencode_db: Path | str | None = None,
     timeout: float = 10.0,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {}
@@ -1478,7 +1702,11 @@ def fetch_opencode_usage(
         out["deepseek"] = fetch_deepseek_balance(deepseek_key_path, deepseek_url, timeout=timeout)
     except Exception as exc:
         out["deepseek"] = {"error": str(exc)}
-    out["zen"] = fetch_opencode_zen(opencode_bin, timeout=timeout)
+    out["zen"] = fetch_opencode_zen(opencode_bin, timeout=timeout, opencode_db=opencode_db)
+    if not (opencode_bin == "" and opencode_db is None):
+        google_ai_plan = fetch_opencode_google_ai_plan_from_db(opencode_db)
+        if google_ai_plan is not None:
+            out["google_ai_plan"] = google_ai_plan
     return out
 
 
@@ -2042,6 +2270,7 @@ def _default_bin(env_name: str, cmd_name: str, fallback: Path) -> str:
 def collect_all_usage(
     *,
     opencode_bin: str | None = None,
+    opencode_db: Path | str | None = None,
     antigravity_bin: str | None = None,
     kiro_bin: str | None = None,
     t3_tools_dir: Path | str | None = None,
@@ -2050,7 +2279,7 @@ def collect_all_usage(
     anthropic_token_url: str | None = None,
     deepseek_key: Path | None = None,
     deepseek_url: str | None = None,
-    timeout: float = 25.0,
+    timeout: float = 20.0,
     t3_settings: Path | str | None = None,
     t3_providers_dir: Path | str | None = None,
     t3_kiro_providers_dir: Path | str | None = None,
@@ -2185,19 +2414,86 @@ def collect_all_usage(
                 deepseek_key_path=resolved_deepseek_key,
                 deepseek_url=eff_deepseek_url,
                 opencode_bin=resolved_opencode,
+                opencode_db=opencode_db,
                 timeout=min(timeout, 10.0),
             )
         except Exception as exc:
             return {"error": str(exc)}
 
     workers = max(3, len(t3_instances) + len(kiro_instances) + 2)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+    overall_budget = max(float(timeout) + 2.0, 2.0)
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+    timed_out_any = False
+    try:
         f_claude = pool.submit(_run_claude)
         f_oc = pool.submit(_run_opencode)
-        f_instances = [pool.submit(_run_t3_instance, inst) for inst in t3_instances]
-        f_kiro_instances = [pool.submit(_run_kiro_instance, inst) for inst in kiro_instances]
-        accounts = [f.result() for f in f_instances]
-        kiro_accounts = [f.result() for f in f_kiro_instances]
+        f_instances = [(inst, pool.submit(_run_t3_instance, inst)) for inst in t3_instances]
+        f_kiro_instances = [(inst, pool.submit(_run_kiro_instance, inst)) for inst in kiro_instances]
+
+        all_futures = (
+            [f_claude, f_oc]
+            + [f for _, f in f_instances]
+            + [f for _, f in f_kiro_instances]
+        )
+        _, not_done = concurrent.futures.wait(all_futures, timeout=overall_budget)
+        timed_out_any = bool(not_done)
+
+        def _collect_future(fut: concurrent.futures.Future, fallback: dict[str, Any]) -> dict[str, Any]:
+            if fut.done():
+                try:
+                    return fut.result()
+                except Exception as exc:
+                    err_fb = dict(fallback)
+                    err_fb["error"] = str(exc)
+                    return err_fb
+            fut.cancel()
+            return fallback
+
+        accounts = [
+            _collect_future(
+                f,
+                {
+                    "instance_id": str(inst.get("instance_id") or inst.get("id") or "antigravity"),
+                    "display_name": str(inst.get("display_name") or inst.get("label") or "Antigravity"),
+                    "signed_in": True,
+                    "source": "cli_probe",
+                    "account": _read_agy_token_email(Path(inst["token_path"])) if inst.get("token_path") else None,
+                    "sections": {},
+                    "error": f"Antigravity usage probe timed out after {timeout:.0f}s",
+                },
+            )
+            for inst, f in f_instances
+        ]
+        kiro_accounts = [
+            _collect_future(
+                f,
+                {
+                    "instance_id": str(inst.get("instance_id") or inst.get("id") or "kiro"),
+                    "display_name": str(inst.get("display_name") or inst.get("label") or "Kiro"),
+                    "signed_in": True,
+                    "source": "kiro_api",
+                    "account": None,
+                    "plan": None,
+                    "monthly": None,
+                    "credits": None,
+                    "error": f"Kiro usage probe timed out after {timeout:.0f}s",
+                },
+            )
+            for inst, f in f_kiro_instances
+        ]
+        claude_res = _collect_future(
+            f_claude,
+            {
+                "source": "oauth",
+                "signed_in": _claude_has_credentials(resolved_claude_creds),
+                "account": _read_claude_account(resolved_claude_cfg),
+                "error": f"Claude usage probe timed out after {timeout:.0f}s",
+                "five_hour": None,
+                "weekly": None,
+            },
+        )
+        oc_res = _collect_future(f_oc, {"error": f"OpenCode usage probe timed out after {timeout:.0f}s"})
+
         if accounts:
             primary = next(
                 (a for a in accounts if a.get("signed_in") and not a.get("error") and a.get("sections")),
@@ -2206,15 +2502,15 @@ def collect_all_usage(
             out: dict[str, Any] = {
                 "antigravity": primary,
                 "antigravity_accounts": accounts,
-                "claude": f_claude.result(),
-                "opencode": f_oc.result(),
+                "claude": claude_res,
+                "opencode": oc_res,
             }
         else:
             out = {
                 "antigravity": {"error": "no T3 Antigravity instances configured", "sections": {}},
                 "antigravity_accounts": [],
-                "claude": f_claude.result(),
-                "opencode": f_oc.result(),
+                "claude": claude_res,
+                "opencode": oc_res,
             }
         if kiro_accounts:
             primary_kiro = next(
@@ -2226,6 +2522,8 @@ def collect_all_usage(
         else:
             out["kiro_accounts"] = []
         return out
+    finally:
+        pool.shutdown(wait=not timed_out_any, cancel_futures=True)
 
 
 def _short_err(err: str, max_len: int = 80) -> str:
@@ -2347,6 +2645,28 @@ def format_usage_summary(report: dict[str, Any]) -> str:
         blocks.append(f"OpenCode: error ({_short_err(str(oc['error']))})")
     else:
         lines = ["OpenCode:"]
+        gap = oc.get("google_ai_plan")
+        if isinstance(gap, dict):
+            plan_name = str(gap.get("plan") or GOOGLE_AI_PLAN_DISPLAY_NAME)
+            gap_acct = gap.get("account")
+            gap_label = f"{plan_name} ({gap_acct})" if gap_acct else plan_name
+            status_str = "connected" if gap.get("connected") else "disconnected"
+            w7 = gap.get("seven_day") if isinstance(gap.get("seven_day"), dict) else {}
+            w30 = gap.get("monthly") if isinstance(gap.get("monthly"), dict) else {}
+            m7 = int(w7.get("messages") or 0)
+            m30 = int(w30.get("messages") or 0)
+            if m30 > 0 or m7 > 0:
+                s7 = int(w7.get("sessions") or 0)
+                t7 = int((w7.get("tokens") or {}).get("total") or 0)
+                s30 = int(w30.get("sessions") or 0)
+                t30 = int((w30.get("tokens") or {}).get("total") or 0)
+                lines.append(
+                    f"  {gap_label}: {status_str} · 7d {s7} sess/{m7} msgs/{_fmt_compact_tokens(t7)} tok"
+                    f" · 30d {s30} sess/{m30} msgs/{_fmt_compact_tokens(t30)} tok"
+                )
+            else:
+                lines.append(f"  {gap_label}: {status_str} · 0 msgs (30d pilot)")
+
         ds = oc.get("deepseek") or {}
         if ds.get("error"):
             lines.append(f"  DeepSeek: error ({_short_err(str(ds['error']))})")
@@ -2432,7 +2752,12 @@ def _any_succeeded(report: dict[str, Any]) -> bool:
     if not oc.get("error"):
         ds = oc.get("deepseek") or {}
         zen = oc.get("zen") or {}
-        if (not ds.get("error") and "total_balance" in ds) or zen.get("status") == "ok":
+        gap = oc.get("google_ai_plan") if isinstance(oc.get("google_ai_plan"), dict) else {}
+        if (
+            (not ds.get("error") and "total_balance" in ds)
+            or zen.get("status") == "ok"
+            or bool(gap.get("connected"))
+        ):
             return True
     return False
 

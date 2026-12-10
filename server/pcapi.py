@@ -2196,6 +2196,7 @@ AGENT_USAGE_CACHE_FILE = os.environ.get(
     "PCAPI_AGENT_USAGE_CACHE", os.path.join(HOME, ".cache", "pc-api", "agent-usage.json")
 )
 AGENT_USAGE_CACHE_TTL = 60.0
+AGENT_USAGE_REFRESH_WAIT_BUDGET = 3.0
 
 CLAUDE_MODELS = (
     {"id": "claude-opus-5-5", "label": "Opus 5.5"},
@@ -2577,11 +2578,55 @@ def _normalize_usage_report(raw, claude_config_path=None, claude_creds_path=None
             elif zen.get("error"):
                 zen_info = {"status": "n/a", "error": str(zen["error"])}
 
+        gap = oc.get("google_ai_plan") if isinstance(oc.get("google_ai_plan"), dict) else None
+        gap_info = None
+        if gap is not None:
+            def _norm_plan_window(raw_w, default_days):
+                if not isinstance(raw_w, dict):
+                    return None
+                raw_toks = raw_w.get("tokens") if isinstance(raw_w.get("tokens"), dict) else {}
+                toks = {
+                    "input": int(raw_toks.get("input") or 0),
+                    "output": int(raw_toks.get("output") or 0),
+                    "reasoning": int(raw_toks.get("reasoning") or 0),
+                    "cache_read": int(raw_toks.get("cache_read") or 0),
+                    "cache_write": int(raw_toks.get("cache_write") or 0),
+                    "total": int(raw_toks.get("total") or 0),
+                }
+                raw_models = raw_w.get("models") if isinstance(raw_w.get("models"), list) else []
+                models = [
+                    {
+                        "model": str(m.get("model") or ""),
+                        "messages": int(m.get("messages") or 0),
+                        "tokens": int(m.get("tokens") or 0),
+                    }
+                    for m in raw_models
+                    if isinstance(m, dict) and m.get("model")
+                ]
+                return {
+                    "days": int(raw_w.get("days") or default_days),
+                    "sessions": int(raw_w.get("sessions") or 0),
+                    "messages": int(raw_w.get("messages") or 0),
+                    "tokens": toks,
+                    "models": models,
+                }
+
+            gap_acct = gap.get("account")
+            gap_info = {
+                "connected": bool(gap.get("connected", False)),
+                "plan": str(gap.get("plan") or "Google AI Ultra"),
+                "account": str(gap_acct).strip() if isinstance(gap_acct, str) and gap_acct.strip() else None,
+                "window_days": int(gap.get("window_days") or 30),
+                "seven_day": _norm_plan_window(gap.get("seven_day"), 7),
+                "monthly": _norm_plan_window(gap.get("monthly"), 30),
+            }
+
         has_oc_data = bool(
             (ds_info and not ds_info.get("error"))
             or (zen_info and zen_info.get("status") == "ok")
+            or (gap_info and gap_info.get("connected"))
         )
-        accounts.append({
+        oc_entry = {
             "id": "opencode",
             "harness": "opencode",
             "label": "OpenCode / DeepSeek",
@@ -2593,7 +2638,10 @@ def _normalize_usage_report(raw, claude_config_path=None, claude_creds_path=None
             "weekly": None,
             "deepseek": ds_info,
             "zen": zen_info,
-        })
+        }
+        if gap_info is not None:
+            oc_entry["google_ai_plan"] = gap_info
+        accounts.append(oc_entry)
 
     kiro_accounts = raw.get("kiro_accounts")
     if isinstance(kiro_accounts, list) and kiro_accounts:
@@ -2651,7 +2699,8 @@ class AgentUsageManager:
     """Query usage directly via `server/usage.py` (in-process, no subprocess fork) with disk cache & SWR."""
 
     def __init__(self, script=None, run_fn=None, collect_fn=None, clock=time.monotonic, ttl=AGENT_USAGE_CACHE_TTL,
-                 claude_config_path=None, claude_creds_path=None, cache_path=None, on_update=None):
+                 claude_config_path=None, claude_creds_path=None, cache_path=None, on_update=None,
+                 refresh_wait_budget=AGENT_USAGE_REFRESH_WAIT_BUDGET):
         self.script = script
         self.run_fn = run_fn
         self.collect_fn = collect_fn
@@ -2661,11 +2710,14 @@ class AgentUsageManager:
         self.claude_creds_path = claude_creds_path
         self.cache_path = cache_path
         self.on_update = on_update
+        self.refresh_wait_budget = float(refresh_wait_budget)
         self.lock = threading.Lock()
         self._fetch_lock = threading.Lock()
         self._cached = None
         self._cached_at = None
         self._refreshing = False
+        self._refresh_done = None
+        self._refresh_box = None
         self.emails = {}
         self._load_disk_cache()
 
@@ -2752,7 +2804,7 @@ class AgentUsageManager:
             else:
                 collector = self.collect_fn or usage_mod.collect_all_usage
                 try:
-                    kwargs = {"timeout": min(float(timeout), 30.0)}
+                    kwargs = {"timeout": min(float(timeout), 20.0)}
                     if self.claude_config_path is not None:
                         kwargs["claude_config"] = usage_mod.Path(os.path.expanduser(self.claude_config_path))
                     if self.claude_creds_path is not None:
@@ -2822,38 +2874,78 @@ class AgentUsageManager:
                     print(f"usage-alerts callback error: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
             return 200, payload
 
-    def _start_bg_refresh(self, timeout=45):
+    def _ensure_bg_refresh(self, timeout=25):
+        """Start a background usage refresh or coalesce onto an already in-flight refresh."""
         with self.lock:
-            if self._refreshing:
-                return
+            if self._refreshing and self._refresh_done is not None and self._refresh_box is not None:
+                return self._refresh_done, self._refresh_box
+            done = threading.Event()
+            box = {"result": None}
             self._refreshing = True
+            self._refresh_done = done
+            self._refresh_box = box
 
         def _worker():
+            res = None
             try:
-                self._fetch_and_store(timeout=timeout)
-            except Exception:
-                pass
+                res = self._fetch_and_store(timeout=timeout)
+            except Exception as e:
+                res = (502, {"error": clip(f"usage refresh failed: {e}", 240)})
             finally:
+                box["result"] = res
                 with self.lock:
-                    self._refreshing = False
+                    if self._refresh_done is done:
+                        self._refreshing = False
+                        self._refresh_done = None
+                        self._refresh_box = None
+                done.set()
 
         t = threading.Thread(target=_worker, name="agent-usage-refresh", daemon=True)
         t.start()
+        return done, box
 
-    def get(self, force_refresh=False, timeout=45):
+    def _start_bg_refresh(self, timeout=25):
+        self._ensure_bg_refresh(timeout=timeout)
+
+    def get(self, force_refresh=False, timeout=25, wait_budget=None):
         if not force_refresh:
             now = self.clock()
             with self.lock:
                 cached = self._cached
                 cached_at = self._cached_at
+                refreshing = self._refreshing
             if cached is not None:
+                if refreshing:
+                    return 200, {**cached, "cached": True, "stale": True, "refreshing": True}
                 is_fresh = cached_at is not None and (now - cached_at) < self.ttl
                 if is_fresh:
                     return 200, {**cached, "cached": True, "stale": False}
-                self._start_bg_refresh(timeout=timeout)
-                return 200, {**cached, "cached": True, "stale": True}
+                self._ensure_bg_refresh(timeout=timeout)
+                return 200, {**cached, "cached": True, "stale": True, "refreshing": True}
 
-        return self._fetch_and_store(timeout=timeout)
+        done, box = self._ensure_bg_refresh(timeout=timeout)
+        with self.lock:
+            has_cache = self._cached is not None
+
+        if has_cache:
+            budget = self.refresh_wait_budget if wait_budget is None else max(0.0, float(wait_budget))
+            if budget > 0.0 and done.wait(timeout=budget) and box["result"] is not None:
+                return box["result"]
+            with self.lock:
+                cached = self._cached
+                still_refreshing = self._refreshing
+            if not still_refreshing and box["result"] is not None:
+                return box["result"]
+            if cached is not None:
+                return 200, {**cached, "cached": True, "stale": True, "refreshing": True}
+
+        if done.wait(timeout=max(1.0, float(timeout) + 2.0)) and box["result"] is not None:
+            return box["result"]
+        with self.lock:
+            cached = self._cached
+        if cached is not None:
+            return 200, {**cached, "cached": True, "stale": True, "refreshing": True}
+        return 504, {"error": "usage refresh timed out"}
 
 
 USAGE_ALERTS_CONFIG_FILE = os.environ.get(
@@ -10259,7 +10351,9 @@ class H(BaseHTTPRequestHandler):
                     return self.send_json(502, {"error": clip(f"agent status failed: {e}", 240)})
             if path == "/api/agent/usage":
                 refresh = qs.get("refresh", [""])[0] in ("1", "true", "yes")
-                return self.send_json(*AGENT_USAGE.get(force_refresh=refresh))
+                async_mode = qs.get("async", [""])[0] in ("1", "true", "yes")
+                wait_budget = 0.0 if async_mode else None
+                return self.send_json(*AGENT_USAGE.get(force_refresh=refresh, wait_budget=wait_budget))
             if path == "/api/agent/settings":
                 return self.send_json(200, AGENT_SETTINGS.get())
             if path == "/api/catcam":

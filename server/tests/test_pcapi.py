@@ -1565,6 +1565,84 @@ class AgentUsageAndSettingsHttpTests(unittest.TestCase):
         self.assertTrue(bg_started.wait(timeout=2.0))
         unblock.set()
 
+    def test_usage_force_refresh_bounds_wait_and_coalesces_inflight(self):
+        # Prime cache with fast run first
+        code, r0 = self.call("GET", "/pc/api/agent/usage")
+        self.assertEqual(code, 200)
+        self.assertFalse(r0["stale"])
+
+        # Replace with a slow runner and short wait_budget (0.15s)
+        unblock = threading.Event()
+        started = threading.Event()
+        slow_calls = []
+
+        def slow_run(argv, **kw):
+            slow_calls.append(1)
+            started.set()
+            unblock.wait(timeout=5.0)
+            updated = dict(self.usage_report)
+            updated["claude"] = {
+                "account": "claude@example.com",
+                "signed_in": True,
+                "five_hour": {"remaining_pct": 55.0, "used_pct": 45.0, "resets_at": "2099-01-01T05:00:00Z"},
+                "weekly": {"remaining_pct": 66.0, "used_pct": 34.0, "resets_at": "2099-01-07T00:00:00Z"},
+            }
+            return pcapi.subprocess.CompletedProcess(argv, 0, json.dumps(updated), "")
+
+        pcapi.AGENT_USAGE = pcapi.AgentUsageManager(
+            script=self.usage_script,
+            run_fn=slow_run,
+            clock=lambda: self.now[0],
+            ttl=60.0,
+            claude_config_path=self.claude_cfg,
+            cache_path=self.usage_cache_file,
+            refresh_wait_budget=0.15,
+        )
+        # Prime memory timestamp as fresh (< 60s)
+        with pcapi.AGENT_USAGE.lock:
+            pcapi.AGENT_USAGE._cached_at = self.now[0]
+
+        # 1. ?refresh=1 returns cached+stale+refreshing quickly once wait_budget expires (never hangs)
+        t0 = time.monotonic()
+        code, r1 = self.call("GET", "/pc/api/agent/usage?refresh=1")
+        elapsed = time.monotonic() - t0
+        self.assertEqual(code, 200)
+        self.assertTrue(r1["cached"])
+        self.assertTrue(r1["stale"])
+        self.assertTrue(r1["refreshing"])
+        self.assertLess(elapsed, 1.5)
+        self.assertTrue(started.wait(timeout=1.0))
+
+        # 2. A poll without refresh=1 while refresh is in-flight still reports stale=True, refreshing=True
+        code, r_poll = self.call("GET", "/pc/api/agent/usage")
+        self.assertEqual(code, 200)
+        self.assertTrue(r_poll["stale"])
+        self.assertTrue(r_poll["refreshing"])
+
+        # 3. A second ?refresh=1&async=1 coalesces onto the already running refresh (no duplicate call!)
+        t1 = time.monotonic()
+        code, r_async = self.call("GET", "/pc/api/agent/usage?refresh=1&async=1")
+        self.assertEqual(code, 200)
+        self.assertTrue(r_async["stale"])
+        self.assertTrue(r_async["refreshing"])
+        self.assertLess(time.monotonic() - t1, 0.5)
+        self.assertEqual(len(slow_calls), 1)
+
+        # 4. Unblock -> background refresh finishes and next poll receives fresh data with stale=False
+        unblock.set()
+        deadline = time.monotonic() + 3.0
+        fresh = None
+        while time.monotonic() < deadline:
+            _, cand = self.call("GET", "/pc/api/agent/usage")
+            if not cand.get("stale"):
+                fresh = cand
+                break
+            time.sleep(0.03)
+        self.assertIsNotNone(fresh)
+        c_acc = next(a for a in fresh["accounts"] if a["id"] == "claude")
+        self.assertEqual(c_acc["five_hour"]["remaining_pct"], 55.0)
+        self.assertEqual(len(slow_calls), 1)
+
     def test_claude_signed_in_resilience_and_429_preserves_unexpired_usage(self):
         # 1. _normalize_usage_report honors explicit signed_in and falls back to email/creds on transient error
         creds_path = os.path.join(self.dir, "claude-creds.json")

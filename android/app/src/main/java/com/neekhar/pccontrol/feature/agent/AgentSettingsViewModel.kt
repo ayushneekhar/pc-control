@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class AgentSettingsUiState(
     val agentState: AgentState? = null,
@@ -66,6 +67,9 @@ class AgentSettingsViewModel(
     val uiState: StateFlow<AgentSettingsUiState> = _uiState.asStateFlow()
 
     private var refreshJob: Job? = null
+    private var refreshSeq = 0L
+    private var usageJob: Job? = null
+    private var usageSeq = 0L
     private var switchPollJob: Job? = null
     private var staleRepollJob: Job? = null
     private var staleAttempts = 0
@@ -101,23 +105,43 @@ class AgentSettingsViewModel(
     }
 
     fun refreshAll(forceUsage: Boolean = true) {
-        refreshJob?.cancel()
         refreshInternal(forceUsage = forceUsage, showPullIndicator = true)
     }
 
     private fun refreshInternal(forceUsage: Boolean, showPullIndicator: Boolean) {
+        val seq = ++refreshSeq
+        refreshJob?.cancel()
+        if (showPullIndicator) {
+            _uiState.update { it.copy(isRefreshing = true) }
+        }
+        val startedAtMs = System.currentTimeMillis()
         refreshJob = viewModelScope.launch {
-            if (showPullIndicator) {
-                _uiState.update { it.copy(isRefreshing = true) }
-            }
             try {
-                coroutineScope {
-                    launch { loadAgentStateSuspend() }
-                    launch { loadSettingsSuspend() }
-                    launch { loadUsageSuspend(force = forceUsage, silent = false) }
+                val activeUsageJob = startUsageRefresh(force = forceUsage, silent = false)
+                withTimeoutOrNull(PULL_REFRESH_HARD_CAP_MS) {
+                    coroutineScope {
+                        launch { loadAgentStateSuspend() }
+                        launch { loadSettingsSuspend() }
+                        launch {
+                            val waitMs = if (_uiState.value.usage != null) {
+                                PULL_USAGE_WAIT_MS
+                            } else {
+                                PULL_USAGE_INITIAL_WAIT_MS
+                            }
+                            withTimeoutOrNull(waitMs) { activeUsageJob.join() }
+                        }
+                    }
+                }
+                if (showPullIndicator) {
+                    val elapsed = System.currentTimeMillis() - startedAtMs
+                    if (elapsed < MIN_PULL_INDICATOR_MS) {
+                        delay(MIN_PULL_INDICATOR_MS - elapsed)
+                    }
                 }
             } finally {
-                _uiState.update { it.copy(isRefreshing = false) }
+                if (refreshSeq == seq) {
+                    _uiState.update { it.copy(isRefreshing = false) }
+                }
             }
         }
     }
@@ -154,46 +178,70 @@ class AgentSettingsViewModel(
     }
 
     fun loadUsage(force: Boolean = false, silent: Boolean = false) {
-        viewModelScope.launch { loadUsageSuspend(force = force, silent = silent) }
+        startUsageRefresh(force = force, silent = silent)
     }
 
-    private suspend fun loadUsageSuspend(force: Boolean = false, silent: Boolean = false) {
+    private fun startUsageRefresh(force: Boolean, silent: Boolean): Job {
+        val seq = ++usageSeq
+        usageJob?.cancel()
         staleRepollJob?.cancel()
         if (!silent) {
             staleAttempts = 0
-            _uiState.update { it.copy(usageLoading = true) }
+            val hasUsage = _uiState.value.usage != null
+            _uiState.update {
+                it.copy(
+                    usageLoading = !hasUsage,
+                    usageUpdating = hasUsage || force,
+                )
+            }
         }
-        val path = if (force) "/pc/api/agent/usage?refresh=1" else "/pc/api/agent/usage"
-        when (val res = api.getJson<AgentUsageResponse>(path, timeoutMs = USAGE_TIMEOUT_MS)) {
-            is ApiResult.Success -> {
-                val shouldRepoll = res.data.stale == true && staleAttempts < STALE_REPOLL_MAX
-                _uiState.update {
-                    it.copy(
-                        usage = res.data,
-                        usageLoading = false,
-                        usageUpdating = shouldRepoll,
-                        usageError = null,
-                    )
-                }
-                // Reload settings so newly discovered emails appear in the Gemini account picker.
-                loadSettingsSuspend()
-                if (shouldRepoll) {
-                    staleAttempts++
-                    staleRepollJob = viewModelScope.launch {
-                        delay(STALE_REPOLL_MS)
-                        loadUsageSuspend(force = false, silent = true)
+        val job = viewModelScope.launch {
+            try {
+                val path = if (force) "/pc/api/agent/usage?refresh=1" else "/pc/api/agent/usage"
+                when (val res = api.getJson<AgentUsageResponse>(path, timeoutMs = USAGE_TIMEOUT_MS)) {
+                    is ApiResult.Success -> {
+                        if (usageSeq != seq) return@launch
+                        val isStillUpdating = res.data.stale == true || res.data.refreshing == true
+                        val shouldRepoll = isStillUpdating && staleAttempts < STALE_REPOLL_MAX
+                        _uiState.update {
+                            it.copy(
+                                usage = res.data,
+                                usageLoading = false,
+                                usageUpdating = shouldRepoll,
+                                usageError = null,
+                            )
+                        }
+                        // Reload settings asynchronously so newly discovered emails appear in pickers
+                        // without blocking usage completion.
+                        viewModelScope.launch { loadSettingsSuspend() }
+                        if (shouldRepoll) {
+                            staleAttempts++
+                            staleRepollJob = viewModelScope.launch {
+                                delay(STALE_REPOLL_MS)
+                                startUsageRefresh(force = false, silent = true)
+                            }
+                        } else {
+                            staleAttempts = 0
+                        }
                     }
-                } else {
-                    staleAttempts = 0
+                    is ApiResult.Error -> {
+                        if (usageSeq != seq) return@launch
+                        staleAttempts = 0
+                        _uiState.update {
+                            it.copy(usageLoading = false, usageUpdating = false, usageError = res.message)
+                        }
+                    }
                 }
-            }
-            is ApiResult.Error -> {
-                staleAttempts = 0
-                _uiState.update {
-                    it.copy(usageLoading = false, usageUpdating = false, usageError = res.message)
+            } finally {
+                if (usageSeq == seq) {
+                    _uiState.update { state ->
+                        if (state.usageLoading) state.copy(usageLoading = false) else state
+                    }
                 }
             }
         }
+        usageJob = job
+        return job
     }
 
     fun selectEngine(target: String) {
@@ -316,6 +364,7 @@ class AgentSettingsViewModel(
 
     override fun onCleared() {
         refreshJob?.cancel()
+        usageJob?.cancel()
         switchPollJob?.cancel()
         staleRepollJob?.cancel()
         super.onCleared()
@@ -324,8 +373,12 @@ class AgentSettingsViewModel(
     companion object {
         private const val AGENT_POLL_MS = 2_000L
         private const val AGENT_POLL_MAX_ATTEMPTS = 15
-        private const val STALE_REPOLL_MS = 2_500L
-        private const val STALE_REPOLL_MAX = 18
-        private const val USAGE_TIMEOUT_MS = 35_000L
+        private const val STALE_REPOLL_MS = 2_000L
+        private const val STALE_REPOLL_MAX = 20
+        private const val USAGE_TIMEOUT_MS = 20_000L
+        private const val PULL_USAGE_WAIT_MS = 2_500L
+        private const val PULL_USAGE_INITIAL_WAIT_MS = 6_000L
+        private const val PULL_REFRESH_HARD_CAP_MS = 10_000L
+        private const val MIN_PULL_INDICATOR_MS = 150L
     }
 }

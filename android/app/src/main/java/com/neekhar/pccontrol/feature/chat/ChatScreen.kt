@@ -637,18 +637,17 @@ fun ChatScreen(
             keyboard?.hide()
             viewModel.clearApplyModelError()
             showModelPicker = true
-            if (viewModel.uiState.value.agentSettings == null) {
-                viewModel.refreshAgentSettings(force = true)
-            }
+            viewModel.refreshAgentSettingsOnPickerOpen()
         }
     }
-    val onComposerOpenQuotaDetails = remember(keyboard, onOpenAgentSettings) {
+    val onComposerOpenQuotaDetails = remember(keyboard, viewModel, onOpenAgentSettings) {
         {
             keyboard?.hide()
             if (onOpenAgentSettings != null) {
                 onOpenAgentSettings()
             } else {
                 showModelPicker = true
+                viewModel.refreshAgentSettingsOnPickerOpen()
             }
         }
     }

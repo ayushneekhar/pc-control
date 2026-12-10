@@ -569,5 +569,171 @@ class KiroUsageTests(unittest.TestCase):
             self.assertFalse(nk2["signed_in"])
 
 
+def _create_opencode_db(
+    db_path: Path,
+    *,
+    credentials: list[tuple] | None = None,
+    messages: list[tuple] | None = None,
+) -> None:
+    import sqlite3
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            "CREATE TABLE credential ("
+            "id TEXT PRIMARY KEY, integration_id TEXT, label TEXT, value TEXT, "
+            "connector_id TEXT, method_id TEXT, active INTEGER, time_created INTEGER, time_updated INTEGER)"
+        )
+        conn.execute(
+            "CREATE TABLE session_message ("
+            "id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, "
+            "time_created INTEGER, time_updated INTEGER, data TEXT)"
+        )
+        for row in credentials or []:
+            conn.execute(
+                "INSERT INTO credential VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                row,
+            )
+        for row in messages or []:
+            conn.execute(
+                "INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)",
+                row,
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class OpenCodeGoogleAiPlanTests(unittest.TestCase):
+    def test_reads_google_ai_ultra_auth_and_7d_30d_usage_without_leaking_secrets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "opencode.db"
+            now = datetime.datetime(2026, 12, 10, 12, 0, 0, tzinfo=datetime.timezone.utc)
+            now_ms = int(now.timestamp() * 1000)
+            day_ms = 86_400 * 1000
+
+            cred_json = json.dumps({
+                "type": "oauth",
+                "methodID": "google",
+                "refresh": "super-secret-refresh-token",
+                "access": "super-secret-access-token",
+                "expires": now_ms + 3600_000,
+                "metadata": {"email": "billlangston64@gmail.com"},
+            })
+            messages = [
+                # Inside 7d window (2 days ago): google-ai-plan/gemini-4-neon
+                (
+                    "m1", "sess-1", "assistant", 1, now_ms - 2 * day_ms, now_ms - 2 * day_ms,
+                    json.dumps({
+                        "model": {"providerID": "google-ai-plan", "id": "gemini-4-neon"},
+                        "tokens": {"input": 1000, "output": 500, "reasoning": 200, "cache": {"read": 10000, "write": 300}},
+                        "cost": 0,
+                    }),
+                ),
+                # Inside 7d window (1 day ago): google-ai-plan/gemini-4-carbon
+                (
+                    "m2", "sess-2", "assistant", 1, now_ms - 1 * day_ms, now_ms - 1 * day_ms,
+                    json.dumps({
+                        "model": {"providerID": "google-ai-plan", "id": "gemini-4-carbon"},
+                        "tokens": {"input": 2000, "output": 1000, "reasoning": 0, "cache": {"read": 5000, "write": 0}},
+                        "cost": 0,
+                    }),
+                ),
+                # Inside 30d window but outside 7d (15 days ago): google-ai-plan/gemini-4-neon
+                (
+                    "m3", "sess-3", "assistant", 1, now_ms - 15 * day_ms, now_ms - 15 * day_ms,
+                    json.dumps({
+                        "model": {"providerID": "google-ai-plan", "id": "gemini-4-neon"},
+                        "tokens": {"input": 3000, "output": 1500, "reasoning": 500, "cache": {"read": 20000, "write": 0}},
+                        "cost": 0,
+                    }),
+                ),
+                # Outside 30d window (45 days ago) -> must be ignored
+                (
+                    "m4", "sess-old", "assistant", 1, now_ms - 45 * day_ms, now_ms - 45 * day_ms,
+                    json.dumps({
+                        "model": {"providerID": "google-ai-plan", "id": "gemini-4-neon"},
+                        "tokens": {"input": 99999, "output": 99999},
+                    }),
+                ),
+                # Other provider -> must be ignored for google-ai-plan stats
+                (
+                    "m5", "sess-other", "assistant", 1, now_ms - 1 * day_ms, now_ms - 1 * day_ms,
+                    json.dumps({
+                        "model": {"providerID": "opencode", "id": "deepseek-v4.1-flash-free"},
+                        "tokens": {"input": 5000, "output": 2000},
+                    }),
+                ),
+            ]
+            _create_opencode_db(
+                db,
+                credentials=[("cred_1", "google-ai-plan", "billlangston64@gmail.com", cred_json, None, None, 1, now_ms, now_ms)],
+                messages=messages,
+            )
+
+            gap = usage_mod.fetch_opencode_google_ai_plan_from_db(db, now=now)
+            self.assertIsNotNone(gap)
+            assert gap is not None
+            serialized = json.dumps(gap)
+            self.assertNotIn("super-secret", serialized)
+            self.assertTrue(gap["connected"])
+            self.assertEqual(gap["plan"], "Google AI Ultra")
+            self.assertEqual(gap["account"], "billlangston64@gmail.com")
+            self.assertEqual(gap["window_days"], 30)
+
+            w7 = gap["seven_day"]
+            self.assertEqual(w7["sessions"], 2)
+            self.assertEqual(w7["messages"], 2)
+            self.assertEqual(w7["tokens"]["input"], 3000)
+            self.assertEqual(w7["tokens"]["output"], 1500)
+            self.assertEqual(w7["tokens"]["reasoning"], 200)
+            self.assertEqual(w7["tokens"]["cache_read"], 15000)
+            self.assertEqual(w7["tokens"]["cache_write"], 300)
+            self.assertEqual(w7["tokens"]["total"], 20000)
+
+            w30 = gap["monthly"]
+            self.assertEqual(w30["sessions"], 3)
+            self.assertEqual(w30["messages"], 3)
+            self.assertEqual(w30["tokens"]["total"], 45000)
+            self.assertEqual(w30["models"][0]["model"], "google-ai-plan/gemini-4-neon")
+            self.assertEqual(w30["models"][0]["messages"], 2)
+            self.assertEqual(w30["models"][0]["tokens"], 37000)
+
+            report = {"opencode": {"deepseek": {"total_balance": 3.38, "currency": "USD"}, "zen": {"status": "n/a"}, "google_ai_plan": gap}}
+            self.assertTrue(usage_mod._any_succeeded(report))
+            summary = usage_mod.format_usage_summary(report)
+            self.assertIn("Google AI Ultra (billlangston64@gmail.com)", summary)
+            self.assertIn("7d 2 sess/2 msgs/20k tok", summary)
+            self.assertIn("30d 3 sess/3 msgs/45k tok", summary)
+
+            normalized, _ = pcapi._normalize_usage_report(report)
+            oc = next(a for a in normalized if a["id"] == "opencode")
+            self.assertEqual(oc["google_ai_plan"]["account"], "billlangston64@gmail.com")
+            self.assertTrue(oc["google_ai_plan"]["connected"])
+            self.assertEqual(oc["google_ai_plan"]["monthly"]["messages"], 3)
+
+    def test_connected_with_zero_usage_still_surfaces_and_succeeds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "opencode.db"
+            now = datetime.datetime(2026, 12, 10, 12, 0, 0, tzinfo=datetime.timezone.utc)
+            now_ms = int(now.timestamp() * 1000)
+            cred_json = json.dumps({"type": "oauth", "refresh": "r-tok"})
+            _create_opencode_db(
+                db,
+                credentials=[("cred_1", "google-ai-plan", "billlangston64@gmail.com", cred_json, None, None, 1, now_ms, now_ms)],
+                messages=[],
+            )
+            gap = usage_mod.fetch_opencode_google_ai_plan_from_db(db, now=now)
+            self.assertIsNotNone(gap)
+            assert gap is not None
+            self.assertTrue(gap["connected"])
+            self.assertEqual(gap["monthly"]["messages"], 0)
+            report = {"opencode": {"deepseek": {"error": "no key"}, "zen": {"status": "n/a"}, "google_ai_plan": gap}}
+            self.assertTrue(usage_mod._any_succeeded(report))
+            summary = usage_mod.format_usage_summary(report)
+            self.assertIn("Google AI Ultra (billlangston64@gmail.com): connected · 0 msgs (30d pilot)", summary)
+
+
 if __name__ == "__main__":
     unittest.main()

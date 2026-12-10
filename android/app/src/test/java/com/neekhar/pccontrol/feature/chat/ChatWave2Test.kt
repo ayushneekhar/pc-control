@@ -179,6 +179,7 @@ class ChatWave2Test {
         assertTrue(allIdle.any { it.command == "/new" })
         assertTrue(allIdle.any { it.command == "/claude" })
         assertTrue(allIdle.any { it.command == "/gemini" })
+        assertTrue(allIdle.any { it.command == "/kiro" })
         assertFalse(allIdle.any { it.command == "/stop" })
 
         val allRunning = SlashCommands.match("/", running = true)
@@ -293,5 +294,68 @@ class ChatWave2Test {
         assertEquals(listOf("u-queued-1", "opt-queued-2"), state.displayQueuedRuns.map { it.id })
         // Earlier non-queued message with identical text remains visible in timeline
         assertEquals(listOf("u-earlier", THINKING_INDICATOR_ID), state.listItems.map { it.id })
+    }
+
+    @Test
+    fun kiroEngineQuotaResolverAndChipLabelWorkCleanly() {
+        assertEquals(ChatEngines.KIRO, ChatEngines.normalize("kiro"))
+        assertEquals("Kiro", ChatLogic.formatEngineLabel(ChatEngines.KIRO))
+
+        val settings = ChatAgentSettings(
+            kiro = KiroAgentConfig(
+                instanceId = "kiro",
+                model = "claude-opus-5.5",
+                reasoningEffort = "high",
+                mode = "spec",
+                instances = listOf(
+                    KiroInstanceOption(id = "kiro", label = "Kiro 1", signedIn = true),
+                    KiroInstanceOption(id = "kiro-2", label = "Kiro 2", signedIn = true),
+                ),
+                models = listOf(
+                    AgentModelOption(id = "default", label = "Auto", efforts = emptyList()),
+                    AgentModelOption(
+                        id = "claude-opus-5.5",
+                        label = "Claude Opus 5.5",
+                        efforts = listOf("low", "medium", "high", "xhigh", "max"),
+                    ),
+                ),
+            ),
+        )
+        val usage = AgentUsageResponse(
+            accounts = listOf(
+                AgentUsageAccount(
+                    id = "kiro",
+                    harness = "kiro",
+                    label = "Kiro 1",
+                    signedIn = true,
+                    monthly = AgentUsageWindow(remainingPct = 5.0, usedPct = 95.0),
+                ),
+                AgentUsageAccount(
+                    id = "kiro-2",
+                    harness = "kiro",
+                    label = "Kiro 2",
+                    signedIn = true,
+                    monthly = AgentUsageWindow(remainingPct = 88.0, usedPct = 12.0),
+                ),
+            ),
+        )
+
+        val status = QuotaStatusResolver.resolve(
+            engine = ChatEngines.KIRO,
+            settings = settings,
+            usage = usage,
+            now = Instant.ofEpochSecond(1_700_000_000L),
+        )
+        assertNotNull(status)
+        assertEquals(95, status!!.usedPct)
+        assertEquals(5, status.remainingPct)
+        assertEquals("mo", status.windowShortLabel)
+        assertTrue(status.isNearLimit)
+        assertEquals(ChatEngines.KIRO, status.suggestedSwitch?.targetEngine)
+        assertEquals("kiro-2", status.suggestedSwitch?.targetInstanceId)
+        assertEquals("Kiro 2", status.suggestedSwitch?.targetLabel)
+
+        val uiState = ChatUiState(engine = ChatEngines.KIRO, agentSettings = settings)
+        assertEquals("Opus 5.5 · High · Spec", uiState.modelChipLabel)
     }
 }

@@ -157,8 +157,16 @@ fun SettingsScreen(
                 // ---- Agent ----
                 item(key = "section_agent") {
                     val agentSub = state.agentSummary?.let { a ->
-                        val name = if (a.engine == "gemini") "Gemini" else "Claude"
-                        val active = if (a.engine == "gemini") a.geminiActive else a.claudeActive
+                        val name = when (a.engine) {
+                            "gemini" -> "Gemini"
+                            "kiro" -> "Kiro"
+                            else -> "Claude"
+                        }
+                        val active = when (a.engine) {
+                            "gemini" -> a.geminiActive
+                            "kiro" -> a.kiroActive
+                            else -> a.claudeActive
+                        }
                         when {
                             !a.available -> "Unavailable"
                             a.switching -> "$name · Switching…"

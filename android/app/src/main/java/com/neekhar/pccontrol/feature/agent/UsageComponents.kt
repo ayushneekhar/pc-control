@@ -98,11 +98,16 @@ fun ProviderUsageIcon(
 ) {
     when (key) {
         UsageProviderKey.CLAUDE -> ProviderBrandIcon(
-            isClaude = true,
+            provider = "claude",
             modifier = modifier,
         )
         UsageProviderKey.GEMINI -> ProviderBrandIcon(
-            isClaude = false,
+            provider = "gemini",
+            modifier = modifier,
+        )
+        UsageProviderKey.KIRO -> ProviderBrandIcon(
+            provider = "kiro",
+            tint = tint,
             modifier = modifier,
         )
         UsageProviderKey.OPENCODE -> Icon(
@@ -243,6 +248,12 @@ fun GroupedUsageSection(
                         group.accounts.forEach { acc ->
                             OpenCodeUsageCard(acc = acc)
                         }
+                    }
+                    group.key == UsageProviderKey.KIRO -> {
+                        KiroUsageCard(
+                            accounts = group.accounts,
+                            onSelectAccount = onSelectAccount,
+                        )
                     }
                     group.accounts.size == 1 -> {
                         SingleAccountUsageCard(
@@ -767,6 +778,309 @@ private fun OpenCodeUsageCard(acc: AgentUsageAccount) {
                     style = type.caption,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                 )
+            }
+        }
+    }
+}
+
+/**
+ * Unified Kiro credit usage card (single or multi-account pool).
+ * Displays monthly plan credits, optional bonus credit balance, segmented bars across accounts,
+ * and a deduplicated per-account list that opens [UsageAccountDetailScreen] on tap.
+ */
+@Composable
+private fun KiroUsageCard(
+    accounts: List<AgentUsageAccount>,
+    onSelectAccount: (account: AgentUsageAccount, windowKey: UsageWindowKey) -> Unit,
+) {
+    val colors = LocalPcColors.current
+    val type = LocalPcType.current
+    val monthlySummary = UsageSummary.summarizeWindowGroup(accounts, UsageWindowKey.MONTHLY)
+    val errorAccounts = accounts.filter { !it.error.isNullOrBlank() }
+
+    val totalBonusRemaining = accounts
+        .filter { it.signedIn && it.error.isNullOrBlank() }
+        .sumOf { it.kiro?.bonusRemaining ?: 0.0 }
+
+    PcListCard {
+        if (accounts.size == 1) {
+            val acc = accounts.first()
+            val row = monthlySummary.rows.first()
+            val palette = usageSegmentColors(row.state, row.remainingPct)
+            val kiro = acc.kiro
+
+            val metaAnnotated = buildAnnotatedString {
+                when (row.state) {
+                    AccountWindowRowState.SIGNED_OUT -> {
+                        withStyle(SpanStyle(color = colors.textFaint)) { append("Not signed in") }
+                    }
+                    AccountWindowRowState.ERROR -> {
+                        withStyle(SpanStyle(color = colors.bad, fontWeight = FontWeight.Medium)) { append("Error") }
+                    }
+                    AccountWindowRowState.MISSING -> {
+                        withStyle(SpanStyle(color = colors.textFaint)) { append("—") }
+                    }
+                    AccountWindowRowState.OK -> {
+                        val pct = (row.remainingPct ?: 0.0).roundToInt()
+                        withStyle(SpanStyle(color = palette.pctFg, fontWeight = FontWeight.SemiBold)) {
+                            append("$pct% left")
+                        }
+                        if (kiro != null && kiro.limit > 0.0) {
+                            withStyle(SpanStyle(color = colors.textDim)) {
+                                append(" · ${UsageSummary.formatCompactCredits(kiro.remaining)}/${UsageSummary.formatCompactCredits(kiro.limit)}")
+                            }
+                        }
+                    }
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onSelectAccount(acc, UsageWindowKey.MONTHLY) }
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = kiro?.plan?.takeIf { it.isNotBlank() } ?: "Monthly credits",
+                            color = colors.text,
+                            style = type.cardTitle,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                    }
+                    Text(
+                        text = metaAnnotated,
+                        style = type.caption.tabular(),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = colors.textFaint,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+
+                UsageProgressBar(
+                    state = row.state,
+                    remainingPct = row.remainingPct,
+                    expectedRemainingPct = row.expectedRemainingPct,
+                    height = 8.dp,
+                )
+
+                val subParts = buildList {
+                    if (kiro != null && kiro.bonusRemaining > 0.0) {
+                        add("+${UsageSummary.formatCompactCredits(kiro.bonusRemaining)} bonus credits")
+                    }
+                    val resetCountdown = row.resetsInMs?.takeIf { it > 0L }?.let {
+                        FormatResetTime.formatCompactDuration(it)
+                    }
+                    if (!resetCountdown.isNullOrBlank()) {
+                        add("resets in $resetCountdown")
+                    }
+                }
+                if (subParts.isNotEmpty()) {
+                    Text(
+                        text = subParts.joinToString(" · "),
+                        color = colors.textDim,
+                        style = type.micro.tabular(),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        } else {
+            // Multi-account Kiro pool header with segmented progress bars
+            val agg = monthlySummary.aggregateRemainingPct
+            val metaAnnotated = buildAnnotatedString {
+                if (agg != null) {
+                    val aggPalette = usageSegmentColors(AccountWindowRowState.OK, agg.toDouble())
+                    withStyle(SpanStyle(color = aggPalette.pctFg, fontWeight = FontWeight.SemiBold)) {
+                        append("$agg% left")
+                    }
+                    if (totalBonusRemaining > 0.0) {
+                        withStyle(SpanStyle(color = colors.textDim)) {
+                            append(" · +${UsageSummary.formatCompactCredits(totalBonusRemaining)} bonus")
+                        }
+                    }
+                } else {
+                    withStyle(SpanStyle(color = colors.textFaint)) { append("—") }
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = "Monthly credits",
+                        color = colors.text,
+                        style = type.cardTitle,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = metaAnnotated,
+                        style = type.caption.tabular(),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    monthlySummary.rows.forEach { row ->
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(4.dp))
+                                .clickable { onSelectAccount(row.account, UsageWindowKey.MONTHLY) }
+                                .padding(vertical = 2.dp),
+                        ) {
+                            UsageProgressBar(
+                                state = row.state,
+                                remainingPct = row.remainingPct,
+                                expectedRemainingPct = row.expectedRemainingPct,
+                                height = 8.dp,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Deduplicated account rows
+            monthlySummary.rows.forEach { row ->
+                HorizontalDivider(
+                    modifier = Modifier.padding(start = 16.dp),
+                    color = colors.hairline,
+                    thickness = 0.5.dp,
+                )
+                val palette = usageSegmentColors(row.state, row.remainingPct)
+                val kiro = row.account.kiro
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onSelectAccount(row.account, UsageWindowKey.MONTHLY) }
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(20.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(palette.badgeBg),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = row.index.toString(),
+                            color = palette.badgeFg,
+                            style = type.micro.tabular(),
+                        )
+                    }
+
+                    Text(
+                        text = row.account.label,
+                        color = if (row.state == AccountWindowRowState.OK) colors.text else colors.textFaint,
+                        style = type.body,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        when (row.state) {
+                            AccountWindowRowState.SIGNED_OUT -> {
+                                Text(text = "Not signed in", color = colors.textFaint, style = type.caption)
+                            }
+                            AccountWindowRowState.ERROR -> {
+                                Text(
+                                    text = "Error",
+                                    color = colors.bad,
+                                    style = type.caption.copy(fontWeight = FontWeight.Medium),
+                                )
+                            }
+                            AccountWindowRowState.MISSING -> {
+                                Text(text = "—", color = colors.textFaint, style = type.caption)
+                            }
+                            AccountWindowRowState.OK -> {
+                                val pctStr = "${(row.remainingPct ?: 0.0).roundToInt()}%"
+                                Text(
+                                    text = pctStr,
+                                    color = palette.pctFg,
+                                    style = type.caption.tabular().copy(fontWeight = FontWeight.SemiBold),
+                                )
+                                if (kiro != null && kiro.limit > 0.0) {
+                                    val detailStr = buildString {
+                                        append("· ${UsageSummary.formatCompactCredits(kiro.remaining)}")
+                                        if (kiro.bonusRemaining > 0.0) {
+                                            append(" +${UsageSummary.formatCompactCredits(kiro.bonusRemaining)}")
+                                        }
+                                    }
+                                    Text(
+                                        text = detailStr,
+                                        color = colors.textFaint,
+                                        style = type.caption.tabular(),
+                                    )
+                                }
+                            }
+                        }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = colors.textFaint,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        if (errorAccounts.isNotEmpty()) {
+            HorizontalDivider(
+                modifier = Modifier.padding(start = 16.dp),
+                color = colors.hairline,
+                thickness = 0.5.dp,
+            )
+            Column(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                errorAccounts.forEach { acc ->
+                    Text(
+                        text = if (accounts.size > 1) "${acc.label}: ${acc.error}" else acc.error!!,
+                        color = colors.bad,
+                        style = type.caption,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }

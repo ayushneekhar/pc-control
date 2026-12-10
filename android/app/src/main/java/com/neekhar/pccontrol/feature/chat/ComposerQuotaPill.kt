@@ -81,11 +81,8 @@ object QuotaStatusResolver {
         if (!account.signedIn || !account.error.isNullOrBlank()) return null
         val w5 = readWindow(account.fiveHour, "5h", nowMs)
         val w7 = readWindow(account.weekly, "7d", nowMs)
-        return when {
-            w5 != null && w7 != null -> if (w5.usedPct >= w7.usedPct) w5 else w7
-            w5 != null -> w5
-            else -> w7
-        }
+        val wMo = readWindow(account.monthly, "mo", nowMs)
+        return listOfNotNull(w5, w7, wMo).maxByOrNull { it.usedPct }
     }
 
     fun resolve(
@@ -97,15 +94,23 @@ object QuotaStatusResolver {
         if (usage == null || usage.accounts.isEmpty()) return null
         val nowMs = now.toEpochMilli()
         val normEngine = ChatEngines.normalize(engine)
-        val activeInstanceId = settings?.gemini?.instanceId?.trim()?.takeIf { it.isNotEmpty() }
+        val activeInstanceId = when (normEngine) {
+            ChatEngines.GEMINI -> settings?.gemini?.instanceId?.trim()?.takeIf { it.isNotEmpty() }
+            ChatEngines.KIRO -> settings?.kiro?.instanceId?.trim()?.takeIf { it.isNotEmpty() }
+            else -> null
+        }
 
-        val targetHarness = if (normEngine == ChatEngines.GEMINI) "gemini" else "claude"
+        val targetHarness = when (normEngine) {
+            ChatEngines.GEMINI -> "gemini"
+            ChatEngines.KIRO -> "kiro"
+            else -> "claude"
+        }
         val matchingHarnessAccounts = usage.accounts.filter {
             it.harness.equals(targetHarness, ignoreCase = true)
         }
         if (matchingHarnessAccounts.isEmpty()) return null
 
-        val activeAccount = if (normEngine == ChatEngines.GEMINI && activeInstanceId != null) {
+        val activeAccount = if (activeInstanceId != null) {
             matchingHarnessAccounts.firstOrNull { it.id.equals(activeInstanceId, ignoreCase = true) }
                 ?: matchingHarnessAccounts.firstOrNull { it.signedIn }
                 ?: matchingHarnessAccounts.first()
@@ -132,7 +137,11 @@ object QuotaStatusResolver {
         }
 
         val friendlyLabel = activeAccount.label.takeIf { it.isNotBlank() }
-            ?: if (normEngine == ChatEngines.GEMINI) "Antigravity" else "Claude"
+            ?: when (normEngine) {
+                ChatEngines.GEMINI -> "Antigravity"
+                ChatEngines.KIRO -> "Kiro"
+                else -> "Claude"
+            }
 
         return ActiveQuotaStatus(
             activeLabel = friendlyLabel,
@@ -153,7 +162,7 @@ object QuotaStatusResolver {
         settings: ChatAgentSettings?,
         nowMs: Long,
     ): SuggestedInstanceSwitch? {
-        // 1. Prefer another signed-in instance of the SAME harness with better headroom (<85% used)
+        // 1. Prefer another signed-in instance of the SAME harness with better headroom (<90% used)
         if (normEngine == ChatEngines.GEMINI) {
             val configuredIds = settings?.gemini?.instances
                 ?.filter { it.signedIn }
@@ -186,29 +195,70 @@ object QuotaStatusResolver {
                     targetRemainingPct = reading.remainingPct.roundToInt(),
                 )
             }
+        } else if (normEngine == ChatEngines.KIRO) {
+            val configuredIds = settings?.kiro?.instances
+                ?.filter { it.signedIn }
+                ?.map { it.id }
+                ?.toSet()
+                .orEmpty()
+            val kiroCandidates = usage.accounts
+                .filter { acc ->
+                    acc.harness.equals("kiro", ignoreCase = true) &&
+                        !acc.id.equals(activeAccount.id, ignoreCase = true) &&
+                        acc.signedIn &&
+                        (configuredIds.isEmpty() || acc.id in configuredIds)
+                }
+                .mapNotNull { acc ->
+                    val r = constrainingWindow(acc, nowMs) ?: return@mapNotNull null
+                    acc to r
+                }
+                .filter { (_, r) -> r.usedPct < NEAR_LIMIT_USED_PCT }
+                .sortedByDescending { (_, r) -> r.remainingPct }
+
+            kiroCandidates.firstOrNull()?.let { (bestAcc, reading) ->
+                val instLabel = settings?.kiro?.instances
+                    ?.firstOrNull { it.id.equals(bestAcc.id, ignoreCase = true) }
+                    ?.label
+                    ?: bestAcc.label
+                return SuggestedInstanceSwitch(
+                    targetEngine = ChatEngines.KIRO,
+                    targetInstanceId = bestAcc.id,
+                    targetLabel = instLabel.ifBlank { bestAcc.id },
+                    targetRemainingPct = reading.remainingPct.roundToInt(),
+                )
+            }
         }
 
-        // 2. Otherwise check the alternate engine (Claude <-> Antigravity)
-        val altHarness = if (normEngine == ChatEngines.GEMINI) "claude" else "gemini"
-        val altEngine = if (normEngine == ChatEngines.GEMINI) ChatEngines.CLAUDE else ChatEngines.GEMINI
-        val altCandidates = usage.accounts
-            .filter { it.harness.equals(altHarness, ignoreCase = true) && it.signedIn }
-            .mapNotNull { acc ->
-                val r = constrainingWindow(acc, nowMs) ?: return@mapNotNull null
-                acc to r
-            }
-            .filter { (_, r) -> r.usedPct < NEAR_LIMIT_USED_PCT }
-            .sortedByDescending { (_, r) -> r.remainingPct }
+        // 2. Otherwise check alternate engines
+        val alternateSpecs = when (normEngine) {
+            ChatEngines.GEMINI -> listOf("claude" to ChatEngines.CLAUDE, "kiro" to ChatEngines.KIRO)
+            ChatEngines.KIRO -> listOf("claude" to ChatEngines.CLAUDE, "gemini" to ChatEngines.GEMINI)
+            else -> listOf("gemini" to ChatEngines.GEMINI, "kiro" to ChatEngines.KIRO)
+        }
+        for ((altHarness, altEngine) in alternateSpecs) {
+            val altCandidates = usage.accounts
+                .filter { it.harness.equals(altHarness, ignoreCase = true) && it.signedIn }
+                .mapNotNull { acc ->
+                    val r = constrainingWindow(acc, nowMs) ?: return@mapNotNull null
+                    acc to r
+                }
+                .filter { (_, r) -> r.usedPct < NEAR_LIMIT_USED_PCT }
+                .sortedByDescending { (_, r) -> r.remainingPct }
 
-        altCandidates.firstOrNull()?.let { (bestAcc, reading) ->
-            return SuggestedInstanceSwitch(
-                targetEngine = altEngine,
-                targetInstanceId = if (altEngine == ChatEngines.GEMINI) bestAcc.id else null,
-                targetLabel = bestAcc.label.ifBlank {
-                    if (altEngine == ChatEngines.CLAUDE) "Claude" else "Antigravity"
-                },
-                targetRemainingPct = reading.remainingPct.roundToInt(),
-            )
+            altCandidates.firstOrNull()?.let { (bestAcc, reading) ->
+                return SuggestedInstanceSwitch(
+                    targetEngine = altEngine,
+                    targetInstanceId = if (altEngine != ChatEngines.CLAUDE) bestAcc.id else null,
+                    targetLabel = bestAcc.label.ifBlank {
+                        when (altEngine) {
+                            ChatEngines.CLAUDE -> "Claude"
+                            ChatEngines.KIRO -> "Kiro"
+                            else -> "Antigravity"
+                        }
+                    },
+                    targetRemainingPct = reading.remainingPct.roundToInt(),
+                )
+            }
         }
         return null
     }

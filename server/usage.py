@@ -1,9 +1,10 @@
-"""AI quota & usage collector (Antigravity official CLI probe, Claude Code, OpenCode / DeepSeek).
+"""AI quota & usage collector (Antigravity official CLI probe, Claude Code, Kiro, OpenCode / DeepSeek).
 
 Consolidates `ai-usage` into an importable stdlib module for `pc-api` and the thin
 `~/remote-pc/bin/ai-usage` CLI wrapper. Uses the official DeepMind Antigravity CLI probe
-(`antigravity usage --json`), direct Anthropic OAuth usage API, and DeepSeek/OpenCode APIs
-— zero tmux screen scraping — and shares T3 Antigravity instance discovery from `t3client.py`.
+(`antigravity usage --json`), direct Anthropic OAuth usage API, Kiro CodeWhisperer
+`GetUsageLimits` API, and DeepSeek/OpenCode APIs — zero tmux screen scraping — and shares
+T3 Antigravity and Kiro instance discovery from `t3client.py`.
 """
 
 from __future__ import annotations
@@ -31,9 +32,11 @@ from pathlib import Path
 from typing import Any
 
 from t3client import (
+    T3_KIRO_PROVIDERS_DIR,
     T3_PROVIDERS_DIR,
     T3_SETTINGS_FILE,
     list_t3_antigravity_instances,
+    list_t3_kiro_instances,
 )
 
 ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
@@ -84,6 +87,9 @@ AGY_REMOVED_ENV_KEYS = frozenset({
     "CHROME_CRASHPAD_PIPE_NAME",
 })
 DEFAULT_DEEPSEEK_BALANCE_URL = "https://api.deepseek.com/user/balance"
+DEFAULT_KIRO_REGION = "us-east-1"
+DEFAULT_KIRO_USAGE_URL_TEMPLATE = "https://management.{region}.kiro.dev/"
+DEFAULT_KIRO_API_TIMEOUT_S = 15.0
 
 
 def strip_ansi(text: str) -> str:
@@ -1477,6 +1483,548 @@ def fetch_opencode_usage(
 
 
 # ---------------------------------------------------------------------------
+# 4. Kiro (direct CodeWhisperer GetUsageLimits API per T3 XDG_DATA_HOME instance)
+# ---------------------------------------------------------------------------
+
+
+_KIRO_ARN_REGION_RE = re.compile(r"^arn:[^:]+:[^:]+:([a-z0-9-]+):", re.IGNORECASE)
+
+
+def resolve_kiro_bin(kiro_bin: str | Path | None = None) -> str | None:
+    """Locate the `kiro-cli` binary (used only as optional fallback for token refresh)."""
+    explicit = kiro_bin if kiro_bin is not None else os.environ.get("AI_USAGE_KIRO_BIN")
+    if explicit:
+        p = Path(os.path.expanduser(str(explicit)))
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+        found = shutil.which(str(explicit))
+        if found:
+            return found
+    found = shutil.which("kiro-cli")
+    if found:
+        return found
+    fallback = Path.home() / ".local" / "bin" / "kiro-cli"
+    if fallback.is_file() and os.access(fallback, os.X_OK):
+        return str(fallback)
+    return None
+
+
+def discover_t3_kiro_instances(
+    t3_settings_path: Path | str,
+    t3_kiro_providers_dir: Path | str,
+) -> list[dict[str, Any]]:
+    """Shared T3 Kiro instance discovery backed by `t3client.list_t3_kiro_instances`."""
+    return list_t3_kiro_instances(
+        t3_settings_path=t3_settings_path,
+        t3_kiro_providers_dir=t3_kiro_providers_dir,
+        include_paths=True,
+    )
+
+
+def _kiro_region_from_arn(arn: str | None) -> str | None:
+    if not arn or not isinstance(arn, str):
+        return None
+    m = _KIRO_ARN_REGION_RE.match(arn.strip())
+    return m.group(1).lower() if m else None
+
+
+def _read_kiro_auth_state(db_path: Path) -> dict[str, Any] | None:
+    """Read Kiro CLI token + profile metadata from `<XDG_DATA_HOME>/kiro-cli/data.sqlite3` (read-only)."""
+    if not db_path.is_file():
+        return None
+    conn: sqlite3.Connection | None = None
+    try:
+        real_path = os.path.realpath(str(db_path))
+        uri = f"file:{urllib.parse.quote(real_path)}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA busy_timeout = 1000")
+        auth_rows = dict(conn.execute("SELECT key, value FROM auth_kv").fetchall())
+        state_rows = dict(conn.execute("SELECT key, value FROM state").fetchall())
+    except sqlite3.Error:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    token_key: str | None = None
+    token_obj: dict[str, Any] | None = None
+    preferred_keys = ("kirocli:social:token", "kirocli:odic:token", "kirocli:oidc:token")
+    candidate_keys = list(preferred_keys) + [
+        k for k in auth_rows if isinstance(k, str) and k.endswith(":token") and k not in preferred_keys
+    ]
+    for key in candidate_keys:
+        raw = auth_rows.get(key)
+        if not raw or not isinstance(raw, str):
+            continue
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict) and (
+            str(parsed.get("access_token") or "").strip()
+            or str(parsed.get("refresh_token") or "").strip()
+        ):
+            token_key = key
+            token_obj = parsed
+            break
+
+    if token_obj is None:
+        return None
+
+    profile_arn = str(token_obj.get("profile_arn") or "").strip()
+    if not profile_arn:
+        raw_profile = state_rows.get("api.codewhisperer.profile")
+        if isinstance(raw_profile, bytes):
+            raw_profile = raw_profile.decode("utf-8", errors="replace")
+        if isinstance(raw_profile, str) and raw_profile.strip():
+            try:
+                prof = json.loads(raw_profile)
+                if isinstance(prof, dict) and isinstance(prof.get("arn"), str):
+                    profile_arn = prof["arn"].strip()
+            except ValueError:
+                pass
+
+    region = (
+        str(token_obj.get("region") or "").strip()
+        or _kiro_region_from_arn(profile_arn)
+        or ""
+    )
+    if not region:
+        for reg_key in ("kirocli:odic:device-registration", "kirocli:oidc:device-registration"):
+            raw_reg = auth_rows.get(reg_key)
+            if isinstance(raw_reg, str) and raw_reg.strip():
+                try:
+                    reg_obj = json.loads(raw_reg)
+                    if isinstance(reg_obj, dict) and isinstance(reg_obj.get("region"), str) and reg_obj["region"].strip():
+                        region = reg_obj["region"].strip()
+                        break
+                except ValueError:
+                    pass
+    if not region:
+        region = DEFAULT_KIRO_REGION
+
+    return {
+        "token_key": token_key or "",
+        "is_social": (token_key == "kirocli:social:token"),
+        "access_token": str(token_obj.get("access_token") or "").strip(),
+        "refresh_token": str(token_obj.get("refresh_token") or "").strip(),
+        "expires_at": str(token_obj.get("expires_at") or "").strip() or None,
+        "provider": str(token_obj.get("provider") or "").strip() or None,
+        "profile_arn": profile_arn or None,
+        "region": region.lower(),
+    }
+
+
+def _epoch_to_iso_utc(val: Any) -> str | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        ts = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(ts) or ts <= 0:
+        return None
+    # Handle milliseconds if ever returned as > 1e12
+    if ts > 1e12:
+        ts /= 1000.0
+    dt = datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc)
+    return dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _format_kiro_plan_title(raw_title: Any, raw_type: Any = None) -> str | None:
+    title = str(raw_title or "").strip()
+    if title:
+        # Convert ALL-CAPS titles like "KIRO PRO" -> "Kiro Pro" cleanly
+        if title.isupper():
+            return " ".join(w.capitalize() for w in title.split())
+        return title
+    plan_type = str(raw_type or "").strip().upper()
+    if "PRO_MAX" in plan_type:
+        return "Kiro Pro Max"
+    if "PRO_PLUS" in plan_type:
+        return "Kiro Pro+"
+    if "POWER" in plan_type:
+        return "Kiro Power"
+    if "STUDENT" in plan_type:
+        return "Kiro Student"
+    if "PRO" in plan_type:
+        return "Kiro Pro"
+    if "FREE" in plan_type:
+        return "Kiro Free"
+    return None
+
+
+def _num(val: Any, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def parse_kiro_usage_limits(
+    data: dict[str, Any] | str,
+    now: datetime.datetime | None = None,
+) -> dict[str, Any]:
+    """Parse `AmazonCodeWhispererService.GetUsageLimits` response JSON."""
+    if isinstance(data, str):
+        try:
+            data = json.loads(data.strip())
+        except ValueError as exc:
+            raise ValueError(f"invalid Kiro GetUsageLimits JSON: {exc}") from None
+    if not isinstance(data, dict):
+        raise ValueError("unexpected Kiro GetUsageLimits response shape")
+
+    ref_now = now or datetime.datetime.now(datetime.timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=datetime.timezone.utc)
+    ref_ts = ref_now.timestamp()
+
+    user_info = data.get("userInfo") if isinstance(data.get("userInfo"), dict) else {}
+    email_str = str(user_info.get("email") or "").strip() or None
+
+    sub_info = data.get("subscriptionInfo") if isinstance(data.get("subscriptionInfo"), dict) else {}
+    plan_title = _format_kiro_plan_title(sub_info.get("subscriptionTitle"), sub_info.get("type"))
+    plan_type = str(sub_info.get("type") or "").strip() or None
+
+    overage_cfg = data.get("overageConfiguration") if isinstance(data.get("overageConfiguration"), dict) else {}
+    overage_status = str(overage_cfg.get("overageStatus") or "").strip() or None
+
+    breakdowns = data.get("usageBreakdownList")
+    if not isinstance(breakdowns, list) or not breakdowns:
+        raise ValueError("no usageBreakdownList in Kiro GetUsageLimits response")
+
+    entry = next(
+        (
+            b
+            for b in breakdowns
+            if isinstance(b, dict) and str(b.get("resourceType") or "").upper() == "CREDIT"
+        ),
+        next((b for b in breakdowns if isinstance(b, dict)), None),
+    )
+    if entry is None:
+        raise ValueError("no valid credit breakdown in Kiro GetUsageLimits response")
+
+    raw_limit = entry.get("usageLimitWithPrecision")
+    if raw_limit is None:
+        raw_limit = entry.get("usageLimit")
+    raw_used = entry.get("currentUsageWithPrecision")
+    if raw_used is None:
+        raw_used = entry.get("currentUsage")
+
+    base_limit = max(0.0, _num(raw_limit, 0.0))
+    base_used = max(0.0, _num(raw_used, 0.0))
+    base_remaining = max(0.0, round(base_limit - base_used, 2))
+
+    raw_reset = entry.get("nextDateReset")
+    if raw_reset is None:
+        raw_reset = data.get("nextDateReset")
+    resets_at = _epoch_to_iso_utc(raw_reset)
+    refreshes_in = format_duration_until(resets_at, now=ref_now) if resets_at else None
+
+    bonuses_out: list[dict[str, Any]] = []
+    bonus_limit_total = 0.0
+    bonus_used_total = 0.0
+    for bonus in entry.get("bonuses") or []:
+        if not isinstance(bonus, dict):
+            continue
+        b_status = str(bonus.get("status") or "").strip().upper()
+        if b_status and b_status != "ACTIVE":
+            continue
+        exp_raw = bonus.get("expiresAt")
+        exp_ts = _num(exp_raw, 0.0)
+        if exp_ts > 1e12:
+            exp_ts /= 1000.0
+        if exp_ts > 0 and exp_ts <= ref_ts:
+            continue
+        b_limit = max(0.0, _num(bonus.get("usageLimit"), 0.0))
+        b_used = max(0.0, _num(bonus.get("currentUsage"), 0.0))
+        b_rem = max(0.0, round(b_limit - b_used, 2))
+        if b_limit <= 0:
+            continue
+        bonus_limit_total += b_limit
+        bonus_used_total += b_used
+        bonuses_out.append({
+            "name": str(bonus.get("displayName") or bonus.get("bonusType") or "Bonus credits").strip(),
+            "bonus_type": str(bonus.get("bonusType") or "").strip() or None,
+            "used": round(b_used, 2),
+            "limit": round(b_limit, 2),
+            "remaining": b_rem,
+            "expires_at": _epoch_to_iso_utc(exp_raw),
+        })
+
+    bonus_remaining_total = max(0.0, round(bonus_limit_total - bonus_used_total, 2))
+
+    monthly_window: dict[str, Any] | None = None
+    if base_limit > 0:
+        rem_pct = round(max(0.0, min(100.0, (base_remaining / base_limit) * 100.0)), 2)
+        used_pct = round(max(0.0, 100.0 - rem_pct), 2)
+        status = f"Resets in {refreshes_in}" if refreshes_in else "Credits available"
+        monthly_window = {
+            "remaining_pct": rem_pct,
+            "used_pct": used_pct,
+            "resets_at": resets_at,
+            "refreshes_in": refreshes_in,
+            "status": status,
+        }
+
+    overage_used = max(0.0, _num(entry.get("currentOveragesWithPrecision", entry.get("currentOverages")), 0.0))
+    overage_cap = max(0.0, _num(entry.get("overageCapWithPrecision", entry.get("overageCap")), 0.0))
+    overage_charges = max(0.0, _num(entry.get("overageCharges"), 0.0))
+    unit = str(entry.get("displayNamePlural") or entry.get("displayName") or "Credits").strip()
+
+    credits = {
+        "plan": plan_title,
+        "plan_type": plan_type,
+        "unit": unit,
+        "used": round(base_used, 2),
+        "limit": round(base_limit, 2),
+        "remaining": base_remaining,
+        "bonus_used": round(bonus_used_total, 2),
+        "bonus_limit": round(bonus_limit_total, 2),
+        "bonus_remaining": bonus_remaining_total,
+        "bonuses": bonuses_out,
+        "overage_status": overage_status,
+        "overage_used": round(overage_used, 2),
+        "overage_cap": round(overage_cap, 2),
+        "overage_charges": round(overage_charges, 2),
+        "next_reset_at": resets_at,
+    }
+
+    return {
+        "source": "kiro_api",
+        "account": email_str,
+        "plan": plan_title,
+        "monthly": monthly_window,
+        "credits": credits,
+    }
+
+
+class _KiroAuthError(RuntimeError):
+    """Raised when Kiro bearer authentication fails (401/403 or 400 AccessDeniedException)."""
+
+
+def _refresh_kiro_via_cli(
+    xdg_data_home: Path,
+    *,
+    kiro_bin: str | None = None,
+    timeout: float = DEFAULT_KIRO_API_TIMEOUT_S,
+    run_fn: Any = None,
+) -> bool:
+    """Delegate token refresh to `kiro-cli` so its own `.refresh.lock` coordinates & persists rotated tokens."""
+    resolved_bin = resolve_kiro_bin(kiro_bin)
+    if not resolved_bin:
+        return False
+    env = dict(os.environ)
+    env["XDG_DATA_HOME"] = str(xdg_data_home)
+    runner = run_fn or subprocess.run
+    try:
+        res = runner(
+            [resolved_bin, "chat", "--list-models", "--format", "json"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def _call_kiro_get_usage_limits(
+    access_token: str,
+    *,
+    profile_arn: str | None = None,
+    region: str = DEFAULT_KIRO_REGION,
+    timeout: float = DEFAULT_KIRO_API_TIMEOUT_S,
+    usage_url: str | None = None,
+    urlopen_fn: Any = None,
+) -> dict[str, Any]:
+    url = usage_url or DEFAULT_KIRO_USAGE_URL_TEMPLATE.format(region=region)
+    body: dict[str, Any] = {
+        "origin": "CLI",
+        "resourceType": "AGENTIC_REQUEST",
+        "isEmailRequired": True,
+    }
+    if profile_arn:
+        body["profileArn"] = profile_arn
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/x-amz-json-1.0",
+            "x-amz-target": "AmazonCodeWhispererService.GetUsageLimits",
+            "User-Agent": "aws-sdk-rust/1.0 os/linux lang/rust",
+        },
+        method="POST",
+    )
+    opener = urlopen_fn or urllib.request.urlopen
+    try:
+        with opener(req, timeout=timeout) as resp:
+            raw_body = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")[:200]
+        msg = redact(f"Kiro GetUsageLimits HTTP {exc.code}: {err_body}", access_token)
+        low_body = err_body.lower()
+        if exc.code in (401, 403) or (
+            exc.code == 400
+            and any(
+                needle in low_body
+                for needle in ("accessdenied", "expiredtoken", "invalid token", "invalidtoken", "unauthorized")
+            )
+        ):
+            raise _KiroAuthError(msg) from None
+        raise RuntimeError(msg) from None
+    except Exception as exc:
+        raise RuntimeError(redact(f"Kiro GetUsageLimits request failed: {exc}", access_token)) from None
+    parsed = json.loads(raw_body)
+    if not isinstance(parsed, dict):
+        raise RuntimeError("unexpected Kiro GetUsageLimits JSON shape")
+    return parsed
+
+
+def fetch_t3_kiro_instance_usage(
+    instance: dict[str, Any],
+    *,
+    timeout: float = DEFAULT_KIRO_API_TIMEOUT_S,
+    kiro_bin: str | None = None,
+    usage_url: str | None = None,
+    now: datetime.datetime | None = None,
+    urlopen_fn: Any = None,
+    run_fn: Any = None,
+) -> dict[str, Any]:
+    """Fetch credit usage for one T3 Kiro instance directly via `GetUsageLimits`."""
+    instance_id = str(instance.get("instance_id") or instance.get("id") or "kiro")
+    display_name = str(instance.get("display_name") or instance.get("label") or instance_id)
+    xdg_data_home = Path(instance["xdg_data_home"])
+    db_path = Path(instance.get("db_path") or (xdg_data_home / "kiro-cli" / "data.sqlite3"))
+
+    auth = _read_kiro_auth_state(db_path)
+    if auth is None:
+        return {
+            "instance_id": instance_id,
+            "display_name": display_name,
+            "signed_in": False,
+            "status": "not signed in",
+            "account": None,
+            "plan": None,
+            "monthly": None,
+            "credits": None,
+        }
+
+    ref_now = now or datetime.datetime.now(datetime.timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=datetime.timezone.utc)
+    eff_timeout = min(float(timeout), DEFAULT_KIRO_API_TIMEOUT_S)
+    region = auth["region"]
+    profile_arn = auth.get("profile_arn")
+    access_token = auth["access_token"]
+    refresh_token = auth["refresh_token"]
+
+    exp_dt = _parse_iso_utc(auth.get("expires_at"))
+    is_expired = exp_dt is not None and exp_dt <= ref_now + datetime.timedelta(seconds=60)
+    refreshed = False
+
+    def _attempt_refresh() -> str | None:
+        nonlocal profile_arn, region
+        if _refresh_kiro_via_cli(xdg_data_home, kiro_bin=kiro_bin, timeout=eff_timeout, run_fn=run_fn):
+            reloaded = _read_kiro_auth_state(db_path)
+            if reloaded and reloaded.get("access_token"):
+                profile_arn = reloaded.get("profile_arn") or profile_arn
+                region = reloaded.get("region") or region
+                return reloaded["access_token"]
+        return None
+
+    try:
+        if (not access_token or is_expired) and (refresh_token or xdg_data_home.is_dir()):
+            new_tok = _attempt_refresh()
+            if new_tok:
+                access_token = new_tok
+                refreshed = True
+
+        if not access_token:
+            return {
+                "instance_id": instance_id,
+                "display_name": display_name,
+                "signed_in": False,
+                "status": "Sign in with `kiro-cli login`",
+                "account": None,
+                "plan": None,
+                "monthly": None,
+                "credits": None,
+            }
+
+        try:
+            raw = _call_kiro_get_usage_limits(
+                access_token,
+                profile_arn=profile_arn,
+                region=region,
+                timeout=eff_timeout,
+                usage_url=usage_url,
+                urlopen_fn=urlopen_fn,
+            )
+        except _KiroAuthError:
+            if refreshed:
+                raise
+            new_tok = _attempt_refresh()
+            if not new_tok:
+                raise
+            raw = _call_kiro_get_usage_limits(
+                new_tok,
+                profile_arn=profile_arn,
+                region=region,
+                timeout=eff_timeout,
+                usage_url=usage_url,
+                urlopen_fn=urlopen_fn,
+            )
+
+        parsed = parse_kiro_usage_limits(raw, now=ref_now)
+        return {
+            "instance_id": instance_id,
+            "display_name": display_name,
+            "signed_in": True,
+            "source": parsed.get("source") or "kiro_api",
+            "account": parsed.get("account"),
+            "plan": parsed.get("plan"),
+            "monthly": parsed.get("monthly"),
+            "credits": parsed.get("credits"),
+        }
+    except _KiroAuthError as exc:
+        return {
+            "instance_id": instance_id,
+            "display_name": display_name,
+            "signed_in": False,
+            "source": "kiro_api",
+            "status": "Session expired — sign in with `kiro-cli login`",
+            "account": None,
+            "plan": None,
+            "monthly": None,
+            "credits": None,
+            "error": str(exc),
+        }
+    except Exception as exc:
+        return {
+            "instance_id": instance_id,
+            "display_name": display_name,
+            "signed_in": True,
+            "source": "kiro_api",
+            "account": None,
+            "plan": None,
+            "monthly": None,
+            "credits": None,
+            "error": str(exc),
+        }
+
+
+# ---------------------------------------------------------------------------
 # Aggregation & Formatting
 # ---------------------------------------------------------------------------
 
@@ -1495,6 +2043,7 @@ def collect_all_usage(
     *,
     opencode_bin: str | None = None,
     antigravity_bin: str | None = None,
+    kiro_bin: str | None = None,
     t3_tools_dir: Path | str | None = None,
     claude_creds: Path | None = None,
     anthropic_url: str | None = None,
@@ -1504,9 +2053,13 @@ def collect_all_usage(
     timeout: float = 25.0,
     t3_settings: Path | str | None = None,
     t3_providers_dir: Path | str | None = None,
+    t3_kiro_providers_dir: Path | str | None = None,
     claude_config: Path | None = None,
     claude_state: Path | None = None,
     agy_run_fn: Any = None,
+    kiro_usage_url: str | None = None,
+    kiro_urlopen_fn: Any = None,
+    kiro_run_fn: Any = None,
 ) -> dict[str, Any]:
     home = Path.home()
     resolved_opencode = (
@@ -1515,6 +2068,7 @@ def collect_all_usage(
         else _default_bin("AI_USAGE_OPENCODE", "opencode", home / ".bun/bin/opencode")
     )
     resolved_agy_bin = resolve_antigravity_bin(antigravity_bin, t3_tools_dir=t3_tools_dir)
+    resolved_kiro_bin = resolve_kiro_bin(kiro_bin)
     resolved_claude_creds = (
         claude_creds
         if claude_creds is not None
@@ -1553,6 +2107,15 @@ def collect_all_usage(
             )
         )
     )
+    resolved_t3_kiro_providers = Path(
+        os.path.expanduser(
+            str(
+                t3_kiro_providers_dir
+                if t3_kiro_providers_dir is not None
+                else os.environ.get("AI_USAGE_T3_KIRO_PROVIDERS_DIR", T3_KIRO_PROVIDERS_DIR)
+            )
+        )
+    )
     eff_anthropic_url = anthropic_url or os.environ.get("AI_USAGE_ANTHROPIC_URL", DEFAULT_ANTHROPIC_USAGE_URL)
     eff_anthropic_tok_url = anthropic_token_url or os.environ.get(
         "AI_USAGE_ANTHROPIC_TOKEN_URL", DEFAULT_ANTHROPIC_TOKEN_URL
@@ -1560,6 +2123,7 @@ def collect_all_usage(
     eff_deepseek_url = deepseek_url or os.environ.get("AI_USAGE_DEEPSEEK_URL", DEFAULT_DEEPSEEK_BALANCE_URL)
 
     t3_instances = discover_t3_antigravity_instances(resolved_t3_settings, resolved_t3_providers)
+    kiro_instances = discover_t3_kiro_instances(resolved_t3_settings, resolved_t3_kiro_providers)
 
     def _run_t3_instance(inst: dict[str, Any]) -> dict[str, Any]:
         return fetch_t3_antigravity_instance_usage(
@@ -1568,6 +2132,16 @@ def collect_all_usage(
             antigravity_bin=resolved_agy_bin,
             t3_tools_dir=t3_tools_dir,
             run_fn=agy_run_fn,
+        )
+
+    def _run_kiro_instance(inst: dict[str, Any]) -> dict[str, Any]:
+        return fetch_t3_kiro_instance_usage(
+            inst,
+            timeout=timeout,
+            kiro_bin=resolved_kiro_bin,
+            usage_url=kiro_usage_url,
+            urlopen_fn=kiro_urlopen_fn,
+            run_fn=kiro_run_fn,
         )
 
     def _run_claude() -> dict[str, Any]:
@@ -1616,29 +2190,42 @@ def collect_all_usage(
         except Exception as exc:
             return {"error": str(exc)}
 
-    workers = max(3, len(t3_instances) + 2)
+    workers = max(3, len(t3_instances) + len(kiro_instances) + 2)
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         f_claude = pool.submit(_run_claude)
         f_oc = pool.submit(_run_opencode)
         f_instances = [pool.submit(_run_t3_instance, inst) for inst in t3_instances]
+        f_kiro_instances = [pool.submit(_run_kiro_instance, inst) for inst in kiro_instances]
         accounts = [f.result() for f in f_instances]
+        kiro_accounts = [f.result() for f in f_kiro_instances]
         if accounts:
             primary = next(
                 (a for a in accounts if a.get("signed_in") and not a.get("error") and a.get("sections")),
                 accounts[0],
             )
-            return {
+            out: dict[str, Any] = {
                 "antigravity": primary,
                 "antigravity_accounts": accounts,
                 "claude": f_claude.result(),
                 "opencode": f_oc.result(),
             }
-        return {
-            "antigravity": {"error": "no T3 Antigravity instances configured", "sections": {}},
-            "antigravity_accounts": [],
-            "claude": f_claude.result(),
-            "opencode": f_oc.result(),
-        }
+        else:
+            out = {
+                "antigravity": {"error": "no T3 Antigravity instances configured", "sections": {}},
+                "antigravity_accounts": [],
+                "claude": f_claude.result(),
+                "opencode": f_oc.result(),
+            }
+        if kiro_accounts:
+            primary_kiro = next(
+                (a for a in kiro_accounts if a.get("signed_in") and not a.get("error") and a.get("credits")),
+                kiro_accounts[0],
+            )
+            out["kiro"] = primary_kiro
+            out["kiro_accounts"] = kiro_accounts
+        else:
+            out["kiro_accounts"] = []
+        return out
 
 
 def _short_err(err: str, max_len: int = 80) -> str:
@@ -1787,12 +2374,53 @@ def format_usage_summary(report: dict[str, Any]) -> str:
             lines.append("  Zen: n/a")
         blocks.append("\n".join(lines))
 
+    kiro_accounts = report.get("kiro_accounts")
+    if isinstance(kiro_accounts, list) and kiro_accounts:
+        lines = ["Kiro:"]
+        for acc in kiro_accounts:
+            if not isinstance(acc, dict):
+                continue
+            name = str(acc.get("display_name") or acc.get("instance_id") or "Kiro")
+            email = acc.get("account")
+            acc_label = f"{name} ({email})" if email else name
+            if acc.get("signed_in") is False:
+                status = str(acc.get("status") or "not signed in")
+                lines.append(f"  {acc_label}: {status}")
+            elif acc.get("error"):
+                lines.append(f"  {acc_label}: error ({_short_err(str(acc['error']))})")
+            else:
+                cred = acc.get("credits") if isinstance(acc.get("credits"), dict) else None
+                monthly = acc.get("monthly") if isinstance(acc.get("monthly"), dict) else None
+                if cred and cred.get("limit"):
+                    rem = float(cred.get("remaining") or 0.0)
+                    lim = float(cred.get("limit") or 0.0)
+                    pct_str = _fmt_pct(float(monthly["remaining_pct"])) if _limit_has_data(monthly) else ""
+                    rem_s = f"{rem:.0f}" if rem.is_integer() else f"{rem:.1f}"
+                    lim_s = f"{lim:.0f}" if lim.is_integer() else f"{lim:.1f}"
+                    parts = [f"{rem_s}/{lim_s} credits"]
+                    if pct_str:
+                        parts[0] = f"{pct_str} left ({rem_s}/{lim_s})"
+                    bonus_rem = float(cred.get("bonus_remaining") or 0.0)
+                    if bonus_rem > 0:
+                        b_s = f"{bonus_rem:.0f}" if bonus_rem.is_integer() else f"{bonus_rem:.1f}"
+                        parts.append(f"+{b_s} bonus")
+                    plan = cred.get("plan")
+                    if plan:
+                        parts.append(str(plan))
+                    lines.append(f"  {acc_label}: {' · '.join(parts)}")
+                else:
+                    lines.append(f"  {acc_label}: n/a")
+        blocks.append("\n".join(lines) if len(lines) > 1 else "Kiro: n/a")
+
     return "\n\n".join(blocks)
 
 
 def _any_succeeded(report: dict[str, Any]) -> bool:
     for acc in report.get("antigravity_accounts") or []:
         if isinstance(acc, dict) and not acc.get("error") and (acc.get("sections") or {}):
+            return True
+    for acc in report.get("kiro_accounts") or []:
+        if isinstance(acc, dict) and not acc.get("error") and (acc.get("credits") or acc.get("monthly")):
             return True
     agy = report.get("antigravity") or {}
     if not agy.get("error") and (agy.get("sections") or {}):
@@ -1850,6 +2478,15 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("AI_USAGE_T3_PROVIDERS_DIR", T3_PROVIDERS_DIR),
     )
     parser.add_argument(
+        "--t3-kiro-providers-dir",
+        default=os.environ.get("AI_USAGE_T3_KIRO_PROVIDERS_DIR", T3_KIRO_PROVIDERS_DIR),
+    )
+    parser.add_argument(
+        "--kiro-bin",
+        default=os.environ.get("AI_USAGE_KIRO_BIN"),
+        help="Path to the kiro-cli executable (optional fallback for token refresh).",
+    )
+    parser.add_argument(
         "--claude-config",
         default=os.environ.get("AI_USAGE_CLAUDE_CONFIG", str(home / ".claude.json")),
     )
@@ -1864,11 +2501,13 @@ def main(argv: list[str] | None = None) -> int:
     report = collect_all_usage(
         opencode_bin=args.opencode,
         antigravity_bin=args.antigravity_bin,
+        kiro_bin=args.kiro_bin,
         claude_creds=Path(args.claude_creds).expanduser(),
         deepseek_key=Path(args.deepseek_key).expanduser(),
         timeout=args.timeout,
         t3_settings=Path(args.t3_settings).expanduser() if args.t3_settings else None,
         t3_providers_dir=Path(args.t3_providers_dir).expanduser() if args.t3_providers_dir else None,
+        t3_kiro_providers_dir=Path(args.t3_kiro_providers_dir).expanduser() if args.t3_kiro_providers_dir else None,
         claude_config=Path(args.claude_config).expanduser() if args.claude_config else None,
         claude_state=Path(args.claude_state).expanduser() if args.claude_state else None,
     )

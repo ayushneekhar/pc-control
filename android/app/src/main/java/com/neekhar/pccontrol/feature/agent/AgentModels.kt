@@ -12,9 +12,10 @@ data class AgentOption(
 
 @Serializable
 data class AgentState(
-    val engine: String = "claude", // "claude" | "gemini"
+    val engine: String = "claude", // "claude" | "gemini" | "kiro"
     @SerialName("claude_active") val claudeActive: Boolean = false,
     @SerialName("gemini_active") val geminiActive: Boolean = false,
+    @SerialName("kiro_active") val kiroActive: Boolean = false,
     val available: Boolean = false,
     val switching: Boolean = false,
     val options: List<AgentOption> = emptyList(),
@@ -29,10 +30,19 @@ data class SetAgentEngineRequest(
 data class AgentModelOption(
     val id: String,
     val label: String,
+    val efforts: List<String>? = null,
 )
 
 @Serializable
 data class GeminiInstanceOption(
+    val id: String,
+    val label: String,
+    @SerialName("signed_in") val signedIn: Boolean = false,
+    val email: String? = null,
+)
+
+@Serializable
+data class KiroInstanceOption(
     val id: String,
     val label: String,
     @SerialName("signed_in") val signedIn: Boolean = false,
@@ -67,9 +77,22 @@ data class GeminiSettings(
 )
 
 @Serializable
+data class KiroSettings(
+    @SerialName("instance_id") val instanceId: String = "kiro",
+    val model: String = "default",
+    @SerialName("reasoning_effort") val reasoningEffort: String = "medium",
+    val mode: String = "vibe",
+    val instances: List<KiroInstanceOption> = emptyList(),
+    val models: List<AgentModelOption> = emptyList(),
+    val efforts: List<String> = emptyList(),
+    val modes: List<String> = emptyList(),
+)
+
+@Serializable
 data class AgentSettings(
     val claude: ClaudeSettings = ClaudeSettings(),
     val gemini: GeminiSettings = GeminiSettings(),
+    val kiro: KiroSettings = KiroSettings(),
     @SerialName("usage_alerts") val usageAlerts: UsageAlertsConfig? = null,
 )
 
@@ -88,6 +111,14 @@ data class GeminiPatch(
 )
 
 @Serializable
+data class KiroPatch(
+    @SerialName("instance_id") val instanceId: String? = null,
+    val model: String? = null,
+    @SerialName("reasoning_effort") val reasoningEffort: String? = null,
+    val mode: String? = null,
+)
+
+@Serializable
 data class UsageAlertsPatch(
     val enabled: Boolean? = null,
     @SerialName("five_hour_pct") val fiveHourPct: Int? = null,
@@ -98,6 +129,7 @@ data class UsageAlertsPatch(
 data class AgentSettingsPatch(
     val claude: ClaudePatch? = null,
     val gemini: GeminiPatch? = null,
+    val kiro: KiroPatch? = null,
     @SerialName("usage_alerts") val usageAlerts: UsageAlertsPatch? = null,
 )
 

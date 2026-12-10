@@ -3,6 +3,7 @@ package com.neekhar.pccontrol.feature.chat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -57,7 +58,7 @@ import com.neekhar.pccontrol.core.ui.ProviderBrandIcon
 
 private data class ProviderAccordionGroup(
     val key: String,
-    val isClaude: Boolean,
+    val engine: String,
     val label: String,
     val instanceId: String?,
     val signedIn: Boolean,
@@ -249,8 +250,25 @@ private fun PickerBody(
 
     val activeEngine = ChatEngines.normalize(engine)
     val isClaudeActive = activeEngine == ChatEngines.CLAUDE
-    val efforts = if (isClaudeActive) settings.claude.efforts else settings.gemini.efforts
-    val activeEffort = if (isClaudeActive) settings.claude.effort else settings.gemini.thoughtLevel
+    val isGeminiActive = activeEngine == ChatEngines.GEMINI
+    val isKiroActive = activeEngine == ChatEngines.KIRO
+    val activeKiroModel = if (isKiroActive) {
+        settings.kiro.models.firstOrNull { it.id == settings.kiro.model }
+    } else {
+        null
+    }
+    val efforts = when (activeEngine) {
+        ChatEngines.CLAUDE -> settings.claude.efforts
+        ChatEngines.KIRO -> activeKiroModel?.efforts ?: emptyList()
+        else -> settings.gemini.efforts
+    }
+    val activeEffort = when (activeEngine) {
+        ChatEngines.CLAUDE -> settings.claude.effort
+        ChatEngines.KIRO -> settings.kiro.reasoningEffort
+        else -> settings.gemini.thoughtLevel
+    }
+    val kiroModes = if (isKiroActive) settings.kiro.modes else emptyList()
+    val activeKiroMode = settings.kiro.mode
 
     // Build provider groups (labels only — never show account emails)
     val providers = remember(engine, settings) {
@@ -258,7 +276,7 @@ private fun PickerBody(
             add(
                 ProviderAccordionGroup(
                     key = "claude",
-                    isClaude = true,
+                    engine = ChatEngines.CLAUDE,
                     label = "Claude",
                     instanceId = null,
                     signedIn = true,
@@ -269,11 +287,11 @@ private fun PickerBody(
             )
             if (settings.gemini.instances.isNotEmpty()) {
                 for (inst in settings.gemini.instances) {
-                    val isInstActive = !isClaudeActive && settings.gemini.instanceId == inst.id
+                    val isInstActive = isGeminiActive && settings.gemini.instanceId == inst.id
                     add(
                         ProviderAccordionGroup(
                             key = "gemini:${inst.id}",
-                            isClaude = false,
+                            engine = ChatEngines.GEMINI,
                             label = inst.label,
                             instanceId = inst.id,
                             signedIn = inst.signedIn,
@@ -287,13 +305,43 @@ private fun PickerBody(
                 add(
                     ProviderAccordionGroup(
                         key = "gemini:${settings.gemini.instanceId}",
-                        isClaude = false,
+                        engine = ChatEngines.GEMINI,
                         label = "Antigravity",
                         instanceId = settings.gemini.instanceId,
                         signedIn = true,
-                        isActiveProvider = !isClaudeActive,
-                        activeModelId = if (!isClaudeActive) settings.gemini.model else null,
+                        isActiveProvider = isGeminiActive,
+                        activeModelId = if (isGeminiActive) settings.gemini.model else null,
                         models = settings.gemini.models,
+                    ),
+                )
+            }
+            if (settings.kiro.instances.isNotEmpty()) {
+                for (inst in settings.kiro.instances) {
+                    val isInstActive = isKiroActive && settings.kiro.instanceId == inst.id
+                    add(
+                        ProviderAccordionGroup(
+                            key = "kiro:${inst.id}",
+                            engine = ChatEngines.KIRO,
+                            label = inst.label,
+                            instanceId = inst.id,
+                            signedIn = inst.signedIn,
+                            isActiveProvider = isInstActive,
+                            activeModelId = if (isInstActive) settings.kiro.model else null,
+                            models = settings.kiro.models,
+                        ),
+                    )
+                }
+            } else if (settings.kiro.models.isNotEmpty()) {
+                add(
+                    ProviderAccordionGroup(
+                        key = "kiro:${settings.kiro.instanceId}",
+                        engine = ChatEngines.KIRO,
+                        label = "Kiro",
+                        instanceId = settings.kiro.instanceId,
+                        signedIn = true,
+                        isActiveProvider = isKiroActive,
+                        activeModelId = if (isKiroActive) settings.kiro.model else null,
+                        models = settings.kiro.models,
                     ),
                 )
             }
@@ -378,42 +426,67 @@ private fun PickerBody(
                             val alreadyActive = group.isActiveProvider && model.id == group.activeModelId
                             if (!alreadyActive) {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                if (group.isClaude) {
-                                    val modelDiff = model.id.takeIf { it != settings.claude.model }
-                                    val patch = if (modelDiff != null) {
-                                        ChatAgentSettingsPatch(
-                                            claude = ClaudeSettingsPatch(model = modelDiff),
-                                        )
-                                    } else {
-                                        ChatAgentSettingsPatch()
-                                    }
-                                    onApply(
-                                        AgentSelectionResult(
-                                            engine = ChatEngines.CLAUDE,
-                                            patch = patch,
-                                        ),
-                                    )
-                                } else {
-                                    val instDiff = group.instanceId?.takeIf {
-                                        it.isNotEmpty() && it != settings.gemini.instanceId
-                                    }
-                                    val modelDiff = model.id.takeIf { it != settings.gemini.model }
-                                    val patch = if (instDiff != null || modelDiff != null) {
-                                        ChatAgentSettingsPatch(
-                                            gemini = GeminiSettingsPatch(
-                                                instanceId = instDiff,
-                                                model = modelDiff,
+                                when (group.engine) {
+                                    ChatEngines.CLAUDE -> {
+                                        val modelDiff = model.id.takeIf { it != settings.claude.model }
+                                        val patch = if (modelDiff != null) {
+                                            ChatAgentSettingsPatch(
+                                                claude = ClaudeSettingsPatch(model = modelDiff),
+                                            )
+                                        } else {
+                                            ChatAgentSettingsPatch()
+                                        }
+                                        onApply(
+                                            AgentSelectionResult(
+                                                engine = ChatEngines.CLAUDE,
+                                                patch = patch,
                                             ),
                                         )
-                                    } else {
-                                        ChatAgentSettingsPatch()
                                     }
-                                    onApply(
-                                        AgentSelectionResult(
-                                            engine = ChatEngines.GEMINI,
-                                            patch = patch,
-                                        ),
-                                    )
+                                    ChatEngines.KIRO -> {
+                                        val instDiff = group.instanceId?.takeIf {
+                                            it.isNotEmpty() && it != settings.kiro.instanceId
+                                        }
+                                        val modelDiff = model.id.takeIf { it != settings.kiro.model }
+                                        val patch = if (instDiff != null || modelDiff != null) {
+                                            ChatAgentSettingsPatch(
+                                                kiro = KiroSettingsPatch(
+                                                    instanceId = instDiff,
+                                                    model = modelDiff,
+                                                ),
+                                            )
+                                        } else {
+                                            ChatAgentSettingsPatch()
+                                        }
+                                        onApply(
+                                            AgentSelectionResult(
+                                                engine = ChatEngines.KIRO,
+                                                patch = patch,
+                                            ),
+                                        )
+                                    }
+                                    else -> {
+                                        val instDiff = group.instanceId?.takeIf {
+                                            it.isNotEmpty() && it != settings.gemini.instanceId
+                                        }
+                                        val modelDiff = model.id.takeIf { it != settings.gemini.model }
+                                        val patch = if (instDiff != null || modelDiff != null) {
+                                            ChatAgentSettingsPatch(
+                                                gemini = GeminiSettingsPatch(
+                                                    instanceId = instDiff,
+                                                    model = modelDiff,
+                                                ),
+                                            )
+                                        } else {
+                                            ChatAgentSettingsPatch()
+                                        }
+                                        onApply(
+                                            AgentSelectionResult(
+                                                engine = ChatEngines.GEMINI,
+                                                patch = patch,
+                                            ),
+                                        )
+                                    }
                                 }
                             }
                         },
@@ -439,7 +512,7 @@ private fun PickerBody(
                     .padding(start = 18.dp, end = 18.dp, top = 12.dp),
             ) {
                 Text(
-                    text = "Effort",
+                    text = if (isKiroActive) "Reasoning effort" else "Effort",
                     color = colors.textDim,
                     style = type.sectionLabel,
                     modifier = Modifier.padding(horizontal = 2.dp),
@@ -465,12 +538,14 @@ private fun PickerBody(
                                 .clickable {
                                     if (!selected) {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        val patch = if (isClaudeActive) {
-                                            ChatAgentSettingsPatch(
+                                        val patch = when (activeEngine) {
+                                            ChatEngines.CLAUDE -> ChatAgentSettingsPatch(
                                                 claude = ClaudeSettingsPatch(effort = eff),
                                             )
-                                        } else {
-                                            ChatAgentSettingsPatch(
+                                            ChatEngines.KIRO -> ChatAgentSettingsPatch(
+                                                kiro = KiroSettingsPatch(reasoningEffort = eff),
+                                            )
+                                            else -> ChatAgentSettingsPatch(
                                                 gemini = GeminiSettingsPatch(thoughtLevel = eff),
                                             )
                                         }
@@ -491,6 +566,72 @@ private fun PickerBody(
                                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Kiro mode selector cleanly pinned at the bottom with instant apply
+        if (kiroModes.isNotEmpty()) {
+            HorizontalDivider(
+                color = colors.hairline,
+                thickness = 0.5.dp,
+                modifier = Modifier.padding(top = if (efforts.isNotEmpty()) 12.dp else 0.dp),
+            )
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 18.dp, end = 18.dp, top = 12.dp),
+            ) {
+                Text(
+                    text = "Mode",
+                    color = colors.textDim,
+                    style = type.sectionLabel,
+                    modifier = Modifier.padding(horizontal = 2.dp),
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                ) {
+                    for (m in kiroModes) {
+                        val selected = m.equals(activeKiroMode, ignoreCase = true)
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (selected) colors.surfaceRaised else colors.bg)
+                                .border(
+                                    width = 0.5.dp,
+                                    color = if (selected) colors.accent.copy(alpha = 0.5f) else colors.hairline,
+                                    shape = RoundedCornerShape(10.dp),
+                                )
+                                .clickable {
+                                    if (!selected) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onApply(
+                                            AgentSelectionResult(
+                                                engine = ChatEngines.KIRO,
+                                                patch = ChatAgentSettingsPatch(
+                                                    kiro = KiroSettingsPatch(mode = m),
+                                                ),
+                                            ),
+                                        )
+                                    }
+                                }
+                                .padding(horizontal = 12.dp),
+                        ) {
+                            Text(
+                                text = ChatLogic.shortModeLabel(m),
+                                color = if (selected) colors.text else colors.textDim,
+                                fontSize = 13.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1,
                             )
                         }
                     }
@@ -526,7 +667,12 @@ private fun ProviderAccordionSection(
                 .padding(horizontal = 8.dp, vertical = 11.dp),
         ) {
             ProviderBrandIcon(
-                isClaude = group.isClaude,
+                provider = group.engine,
+                tint = if (group.engine == ChatEngines.KIRO) {
+                    if (group.isActiveProvider) colors.text else colors.textDim
+                } else {
+                    Color.Unspecified
+                },
                 modifier = Modifier.size(18.dp),
             )
             Row(

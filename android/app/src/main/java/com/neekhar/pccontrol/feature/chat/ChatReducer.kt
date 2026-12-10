@@ -112,7 +112,11 @@ data class ChatUiState(
 
     val activeQuotaBannerKey: String
         get() {
-            val inst = if (engine == ChatEngines.GEMINI) agentSettings?.gemini?.instanceId.orEmpty() else "claude"
+            val inst = when (engine) {
+                ChatEngines.GEMINI -> agentSettings?.gemini?.instanceId.orEmpty()
+                ChatEngines.KIRO -> agentSettings?.kiro?.instanceId.orEmpty()
+                else -> "claude"
+            }
             return "$engine:$inst"
         }
 
@@ -183,22 +187,38 @@ data class ChatUiState(
     val modelChipLabel: String
         get() {
             val s = agentSettings ?: return ChatLogic.formatEngineLabel(engine)
-            return if (engine == ChatEngines.CLAUDE) {
-                val modelLabel = s.claude.models.firstOrNull { it.id == s.claude.model }?.label
-                ChatLogic.formatComposerChipLabel(
-                    engine = ChatEngines.CLAUDE,
-                    modelId = s.claude.model,
-                    modelLabel = modelLabel,
-                    effort = s.claude.effort,
-                )
-            } else {
-                val modelLabel = s.gemini.models.firstOrNull { it.id == s.gemini.model }?.label
-                ChatLogic.formatComposerChipLabel(
-                    engine = ChatEngines.GEMINI,
-                    modelId = s.gemini.model,
-                    modelLabel = modelLabel,
-                    effort = s.gemini.thoughtLevel,
-                )
+            return when (engine) {
+                ChatEngines.CLAUDE -> {
+                    val modelLabel = s.claude.models.firstOrNull { it.id == s.claude.model }?.label
+                    ChatLogic.formatComposerChipLabel(
+                        engine = ChatEngines.CLAUDE,
+                        modelId = s.claude.model,
+                        modelLabel = modelLabel,
+                        effort = s.claude.effort,
+                    )
+                }
+                ChatEngines.KIRO -> {
+                    val modelObj = s.kiro.models.firstOrNull { it.id == s.kiro.model }
+                    val supportsEffort = modelObj?.efforts?.isNotEmpty() == true
+                    val base = ChatLogic.formatComposerChipLabel(
+                        engine = ChatEngines.KIRO,
+                        modelId = s.kiro.model,
+                        modelLabel = modelObj?.label,
+                        effort = if (supportsEffort) s.kiro.reasoningEffort else null,
+                    )
+                    val modeTag = s.kiro.mode.takeIf { it.isNotBlank() && !it.equals("vibe", ignoreCase = true) }
+                        ?.let { ChatLogic.shortModeLabel(it) }
+                    if (!modeTag.isNullOrBlank()) "$base · $modeTag" else base
+                }
+                else -> {
+                    val modelLabel = s.gemini.models.firstOrNull { it.id == s.gemini.model }?.label
+                    ChatLogic.formatComposerChipLabel(
+                        engine = ChatEngines.GEMINI,
+                        modelId = s.gemini.model,
+                        modelLabel = modelLabel,
+                        effort = s.gemini.thoughtLevel,
+                    )
+                }
             }
         }
 }

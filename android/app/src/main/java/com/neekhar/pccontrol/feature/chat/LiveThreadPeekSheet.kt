@@ -268,6 +268,7 @@ fun LiveThreadPeekSheet(
     val scrollState = rememberScrollState()
 
     val title = peek?.title?.takeIf { it.isNotBlank() } ?: target.label
+    val providerShort = peek?.provider?.takeIf { it.isNotBlank() }?.let { formatT3ProviderLabel(it) }
     val modelShort = peek?.model?.takeIf { it.isNotBlank() }?.let { ChatLogic.shortModelLabel(it) }
     val elapsedText = peek?.elapsedMs?.takeIf { it > 0L }?.let { formatElapsedMillisCompact(it) }
 
@@ -309,9 +310,16 @@ fun LiveThreadPeekSheet(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         T3ThreadStatusBadge(status = peek?.status?.lowercase(Locale.US))
+                        if (!providerShort.isNullOrBlank()) {
+                            Text(
+                                text = providerShort,
+                                color = colors.textDim,
+                                style = type.micro.copy(fontWeight = FontWeight.Medium),
+                            )
+                        }
                         if (!modelShort.isNullOrBlank()) {
                             Text(
-                                text = modelShort,
+                                text = if (!providerShort.isNullOrBlank()) "· $modelShort" else modelShort,
                                 color = colors.textDim,
                                 style = type.micro.copy(fontWeight = FontWeight.Medium),
                             )
@@ -474,5 +482,20 @@ fun LiveThreadPeekSheet(
                 )
             }
         }
+    }
+}
+
+private fun formatT3ProviderLabel(raw: String): String {
+    val clean = raw.trim()
+    val low = clean.lowercase(Locale.US)
+    return when {
+        low == "kiro" -> "Kiro"
+        low.startsWith("kiro-") -> "Kiro ${clean.substring(5)}"
+        low == "claudeagent" || low == "claude" -> "Claude"
+        low == "antigravity" -> "Antigravity"
+        low.startsWith("antigravity-") -> "Antigravity ${clean.substring(12)}"
+        low == "opencode" -> "OpenCode"
+        low == "codex" -> "Codex"
+        else -> clean.replaceFirstChar { it.uppercaseChar() }
     }
 }

@@ -99,6 +99,8 @@ fun UsageAccountDetailScreen(
     val windows = remember(summary, initialWindow) {
         if (summary == null) {
             emptyList()
+        } else if (summary.providerKey == UsageProviderKey.KIRO) {
+            listOfNotNull(summary.monthly?.let { "monthly" to it })
         } else if (summary.modelGroups.isNotEmpty()) {
             summary.modelGroups.flatMap { group ->
                 val pair = if (initialWindow == UsageWindowKey.WEEKLY) {
@@ -235,6 +237,74 @@ fun UsageAccountDetailScreen(
 
                         items(count = windows.size, key = { "win_${windows[it].first}" }) { idx ->
                             WindowDetailCard(detail = windows[idx].second)
+                        }
+
+                        val kiroCredits = acc.kiro
+                        if (summary.providerKey == UsageProviderKey.KIRO && kiroCredits != null) {
+                            item(key = "sec_kiro_credits") {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    PcSectionLabel(label = "Credits breakdown")
+                                    PcCard {
+                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            AccountKvRow(
+                                                "Monthly credits",
+                                                "${UsageSummary.formatCompactCredits(kiroCredits.remaining)} / ${UsageSummary.formatCompactCredits(kiroCredits.limit)} left",
+                                            )
+                                            if (kiroCredits.bonusLimit > 0.0) {
+                                                AccountKvRow(
+                                                    "Bonus credits",
+                                                    "${UsageSummary.formatCompactCredits(kiroCredits.bonusRemaining)} / ${UsageSummary.formatCompactCredits(kiroCredits.bonusLimit)} left",
+                                                )
+                                            }
+                                            if (!kiroCredits.plan.isNullOrBlank()) {
+                                                AccountKvRow("Plan", kiroCredits.plan)
+                                            }
+                                            if (!kiroCredits.overageStatus.isNullOrBlank()) {
+                                                val ovLabel = kiroCredits.overageStatus.lowercase()
+                                                    .replaceFirstChar { it.uppercase() }
+                                                AccountKvRow("Overages", ovLabel)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (kiroCredits.bonuses.isNotEmpty()) {
+                                item(key = "sec_kiro_bonuses") {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        PcSectionLabel(label = "Active bonuses")
+                                        PcCard {
+                                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                                kiroCredits.bonuses.forEachIndexed { bIdx, bonus ->
+                                                    if (bIdx > 0) {
+                                                        HorizontalDivider(
+                                                            color = colors.hairline,
+                                                            thickness = 0.5.dp,
+                                                        )
+                                                    }
+                                                    val expLabel = UsageSummary.formatExactResetDateTime(
+                                                        bonus.expiresAt,
+                                                        Instant.ofEpochMilli(nowMs),
+                                                    )
+                                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                        AccountKvRow(
+                                                            bonus.name,
+                                                            "${UsageSummary.formatCompactCredits(bonus.remaining)} / ${UsageSummary.formatCompactCredits(bonus.limit)}",
+                                                        )
+                                                        if (!expLabel.isNullOrBlank()) {
+                                                            Text(
+                                                                text = "Expires $expLabel",
+                                                                color = colors.textFaint,
+                                                                style = type.micro.tabular(),
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         item(key = "sec_info") {

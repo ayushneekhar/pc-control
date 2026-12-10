@@ -11,10 +11,11 @@ import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import com.neekhar.pccontrol.R
+import com.neekhar.pccontrol.core.theme.LocalPcColors
 
 /**
- * Renders the official colored Claude starburst (`#D97757`) or Google Antigravity multicolor arch
- * brand logo without monochrome tinting so true brand colors shine.
+ * Renders the official colored Claude starburst (`#D97757`), Google Antigravity multicolor arch,
+ * or minimalist monochrome Kiro ghost icon.
  */
 @Composable
 fun ProviderBrandIcon(
@@ -23,12 +24,38 @@ fun ProviderBrandIcon(
     tint: Color = Color.Unspecified,
     contentDescription: String? = null,
 ) {
-    Icon(
-        painter = painterResource(
-            id = if (isClaude) R.drawable.ic_brand_claude else R.drawable.ic_brand_antigravity,
-        ),
-        contentDescription = contentDescription,
+    ProviderBrandIcon(
+        provider = if (isClaude) "claude" else "gemini",
+        modifier = modifier,
         tint = tint,
+        contentDescription = contentDescription,
+    )
+}
+
+@Composable
+fun ProviderBrandIcon(
+    provider: String,
+    modifier: Modifier = Modifier,
+    tint: Color = Color.Unspecified,
+    contentDescription: String? = null,
+) {
+    val norm = provider.trim().lowercase()
+    val isKiro = norm == "kiro" || norm.startsWith("kiro-") || norm.startsWith("kiro_")
+    val isClaude = norm == "claude" || norm == "claudeagent" || norm.startsWith("claude")
+    val drawableId = when {
+        isKiro -> R.drawable.ic_brand_kiro
+        isClaude -> R.drawable.ic_brand_claude
+        else -> R.drawable.ic_brand_antigravity
+    }
+    val effectiveTint = if (isKiro && tint == Color.Unspecified) {
+        LocalPcColors.current.text
+    } else {
+        tint
+    }
+    Icon(
+        painter = painterResource(id = drawableId),
+        contentDescription = contentDescription,
+        tint = effectiveTint,
         modifier = modifier,
     )
 }

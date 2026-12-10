@@ -59,9 +59,38 @@ data class AgentUsageGroup(
 )
 
 @Serializable
+data class AgentUsageKiroBonus(
+    val name: String = "Bonus credits",
+    @SerialName("bonus_type") val bonusType: String? = null,
+    val used: Double = 0.0,
+    val limit: Double = 0.0,
+    val remaining: Double = 0.0,
+    @SerialName("expires_at") val expiresAt: String? = null,
+)
+
+@Serializable
+data class AgentUsageKiro(
+    val plan: String? = null,
+    @SerialName("plan_type") val planType: String? = null,
+    val unit: String = "Credits",
+    val used: Double = 0.0,
+    val limit: Double = 0.0,
+    val remaining: Double = 0.0,
+    @SerialName("bonus_used") val bonusUsed: Double = 0.0,
+    @SerialName("bonus_limit") val bonusLimit: Double = 0.0,
+    @SerialName("bonus_remaining") val bonusRemaining: Double = 0.0,
+    val bonuses: List<AgentUsageKiroBonus> = emptyList(),
+    @SerialName("overage_status") val overageStatus: String? = null,
+    @SerialName("overage_used") val overageUsed: Double = 0.0,
+    @SerialName("overage_cap") val overageCap: Double = 0.0,
+    @SerialName("overage_charges") val overageCharges: Double = 0.0,
+    @SerialName("next_reset_at") val nextResetAt: String? = null,
+)
+
+@Serializable
 data class AgentUsageAccount(
     val id: String,
-    val harness: String, // "claude" | "gemini" | "opencode"
+    val harness: String, // "claude" | "gemini" | "kiro" | "opencode"
     val label: String,
     val email: String? = null,
     @SerialName("signed_in") val signedIn: Boolean = true,
@@ -69,9 +98,11 @@ data class AgentUsageAccount(
     val error: String? = null,
     @SerialName("five_hour") val fiveHour: AgentUsageWindow? = null,
     val weekly: AgentUsageWindow? = null,
+    val monthly: AgentUsageWindow? = null,
     val groups: List<AgentUsageGroup>? = null,
     val deepseek: AgentUsageDeepSeek? = null,
     val zen: AgentUsageZen? = null,
+    val kiro: AgentUsageKiro? = null,
 )
 
 @Serializable
@@ -86,22 +117,28 @@ data class AgentUsageResponse(
 
 enum class UsageWindowKey(val wireValue: String, val title: String, val durationSeconds: Long) {
     FIVE_HOUR("five_hour", "5-hour", 5L * 3600L),
-    WEEKLY("weekly", "Weekly", 7L * 86400L);
+    WEEKLY("weekly", "Weekly", 7L * 86400L),
+    MONTHLY("monthly", "Monthly", 30L * 86400L);
 
     companion object {
-        fun fromWire(value: String?): UsageWindowKey =
-            if (value == "weekly") WEEKLY else FIVE_HOUR
+        fun fromWire(value: String?): UsageWindowKey = when (value) {
+            "weekly" -> WEEKLY
+            "monthly" -> MONTHLY
+            else -> FIVE_HOUR
+        }
     }
 }
 
 enum class UsageProviderKey(val wireValue: String, val displayName: String, val windowLabel: String, val subtitle: String) {
     CLAUDE("claude", "Claude", "Claude", "Anthropic · Claude"),
     GEMINI("gemini", "Antigravity", "Gemini", "Google account · Antigravity"),
+    KIRO("kiro", "Kiro", "Kiro", "AWS · Kiro"),
     OPENCODE("opencode", "OpenCode", "OpenCode", "OpenCode · DeepSeek");
 
     companion object {
         fun forHarness(harness: String): UsageProviderKey = when (harness) {
             "claude" -> CLAUDE
+            "kiro" -> KIRO
             "opencode" -> OPENCODE
             else -> GEMINI
         }
@@ -220,6 +257,7 @@ data class AccountDetailSummary(
     val poolSize: Int,
     val fiveHour: AccountWindowDetail,
     val weekly: AccountWindowDetail,
+    val monthly: AccountWindowDetail? = null,
     val modelGroups: List<AccountModelGroupDetail> = emptyList(),
 )
 
@@ -231,8 +269,25 @@ object UsageSummary {
     const val CACHE_AGENT_USAGE: String = "agent:usage"
     private const val MIN_PROJECTION_ELAPSED_FRACTION = 0.05
     private val MONTHS = arrayOf("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
-    private val PROVIDER_ORDER = listOf(UsageProviderKey.CLAUDE, UsageProviderKey.GEMINI, UsageProviderKey.OPENCODE)
+    private val PROVIDER_ORDER = listOf(
+        UsageProviderKey.CLAUDE,
+        UsageProviderKey.GEMINI,
+        UsageProviderKey.KIRO,
+        UsageProviderKey.OPENCODE,
+    )
     private val MODEL_GROUP_ORDER = listOf("gemini", "claude_gpt", "argon")
+
+    fun formatCompactCredits(value: Double): String {
+        val v = value.coerceAtLeast(0.0)
+        return when {
+            v >= 10_000.0 -> {
+                val k = v / 1000.0
+                if (abs(k - k.roundToInt()) < 0.05) "${k.roundToInt()}k" else String.format(java.util.Locale.US, "%.1fk", k)
+            }
+            abs(v - v.roundToInt()) < 0.05 -> java.text.NumberFormat.getIntegerInstance(java.util.Locale.US).format(v.roundToInt())
+            else -> String.format(java.util.Locale.US, "%,.1f", v)
+        }
+    }
 
     private fun clamp(v: Double, min: Double, max: Double): Double = v.coerceIn(min, max)
 
@@ -315,6 +370,7 @@ object UsageSummary {
     private fun AgentUsageAccount.windowFor(key: UsageWindowKey): AgentUsageWindow? = when (key) {
         UsageWindowKey.FIVE_HOUR -> fiveHour
         UsageWindowKey.WEEKLY -> weekly
+        UsageWindowKey.MONTHLY -> monthly
     }
 
     fun summarizeWindowGroup(
@@ -632,6 +688,11 @@ object UsageSummary {
                 val account = group.accounts[idx]
                 val fiveHour = summarizeAccountWindowDetail(group.accounts, accountId, UsageWindowKey.FIVE_HOUR, now, zone)
                 val weekly = summarizeAccountWindowDetail(group.accounts, accountId, UsageWindowKey.WEEKLY, now, zone)
+                val monthly = if (group.key == UsageProviderKey.KIRO || account.monthly != null) {
+                    summarizeAccountWindowDetail(group.accounts, accountId, UsageWindowKey.MONTHLY, now, zone)
+                } else {
+                    null
+                }
                 if (fiveHour == null || weekly == null) return null
                 val modelGroupDetails = extractModelGroupPools(group.accounts).mapNotNull { pool ->
                     val g5 = summarizeAccountWindowDetail(
@@ -661,15 +722,21 @@ object UsageSummary {
                         null
                     }
                 }
+                val subtitle = if (group.key == UsageProviderKey.KIRO && !account.kiro?.plan.isNullOrBlank()) {
+                    "${group.key.subtitle} · ${account.kiro!!.plan}"
+                } else {
+                    group.key.subtitle
+                }
                 return AccountDetailSummary(
                     account = account,
                     providerKey = group.key,
                     providerName = group.name,
-                    providerSubtitle = group.key.subtitle,
+                    providerSubtitle = subtitle,
                     poolIndex = idx + 1,
                     poolSize = group.accounts.size,
                     fiveHour = fiveHour,
                     weekly = weekly,
+                    monthly = monthly,
                     modelGroups = modelGroupDetails,
                 )
             }

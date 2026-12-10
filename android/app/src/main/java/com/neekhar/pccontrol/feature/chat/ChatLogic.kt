@@ -661,6 +661,7 @@ object ChatLogic {
                         val engine = when (engineRaw?.lowercase(Locale.US)) {
                             ChatEngines.GEMINI -> ChatEngines.GEMINI
                             ChatEngines.CLAUDE -> ChatEngines.CLAUDE
+                            ChatEngines.KIRO -> ChatEngines.KIRO
                             else -> null
                         }
                         val delta = (obj["delta"] as? JsonPrimitive)?.contentOrNull
@@ -692,6 +693,7 @@ object ChatLogic {
                     val engine = when (engineRaw?.lowercase(Locale.US)) {
                         ChatEngines.GEMINI -> ChatEngines.GEMINI
                         ChatEngines.CLAUDE -> ChatEngines.CLAUDE
+                        ChatEngines.KIRO -> ChatEngines.KIRO
                         else -> null
                     }
                     val hasProgressField = obj.containsKey("progress")
@@ -744,6 +746,7 @@ object ChatLogic {
                     val engine = when (engineRaw?.lowercase(Locale.US)) {
                         ChatEngines.GEMINI -> ChatEngines.GEMINI
                         ChatEngines.CLAUDE -> ChatEngines.CLAUDE
+                        ChatEngines.KIRO -> ChatEngines.KIRO
                         else -> null
                     }
                     val queuedIds = (obj["queued_ids"] as? JsonArray)
@@ -1758,8 +1761,11 @@ object ChatLogic {
 
     // ---------------------------------------------------------------- Labels, Progress & Formatting
 
-    fun formatEngineLabel(engine: String?): String =
-        if (engine?.trim()?.lowercase(Locale.US) == ChatEngines.GEMINI) "Gemini" else "Claude"
+    fun formatEngineLabel(engine: String?): String = when (engine?.trim()?.lowercase(Locale.US)) {
+        ChatEngines.GEMINI -> "Gemini"
+        ChatEngines.KIRO -> "Kiro"
+        else -> "Claude"
+    }
 
     fun shortModelLabel(modelId: String?, label: String? = null): String {
         val rawLabel = label?.trim().orEmpty()
@@ -1772,16 +1778,26 @@ object ChatLogic {
                 return if (!paren.isNullOrEmpty()) "Orch $paren" else "Orch"
             }
             claudeLabelRe.matchEntire(rawLabel)?.let { return it.groupValues[1] }
+            if (rawLabel.startsWith("Claude ", ignoreCase = true)) {
+                return rawLabel.substring(7).trim()
+            }
+            if (rawLabel.equals("default", ignoreCase = true) || rawLabel.equals("auto", ignoreCase = true)) {
+                return "Auto"
+            }
             return rawLabel
         }
 
         if (rawId.isNotEmpty()) {
+            if (rawId == "default" || rawId == "auto") return "Auto"
             val parts = rawId.split('-').filter { it.isNotEmpty() }
             if (parts.firstOrNull() == "claude" && parts.size >= 2) {
                 return parts[1].replaceFirstChar { it.uppercaseChar() }
             }
             if (parts.firstOrNull() == "gemini" && parts.size >= 2) {
                 return parts.last().replaceFirstChar { it.uppercaseChar() }
+            }
+            if (parts.firstOrNull() == "amazon" && parts.size >= 2) {
+                return parts[1].replaceFirstChar { it.uppercaseChar() }
             }
             return rawId
         }
@@ -1792,10 +1808,23 @@ object ChatLogic {
         val v = effort?.trim()?.lowercase(Locale.US).orEmpty()
         if (v.isEmpty()) return ""
         return when (v) {
+            "none" -> "Off"
             "medium" -> "Med"
             "xhigh" -> "XHigh"
             else -> v.replaceFirstChar { it.uppercaseChar() }
         }
+    }
+
+    fun shortModeLabel(mode: String?): String = when (mode?.trim()?.lowercase(Locale.US).orEmpty()) {
+        "" -> ""
+        "vibe" -> "Vibe"
+        "spec" -> "Spec"
+        "quick-spec" -> "Quick spec"
+        "bug-fix" -> "Bug fix"
+        "plan" -> "Plan"
+        "autonomous" -> "Auto"
+        "semantic_reviewer" -> "Reviewer"
+        else -> mode!!.trim().replace('-', ' ').replace('_', ' ').replaceFirstChar { it.uppercaseChar() }
     }
 
     fun formatComposerChipLabel(

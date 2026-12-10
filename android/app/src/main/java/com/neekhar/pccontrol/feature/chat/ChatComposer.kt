@@ -882,7 +882,7 @@ fun ChatComposer(
                         .background(innerButtonBg),
                 ) {
                     ProviderBrandIcon(
-                        isClaude = engine != ChatEngines.GEMINI,
+                        provider = engine,
                         contentDescription = if (modelChipLabel.isNotBlank()) {
                             "Switch model ($modelChipLabel)"
                         } else {

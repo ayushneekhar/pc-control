@@ -23,7 +23,9 @@ class UsageSummaryTest {
         error: String? = null,
         fiveHour: AgentUsageWindow? = null,
         weekly: AgentUsageWindow? = null,
+        monthly: AgentUsageWindow? = null,
         groups: List<AgentUsageGroup>? = null,
+        kiro: AgentUsageKiro? = null,
     ) = AgentUsageAccount(
         id = id,
         harness = harness,
@@ -34,7 +36,9 @@ class UsageSummaryTest {
         error = error,
         fiveHour = fiveHour,
         weekly = weekly,
+        monthly = monthly,
         groups = groups,
+        kiro = kiro,
     )
 
     @Test
@@ -373,5 +377,45 @@ class UsageSummaryTest {
             fiveHour = AgentUsageWindow(remainingPct = 90.0, usedPct = 10.0),
         )
         assertTrue(UsageSummary.extractModelGroupPools(listOf(singleGroupOnly)).isEmpty())
+    }
+
+    @Test
+    fun groupAccountsByProviderIncludesKiroAndComputesMonthlyDetail() {
+        val now = Instant.parse("2026-12-10T02:00:00Z")
+        val resetIso = "2027-01-01T00:00:00Z"
+        val accounts = listOf(
+            makeAcc(id = "opencode", harness = "opencode", label = "OpenCode / DeepSeek"),
+            makeAcc(
+                id = "kiro",
+                harness = "kiro",
+                label = "Kiro 1",
+                email = "k1@example.com",
+                monthly = AgentUsageWindow(remainingPct = 90.0, usedPct = 10.0, resetsAt = resetIso),
+                kiro = AgentUsageKiro(
+                    plan = "Kiro Pro",
+                    used = 100.0,
+                    limit = 1000.0,
+                    remaining = 900.0,
+                    bonusLimit = 10500.0,
+                    bonusRemaining = 10500.0,
+                ),
+            ),
+            makeAcc(id = "claude", harness = "claude", label = "Claude"),
+        )
+        val groups = UsageSummary.groupAccountsByProvider(accounts)
+        assertEquals(
+            listOf(UsageProviderKey.CLAUDE, UsageProviderKey.KIRO, UsageProviderKey.OPENCODE),
+            groups.map { it.key },
+        )
+
+        val detail = UsageSummary.getAccountDetailSummary(accounts, "kiro", now, utc)
+        assertNotNull(detail)
+        assertEquals(UsageProviderKey.KIRO, detail!!.providerKey)
+        assertEquals("AWS · Kiro · Kiro Pro", detail.providerSubtitle)
+        assertNotNull(detail.monthly)
+        assertEquals("Kiro · Monthly", detail.monthly!!.headerTitle)
+        assertEquals(90.0, detail.monthly!!.remainingPct!!, 0.01)
+        assertEquals("10.5k", UsageSummary.formatCompactCredits(10500.0))
+        assertEquals("993", UsageSummary.formatCompactCredits(993.0))
     }
 }

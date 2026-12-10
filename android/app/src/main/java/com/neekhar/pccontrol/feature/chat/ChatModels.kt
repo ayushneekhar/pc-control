@@ -17,9 +17,13 @@ import kotlinx.serialization.json.put
 object ChatEngines {
     const val CLAUDE = "claude"
     const val GEMINI = "gemini"
+    const val KIRO = "kiro"
 
-    fun normalize(raw: String?): String =
-        if (raw?.trim()?.lowercase() == GEMINI) GEMINI else CLAUDE
+    fun normalize(raw: String?): String = when (raw?.trim()?.lowercase()) {
+        GEMINI -> GEMINI
+        KIRO -> KIRO
+        else -> CLAUDE
+    }
 }
 
 object ChatRoles {
@@ -379,11 +383,21 @@ data class ChatCacheState(
 data class AgentModelOption(
     val id: String,
     val label: String,
+    val efforts: List<String>? = null,
 )
 
 @Immutable
 @Serializable
 data class GeminiInstanceOption(
+    val id: String,
+    val label: String,
+    @SerialName("signed_in") val signedIn: Boolean = false,
+    val email: String? = null,
+)
+
+@Immutable
+@Serializable
+data class KiroInstanceOption(
     val id: String,
     val label: String,
     @SerialName("signed_in") val signedIn: Boolean = false,
@@ -414,9 +428,23 @@ data class GeminiAgentConfig(
 
 @Immutable
 @Serializable
+data class KiroAgentConfig(
+    @SerialName("instance_id") val instanceId: String = "kiro",
+    val model: String = "default",
+    @SerialName("reasoning_effort") val reasoningEffort: String = "medium",
+    val mode: String = "vibe",
+    val instances: List<KiroInstanceOption> = emptyList(),
+    val models: List<AgentModelOption> = emptyList(),
+    val efforts: List<String> = emptyList(),
+    val modes: List<String> = emptyList(),
+)
+
+@Immutable
+@Serializable
 data class ChatAgentSettings(
     val claude: ClaudeAgentConfig = ClaudeAgentConfig(),
     val gemini: GeminiAgentConfig = GeminiAgentConfig(),
+    val kiro: KiroAgentConfig = KiroAgentConfig(),
 )
 
 @Serializable
@@ -433,11 +461,20 @@ data class GeminiSettingsPatch(
 )
 
 @Serializable
+data class KiroSettingsPatch(
+    @SerialName("instance_id") val instanceId: String? = null,
+    val model: String? = null,
+    @SerialName("reasoning_effort") val reasoningEffort: String? = null,
+    val mode: String? = null,
+)
+
+@Serializable
 data class ChatAgentSettingsPatch(
     val claude: ClaudeSettingsPatch? = null,
     val gemini: GeminiSettingsPatch? = null,
+    val kiro: KiroSettingsPatch? = null,
 ) {
-    val isEmpty: Boolean get() = claude == null && gemini == null
+    val isEmpty: Boolean get() = claude == null && gemini == null && kiro == null
 }
 
 @Serializable
@@ -450,6 +487,7 @@ data class ChatAgentState(
     val engine: String = ChatEngines.CLAUDE,
     @SerialName("claude_active") val claudeActive: Boolean = false,
     @SerialName("gemini_active") val geminiActive: Boolean = false,
+    @SerialName("kiro_active") val kiroActive: Boolean = false,
     val available: Boolean = true,
     val switching: Boolean = false,
 )

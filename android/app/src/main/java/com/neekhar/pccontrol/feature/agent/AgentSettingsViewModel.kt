@@ -44,7 +44,11 @@ data class AgentSettingsUiState(
 
     val isSelectedActive: Boolean
         get() = agentState?.let {
-            if (selectedEngine == "claude") it.claudeActive else it.geminiActive
+            when (selectedEngine) {
+                "claude" -> it.claudeActive
+                "kiro" -> it.kiroActive
+                else -> it.geminiActive
+            }
         } ?: false
 }
 
@@ -195,7 +199,11 @@ class AgentSettingsViewModel(
     fun selectEngine(target: String) {
         val cur = _uiState.value.agentState ?: return
         if (!cur.available || _uiState.value.pendingEngine != null || cur.switching) return
-        val targetActive = if (target == "claude") cur.claudeActive else cur.geminiActive
+        val targetActive = when (target) {
+            "claude" -> cur.claudeActive
+            "kiro" -> cur.kiroActive
+            else -> cur.geminiActive
+        }
         if (target == cur.engine && targetActive) return
 
         switchPollJob?.cancel()
@@ -224,7 +232,11 @@ class AgentSettingsViewModel(
                             }
                             return@launch
                         }
-                        val active = if (target == "claude") next.claudeActive else next.geminiActive
+                        val active = when (target) {
+                            "claude" -> next.claudeActive
+                            "kiro" -> next.kiroActive
+                            else -> next.geminiActive
+                        }
                         if (active) {
                             _uiState.update {
                                 it.copy(agentState = next, pendingEngine = null, agentError = null)
@@ -236,7 +248,11 @@ class AgentSettingsViewModel(
                 }
             }
 
-            val label = if (target == "claude") "Claude" else "Gemini"
+            val label = when (target) {
+                "claude" -> "Claude"
+                "kiro" -> "Kiro"
+                else -> "Gemini"
+            }
             _uiState.update {
                 it.copy(pendingEngine = null, agentError = "Switch to $label timed out")
             }

@@ -5023,5 +5023,140 @@ class DroppedReplyRegressionTests(unittest.TestCase):
         self.assertEqual(mgr.delivery_store.list_pending_submitted_runs(tid), [])
 
 
+class KiroChatSupportTests(unittest.TestCase):
+    def test_build_kiro_model_selection_handles_effort_and_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = os.path.join(tmp, "kiro-settings.json")
+
+            # Default Auto model omits reasoningEffort and sends mode='vibe'
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "instance_id": "kiro",
+                        "model": "default",
+                        "reasoning_effort": "high",
+                        "mode": "vibe",
+                    },
+                    f,
+                )
+            sel = chat_mod.build_kiro_model_selection(cfg_path)
+            self.assertEqual(sel["instanceId"], "kiro")
+            self.assertEqual(sel["model"], "default")
+            self.assertEqual(sel["options"], [{"id": "mode", "value": "vibe"}])
+
+            # Effort-capable Claude model includes reasoningEffort and mode
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "instance_id": "kiro-2",
+                        "model": "claude-opus-5.5",
+                        "reasoning_effort": "xhigh",
+                        "mode": "spec",
+                    },
+                    f,
+                )
+            sel2 = chat_mod.build_kiro_model_selection(cfg_path)
+            self.assertEqual(sel2["instanceId"], "kiro-2")
+            self.assertEqual(sel2["model"], "claude-opus-5.5")
+            self.assertEqual(
+                sel2["options"],
+                [{"id": "reasoningEffort", "value": "xhigh"}, {"id": "mode", "value": "spec"}],
+            )
+
+            # Claude model with effort='none' omits reasoningEffort (Claude starts at low)
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "instance_id": "kiro",
+                        "model": "claude-sonnet-5.5",
+                        "reasoning_effort": "none",
+                        "mode": "plan",
+                    },
+                    f,
+                )
+            sel3 = chat_mod.build_kiro_model_selection(cfg_path)
+            self.assertEqual(sel3["options"], [{"id": "mode", "value": "plan"}])
+
+            # GPT 5.6 model accepts effort='none'
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "instance_id": "kiro",
+                        "model": "gpt-5.6-sol",
+                        "reasoning_effort": "none",
+                        "mode": "vibe",
+                    },
+                    f,
+                )
+            sel4 = chat_mod.build_kiro_model_selection(cfg_path)
+            self.assertEqual(
+                sel4["options"],
+                [{"id": "reasoningEffort", "value": "none"}, {"id": "mode", "value": "vibe"}],
+            )
+
+    def test_chat_manager_dispatches_kiro_and_peeks_kiro_thread(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hist_path = os.path.join(tmp, "chat.jsonl")
+            seen_prompts = []
+
+            class FakeKiroAdapter:
+                def __init__(self):
+                    self.client = self
+
+                def send(self, text, fresh=False, attachments=None):
+                    seen_prompts.append(text)
+                    return "Hello from Kiro!"
+
+                def active_thread_id(self):
+                    return "mcp:kiro-thread-1"
+
+                def call_tool(self, name, arguments=None):
+                    if name == "t3_thread_read":
+                        return {
+                            "thread": {
+                                "title": "Kiro work",
+                                "status": "completed",
+                                "modelSelection": {
+                                    "instanceId": "kiro-2",
+                                    "model": "claude-opus-5.5",
+                                },
+                            },
+                            "recentRuns": [{"runId": "r1", "status": "completed", "durationMs": 4200}],
+                            "items": [
+                                {"itemId": "m1", "type": "assistant_message", "text": "Done via Kiro."}
+                            ],
+                        }
+                    return {}
+
+            mgr = chat_mod.ChatManager(
+                store=chat_mod.ChatHistoryStore(hist_path),
+                engine_fn=lambda: "kiro",
+                claude_adapter=FakeAdapter(),
+                gemini_adapter=FakeAdapter(),
+                kiro_adapter=FakeKiroAdapter(),
+                uploads_dir=os.path.join(tmp, "uploads"),
+            )
+            self.addCleanup(mgr.stop)
+
+            code, sent = mgr.handle_send({"text": "ping kiro", "client_id": "k-1"})
+            self.assertEqual(code, 202)
+            self.assertEqual(sent["engine"], "kiro")
+            self.assertTrue(mgr.wait_idle(timeout=3.0))
+            self.assertEqual(seen_prompts, ["ping kiro"])
+
+            _, msgs_payload = mgr.handle_get_messages({})
+            self.assertEqual(msgs_payload["engine"], "kiro")
+            asst = [m for m in msgs_payload["messages"] if m["role"] == "assistant"]
+            self.assertEqual(len(asst), 1)
+            self.assertEqual(asst[0]["engine"], "kiro")
+            self.assertEqual(asst[0]["text"], "Hello from Kiro!")
+
+            pcode, peek = mgr.handle_t3_thread_peek({"threadId": ["mcp:kiro-thread-1"]})
+            self.assertEqual(pcode, 200)
+            self.assertEqual(peek["provider"], "kiro-2")
+            self.assertEqual(peek["model"], "claude-opus-5.5")
+            self.assertEqual(peek["status"], "completed")
+
+
 if __name__ == "__main__":
     unittest.main()

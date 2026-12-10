@@ -2066,6 +2066,7 @@ AGENT_SWITCH = os.environ.get("PCAPI_AGENT_SWITCH", os.path.join(HOME, "remote-p
 AGENT_OPTIONS = (
     {"id": "claude", "label": "Claude", "model": "Opus 5.5"},
     {"id": "gemini", "label": "Gemini", "model": "Gemini 4 Neon"},
+    {"id": "kiro", "label": "Kiro", "model": "Auto"},
 )
 AGENT_ENGINES = frozenset(o["id"] for o in AGENT_OPTIONS)
 AGENT_SWITCH_TTL = 35.0
@@ -2128,6 +2129,7 @@ class AgentManager:
             "engine": engine,
             "claude_active": engine == "claude",
             "gemini_active": engine == "gemini",
+            "kiro_active": engine == "kiro",
             "available": True,
             "switching": False,
             "options": self._options(),
@@ -2140,7 +2142,7 @@ class AgentManager:
 
     def switch(self, engine, timeout=10):
         if not isinstance(engine, str) or engine not in AGENT_ENGINES:
-            return 400, {"error": "engine must be 'claude' or 'gemini'"}
+            return 400, {"error": "engine must be 'claude', 'gemini', or 'kiro'"}
         try:
             with self.lock:
                 self._write_engine(engine)
@@ -2171,6 +2173,9 @@ CLAUDE_AGENT_SETTINGS = os.environ.get(
 GEMINI_AGENT_SETTINGS = os.environ.get(
     "PCAPI_GEMINI_AGENT_SETTINGS", os.path.join(HOME, ".config", "gemini-agent", "settings.json")
 )
+KIRO_AGENT_SETTINGS = os.environ.get(
+    "PCAPI_KIRO_AGENT_SETTINGS", os.path.join(HOME, ".config", "kiro-agent", "settings.json")
+)
 GEMINI_FRESH_FLAG = os.environ.get(
     "PCAPI_GEMINI_FRESH_FLAG", os.path.join(HOME, "remote-pc", ".fresh-gemini")
 )
@@ -2179,6 +2184,9 @@ T3_SETTINGS_FILE = os.environ.get(
 )
 T3_PROVIDERS_DIR = os.environ.get(
     "PCAPI_T3_PROVIDERS_DIR", os.path.join(HOME, ".t3", "userdata", "providers", "antigravity")
+)
+T3_KIRO_PROVIDERS_DIR = os.environ.get(
+    "PCAPI_T3_KIRO_PROVIDERS_DIR", os.path.join(HOME, ".t3", "userdata", "providers", "kiro")
 )
 CLAUDE_CONFIG_FILE = os.environ.get("PCAPI_CLAUDE_CONFIG", os.path.join(HOME, ".claude.json"))
 CLAUDE_CREDS_FILE = os.environ.get(
@@ -2210,6 +2218,33 @@ GEMINI_MODELS = (
 )
 GEMINI_MODEL_IDS = frozenset(m["id"] for m in GEMINI_MODELS)
 GEMINI_EFFORTS = ("low", "medium", "high", "xhigh")
+
+_KIRO_CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+_KIRO_GPT_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
+KIRO_MODELS = (
+    {"id": "default", "label": "Auto", "efforts": ()},
+    {"id": "claude-opus-5.5", "label": "Claude Opus 5.5", "efforts": _KIRO_CLAUDE_EFFORTS},
+    {"id": "claude-sonnet-5.5", "label": "Claude Sonnet 5.5", "efforts": _KIRO_CLAUDE_EFFORTS},
+    {"id": "claude-haiku-5.5", "label": "Claude Haiku 5.5", "efforts": ()},
+    {"id": "gpt-5.6-sol", "label": "GPT 5.6 Sol", "efforts": _KIRO_GPT_EFFORTS},
+    {"id": "gpt-5.6-terra", "label": "GPT 5.6 Terra", "efforts": _KIRO_GPT_EFFORTS},
+    {"id": "gpt-5.6-luna", "label": "GPT 5.6 Luna", "efforts": _KIRO_GPT_EFFORTS},
+    {"id": "amazon-ergo", "label": "Amazon Ergo", "efforts": ()},
+    {"id": "grok-4.7", "label": "Grok 4.7", "efforts": ()},
+    {"id": "kimi-k3", "label": "Kimi K3", "efforts": ()},
+    {"id": "claude-opus-5", "label": "Claude Opus 5", "efforts": _KIRO_CLAUDE_EFFORTS},
+    {"id": "claude-sonnet-5", "label": "Claude Sonnet 5", "efforts": _KIRO_CLAUDE_EFFORTS},
+    {"id": "claude-opus-4.8", "label": "Claude Opus 4.8", "efforts": _KIRO_CLAUDE_EFFORTS},
+    {"id": "claude-opus-4.7", "label": "Claude Opus 4.7", "efforts": _KIRO_CLAUDE_EFFORTS},
+    {"id": "claude-opus-4.6", "label": "Claude Opus 4.6", "efforts": _KIRO_CLAUDE_EFFORTS},
+    {"id": "claude-sonnet-4.6", "label": "Claude Sonnet 4.6", "efforts": _KIRO_CLAUDE_EFFORTS},
+    {"id": "deepseek-3.2", "label": "DeepSeek 3.2", "efforts": ()},
+    {"id": "minimax-m2.5", "label": "MiniMax M2.5", "efforts": ()},
+    {"id": "glm-5", "label": "GLM 5", "efforts": ()},
+    {"id": "qwen3-coder-next", "label": "Qwen3 Coder Next", "efforts": ()},
+)
+KIRO_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
+KIRO_MODES = ("vibe", "spec", "quick-spec", "bug-fix", "plan", "autonomous", "semantic_reviewer")
 
 
 def _read_json_file(path, default=None):
@@ -2318,6 +2353,16 @@ def _list_t3_antigravity_instances(t3_settings_path=None, t3_providers_dir=None,
     return t3client_mod.list_t3_antigravity_instances(
         t3_settings_path=t3_settings_path if t3_settings_path is not None else T3_SETTINGS_FILE,
         t3_providers_dir=t3_providers_dir if t3_providers_dir is not None else T3_PROVIDERS_DIR,
+        email_map=email_map,
+    )
+
+
+def _list_t3_kiro_instances(t3_settings_path=None, t3_kiro_providers_dir=None, email_map=None):
+    return t3client_mod.list_t3_kiro_instances(
+        t3_settings_path=t3_settings_path if t3_settings_path is not None else T3_SETTINGS_FILE,
+        t3_kiro_providers_dir=(
+            t3_kiro_providers_dir if t3_kiro_providers_dir is not None else T3_KIRO_PROVIDERS_DIR
+        ),
         email_map=email_map,
     )
 
@@ -2550,6 +2595,55 @@ def _normalize_usage_report(raw, claude_config_path=None, claude_creds_path=None
             "zen": zen_info,
         })
 
+    kiro_accounts = raw.get("kiro_accounts")
+    if isinstance(kiro_accounts, list) and kiro_accounts:
+        for acc in kiro_accounts:
+            if not isinstance(acc, dict):
+                continue
+            inst_id = str(acc.get("instance_id") or "kiro")
+            label = str(acc.get("display_name") or inst_id)
+            email = acc.get("account")
+            if isinstance(email, str) and email.strip():
+                emails[inst_id] = email.strip()
+            entry = {
+                "id": inst_id,
+                "harness": "kiro",
+                "label": label,
+                "email": email,
+                "signed_in": bool(acc.get("signed_in", True)),
+                "status": acc.get("status"),
+                "error": acc.get("error"),
+                "five_hour": None,
+                "weekly": None,
+                "monthly": _normalize_usage_window(acc.get("monthly")),
+            }
+            if isinstance(acc.get("credits"), dict):
+                entry["kiro"] = dict(acc["credits"])
+            accounts.append(entry)
+    else:
+        kiro = raw.get("kiro")
+        if isinstance(kiro, dict):
+            inst_id = str(kiro.get("instance_id") or "kiro")
+            label = str(kiro.get("display_name") or "Kiro")
+            email = kiro.get("account")
+            if isinstance(email, str) and email.strip():
+                emails[inst_id] = email.strip()
+            entry = {
+                "id": inst_id,
+                "harness": "kiro",
+                "label": label,
+                "email": email,
+                "signed_in": bool(kiro.get("signed_in", not bool(kiro.get("error")))),
+                "status": kiro.get("status"),
+                "error": kiro.get("error"),
+                "five_hour": None,
+                "weekly": None,
+                "monthly": _normalize_usage_window(kiro.get("monthly")),
+            }
+            if isinstance(kiro.get("credits"), dict):
+                entry["kiro"] = dict(kiro["credits"])
+            accounts.append(entry)
+
     return accounts, emails
 
 
@@ -2595,7 +2689,7 @@ class AgentUsageManager:
                 if isinstance(k, str) and isinstance(v, str) and v.strip():
                     emails[k] = v.strip()
         for acc in accounts:
-            if isinstance(acc, dict) and acc.get("harness") == "gemini":
+            if isinstance(acc, dict) and acc.get("harness") in ("gemini", "kiro"):
                 em = acc.get("email")
                 aid = acc.get("id")
                 if isinstance(aid, str) and isinstance(em, str) and em.strip():
@@ -2773,22 +2867,27 @@ DEFAULT_USAGE_ALERTS = {"enabled": True, "five_hour_pct": 20, "weekly_pct": 10}
 
 class AgentSettingsManager:
     """Persist and validate Claude (~/.config/claude-agent/settings.json), Gemini
-    (~/.config/gemini-agent/settings.json), and usage alert thresholds."""
+    (~/.config/gemini-agent/settings.json), Kiro (~/.config/kiro-agent/settings.json),
+    and usage alert thresholds."""
 
     def __init__(self, claude_path=None, gemini_path=None, gemini_fresh_flag=None,
                  t3_settings_path=None, t3_providers_dir=None, claude_config_path=None,
                  usage_mgr=None, usage_alerts_path=None,
-                 claude_thread_file=None, gemini_thread_file=None, t3_client=None):
+                 claude_thread_file=None, gemini_thread_file=None, t3_client=None,
+                 kiro_path=None, t3_kiro_providers_dir=None, kiro_thread_file=None):
         self.claude_path = claude_path
         self.gemini_path = gemini_path
+        self.kiro_path = kiro_path
         self.gemini_fresh_flag = gemini_fresh_flag
         self.t3_settings_path = t3_settings_path
         self.t3_providers_dir = t3_providers_dir
+        self.t3_kiro_providers_dir = t3_kiro_providers_dir
         self.claude_config_path = claude_config_path
         self.usage_mgr = usage_mgr
         self.usage_alerts_path = usage_alerts_path
         self.claude_thread_file = claude_thread_file
         self.gemini_thread_file = gemini_thread_file
+        self.kiro_thread_file = kiro_thread_file
         self.t3_client = t3_client
         self.lock = threading.Lock()
 
@@ -2802,24 +2901,38 @@ class AgentSettingsManager:
             return os.path.expanduser(self.gemini_thread_file)
         return None
 
+    def _kiro_thread_file(self):
+        if self.kiro_thread_file is not None:
+            return os.path.expanduser(self.kiro_thread_file)
+        return None
+
     def _configure_t3_thread(self, engine):
         """Best-effort: apply updated model/effort settings to an active T3 Code thread."""
-        tf = self._claude_thread_file() if engine == "claude" else self._gemini_thread_file()
+        if engine == "claude":
+            tf = self._claude_thread_file()
+            is_default_path = self.claude_path is None
+        elif engine == "kiro":
+            tf = self._kiro_thread_file()
+            is_default_path = self.kiro_path is None
+        else:
+            tf = self._gemini_thread_file()
+            is_default_path = self.gemini_path is None
         thread_id = None
         if tf:
             state = _read_json_file(tf)
             raw_tid = state.get("thread_id")
             if isinstance(raw_tid, str) and raw_tid.strip():
                 thread_id = raw_tid.strip()
-        elif (engine == "claude" and self.claude_path is None) or (engine == "gemini" and self.gemini_path is None):
+        elif is_default_path:
             thread_id = chat_mod.read_active_thread_id(engine)
         if not thread_id:
             return False
-        model_sel = (
-            chat_mod.build_claude_model_selection(self._claude_file())
-            if engine == "claude"
-            else chat_mod.build_gemini_model_selection(self._gemini_file())
-        )
+        if engine == "claude":
+            model_sel = chat_mod.build_claude_model_selection(self._claude_file())
+        elif engine == "kiro":
+            model_sel = chat_mod.build_kiro_model_selection(self._kiro_file())
+        else:
+            model_sel = chat_mod.build_gemini_model_selection(self._gemini_file())
         try:
             client = self.t3_client or t3client_mod.get_shared_client()
             client.call_tool(
@@ -2835,6 +2948,9 @@ class AgentSettingsManager:
 
     def _gemini_file(self):
         return os.path.expanduser(self.gemini_path if self.gemini_path is not None else GEMINI_AGENT_SETTINGS)
+
+    def _kiro_file(self):
+        return os.path.expanduser(self.kiro_path if self.kiro_path is not None else KIRO_AGENT_SETTINGS)
 
     def _fresh_flag(self):
         return os.path.expanduser(self.gemini_fresh_flag if self.gemini_fresh_flag is not None else GEMINI_FRESH_FLAG)
@@ -2857,10 +2973,17 @@ class AgentSettingsManager:
         with self.lock:
             c_raw = _read_json_file(self._claude_file())
             g_raw = _read_json_file(self._gemini_file())
+            k_raw = _read_json_file(self._kiro_file())
 
         email_map = dict(self.usage_mgr.emails) if self.usage_mgr is not None else {}
         instances = _list_t3_antigravity_instances(self.t3_settings_path, self.t3_providers_dir, email_map)
         default_inst = next((i["id"] for i in instances if i["signed_in"]), instances[0]["id"] if instances else "antigravity")
+
+        kiro_instances = _list_t3_kiro_instances(self.t3_settings_path, self.t3_kiro_providers_dir, email_map)
+        default_kiro_inst = next(
+            (i["id"] for i in kiro_instances if i["signed_in"]),
+            kiro_instances[0]["id"] if kiro_instances else "kiro",
+        )
 
         c_model = c_raw.get("model") if c_raw.get("model") in CLAUDE_MODEL_IDS else "claude-opus-5-5"
         c_effort = c_raw.get("effort") if c_raw.get("effort") in CLAUDE_EFFORTS else "high"
@@ -2869,6 +2992,11 @@ class AgentSettingsManager:
         g_model = g_raw.get("model") if isinstance(g_raw.get("model"), str) and g_raw.get("model").strip() else "gemini-4-neon"
         g_thought = g_raw.get("thought_level") if g_raw.get("thought_level") in GEMINI_EFFORTS else "medium"
         g_auto = bool(g_raw.get("auto_rotate", False))
+
+        k_inst = k_raw.get("instance_id") if isinstance(k_raw.get("instance_id"), str) and k_raw.get("instance_id").strip() else default_kiro_inst
+        k_model = k_raw.get("model") if isinstance(k_raw.get("model"), str) and k_raw.get("model").strip() else "default"
+        k_effort = k_raw.get("reasoning_effort") if k_raw.get("reasoning_effort") in KIRO_EFFORTS else "medium"
+        k_mode = k_raw.get("mode") if k_raw.get("mode") in KIRO_MODES else "vibe"
 
         return {
             "claude": {
@@ -2887,6 +3015,19 @@ class AgentSettingsManager:
                 "models": [dict(m) for m in GEMINI_MODELS],
                 "efforts": list(GEMINI_EFFORTS),
             },
+            "kiro": {
+                "instance_id": k_inst,
+                "model": k_model,
+                "reasoning_effort": k_effort,
+                "mode": k_mode,
+                "instances": kiro_instances,
+                "models": [
+                    {"id": m["id"], "label": m["label"], "efforts": list(m["efforts"])}
+                    for m in KIRO_MODELS
+                ],
+                "efforts": list(KIRO_EFFORTS),
+                "modes": list(KIRO_MODES),
+            },
             "usage_alerts": self.get_usage_alerts(),
         }
 
@@ -2895,9 +3036,10 @@ class AgentSettingsManager:
             return 400, {"error": "body must be a JSON object"}
         c_upd = body.get("claude")
         g_upd = body.get("gemini")
+        k_upd = body.get("kiro")
         u_upd = body.get("usage_alerts")
-        if c_upd is None and g_upd is None and u_upd is None:
-            return 400, {"error": "provide 'claude', 'gemini', and/or 'usage_alerts' settings"}
+        if c_upd is None and g_upd is None and k_upd is None and u_upd is None:
+            return 400, {"error": "provide 'claude', 'gemini', 'kiro', and/or 'usage_alerts' settings"}
 
         if c_upd is not None:
             if not isinstance(c_upd, dict):
@@ -2926,6 +3068,26 @@ class AgentSettingsManager:
                 return 400, {"error": f"invalid gemini thought_level: {g_upd['thought_level']!r}"}
             if "auto_rotate" in g_upd and not isinstance(g_upd["auto_rotate"], bool):
                 return 400, {"error": "gemini auto_rotate must be boolean"}
+
+        if k_upd is not None:
+            if not isinstance(k_upd, dict):
+                return 400, {"error": "kiro must be an object"}
+            if "instance_id" in k_upd:
+                iid = k_upd["instance_id"]
+                if not isinstance(iid, str) or not iid.strip():
+                    return 400, {"error": "invalid kiro instance_id"}
+                k_instances = _list_t3_kiro_instances(self.t3_settings_path, self.t3_kiro_providers_dir)
+                known_k_ids = {i["id"] for i in k_instances}
+                if known_k_ids and iid not in known_k_ids:
+                    return 400, {"error": f"unknown kiro instance_id: {iid!r}"}
+            if "model" in k_upd:
+                m = k_upd["model"]
+                if not isinstance(m, str) or not m.strip() or len(m) > 100:
+                    return 400, {"error": "invalid kiro model"}
+            if "reasoning_effort" in k_upd and k_upd["reasoning_effort"] not in KIRO_EFFORTS:
+                return 400, {"error": f"invalid kiro reasoning_effort: {k_upd['reasoning_effort']!r}"}
+            if "mode" in k_upd and k_upd["mode"] not in KIRO_MODES:
+                return 400, {"error": f"invalid kiro mode: {k_upd['mode']!r}"}
 
         if u_upd is not None:
             if not isinstance(u_upd, dict):
@@ -2970,6 +3132,19 @@ class AgentSettingsManager:
                     except OSError:
                         pass
 
+            if k_upd is not None:
+                k_path = self._kiro_file()
+                cur = _read_json_file(k_path)
+                if "instance_id" in k_upd:
+                    cur["instance_id"] = k_upd["instance_id"].strip()
+                if "model" in k_upd:
+                    cur["model"] = k_upd["model"].strip()
+                if "reasoning_effort" in k_upd:
+                    cur["reasoning_effort"] = k_upd["reasoning_effort"]
+                if "mode" in k_upd:
+                    cur["mode"] = k_upd["mode"]
+                _write_json_atomic(k_path, cur)
+
             if u_upd is not None:
                 u_path = self._usage_alerts_file()
                 cur = _read_json_file(u_path)
@@ -2985,6 +3160,10 @@ class AgentSettingsManager:
             self._configure_t3_thread("claude")
         if g_upd is not None and ("model" in g_upd or "thought_level" in g_upd or "instance_id" in g_upd):
             self._configure_t3_thread("gemini")
+        if k_upd is not None and (
+            "model" in k_upd or "reasoning_effort" in k_upd or "mode" in k_upd or "instance_id" in k_upd
+        ):
+            self._configure_t3_thread("kiro")
 
         return 200, self.get()
 
@@ -3055,6 +3234,8 @@ def _stat_tree_sig(paths):
 def _default_activity_paths():
     return [
         (os.path.join(HOME, ".t3", "userdata", "providers", "antigravity", "*", "antigravity-acp", "log"), 1),
+        (os.path.join(HOME, ".t3", "userdata", "providers", "kiro", "*", "kiro-cli", "data.sqlite3"), 0),
+        (os.path.join(HOME, ".t3", "userdata", "providers", "kiro", "*", "kiro-cli", "data.sqlite3-wal"), 0),
         (os.path.join(HOME, ".claude", "projects"), 2),
         (os.path.join(HOME, ".local", "state", "gemini-agent"), 1),
         (os.path.join(HOME, ".local", "share", "opencode", "opencode.db"), 0),
@@ -3184,6 +3365,36 @@ class UsageAlertWatcher:
                         else:
                             if k_wk in dedupe:
                                 del dedupe[k_wk]
+                                changed = True
+
+                mo = acc.get("monthly")
+                if isinstance(mo, dict):
+                    rem = mo.get("remaining_pct")
+                    if isinstance(rem, (int, float)) and not isinstance(rem, bool):
+                        token = str(mo.get("resets_at") or mo.get("status") or "month")
+                        k_mo_zero = f"{aid}:monthly_zero"
+                        k_mo_low = f"{aid}:monthly_low"
+                        if rem <= 0:
+                            if dedupe.get(k_mo_zero) != token:
+                                dedupe[k_mo_zero] = token
+                                dedupe[k_mo_low] = token
+                                changed = True
+                                title = f"{name}: monthly credits exhausted"
+                                body = "Monthly credit limit is at 0% remaining."
+                                to_send.append((aid, "monthly_zero", title, body))
+                        elif rem <= week_pct:
+                            if dedupe.get(k_mo_low) != token:
+                                dedupe[k_mo_low] = token
+                                changed = True
+                                title = f"{name}: monthly credits low"
+                                body = f"{round(rem)}% remaining on monthly credit limit."
+                                to_send.append((aid, "monthly_low", title, body))
+                        else:
+                            if k_mo_low in dedupe:
+                                del dedupe[k_mo_low]
+                                changed = True
+                            if k_mo_zero in dedupe:
+                                del dedupe[k_mo_zero]
                                 changed = True
 
             if changed:

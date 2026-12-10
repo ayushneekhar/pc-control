@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.HourglassBottom
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Workspaces
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -96,6 +97,18 @@ private fun formatEffort(v: String): String = when {
     else -> v.replaceFirstChar { it.uppercase() }
 }
 
+private fun formatKiroMode(v: String): String = when (v.trim().lowercase()) {
+    "vibe" -> "Vibe"
+    "spec" -> "Spec"
+    "quick-spec" -> "Quick spec"
+    "bug-fix" -> "Bug fix"
+    "plan" -> "Plan"
+    "autonomous" -> "Autonomous"
+    "semantic_reviewer" -> "Reviewer"
+    "" -> "—"
+    else -> v.replace('-', ' ').replace('_', ' ').replaceFirstChar { it.uppercase() }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AgentSettingsScreen(
@@ -110,7 +123,7 @@ fun AgentSettingsScreen(
     var activePicker by remember { mutableStateOf<PickerRequest?>(null) }
     var showRestartConfirm by remember { mutableStateOf(false) }
     var showResetConfirm by remember { mutableStateOf(false) }
-    var showOtherProvider by remember(state.selectedEngine) { mutableStateOf(false) }
+    var expandedOtherProviders by remember(state.selectedEngine) { mutableStateOf(emptySet<String>()) }
 
     LifecycleResumeEffect(viewModel) {
         viewModel.onScreenResume()
@@ -132,17 +145,27 @@ fun AgentSettingsScreen(
 
     val claude = state.settings?.claude
     val gemini = state.settings?.gemini
+    val kiro = state.settings?.kiro
     val alerts = state.settings?.usageAlerts
     val claudeModelLabel = claude?.models?.find { it.id == claude.model }?.label ?: claude?.model?.ifBlank { "—" } ?: "—"
     val geminiModelLabel = gemini?.models?.find { it.id == gemini.model }?.label ?: gemini?.model?.ifBlank { "—" } ?: "—"
+    val kiroModelObj = kiro?.models?.find { it.id == kiro.model }
+    val kiroModelLabel = kiroModelObj?.label ?: kiro?.model?.ifBlank { "—" } ?: "—"
     val geminiInst = gemini?.instances?.find { it.id == gemini.instanceId }
+    val kiroInst = kiro?.instances?.find { it.id == kiro.instanceId }
     val isGeminiSelected = state.selectedEngine == "gemini"
-    val preferredProvider = if (isGeminiSelected) UsageProviderKey.GEMINI else UsageProviderKey.CLAUDE
+    val isKiroSelected = state.selectedEngine == "kiro"
+    val preferredProvider = when {
+        isKiroSelected -> UsageProviderKey.KIRO
+        isGeminiSelected -> UsageProviderKey.GEMINI
+        else -> UsageProviderKey.CLAUDE
+    }
 
     val harnessOptions = remember(state.agentState) {
         state.agentState?.options?.takeIf { it.isNotEmpty() } ?: listOf(
             AgentOption(id = "claude", label = "Claude"),
             AgentOption(id = "gemini", label = "Gemini"),
+            AgentOption(id = "kiro", label = "Kiro"),
         )
     }
     val selectedHarnessIdx = harnessOptions.indexOfFirst { it.id == state.selectedEngine }.coerceAtLeast(0)
@@ -265,96 +288,38 @@ fun AgentSettingsScreen(
 
                     // ---- Active provider settings in focus ----
                     item(key = "section_active_provider") {
-                        if (isGeminiSelected) {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                PcSectionLabel(label = "Gemini")
-                                GeminiSettingsCard(
-                                    gemini = gemini,
-                                    geminiModelLabel = geminiModelLabel,
-                                    geminiInst = geminiInst,
-                                    saving = state.saving,
-                                    onOpenPicker = { activePicker = it },
-                                    onUpdateSettings = viewModel::updateSettings,
-                                )
-                            }
-                        } else {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                PcSectionLabel(label = "Claude")
-                                ClaudeSettingsCard(
-                                    claude = claude,
-                                    claudeModelLabel = claudeModelLabel,
-                                    showRestart = state.agentState?.engine == "claude",
-                                    saving = state.saving,
-                                    restartingClaude = state.restartingClaude,
-                                    onOpenPicker = { activePicker = it },
-                                    onUpdateSettings = viewModel::updateSettings,
-                                    onRequestRestart = { showRestartConfirm = true },
-                                )
-                            }
-                        }
-                    }
-
-                    // ---- Inactive provider settings collapsed cleanly to keep layout tight ----
-                    item(key = "section_other_provider") {
-                        val otherIsClaude = isGeminiSelected
-                        val otherTitle = if (otherIsClaude) "Claude defaults" else "Gemini defaults"
-                        val otherSubtitle = if (otherIsClaude) {
-                            val effort = claude?.let { formatEffort(it.effort) } ?: "—"
-                            "$claudeModelLabel · $effort"
-                        } else {
-                            val acc = geminiInst?.label ?: gemini?.instanceId?.ifBlank { "—" } ?: "—"
-                            "$geminiModelLabel · $acc"
-                        }
-
-                        PcListCard(modifier = Modifier.animateContentSize()) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { showOtherProvider = !showOtherProvider }
-                                    .defaultMinSize(minHeight = 56.dp)
-                                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                            ) {
-                                ProviderBrandIcon(
-                                    isClaude = otherIsClaude,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                                Column(
-                                    modifier = Modifier.weight(1f),
-                                    verticalArrangement = Arrangement.spacedBy(1.dp),
-                                ) {
-                                    Text(
-                                        text = otherTitle,
-                                        color = colors.text,
-                                        style = type.cardTitle,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        text = otherSubtitle,
-                                        color = colors.textFaint,
-                                        style = type.caption,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
+                        when {
+                            isKiroSelected -> {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    PcSectionLabel(label = "Kiro")
+                                    KiroSettingsCard(
+                                        kiro = kiro,
+                                        kiroModelLabel = kiroModelLabel,
+                                        kiroModelEfforts = kiroModelObj?.efforts,
+                                        kiroInst = kiroInst,
+                                        saving = state.saving,
+                                        onOpenPicker = { activePicker = it },
+                                        onUpdateSettings = viewModel::updateSettings,
                                     )
                                 }
-                                Icon(
-                                    imageVector = if (showOtherProvider) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                    contentDescription = if (showOtherProvider) "Collapse" else "Expand",
-                                    tint = colors.textFaint,
-                                    modifier = Modifier.size(20.dp),
-                                )
                             }
-
-                            if (showOtherProvider) {
-                                HorizontalDivider(
-                                    modifier = Modifier.padding(start = 52.dp),
-                                    color = colors.hairline,
-                                    thickness = 0.5.dp,
-                                )
-                                if (otherIsClaude) {
-                                    ClaudeSettingsRows(
+                            isGeminiSelected -> {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    PcSectionLabel(label = "Gemini")
+                                    GeminiSettingsCard(
+                                        gemini = gemini,
+                                        geminiModelLabel = geminiModelLabel,
+                                        geminiInst = geminiInst,
+                                        saving = state.saving,
+                                        onOpenPicker = { activePicker = it },
+                                        onUpdateSettings = viewModel::updateSettings,
+                                    )
+                                }
+                            }
+                            else -> {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    PcSectionLabel(label = "Claude")
+                                    ClaudeSettingsCard(
                                         claude = claude,
                                         claudeModelLabel = claudeModelLabel,
                                         showRestart = state.agentState?.engine == "claude",
@@ -364,15 +329,121 @@ fun AgentSettingsScreen(
                                         onUpdateSettings = viewModel::updateSettings,
                                         onRequestRestart = { showRestartConfirm = true },
                                     )
-                                } else {
-                                    GeminiSettingsRows(
-                                        gemini = gemini,
-                                        geminiModelLabel = geminiModelLabel,
-                                        geminiInst = geminiInst,
-                                        saving = state.saving,
-                                        onOpenPicker = { activePicker = it },
-                                        onUpdateSettings = viewModel::updateSettings,
-                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // ---- Inactive provider settings collapsed cleanly to keep layout tight ----
+                    val inactiveProviders = listOf("claude", "gemini", "kiro").filter { it != state.selectedEngine }
+                    item(key = "section_other_providers") {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            inactiveProviders.forEach { providerKey ->
+                                val isExpanded = providerKey in expandedOtherProviders
+                                val otherTitle = when (providerKey) {
+                                    "claude" -> "Claude defaults"
+                                    "kiro" -> "Kiro defaults"
+                                    else -> "Gemini defaults"
+                                }
+                                val otherSubtitle = when (providerKey) {
+                                    "claude" -> {
+                                        val effort = claude?.let { formatEffort(it.effort) } ?: "—"
+                                        "$claudeModelLabel · $effort"
+                                    }
+                                    "kiro" -> {
+                                        val acc = kiroInst?.label ?: kiro?.instanceId?.ifBlank { "—" } ?: "—"
+                                        "$kiroModelLabel · $acc"
+                                    }
+                                    else -> {
+                                        val acc = geminiInst?.label ?: gemini?.instanceId?.ifBlank { "—" } ?: "—"
+                                        "$geminiModelLabel · $acc"
+                                    }
+                                }
+
+                                PcListCard(modifier = Modifier.animateContentSize()) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                expandedOtherProviders = if (isExpanded) {
+                                                    expandedOtherProviders - providerKey
+                                                } else {
+                                                    expandedOtherProviders + providerKey
+                                                }
+                                            }
+                                            .defaultMinSize(minHeight = 56.dp)
+                                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                    ) {
+                                        ProviderBrandIcon(
+                                            provider = providerKey,
+                                            tint = if (providerKey == "kiro") colors.textDim else Color.Unspecified,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(1.dp),
+                                        ) {
+                                            Text(
+                                                text = otherTitle,
+                                                color = colors.text,
+                                                style = type.cardTitle,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Text(
+                                                text = otherSubtitle,
+                                                color = colors.textFaint,
+                                                style = type.caption,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        Icon(
+                                            imageVector = if (isExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                            contentDescription = if (isExpanded) "Collapse" else "Expand",
+                                            tint = colors.textFaint,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+
+                                    if (isExpanded) {
+                                        HorizontalDivider(
+                                            modifier = Modifier.padding(start = 52.dp),
+                                            color = colors.hairline,
+                                            thickness = 0.5.dp,
+                                        )
+                                        when (providerKey) {
+                                            "claude" -> ClaudeSettingsRows(
+                                                claude = claude,
+                                                claudeModelLabel = claudeModelLabel,
+                                                showRestart = state.agentState?.engine == "claude",
+                                                saving = state.saving,
+                                                restartingClaude = state.restartingClaude,
+                                                onOpenPicker = { activePicker = it },
+                                                onUpdateSettings = viewModel::updateSettings,
+                                                onRequestRestart = { showRestartConfirm = true },
+                                            )
+                                            "kiro" -> KiroSettingsRows(
+                                                kiro = kiro,
+                                                kiroModelLabel = kiroModelLabel,
+                                                kiroModelEfforts = kiroModelObj?.efforts,
+                                                kiroInst = kiroInst,
+                                                saving = state.saving,
+                                                onOpenPicker = { activePicker = it },
+                                                onUpdateSettings = viewModel::updateSettings,
+                                            )
+                                            else -> GeminiSettingsRows(
+                                                gemini = gemini,
+                                                geminiModelLabel = geminiModelLabel,
+                                                geminiInst = geminiInst,
+                                                saving = state.saving,
+                                                onOpenPicker = { activePicker = it },
+                                                onUpdateSettings = viewModel::updateSettings,
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -877,6 +948,145 @@ private fun GeminiSettingsRows(
                         options = gemini.efforts.map { PickerOption(it, formatEffort(it)) },
                         onSelect = { id ->
                             onUpdateSettings(AgentSettingsPatch(gemini = GeminiPatch(thoughtLevel = id)))
+                        },
+                    ),
+                )
+            }
+        } else null,
+    )
+}
+
+@Composable
+private fun KiroSettingsCard(
+    kiro: KiroSettings?,
+    kiroModelLabel: String,
+    kiroModelEfforts: List<String>?,
+    kiroInst: KiroInstanceOption?,
+    saving: Boolean,
+    onOpenPicker: (PickerRequest) -> Unit,
+    onUpdateSettings: (AgentSettingsPatch) -> Unit,
+) {
+    PcListCard {
+        KiroSettingsRows(
+            kiro = kiro,
+            kiroModelLabel = kiroModelLabel,
+            kiroModelEfforts = kiroModelEfforts,
+            kiroInst = kiroInst,
+            saving = saving,
+            onOpenPicker = onOpenPicker,
+            onUpdateSettings = onUpdateSettings,
+        )
+    }
+}
+
+@Composable
+private fun KiroSettingsRows(
+    kiro: KiroSettings?,
+    kiroModelLabel: String,
+    kiroModelEfforts: List<String>?,
+    kiroInst: KiroInstanceOption?,
+    saving: Boolean,
+    onOpenPicker: (PickerRequest) -> Unit,
+    onUpdateSettings: (AgentSettingsPatch) -> Unit,
+) {
+    val colors = LocalPcColors.current
+    val supportedEfforts = kiroModelEfforts ?: kiro?.efforts.orEmpty()
+    val hasEffortOption = supportedEfforts.isNotEmpty()
+
+    PcListRow(
+        leading = {
+            ProviderBrandIcon(
+                provider = "kiro",
+                tint = colors.textDim,
+                modifier = Modifier.size(20.dp),
+            )
+        },
+        title = "Account",
+        subtitle = kiroInst?.email ?: if (kiroInst?.signedIn == false) "Not signed in" else null,
+        trailing = kiroInst?.label ?: kiro?.instanceId?.ifBlank { "—" } ?: "—",
+        showChevron = true,
+        showDivider = true,
+        onClick = if (kiro != null && !saving && kiro.instances.isNotEmpty()) {
+            {
+                onOpenPicker(
+                    PickerRequest(
+                        title = "Kiro account",
+                        selectedId = kiro.instanceId,
+                        options = kiro.instances.map { inst ->
+                            PickerOption(
+                                id = inst.id,
+                                label = inst.label,
+                                subtitle = inst.email ?: if (inst.signedIn) inst.id else "Not signed in",
+                                disabled = !inst.signedIn,
+                            )
+                        },
+                        onSelect = { id ->
+                            onUpdateSettings(AgentSettingsPatch(kiro = KiroPatch(instanceId = id)))
+                        },
+                    ),
+                )
+            }
+        } else null,
+    )
+    PcListRow(
+        icon = Icons.Rounded.Tune,
+        title = "Model",
+        trailing = kiroModelLabel,
+        showChevron = true,
+        showDivider = true,
+        onClick = if (kiro != null && !saving) {
+            {
+                onOpenPicker(
+                    PickerRequest(
+                        title = "Kiro model",
+                        selectedId = kiro.model,
+                        options = kiro.models.map { PickerOption(it.id, it.label, it.id) },
+                        onSelect = { id ->
+                            onUpdateSettings(AgentSettingsPatch(kiro = KiroPatch(model = id)))
+                        },
+                    ),
+                )
+            }
+        } else null,
+    )
+    if (hasEffortOption) {
+        PcListRow(
+            icon = Icons.Rounded.Speed,
+            title = "Reasoning effort",
+            trailing = kiro?.let { formatEffort(it.reasoningEffort) } ?: "—",
+            showChevron = true,
+            showDivider = true,
+            onClick = if (kiro != null && !saving) {
+                {
+                    onOpenPicker(
+                        PickerRequest(
+                            title = "Kiro reasoning effort",
+                            selectedId = kiro.reasoningEffort,
+                            options = supportedEfforts.map { PickerOption(it, formatEffort(it)) },
+                            onSelect = { id ->
+                                onUpdateSettings(AgentSettingsPatch(kiro = KiroPatch(reasoningEffort = id)))
+                            },
+                        ),
+                    )
+                }
+            } else null,
+        )
+    }
+    PcListRow(
+        icon = Icons.Rounded.Workspaces,
+        title = "Mode",
+        trailing = kiro?.let { formatKiroMode(it.mode) } ?: "—",
+        showChevron = true,
+        showDivider = false,
+        onClick = if (kiro != null && !saving && kiro.modes.isNotEmpty()) {
+            {
+                onOpenPicker(
+                    PickerRequest(
+                        title = "Kiro mode",
+                        selectedId = kiro.mode,
+                        options = kiro.modes.map { PickerOption(it, formatKiroMode(it)) },
+                        onSelect = { id ->
+                            onUpdateSettings(AgentSettingsPatch(kiro = KiroPatch(mode = id)))
                         },
                     ),
                 )

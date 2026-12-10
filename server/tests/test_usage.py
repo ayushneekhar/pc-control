@@ -315,5 +315,259 @@ class OfficialAntigravityProbeTests(unittest.TestCase):
             self.assertIn("1.5.22", res_old["error"])
 
 
+SAMPLE_KIRO_USAGE_LIMITS = {
+    "nextDateReset": 1798761600.0,
+    "overageConfiguration": {"overageStatus": "DISABLED"},
+    "subscriptionInfo": {
+        "overageCapability": "OVERAGE_CAPABLE",
+        "subscriptionManagementTarget": "MANAGE",
+        "subscriptionTitle": "KIRO PRO",
+        "type": "Q_DEVELOPER_STANDALONE_PRO",
+        "upgradeCapability": "UPGRADE_CAPABLE",
+    },
+    "usageBreakdownList": [
+        {
+            "bonuses": [
+                {
+                    "bonusCode": "promo-1",
+                    "currentUsage": 250.0,
+                    "displayName": "Kiro re:Invent bonus credits",
+                    "expiresAt": 1801440000.0,
+                    "status": "ACTIVE",
+                    "usageLimit": 10000.0,
+                },
+                {
+                    "bonusCode": "trial-1",
+                    "bonusType": "FIRST_UPGRADE_TRIAL",
+                    "currentUsage": 0.0,
+                    "displayName": "Trial credits",
+                    "expiresAt": 1827639543.45,
+                    "status": "ACTIVE",
+                    "usageLimit": 500.0,
+                },
+                {
+                    "bonusCode": "expired-1",
+                    "currentUsage": 0.0,
+                    "displayName": "Old promo",
+                    "expiresAt": 1700000000.0,
+                    "status": "ACTIVE",
+                    "usageLimit": 100.0,
+                },
+            ],
+            "currency": "USD",
+            "currentOverages": 0,
+            "currentOveragesWithPrecision": 0.0,
+            "currentUsage": 100,
+            "currentUsageWithPrecision": 100.0,
+            "displayName": "Credit",
+            "displayNamePlural": "Credits",
+            "nextDateReset": 1798761600.0,
+            "overageCap": 10000,
+            "overageCapWithPrecision": 10000.0,
+            "overageCharges": 0.0,
+            "resourceType": "CREDIT",
+            "usageLimit": 1000,
+            "usageLimitWithPrecision": 1000.0,
+        }
+    ],
+    "userInfo": {"email": "kiro1@example.com", "userId": "u-1"},
+}
+
+
+def _create_kiro_db(db_path: Path, auth_kv: dict[str, str], state: dict[str, str] | None = None) -> None:
+    import sqlite3
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("CREATE TABLE auth_kv (key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute("CREATE TABLE state (key TEXT PRIMARY KEY, value BLOB)")
+        for k, v in auth_kv.items():
+            conn.execute("INSERT INTO auth_kv (key, value) VALUES (?, ?)", (k, v))
+        for k, v in (state or {}).items():
+            conn.execute("INSERT INTO state (key, value) VALUES (?, ?)", (k, v))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class _FakeHttpResp:
+    def __init__(self, payload: dict):
+        self._raw = json.dumps(payload).encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._raw
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+class KiroUsageTests(unittest.TestCase):
+    def test_parse_kiro_usage_limits_extracts_monthly_bonuses_and_filters_expired(self):
+        now = datetime.datetime(2026, 12, 10, 2, 0, 0, tzinfo=datetime.timezone.utc)
+        parsed = usage_mod.parse_kiro_usage_limits(SAMPLE_KIRO_USAGE_LIMITS, now=now)
+
+        self.assertEqual(parsed["source"], "kiro_api")
+        self.assertEqual(parsed["account"], "kiro1@example.com")
+        self.assertEqual(parsed["plan"], "Kiro Pro")
+
+        monthly = parsed["monthly"]
+        self.assertEqual(monthly["remaining_pct"], 90.0)
+        self.assertEqual(monthly["used_pct"], 10.0)
+        self.assertEqual(monthly["resets_at"], "2027-01-01T00:00:00Z")
+        self.assertIsNotNone(monthly["refreshes_in"])
+
+        credits = parsed["credits"]
+        self.assertEqual(credits["limit"], 1000.0)
+        self.assertEqual(credits["used"], 100.0)
+        self.assertEqual(credits["remaining"], 900.0)
+        self.assertEqual(credits["bonus_limit"], 10500.0)
+        self.assertEqual(credits["bonus_used"], 250.0)
+        self.assertEqual(credits["bonus_remaining"], 10250.0)
+        self.assertEqual(len(credits["bonuses"]), 2)
+        self.assertEqual(credits["overage_status"], "DISABLED")
+
+    def test_multi_instance_kiro_discovery_refresh_and_normalization(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "settings.json"
+            kiro_providers_dir = root / "providers" / "kiro"
+            k1_xdg = kiro_providers_dir / "kiro-1"
+            k2_xdg = kiro_providers_dir / "kiro-2"
+            k3_xdg = kiro_providers_dir / "kiro-3"
+
+            settings_path.write_text(
+                json.dumps(
+                    {
+                        "providerInstances": {
+                            "kiro": {
+                                "driver": "kiro",
+                                "displayName": "Kiro 1",
+                                "enabled": True,
+                                "environment": [{"name": "XDG_DATA_HOME", "value": str(k1_xdg)}],
+                            },
+                            "kiro-2": {
+                                "driver": "kiro",
+                                "displayName": "Kiro 2",
+                                "enabled": True,
+                                "environment": [{"name": "XDG_DATA_HOME", "value": str(k2_xdg)}],
+                            },
+                            "kiro-3": {
+                                "driver": "kiro",
+                                "displayName": "Kiro 3",
+                                "enabled": False,
+                                "environment": [{"name": "XDG_DATA_HOME", "value": str(k3_xdg)}],
+                            },
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Kiro 1: expired access token -> delegates refresh to `kiro-cli`, then calls GetUsageLimits
+            k1_db = k1_xdg / "kiro-cli" / "data.sqlite3"
+            _create_kiro_db(
+                k1_db,
+                {
+                    "kirocli:social:token": json.dumps(
+                        {
+                            "access_token": "old-tok",
+                            "refresh_token": "ref-tok-1",
+                            "expires_at": "2020-01-01T00:00:00Z",
+                            "provider": "google",
+                            "profile_arn": "arn:aws:codewhisperer:us-east-1:123456789012:profile/ABC",
+                        }
+                    )
+                },
+            )
+            # Kiro 2: empty auth_kv -> signed out without making network requests
+            _create_kiro_db(k2_xdg / "kiro-cli" / "data.sqlite3", {})
+
+            fake_kiro_bin = root / "kiro-cli"
+            fake_kiro_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(fake_kiro_bin, 0o755)
+
+            cli_refreshes: list[str] = []
+            seen_urls: list[str] = []
+
+            def fake_kiro_run(argv, **kwargs):
+                cli_refreshes.append(kwargs["env"]["XDG_DATA_HOME"])
+                import sqlite3
+
+                conn = sqlite3.connect(str(k1_db))
+                conn.execute(
+                    "UPDATE auth_kv SET value=? WHERE key='kirocli:social:token'",
+                    (
+                        json.dumps(
+                            {
+                                "access_token": "fresh-tok-1",
+                                "refresh_token": "ref-tok-2",
+                                "expires_at": "2099-01-01T00:00:00Z",
+                                "provider": "google",
+                                "profile_arn": "arn:aws:codewhisperer:us-east-1:123456789012:profile/ABC",
+                            }
+                        ),
+                    ),
+                )
+                conn.commit()
+                conn.close()
+                return subprocess.CompletedProcess(argv, 0, '{"models":[]}', "")
+
+            def fake_urlopen(req, timeout=10):
+                url = req.full_url
+                seen_urls.append(url)
+                self.assertEqual(req.get_header("Authorization"), "Bearer fresh-tok-1")
+                self.assertEqual(req.get_header("X-amz-target"), "AmazonCodeWhispererService.GetUsageLimits")
+                return _FakeHttpResp(SAMPLE_KIRO_USAGE_LIMITS)
+
+            report = usage_mod.collect_all_usage(
+                kiro_bin=str(fake_kiro_bin),
+                t3_settings=settings_path,
+                t3_providers_dir=root / "providers" / "antigravity",
+                t3_kiro_providers_dir=kiro_providers_dir,
+                claude_creds=root / "no-claude-creds.json",
+                deepseek_key=root / "no-deepseek.key",
+                opencode_bin="",
+                kiro_urlopen_fn=fake_urlopen,
+                kiro_run_fn=fake_kiro_run,
+            )
+
+            k_accs = report["kiro_accounts"]
+            self.assertEqual([a["instance_id"] for a in k_accs], ["kiro", "kiro-2"])
+            self.assertEqual(cli_refreshes, [str(k1_xdg)])
+            self.assertEqual(len(seen_urls), 1)
+            self.assertIn("management.us-east-1.kiro.dev", seen_urls[0])
+
+            self.assertTrue(k_accs[0]["signed_in"])
+            self.assertEqual(k_accs[0]["account"], "kiro1@example.com")
+            self.assertEqual(k_accs[0]["monthly"]["remaining_pct"], 90.0)
+            self.assertEqual(k_accs[0]["credits"]["bonus_remaining"], 10250.0)
+
+            self.assertFalse(k_accs[1]["signed_in"])
+            self.assertEqual(k_accs[1]["status"], "not signed in")
+
+            # Verify _any_succeeded & summary formatting
+            self.assertTrue(usage_mod._any_succeeded(report))
+            summary = usage_mod.format_usage_summary(report)
+            self.assertIn("Kiro:", summary)
+            self.assertIn("Kiro 1 (kiro1@example.com)", summary)
+            self.assertIn("90% left", summary)
+            self.assertIn("+10250 bonus", summary)
+            self.assertIn("Kiro 2: not signed in", summary)
+
+            # Verify pcapi normalization & email caching
+            normalized, emails = pcapi._normalize_usage_report(report)
+            self.assertEqual(emails.get("kiro"), "kiro1@example.com")
+            nk1 = next(a for a in normalized if a["id"] == "kiro")
+            self.assertEqual(nk1["harness"], "kiro")
+            self.assertEqual(nk1["monthly"]["remaining_pct"], 90.0)
+            self.assertEqual(nk1["kiro"]["plan"], "Kiro Pro")
+            nk2 = next(a for a in normalized if a["id"] == "kiro-2")
+            self.assertFalse(nk2["signed_in"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -25,6 +25,7 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -51,6 +52,7 @@ enum class SlashCommandAction {
     OPEN_USAGE,
     SWITCH_CLAUDE,
     SWITCH_GEMINI,
+    SWITCH_KIRO,
     OPEN_SEARCH,
     STOP_GENERATION,
     STASH_DRAFT,
@@ -124,6 +126,13 @@ object SlashCommands {
             icon = Icons.Rounded.AutoAwesome,
             action = SlashCommandAction.SWITCH_GEMINI,
             aliases = listOf("antigravity", "google"),
+        ),
+        SlashCommandSpec(
+            command = "/kiro",
+            description = "Switch active engine to Kiro",
+            icon = Icons.Rounded.Terminal,
+            action = SlashCommandAction.SWITCH_KIRO,
+            aliases = listOf("aws", "kiro-cli"),
         ),
         SlashCommandSpec(
             command = "/search",

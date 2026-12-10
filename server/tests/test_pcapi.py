@@ -1189,21 +1189,29 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(st["options"], [
             {"id": "claude", "label": "Claude", "model": "Opus 5.5"},
             {"id": "gemini", "label": "Gemini", "model": "Gemini 4 Neon"},
+            {"id": "kiro", "label": "Kiro", "model": "Auto"},
         ])
 
         code, res = mgr.switch("gemini")
         self.assertEqual(code, 200)
-        self.assertEqual((res["engine"], res["claude_active"], res["gemini_active"], res["available"], res["switching"]),
-                         ("gemini", False, True, True, False))
+        self.assertEqual((res["engine"], res["claude_active"], res["gemini_active"], res["kiro_active"], res["available"], res["switching"]),
+                         ("gemini", False, True, False, True, False))
         self.assertEqual(open(ef, encoding="utf-8").read().strip(), "gemini")
 
         st2 = mgr.status()
-        self.assertEqual((st2["engine"], st2["claude_active"], st2["gemini_active"], st2["switching"]),
-                         ("gemini", False, True, False))
+        self.assertEqual((st2["engine"], st2["claude_active"], st2["gemini_active"], st2["kiro_active"], st2["switching"]),
+                         ("gemini", False, True, False, False))
+
+        code_k, res_k = mgr.switch("kiro")
+        self.assertEqual(code_k, 200)
+        self.assertEqual((res_k["engine"], res_k["claude_active"], res_k["gemini_active"], res_k["kiro_active"]),
+                         ("kiro", False, False, True))
+        self.assertEqual(open(ef, encoding="utf-8").read().strip(), "kiro")
 
         code3, res3 = mgr.switch("claude")
         self.assertEqual(code3, 200)
-        self.assertEqual((res3["engine"], res3["claude_active"], res3["gemini_active"]), ("claude", True, False))
+        self.assertEqual((res3["engine"], res3["claude_active"], res3["gemini_active"], res3["kiro_active"]),
+                         ("claude", True, False, False))
 
     def test_rejects_unknown_engines(self):
         ef = os.path.join(tempfile.mkdtemp(), "agent-engine")
@@ -1276,7 +1284,7 @@ class AgentHttpTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual((r["engine"], r["claude_active"], r["gemini_active"], r["available"], r["switching"]),
                          ("claude", True, False, True, False))
-        self.assertEqual([o["id"] for o in r["options"]], ["claude", "gemini"])
+        self.assertEqual([o["id"] for o in r["options"]], ["claude", "gemini", "kiro"])
 
         # Unknown engine rejected with 400
         self.assertEqual(self.call("POST", "/pc/api/agent", {"engine": "unknown"})[0], 400)
@@ -1287,9 +1295,15 @@ class AgentHttpTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual((r["engine"], r["gemini_active"], r["switching"], r["available"]), ("gemini", True, False, True))
 
+        # Switching to Kiro also flips atomically
+        code, r = self.call("POST", "/pc/api/agent", {"engine": "kiro"})
+        self.assertEqual(code, 200)
+        self.assertEqual((r["engine"], r["kiro_active"], r["claude_active"], r["gemini_active"]),
+                         ("kiro", True, False, False))
+
         # Subsequent GET reflects new active engine immediately
         code, r = self.call("GET", "/pc/api/agent")
-        self.assertEqual((code, r["engine"], r["gemini_active"], r["switching"]), (200, "gemini", True, False))
+        self.assertEqual((code, r["engine"], r["kiro_active"], r["switching"]), (200, "kiro", True, False))
 
 
 class AgentUsageAndSettingsHttpTests(unittest.TestCase):
@@ -2735,6 +2749,159 @@ class TailnetLoginDiscoveryTests(unittest.TestCase):
             self.assertFalse(t.is_alive())
             self.assertEqual(pcapi.ALLOWED_LOGINS, {"ayush@example.com"})
             self.assertEqual(attempts[0], 2)
+
+
+class KiroSettingsAndAlertsTests(unittest.TestCase):
+    def test_kiro_settings_get_update_validation_and_t3_configure(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t3_settings = os.path.join(tmp, "t3-settings.json")
+            kiro_dir = os.path.join(tmp, "providers", "kiro")
+            k1_xdg = os.path.join(kiro_dir, "kiro-1")
+            k2_xdg = os.path.join(kiro_dir, "kiro-2")
+            os.makedirs(os.path.join(k1_xdg, "kiro-cli"), exist_ok=True)
+            os.makedirs(os.path.join(k2_xdg, "kiro-cli"), exist_ok=True)
+
+            # Seed kiro-1 with a token in SQLite; leave kiro-2 signed out
+            conn = sqlite3.connect(os.path.join(k1_xdg, "kiro-cli", "data.sqlite3"))
+            conn.execute("CREATE TABLE auth_kv (key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute(
+                "INSERT INTO auth_kv (key, value) VALUES (?, ?)",
+                ("kirocli:social:token", json.dumps({"access_token": "tok-1"})),
+            )
+            conn.commit()
+            conn.close()
+
+            with open(t3_settings, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "providerInstances": {
+                            "kiro": {
+                                "driver": "kiro",
+                                "displayName": "Kiro 1",
+                                "enabled": True,
+                                "environment": [{"name": "XDG_DATA_HOME", "value": k1_xdg}],
+                            },
+                            "kiro-2": {
+                                "driver": "kiro",
+                                "displayName": "Kiro 2",
+                                "enabled": True,
+                                "environment": [{"name": "XDG_DATA_HOME", "value": k2_xdg}],
+                            },
+                        }
+                    },
+                    f,
+                )
+
+            kiro_thread_file = os.path.join(tmp, "kiro-thread.json")
+            with open(kiro_thread_file, "w", encoding="utf-8") as f:
+                json.dump({"thread_id": "mcp:kiro-123"}, f)
+
+            t3_calls = []
+
+            class FakeT3:
+                def call_tool(self, name, arguments):
+                    t3_calls.append((name, arguments))
+                    return {"ok": True}
+
+            mgr = pcapi.AgentSettingsManager(
+                claude_path=os.path.join(tmp, "claude.json"),
+                gemini_path=os.path.join(tmp, "gemini.json"),
+                kiro_path=os.path.join(tmp, "kiro.json"),
+                t3_settings_path=t3_settings,
+                t3_providers_dir=os.path.join(tmp, "providers", "antigravity"),
+                t3_kiro_providers_dir=kiro_dir,
+                usage_alerts_path=os.path.join(tmp, "alerts.json"),
+                kiro_thread_file=kiro_thread_file,
+                t3_client=FakeT3(),
+            )
+
+            data = mgr.get()
+            self.assertIn("kiro", data)
+            self.assertEqual(data["kiro"]["instance_id"], "kiro")
+            self.assertEqual(data["kiro"]["model"], "default")
+            self.assertEqual(data["kiro"]["mode"], "vibe")
+            self.assertEqual([(i["id"], i["signed_in"]) for i in data["kiro"]["instances"]], [("kiro", True), ("kiro-2", False)])
+
+            # Validation rejects unknown instance / effort / mode
+            self.assertEqual(mgr.update({"kiro": {"instance_id": "kiro-99"}})[0], 400)
+            self.assertEqual(mgr.update({"kiro": {"reasoning_effort": "turbo"}})[0], 400)
+            self.assertEqual(mgr.update({"kiro": {"mode": "invalid-mode"}})[0], 400)
+
+            # Valid update persists and configures active Kiro T3 thread
+            code, updated = mgr.update(
+                {
+                    "kiro": {
+                        "instance_id": "kiro-2",
+                        "model": "claude-opus-5.5",
+                        "reasoning_effort": "high",
+                        "mode": "spec",
+                    }
+                }
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(updated["kiro"]["instance_id"], "kiro-2")
+            self.assertEqual(updated["kiro"]["model"], "claude-opus-5.5")
+            self.assertEqual(updated["kiro"]["reasoning_effort"], "high")
+            self.assertEqual(updated["kiro"]["mode"], "spec")
+            self.assertEqual(len(t3_calls), 1)
+            self.assertEqual(t3_calls[0][0], "t3_thread_configure")
+            self.assertEqual(t3_calls[0][1]["threadId"], "mcp:kiro-123")
+            self.assertEqual(t3_calls[0][1]["modelSelection"]["instanceId"], "kiro-2")
+            self.assertEqual(t3_calls[0][1]["modelSelection"]["model"], "claude-opus-5.5")
+            self.assertEqual(
+                t3_calls[0][1]["modelSelection"]["options"],
+                [{"id": "reasoningEffort", "value": "high"}, {"id": "mode", "value": "spec"}],
+            )
+
+    def test_usage_alert_watcher_evaluates_kiro_monthly_credits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sent = []
+
+            class FakeNotify:
+                def send_async(self, cat, title, body):
+                    sent.append((cat, title, body))
+
+            watcher = pcapi.UsageAlertWatcher(
+                notify=FakeNotify(),
+                usage_mgr=None,
+                settings_mgr=None,
+                state_file=os.path.join(tmp, "alert-state.json"),
+            )
+            alerts = watcher.evaluate(
+                [
+                    {
+                        "id": "kiro",
+                        "harness": "kiro",
+                        "label": "Kiro 1",
+                        "email": "kiro1@example.com",
+                        "signed_in": True,
+                        "monthly": {"remaining_pct": 8.0, "resets_at": "2027-01-01T00:00:00Z"},
+                    }
+                ]
+            )
+            self.assertEqual(len(alerts), 1)
+            self.assertEqual(alerts[0][0], "kiro")
+            self.assertEqual(alerts[0][1], "monthly_low")
+            self.assertEqual(len(sent), 1)
+            self.assertIn("monthly credits low", sent[0][1])
+
+            # Deduped on second evaluation for same reset cycle
+            alerts2 = watcher.evaluate(
+                [
+                    {
+                        "id": "kiro",
+                        "harness": "kiro",
+                        "label": "Kiro 1",
+                        "email": "kiro1@example.com",
+                        "signed_in": True,
+                        "monthly": {"remaining_pct": 7.0, "resets_at": "2027-01-01T00:00:00Z"},
+                    }
+                ]
+            )
+            self.assertEqual(alerts2, [])
+
 
 
 

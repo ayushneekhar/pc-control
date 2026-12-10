@@ -84,9 +84,13 @@ CLAUDE_SETTINGS_FILE = os.environ.get(
     "CLAUDE_AGENT_SETTINGS_FILE",
     os.path.join(HOME, ".config", "claude-agent", "settings.json"),
 )
+KIRO_SETTINGS_FILE = os.environ.get(
+    "KIRO_AGENT_SETTINGS_FILE",
+    os.path.join(HOME, ".config", "kiro-agent", "settings.json"),
+)
 AGENT_WORKDIR = os.environ.get("PCAPI_AGENT_WORKDIR", os.path.join(HOME, "agent"))
 
-VALID_ENGINES = ("claude", "gemini")
+VALID_ENGINES = ("claude", "gemini", "kiro")
 VALID_ORIGINS = ("app", "telegram", "wake")
 VALID_CHANNELS = ("app", "telegram")
 MAX_TEXT_LEN = 32000
@@ -125,12 +129,22 @@ MAX_STEP_OUTPUT_LEN = 1200
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
 DEFAULT_CLAUDE_MODEL = "claude-opus-5-5"
 VALID_CLAUDE_EFFORTS = frozenset(("low", "medium", "high", "xhigh", "max", "ultrathink"))
+DEFAULT_KIRO_MODEL = "default"
+DEFAULT_KIRO_MODE = "vibe"
+VALID_KIRO_EFFORTS = frozenset(("none", "low", "medium", "high", "xhigh", "max"))
+VALID_KIRO_MODES = frozenset(
+    ("vibe", "spec", "quick-spec", "bug-fix", "plan", "autonomous", "semantic_reviewer")
+)
+KIRO_EFFORT_UNSUPPORTED_MODELS = frozenset(
+    ("default", "auto", "amazon-ergo", "claude-haiku-5.5", "claude-haiku-4.5")
+)
 CLAUDE_T3_BOOTSTRAP = (
     "[System context: You are Ayush's PC Agent (workspace ~/agent). "
     "Read ~/agent/CLAUDE.md and ~/agent/NOTES.md for your rules and notes. "
     "Keep replies concise and clean Markdown. Your final reply is automatically "
     "routed to whichever channel Ayush messaged from (PC Control Chat or Telegram).]"
 )
+KIRO_T3_BOOTSTRAP = CLAUDE_T3_BOOTSTRAP
 
 _T3_TERMINAL_STATUSES = {"completed", "failed", "cancelled", "interrupted", "rolled_back"}
 _T3_IN_PROGRESS_STATUSES = {"in_progress", "running", "pending", "queued", "starting", "preparing"}
@@ -1925,8 +1939,20 @@ _JSON_DICT_CACHE_LOCK = threading.Lock()
 _JSON_DICT_CACHE: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
 
 
+def _engine_label(engine: str) -> str:
+    if engine == "gemini":
+        return "Gemini"
+    if engine == "kiro":
+        return "Kiro"
+    return "Claude"
+
+
 def _legacy_thread_file_for(engine: str) -> str:
-    return T3_THREAD_FILE if engine == "gemini" else CLAUDE_T3_THREAD_FILE
+    if engine == "gemini":
+        return T3_THREAD_FILE
+    if engine == "claude":
+        return CLAUDE_T3_THREAD_FILE
+    return ""
 
 
 def _read_json_dict(path: str | Path) -> dict[str, Any]:
@@ -2106,6 +2132,46 @@ def build_claude_model_selection(settings_file: str = CLAUDE_SETTINGS_FILE) -> d
     }
     if effort:
         sel["options"] = [{"id": "effort", "value": effort}]
+    return sel
+
+
+def build_kiro_model_selection(settings_file: str = KIRO_SETTINGS_FILE) -> dict[str, Any]:
+    """Build T3 modelSelection dict for Kiro from ~/.config/kiro-agent/settings.json."""
+    instance_id = "kiro"
+    model = DEFAULT_KIRO_MODEL
+    reasoning_effort: str | None = None
+    mode = DEFAULT_KIRO_MODE
+    try:
+        cfg = json.loads(Path(settings_file).read_text(encoding="utf-8"))
+        if isinstance(cfg, dict):
+            raw_inst = cfg.get("instance_id")
+            if isinstance(raw_inst, str) and raw_inst.strip():
+                instance_id = raw_inst.strip()
+            raw_model = cfg.get("model")
+            if isinstance(raw_model, str) and raw_model.strip():
+                model = raw_model.strip()
+            raw_effort = cfg.get("reasoning_effort") or cfg.get("effort")
+            if isinstance(raw_effort, str) and raw_effort.strip().lower() in VALID_KIRO_EFFORTS:
+                reasoning_effort = raw_effort.strip().lower()
+            raw_mode = cfg.get("mode")
+            if isinstance(raw_mode, str) and raw_mode.strip().lower() in VALID_KIRO_MODES:
+                mode = raw_mode.strip().lower()
+    except Exception:
+        pass
+
+    sel: dict[str, Any] = {
+        "instanceId": instance_id,
+        "model": model,
+    }
+    options: list[dict[str, str]] = []
+    model_low = model.lower()
+    if reasoning_effort and model_low not in KIRO_EFFORT_UNSUPPORTED_MODELS:
+        if not (model_low.startswith("claude-") and reasoning_effort == "none"):
+            options.append({"id": "reasoningEffort", "value": reasoning_effort})
+    if mode:
+        options.append({"id": "mode", "value": mode})
+    if options:
+        sel["options"] = options
     return sel
 
 
@@ -4987,6 +5053,45 @@ class T3ClaudeAdapter(T3ThreadAdapter):
         return build_claude_model_selection(self.settings_file)
 
 
+class T3KiroAdapter(T3ThreadAdapter):
+    """Dispatches chat turns to a persistent Kiro T3 Code thread (kiro / kiro-*)."""
+
+    engine_key = "kiro"
+    engine_label = "Kiro"
+    thread_title = "PC Agent (Kiro Chat)"
+    bootstrap_prompt = KIRO_T3_BOOTSTRAP
+
+    def __init__(
+        self,
+        *,
+        client: T3Client | None = None,
+        thread_file: str | None = None,
+        threads_file: str | None = None,
+        settings_file: str = KIRO_SETTINGS_FILE,
+        workdir: str = AGENT_WORKDIR,
+        timeout: float = DISPATCH_TIMEOUT,
+        poll_wait_ms: int = DEFAULT_T3_POLL_WAIT_MS,
+        activity_poll_interval_s: float = DEFAULT_ACTIVITY_POLL_INTERVAL_S,
+        retry_delay: float | None = None,
+        continuation_grace_s: float | None = None,
+    ) -> None:
+        super().__init__(
+            client=client,
+            thread_file=thread_file,
+            threads_file=threads_file,
+            settings_file=settings_file,
+            workdir=workdir,
+            timeout=timeout,
+            poll_wait_ms=poll_wait_ms,
+            activity_poll_interval_s=activity_poll_interval_s,
+            retry_delay=retry_delay,
+            continuation_grace_s=continuation_grace_s,
+        )
+
+    def _model_selection(self) -> dict[str, Any]:
+        return build_kiro_model_selection(self.settings_file)
+
+
 # ---------------------------------------------------------------- Claude CLI progress helpers
 
 
@@ -5739,6 +5844,7 @@ class ChatManager:
         engine_fn: Callable[[], str] | None = None,
         gemini_adapter: Any | None = None,
         claude_adapter: Any | None = None,
+        kiro_adapter: Any | None = None,
         notify: Any | None = None,
         clock: Callable[[], float] | None = None,
         uploads_dir: str | None = None,
@@ -5753,9 +5859,14 @@ class ChatManager:
     ) -> None:
         self.store = store or ChatHistoryStore()
         self.engine_fn = engine_fn or active_engine
-        shared_client = get_shared_client() if (gemini_adapter is None and claude_adapter is None) else None
+        shared_client = (
+            get_shared_client()
+            if (gemini_adapter is None or claude_adapter is None or kiro_adapter is None)
+            else None
+        )
         self.gemini_adapter = gemini_adapter or T3GeminiAdapter(client=shared_client)
         self.claude_adapter = claude_adapter or T3ClaudeAdapter(client=shared_client)
+        self.kiro_adapter = kiro_adapter or T3KiroAdapter(client=shared_client)
         self.notify = notify
         self.clock = clock or time.time
         self.uploads_dir = os.path.abspath(os.path.expanduser(uploads_dir or CHAT_UPLOADS_DIR))
@@ -5773,7 +5884,7 @@ class ChatManager:
         self._lock = threading.Lock()
         self._delivery_lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
-        self._fresh_next: dict[str, bool] = {"claude": False, "gemini": False}
+        self._fresh_next: dict[str, bool] = {"claude": False, "gemini": False, "kiro": False}
         self._in_flight = 0
         self._active_job: dict[str, Any] | None = None
         self._steering_ids: set[str] = set()
@@ -5810,9 +5921,20 @@ class ChatManager:
             self.start_event_watcher()
             self.drain_pending_wakes()
 
+    def _adapter_for(self, engine: str) -> Any:
+        if engine == "gemini":
+            return self.gemini_adapter
+        if engine == "kiro":
+            return self.kiro_adapter
+        return self.claude_adapter
+
     def _watched_t3_threads(self) -> dict[str, tuple[str, Any]]:
         out: dict[str, tuple[str, Any]] = {}
-        for eng, adapter in (("claude", self.claude_adapter), ("gemini", self.gemini_adapter)):
+        for eng, adapter in (
+            ("claude", self.claude_adapter),
+            ("gemini", self.gemini_adapter),
+            ("kiro", self.kiro_adapter),
+        ):
             if adapter is None or not hasattr(adapter, "active_thread_id"):
                 continue
             client = getattr(adapter, "client", None)
@@ -5827,7 +5949,7 @@ class ChatManager:
         return out
 
     def _default_t3_client(self) -> Any:
-        for adapter in (self.gemini_adapter, self.claude_adapter):
+        for adapter in (self.gemini_adapter, self.claude_adapter, self.kiro_adapter):
             client = getattr(adapter, "client", None)
             if client is not None and hasattr(client, "stream_events"):
                 return client
@@ -5835,7 +5957,7 @@ class ChatManager:
 
     def active_thread_id(self, engine: str | None = None) -> str | None:
         eng = engine if engine in VALID_ENGINES else self._current_engine()
-        adapter = self.gemini_adapter if eng == "gemini" else self.claude_adapter
+        adapter = self._adapter_for(eng)
         if adapter is not None and hasattr(adapter, "active_thread_id"):
             try:
                 return adapter.active_thread_id()
@@ -6352,7 +6474,7 @@ class ChatManager:
         while not self._ext_tail_stop.is_set():
             self._ext_tail_wake.clear()
             eng = self._current_engine()
-            adapter = self.gemini_adapter if eng == "gemini" else self.claude_adapter
+            adapter = self._adapter_for(eng)
             client = getattr(adapter, "client", None) if adapter is not None else None
             tid: str | None = None
             if adapter is not None and hasattr(adapter, "active_thread_id"):
@@ -6520,7 +6642,7 @@ class ChatManager:
         if include_sse_progress:
             sse_payload["progress"] = sse_progress
         self._emit("message", sse_payload)
-        label = "Gemini" if engine == "gemini" else "Claude"
+        label = _engine_label(engine)
         push_preview = clean_text or _attachment_summary(media_attachments)
         pushed = (
             self._push_reply(label, push_preview, is_error=False)
@@ -6875,7 +6997,7 @@ class ChatManager:
     ) -> dict[str, Any]:
         """Lightweight cached check of whether the active T3 thread is busy externally."""
         eng = engine if engine in VALID_ENGINES else self._current_engine()
-        adapter = self.gemini_adapter if eng == "gemini" else self.claude_adapter
+        adapter = self._adapter_for(eng)
         empty = {
             "busy": False,
             "busy_kind": None,
@@ -7363,8 +7485,8 @@ class ChatManager:
         text = job["text"]
         fresh = bool(job.get("fresh", False))
         attachments = job.get("attachments") or []
-        adapter = self.gemini_adapter if engine == "gemini" else self.claude_adapter
-        label = "Gemini" if engine == "gemini" else "Claude"
+        adapter = self._adapter_for(engine)
+        label = _engine_label(engine)
 
         started_ts = float(self.clock())
         phase_started_ts = started_ts
@@ -8562,7 +8684,7 @@ class ChatManager:
                             "running": self._in_flight > 0 or self.store.has_pending(),
                         }
                 steer_engine = self._current_engine()
-                steer_adapter = self.gemini_adapter if steer_engine == "gemini" else self.claude_adapter
+                steer_adapter = self._adapter_for(steer_engine)
                 fresh_pending = self._fresh_next.get(steer_engine, False)
                 reply_target = self.store.get_by_id(reply_to_id) if reply_to_id else None
                 steer_reply_to_obj = _build_reply_to(reply_target) if reply_target is not None else None
@@ -8804,7 +8926,7 @@ class ChatManager:
                     mode = "dispatched"
                 else:
                     engine = job["engine"]
-                    adapter = self.gemini_adapter if engine == "gemini" else self.claude_adapter
+                    adapter = self._adapter_for(engine)
                     if job.get("fresh") or engine != active_job.get("engine") or not hasattr(adapter, "steer"):
                         return 409, {"error": "Cannot steer this message into the active turn"}
                     del self._queue[queued_idx]
@@ -8817,7 +8939,7 @@ class ChatManager:
                 t3_thread_id = active_job.get("t3_thread_id")
                 t3_active_run_id = active_job.get("t3_active_run_id")
                 engine = active_job["engine"]
-                adapter = self.gemini_adapter if engine == "gemini" else self.claude_adapter
+                adapter = self._adapter_for(engine)
                 if t3_queued_run_id and t3_thread_id and hasattr(adapter, "promote_queued_run"):
                     self._steering_ids.add(msg_id)
                     mode = "t3_promote"
@@ -8884,7 +9006,7 @@ class ChatManager:
         if mode == "local_steer":
             assert job is not None
             engine = job["engine"]
-            adapter = self.gemini_adapter if engine == "gemini" else self.claude_adapter
+            adapter = self._adapter_for(engine)
             try:
                 steer_kwargs: dict[str, Any] = {}
                 if job.get("attachments") and self._callable_accepts_param(adapter.steer, "attachments"):
@@ -9002,7 +9124,7 @@ class ChatManager:
         # mode == "t3_promote"
         assert active_job is not None and t3_thread_id and t3_queued_run_id
         engine = active_job["engine"]
-        adapter = self.gemini_adapter if engine == "gemini" else self.claude_adapter
+        adapter = self._adapter_for(engine)
         queue_op_ev = threading.Event()
         with self._lock:
             if self._active_job is active_job:
@@ -9180,7 +9302,7 @@ class ChatManager:
 
         # mode == "t3_cancel"
         assert active_job is not None and t3_thread_id and t3_queued_run_id
-        adapter = self.gemini_adapter if engine == "gemini" else self.claude_adapter
+        adapter = self._adapter_for(engine)
         cancel_op_ev = threading.Event()
         with self._lock:
             if self._active_job is active_job:
@@ -9548,7 +9670,7 @@ class ChatManager:
 
     def handle_new(self, _body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
         engine = self._current_engine()
-        adapter = self.gemini_adapter if engine == "gemini" else self.claude_adapter
+        adapter = self._adapter_for(engine)
         rotated_tid: str | None = None
         if hasattr(adapter, "rotate_thread"):
             try:
@@ -9604,7 +9726,7 @@ class ChatManager:
             if last > 0.0 and (now_mono - last) < PREWARM_COOLDOWN_S:
                 return 200, {"ok": True, "engine": engine, "warmed": False, "cached": True}
             self._last_prewarm[engine] = now_mono
-        adapter = self.gemini_adapter if engine == "gemini" else self.claude_adapter
+        adapter = self._adapter_for(engine)
         if hasattr(adapter, "prewarm"):
             def _bg_prewarm() -> None:
                 try:
@@ -9637,7 +9759,7 @@ class ChatManager:
         else:
             self.run_coordinator.wake_all()
 
-        adapter = self.gemini_adapter if engine == "gemini" else self.claude_adapter
+        adapter = self._adapter_for(engine)
         thread_id = job_thread_id
         if not thread_id and hasattr(adapter, "active_thread_id"):
             try:
@@ -9745,9 +9867,15 @@ class ChatManager:
             if isinstance(engine, str) and engine.strip().lower() in VALID_ENGINES
             else self._current_engine()
         )
-        primary = self.gemini_adapter if eng == "gemini" else self.claude_adapter
-        secondary = self.claude_adapter if eng == "gemini" else self.gemini_adapter
-        client = getattr(primary, "client", None) or getattr(secondary, "client", None)
+        primary = self._adapter_for(eng)
+        client = getattr(primary, "client", None)
+        if client is None:
+            for cand_adapter in (self.claude_adapter, self.gemini_adapter, self.kiro_adapter):
+                if cand_adapter is not primary:
+                    c = getattr(cand_adapter, "client", None)
+                    if c is not None:
+                        client = c
+                        break
         if client is None:
             client = get_shared_client()
 
@@ -9850,6 +9978,7 @@ class ChatManager:
         )
         provider_val = (
             model_sel.get("provider")
+            or model_sel.get("instanceId")
             or thread_obj.get("provider")
             or latest_run.get("provider")
             or res.get("provider")

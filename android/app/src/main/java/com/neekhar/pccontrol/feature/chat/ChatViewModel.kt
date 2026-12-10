@@ -1185,6 +1185,14 @@ class ChatViewModel(
                             thoughtLevel = p.thoughtLevel ?: cur.gemini.thoughtLevel,
                         )
                     } ?: cur.gemini,
+                    kiro = selection.patch.kiro?.let { p ->
+                        cur.kiro.copy(
+                            instanceId = p.instanceId ?: cur.kiro.instanceId,
+                            model = p.model ?: cur.kiro.model,
+                            reasoningEffort = p.reasoningEffort ?: cur.kiro.reasoningEffort,
+                            mode = p.mode ?: cur.kiro.mode,
+                        )
+                    } ?: cur.kiro,
                 )
             }
             state.copy(
@@ -1722,12 +1730,18 @@ class ChatViewModel(
     }
 
     fun applySuggestedInstanceSwitch(target: SuggestedInstanceSwitch) {
-        val patch = if (target.targetEngine == ChatEngines.GEMINI && !target.targetInstanceId.isNullOrBlank()) {
-            ChatAgentSettingsPatch(
-                gemini = GeminiSettingsPatch(instanceId = target.targetInstanceId),
-            )
-        } else {
-            ChatAgentSettingsPatch()
+        val patch = when {
+            target.targetEngine == ChatEngines.GEMINI && !target.targetInstanceId.isNullOrBlank() -> {
+                ChatAgentSettingsPatch(
+                    gemini = GeminiSettingsPatch(instanceId = target.targetInstanceId),
+                )
+            }
+            target.targetEngine == ChatEngines.KIRO && !target.targetInstanceId.isNullOrBlank() -> {
+                ChatAgentSettingsPatch(
+                    kiro = KiroSettingsPatch(instanceId = target.targetInstanceId),
+                )
+            }
+            else -> ChatAgentSettingsPatch()
         }
         applyModelSelection(
             AgentSelectionResult(

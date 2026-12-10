@@ -6,7 +6,8 @@ Provides:
   SSE subscription and binary attachment upload.
 - `get_shared_client()`: process-wide singleton `T3Client` shared by `chat.py` and `pcapi.py`.
 - `load_t3_token()` & `read_t3_oauth_expiry_ms()`: credentials helpers for `~/.claude/.credentials.json`.
-- `list_t3_antigravity_instances()`: shared discovery of enabled T3 Antigravity provider instances.
+- `list_t3_antigravity_instances()` & `list_t3_kiro_instances()`: shared discovery of enabled
+  T3 Antigravity and Kiro provider instances.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ import os
 import queue
 import re
 import socket
+import sqlite3
 import threading
 import time
 import urllib.error
@@ -46,6 +48,9 @@ T3_SETTINGS_FILE = os.environ.get(
 )
 T3_PROVIDERS_DIR = os.environ.get(
     "PCAPI_T3_PROVIDERS_DIR", os.path.join(HOME, ".t3", "userdata", "providers", "antigravity")
+)
+T3_KIRO_PROVIDERS_DIR = os.environ.get(
+    "PCAPI_T3_KIRO_PROVIDERS_DIR", os.path.join(HOME, ".t3", "userdata", "providers", "kiro")
 )
 T3_PROTOCOL_VERSION = "2026-07-28"
 
@@ -175,6 +180,146 @@ def list_t3_antigravity_instances(
             row["display_name"] = label
             row["gemini_home"] = gemini_home
             row["token_path"] = token_path
+        out.append(row)
+    return out
+
+
+_KIRO_INSTANCES_CACHE_LOCK = threading.Lock()
+_KIRO_INSTANCES_CACHE: dict[
+    tuple[str, str],
+    tuple[tuple[int, int, int], list[tuple[str, str, Path, Path]]],
+] = {}
+
+
+def _extract_env_var(entry: dict[str, Any], name: str) -> str | None:
+    env = entry.get("environment")
+    if isinstance(env, list):
+        for item in env:
+            if isinstance(item, dict) and str(item.get("name") or "").strip() == name:
+                val = item.get("value")
+                if isinstance(val, str) and val.strip():
+                    return os.path.expanduser(val.strip())
+    elif isinstance(env, dict):
+        val = env.get(name)
+        if isinstance(val, str) and val.strip():
+            return os.path.expanduser(val.strip())
+    return None
+
+
+def _kiro_db_has_token(db_path: Path) -> bool:
+    """Return True if a Kiro CLI SQLite store has a non-empty auth token entry (read-only)."""
+    if not db_path.is_file():
+        return False
+    conn: sqlite3.Connection | None = None
+    try:
+        real_path = os.path.realpath(str(db_path))
+        uri = f"file:{urllib.parse.quote(real_path)}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=1.5)
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA busy_timeout = 500")
+        rows = conn.execute(
+            "SELECT key, value FROM auth_kv WHERE key LIKE '%:token'"
+        ).fetchall()
+        for _, raw_val in rows:
+            if not raw_val or not isinstance(raw_val, str):
+                continue
+            try:
+                parsed = json.loads(raw_val)
+            except ValueError:
+                continue
+            if isinstance(parsed, dict) and (
+                str(parsed.get("access_token") or "").strip()
+                or str(parsed.get("refresh_token") or "").strip()
+            ):
+                return True
+        return False
+    except sqlite3.Error:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def list_t3_kiro_instances(
+    t3_settings_path: str | Path | None = None,
+    t3_kiro_providers_dir: str | Path | None = None,
+    email_map: dict[str, str] | None = None,
+    *,
+    include_paths: bool = False,
+) -> list[dict[str, Any]]:
+    """List enabled T3 Code Kiro provider instances and whether each is signed in."""
+    settings_p = Path(
+        os.path.expanduser(str(t3_settings_path if t3_settings_path is not None else T3_SETTINGS_FILE))
+    )
+    providers_p = Path(
+        os.path.expanduser(
+            str(t3_kiro_providers_dir if t3_kiro_providers_dir is not None else T3_KIRO_PROVIDERS_DIR)
+        )
+    )
+    cache_key = (str(settings_p), str(providers_p))
+    try:
+        st = os.stat(settings_p)
+    except OSError:
+        with _KIRO_INSTANCES_CACHE_LOCK:
+            _KIRO_INSTANCES_CACHE.pop(cache_key, None)
+        return []
+    sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+
+    entries: list[tuple[str, str, Path, Path]] | None = None
+    with _KIRO_INSTANCES_CACHE_LOCK:
+        cached = _KIRO_INSTANCES_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            entries = cached[1]
+
+    if entries is None:
+        try:
+            raw = json.loads(settings_p.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+        providers = raw.get("providerInstances") if isinstance(raw, dict) else None
+        if not isinstance(providers, dict):
+            return []
+        parsed_entries: list[tuple[str, str, Path, Path]] = []
+        for iid, entry in providers.items():
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("driver") != "kiro" or entry.get("enabled") is False:
+                continue
+            inst_id = str(iid)
+            label = str(entry.get("displayName") or inst_id)
+            env_xdg = _extract_env_var(entry, "XDG_DATA_HOME")
+            if env_xdg:
+                xdg_home = Path(env_xdg)
+            elif inst_id == "kiro" and (providers_p / "kiro-1").is_dir():
+                xdg_home = providers_p / "kiro-1"
+            else:
+                xdg_home = providers_p / inst_id
+            db_path = xdg_home / "kiro-cli" / "data.sqlite3"
+            parsed_entries.append((inst_id, label, xdg_home, db_path))
+        entries = parsed_entries
+        with _KIRO_INSTANCES_CACHE_LOCK:
+            if len(_KIRO_INSTANCES_CACHE) > 32:
+                _KIRO_INSTANCES_CACHE.clear()
+            _KIRO_INSTANCES_CACHE[cache_key] = (sig, entries)
+
+    out: list[dict[str, Any]] = []
+    emap = email_map or {}
+    for inst_id, label, xdg_home, db_path in entries:
+        signed_in = _kiro_db_has_token(db_path)
+        row: dict[str, Any] = {
+            "id": inst_id,
+            "label": label,
+            "signed_in": signed_in,
+            "email": emap.get(inst_id),
+        }
+        if include_paths:
+            row["instance_id"] = inst_id
+            row["display_name"] = label
+            row["xdg_data_home"] = xdg_home
+            row["db_path"] = db_path
         out.append(row)
     return out
 

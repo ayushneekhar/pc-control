@@ -103,6 +103,14 @@
             </intent-filter>
         </activity>
 
+        <!-- FCM default notification icon & accent color -->
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_icon"
+            android:resource="@drawable/ic_stat_pc" />
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_color"
+            android:resource="@color/ic_launcher_accent" />
+
         <!-- FCM data-only push handler -->
         <service
             android:name=".core.platform.PcFirebaseMessagingService"

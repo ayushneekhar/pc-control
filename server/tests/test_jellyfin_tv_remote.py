@@ -622,6 +622,82 @@ class JellyfinTvRemoteTests(unittest.TestCase):
         self.assertEqual(devices[0]["nowPlayingTitle"], "The Matrix")
         self.assertFalse(devices[3]["isTv"])
 
+    def test_tv_devices_and_auto_target_exclude_other_users_sessions(self):
+        prev_user = pcapi.CONFIG.pop("jellyfin_user", None)
+        if prev_user is not None:
+            self.addCleanup(pcapi.CONFIG.__setitem__, "jellyfin_user", prev_user)
+
+        self.jf.sessions = [
+            {
+                "Id": "sess-amrita-laptop",
+                "DeviceName": "LAPTOP-P61UAVRE",
+                "Client": "Watch Together",
+                "UserName": "amrita",
+                "SupportsRemoteControl": True,
+                "NowPlayingItem": {"Id": MOVIE_ID, "Name": "Severance", "Type": "Episode"},
+            },
+            {
+                "Id": "sess-amrita-tv",
+                "DeviceName": "Amrita Fire TV",
+                "Client": "Android TV",
+                "UserName": "Amrita",
+                "SupportsRemoteControl": True,
+                "NowPlayingItem": {"Id": MOVIE_ID, "Name": "Severance", "Type": "Episode"},
+            },
+            {
+                "Id": "sess-ayush-projector",
+                "DeviceName": "Lumio Arc 7",
+                "Client": "Android TV",
+                "UserName": "Ayush",
+                "SupportsRemoteControl": True,
+            },
+            {
+                "Id": "sess-ayush-web",
+                "DeviceName": "Chrome Desktop",
+                "Client": "Jellyfin Web",
+                "UserName": "ayush",
+                "SupportsRemoteControl": True,
+            },
+        ]
+
+        code, body = pcapi.route_round4_get("/api/jellyfin/tv/devices", {})
+        self.assertEqual(code, 200)
+        self.assertEqual(
+            [d["sessionId"] for d in body["devices"]],
+            ["sess-ayush-projector", "sess-ayush-web"],
+        )
+
+        # Auto-target selection ignores other users' TV sessions when ayush's TV is offline
+        self.jf.sessions = [
+            {
+                "Id": "sess-amrita-laptop",
+                "DeviceName": "LAPTOP-P61UAVRE",
+                "Client": "Watch Together",
+                "UserName": "amrita",
+                "SupportsRemoteControl": True,
+                "NowPlayingItem": {"Id": MOVIE_ID, "Name": "Severance", "Type": "Episode"},
+            },
+            {
+                "Id": "sess-amrita-tv",
+                "DeviceName": "Amrita Fire TV",
+                "Client": "Android TV",
+                "UserName": "amrita",
+                "SupportsRemoteControl": True,
+            },
+        ]
+        code_sess, sess_body = pcapi.route_round4_get("/api/jellyfin/tv/session", {})
+        self.assertEqual(code_sess, 200)
+        self.assertFalse(sess_body["connected"])
+        self.assertIsNone(sess_body["sessionId"])
+
+        # Explicit sessionId for another user is also excluded from remote control
+        code_explicit, explicit_body = pcapi.route_round4_get(
+            "/api/jellyfin/tv/session",
+            {"sessionId": ["sess-amrita-laptop"]},
+        )
+        self.assertEqual(code_explicit, 200)
+        self.assertFalse(explicit_body["connected"])
+
     def test_tv_session_targets_explicit_session_id(self):
         self.jf.sessions = [
             {

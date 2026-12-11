@@ -5777,6 +5777,23 @@ JELLYFIN_GENERAL_COMMANDS = {
 }
 
 
+def _jellyfin_preferred_user():
+    return str(CONFIG.get("jellyfin_user") or "ayush").strip()
+
+
+def _jellyfin_session_matches_preferred_user(session):
+    """Return True if a Jellyfin session belongs to the preferred user (or omits UserName)."""
+    if not isinstance(session, dict):
+        return False
+    preferred = _jellyfin_preferred_user().lower()
+    if not preferred:
+        return True
+    uname = str(session.get("UserName") or "").strip().lower()
+    if not uname:
+        return True
+    return uname == preferred
+
+
 def _jellyfin_resolve_target_device(device_name=None):
     explicit_device = isinstance(device_name, str) and bool(device_name.strip())
     target_device = (
@@ -5831,7 +5848,10 @@ def _jellyfin_pick_best_session(matches):
 def _jellyfin_find_tv_session(sessions, device_name=None, explicit_device=False, session_id=None):
     controllable = [
         s for s in (sessions if isinstance(sessions, list) else [])
-        if isinstance(s, dict) and s.get("SupportsRemoteControl") is True and s.get("Id")
+        if isinstance(s, dict)
+        and s.get("SupportsRemoteControl") is True
+        and s.get("Id")
+        and _jellyfin_session_matches_preferred_user(s)
     ]
     # 1. Exact sessionId match (if provided and still online)
     sid = str(session_id or "").strip()
@@ -5883,6 +5903,8 @@ def _jellyfin_build_devices_payload(sessions):
             continue
         sid = str(s.get("Id") or "").strip()
         if not sid or s.get("SupportsRemoteControl") is not True:
+            continue
+        if not _jellyfin_session_matches_preferred_user(s):
             continue
         dev_name = str(s.get("DeviceName") or s.get("Client") or "Jellyfin Device").strip()
         client = str(s.get("Client") or "").strip() or None

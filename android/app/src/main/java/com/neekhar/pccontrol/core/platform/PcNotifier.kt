@@ -15,6 +15,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.RemoteInput
 import com.neekhar.pccontrol.feature.tvremote.TvMediaControlController
+import com.neekhar.pccontrol.feature.watch.voice.VoiceChatService
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
 
@@ -93,6 +94,7 @@ object PcNotifier {
     )
     LiveDownloadsController.ensureChannel(ctx)
     TvMediaControlController.ensureChannel(ctx)
+    VoiceChatService.ensureChannel(ctx)
     for ((catId, meta) in CATEGORY_CHANNELS) {
       nm.createNotificationChannel(NotificationChannel("cat_$catId", meta.first, meta.second))
     }

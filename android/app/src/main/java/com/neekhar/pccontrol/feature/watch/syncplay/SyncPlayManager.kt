@@ -116,6 +116,9 @@ class SyncPlayManager(
                         val extra = enrichedById[base.groupId]
                         if (extra != null) {
                             base.copy(
+                                includesCurrentUser = extra.includesCurrentUser,
+                                participantDevices = extra.participantDevices,
+                                voicePeers = extra.voicePeers,
                                 nowPlayingItemId = extra.nowPlayingItemId,
                                 nowPlayingSeriesId = extra.nowPlayingSeriesId,
                                 nowPlayingTitle = extra.nowPlayingTitle,

@@ -55,6 +55,7 @@ import com.neekhar.pccontrol.feature.space.SpaceRepository
 import com.neekhar.pccontrol.feature.tvremote.TvRemoteRepository
 import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadManager
 import com.neekhar.pccontrol.feature.watch.player.WatchPlayerRepository
+import com.neekhar.pccontrol.feature.watch.voice.VoiceChatManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -157,6 +158,15 @@ class AppContainer(
             api = apiClient,
             transportManager = transportManager,
             prefs = prefs,
+        )
+    }
+    val voiceChatManager: VoiceChatManager by lazy {
+        VoiceChatManager(
+            context = appContext,
+            watchPlayerRepository = watchPlayerRepository,
+            baseOkHttpClient = sharedOkHttpClient,
+            prefs = prefs,
+            appScope = appScope,
         )
     }
 

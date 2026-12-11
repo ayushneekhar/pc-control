@@ -122,6 +122,10 @@ import com.neekhar.pccontrol.feature.tvremote.TvRemoteFormatters
 import com.neekhar.pccontrol.feature.tvremote.TvRemoteUiState
 import com.neekhar.pccontrol.feature.tvremote.TvRemoteViewModel
 import com.neekhar.pccontrol.feature.watch.player.WatchMediaSegment
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayOpenGroup
+import com.neekhar.pccontrol.feature.watch.voice.VoiceCallUiState
+import com.neekhar.pccontrol.feature.watch.voice.VoiceChatManager
+import com.neekhar.pccontrol.feature.watch.voice.rememberVoiceJoinAction
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.isActive
@@ -149,6 +153,7 @@ fun HomeScreen(
     onUnlockKeyring: () -> Unit = onOpenSettings,
     tvRemoteViewModel: TvRemoteViewModel? = null,
     onOpenTvRemote: () -> Unit = {},
+    voiceChatManager: VoiceChatManager? = null,
     modifier: Modifier = Modifier,
     viewModel: HomeViewModel = viewModel(factory = HomeViewModel.factory(api, cache)),
 ) {
@@ -159,6 +164,12 @@ fun HomeScreen(
     } else {
         null
     }
+    val voiceState: VoiceCallUiState? = if (voiceChatManager != null) {
+        voiceChatManager.state.collectAsStateWithLifecycle().value
+    } else {
+        null
+    }
+    val joinVoiceWithPermission = rememberVoiceJoinAction(voiceChatManager)
     var isResumed by remember { mutableStateOf(false) }
 
     LifecycleResumeEffect(viewModel, tvRemoteViewModel) {
@@ -182,6 +193,21 @@ fun HomeScreen(
         onToggleTvPlayPause = { tvRemoteViewModel?.togglePlayPause() },
         onSkipTvSegment = { seg -> tvRemoteViewModel?.seekToPositionMs(seg.endMs) },
         onOpenTvRemote = onOpenTvRemote,
+        voiceState = voiceState,
+        onToggleTvVoice = if (voiceChatManager != null) {
+            { group: SyncPlayOpenGroup ->
+                if (voiceState?.isInRoom(group.groupId) == true) {
+                    voiceChatManager.toggleMute()
+                } else {
+                    joinVoiceWithPermission(
+                        group.groupId,
+                        group.nowPlayingTitle ?: group.groupName,
+                    )
+                }
+            }
+        } else {
+            null
+        },
         onRefresh = {
             viewModel.refresh(isPullToRefresh = true)
             tvRemoteViewModel?.refreshNow(userInitiated = false)
@@ -222,6 +248,8 @@ fun HomeScreenContent(
     onToggleTvPlayPause: () -> Unit = {},
     onSkipTvSegment: ((WatchMediaSegment) -> Unit)? = null,
     onOpenTvRemote: () -> Unit = {},
+    voiceState: VoiceCallUiState? = null,
+    onToggleTvVoice: ((SyncPlayOpenGroup) -> Unit)? = null,
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
@@ -424,6 +452,8 @@ fun HomeScreenContent(
                             onTogglePlayPause = onToggleTvPlayPause,
                             onOpenRemote = onOpenTvRemote,
                             onSkipSegment = onSkipTvSegment,
+                            voiceState = voiceState,
+                            onToggleVoice = onToggleTvVoice,
                             modifier = Modifier.padding(
                                 start = PcDimens.ScreenPad,
                                 end = PcDimens.ScreenPad,

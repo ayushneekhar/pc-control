@@ -25,6 +25,7 @@ data class SyncPlaySessionBootstrapRequest(
 @Serializable
 data class SyncPlaySessionBootstrapResponse(
     val jellyfinUrl: String = "",
+    val voiceSignalingUrl: String = "",
     val accessToken: String = "",
     val userId: String = "",
     val userName: String = "ayush",
@@ -33,11 +34,37 @@ data class SyncPlaySessionBootstrapResponse(
 )
 
 @Serializable
+data class SyncPlayParticipantDevice(
+    val userName: String = "",
+    val deviceName: String = "",
+    val client: String = "",
+    val sessionId: String = "",
+    val isProjector: Boolean = false,
+)
+
+@Serializable
+data class VoicePeerInfo(
+    val peerId: String = "",
+    val userId: String = "",
+    val userName: String = "",
+    val deviceName: String = "",
+    val muted: Boolean = false,
+    val speaking: Boolean = false,
+    val joinedAt: JsonPrimitive? = null,
+) {
+    val joinedAtText: String
+        get() = joinedAt?.contentOrNull.orEmpty()
+}
+
+@Serializable
 data class SyncPlayOpenGroup(
     val groupId: String = "",
     val groupName: String = "",
     val state: String = "Idle",
     val participants: List<String> = emptyList(),
+    val includesCurrentUser: Boolean = false,
+    val participantDevices: List<SyncPlayParticipantDevice> = emptyList(),
+    val voicePeers: List<VoicePeerInfo> = emptyList(),
     val lastUpdatedAt: String = "",
     val nowPlayingItemId: String? = null,
     val nowPlayingSeriesId: String? = null,
@@ -48,6 +75,9 @@ data class SyncPlayOpenGroup(
 ) {
     val parsedState: SyncPlayGroupState
         get() = SyncPlayGroupState.fromWire(state)
+
+    val hasProjectorParticipant: Boolean
+        get() = participantDevices.any { it.isProjector }
 }
 
 @Serializable
@@ -478,5 +508,88 @@ object SyncPlayHelpers {
             parts.add(watching)
         }
         return parts.joinToString(" · ").ifBlank { group.state }
+    }
+
+    fun formatParticipantWithDevice(
+        participant: String,
+        devices: List<SyncPlayParticipantDevice>,
+    ): String {
+        val display = formatDisplayName(participant)
+        val matching = devices.filter { it.userName.equals(participant, ignoreCase = true) }
+        val projector = matching.firstOrNull { it.isProjector }
+        if (projector != null) {
+            return "$display · Projector"
+        }
+        return display
+    }
+
+    fun formatVoicePresenceLabel(peers: List<VoicePeerInfo>): String? {
+        if (peers.isEmpty()) return null
+        val names = peers
+            .map { formatDisplayName(it.userName.ifBlank { it.deviceName }) }
+            .distinct()
+        return when (names.size) {
+            0 -> null
+            1 -> "${names.first()} in voice"
+            2 -> "${names[0]} & ${names[1]} in voice"
+            else -> "${names[0]} + ${names.size - 1} in voice"
+        }
+    }
+
+    fun deriveVoiceSignalingUrl(
+        jellyfinUrl: String,
+        explicitVoiceUrl: String? = null,
+    ): String {
+        val explicit = explicitVoiceUrl?.trim().orEmpty()
+        if (explicit.isNotEmpty()) return explicit
+        val clean = jellyfinUrl.trim().trimEnd('/')
+        if (clean.isEmpty()) return ""
+        val uri = runCatching { java.net.URI(clean) }.getOrNull() ?: return ""
+        val host = uri.host?.takeIf { it.isNotBlank() } ?: return ""
+        val scheme = if (uri.scheme.equals("https", ignoreCase = true)) "wss" else "ws"
+        val hostPart = if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
+        return "$scheme://$hostPart:8925/api/voice/ws"
+    }
+
+    /**
+     * Matches an active TV/Projector session to an open SyncPlay room so the TV Remote
+     * and Now Playing bar can surface room state and a quick voice toggle.
+     */
+    fun findGroupForTvSession(
+        groups: List<SyncPlayOpenGroup>,
+        sessionId: String? = null,
+        nowPlayingItemId: String? = null,
+        nowPlayingSeriesId: String? = null,
+        deviceName: String? = null,
+    ): SyncPlayOpenGroup? {
+        if (groups.isEmpty()) return null
+        val cleanSid = sessionId?.trim().orEmpty()
+        if (cleanSid.isNotEmpty()) {
+            groups.firstOrNull { g ->
+                g.participantDevices.any { it.sessionId.equals(cleanSid, ignoreCase = true) }
+            }?.let { return it }
+        }
+        val normItem = normalizeItemId(nowPlayingItemId)
+        val normSeries = normalizeItemId(nowPlayingSeriesId)
+        val devLower = deviceName?.trim()?.lowercase(Locale.US).orEmpty()
+        val isProjectorDev = devLower.contains("lumio") || devLower.contains("projector")
+
+        if (isProjectorDev) {
+            groups.firstOrNull { it.includesCurrentUser && it.hasProjectorParticipant }?.let { return it }
+        }
+        if (normItem.isNotEmpty()) {
+            groups.firstOrNull { g ->
+                g.includesCurrentUser && normalizeItemId(g.nowPlayingItemId) == normItem
+            }?.let { return it }
+        }
+        if (normSeries.isNotEmpty()) {
+            groups.firstOrNull { g ->
+                g.includesCurrentUser && normalizeItemId(g.nowPlayingSeriesId) == normSeries
+            }?.let { return it }
+        }
+        if (isProjectorDev) {
+            groups.firstOrNull { it.includesCurrentUser }?.let { return it }
+        }
+        return null
     }
 }

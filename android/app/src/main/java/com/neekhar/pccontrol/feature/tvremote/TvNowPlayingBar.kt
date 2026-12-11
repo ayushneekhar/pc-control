@@ -38,6 +38,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.FastForward
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Tv
@@ -68,6 +70,8 @@ import com.neekhar.pccontrol.core.ui.pcPressScale
 import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 import com.neekhar.pccontrol.feature.watch.player.WatchMediaSegment
 import com.neekhar.pccontrol.feature.watch.player.WatchPlayerHelpers
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayOpenGroup
+import com.neekhar.pccontrol.feature.watch.voice.VoiceCallUiState
 import kotlin.math.roundToInt
 
 private data class NowPlayingSnapshot(
@@ -85,6 +89,9 @@ fun TvNowPlayingBar(
     onOpenRemote: () -> Unit,
     modifier: Modifier = Modifier,
     onSkipSegment: ((WatchMediaSegment) -> Unit)? = null,
+    syncPlayGroup: SyncPlayOpenGroup? = state.activeSyncPlayGroup,
+    voiceState: VoiceCallUiState? = null,
+    onToggleVoice: ((SyncPlayOpenGroup) -> Unit)? = null,
 ) {
     val reducedMotion = rememberReducedMotion()
     val liveSession = state.session
@@ -214,7 +221,24 @@ fun TvNowPlayingBar(
                             style = type.micro.copy(fontWeight = FontWeight.Medium),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
+                        if (syncPlayGroup != null) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(colors.accentSoft)
+                                    .padding(horizontal = 6.dp, vertical = 1.dp),
+                            ) {
+                                Text(
+                                    text = "SyncPlay",
+                                    color = colors.accent,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
                     }
                     Text(
                         text = TvRemoteFormatters.miniBarTitle(nowPlaying),
@@ -283,6 +307,47 @@ fun TvNowPlayingBar(
                                 maxLines = 1,
                             )
                         }
+                    }
+                }
+
+                if (syncPlayGroup != null && onToggleVoice != null) {
+                    val inVoice = voiceState?.isInRoom(syncPlayGroup.groupId) == true
+                    val isMuted = inVoice && voiceState?.isMuted == true
+                    val voiceInteraction = remember { MutableInteractionSource() }
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .pcPressScale(interactionSource = voiceInteraction, pressedScale = 0.92f)
+                            .clip(CircleShape)
+                            .background(
+                                when {
+                                    isMuted -> colors.badSoft
+                                    inVoice -> colors.accentSoft
+                                    else -> colors.surfaceRaised
+                                },
+                            )
+                            .pcPointerHand()
+                            .clickable(
+                                role = Role.Button,
+                                interactionSource = voiceInteraction,
+                                indication = ripple(),
+                            ) { onToggleVoice(syncPlayGroup) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = if (isMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
+                            contentDescription = when {
+                                isMuted -> "Unmute voice"
+                                inVoice -> "Mute voice"
+                                else -> "Join voice"
+                            },
+                            tint = when {
+                                isMuted -> colors.bad
+                                inVoice || syncPlayGroup.voicePeers.isNotEmpty() -> colors.accent
+                                else -> colors.text
+                            },
+                            modifier = Modifier.size(19.dp),
+                        )
                     }
                 }
 

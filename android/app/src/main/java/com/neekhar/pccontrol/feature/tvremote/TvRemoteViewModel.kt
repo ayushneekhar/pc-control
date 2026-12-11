@@ -14,6 +14,8 @@ import com.neekhar.pccontrol.feature.watch.player.WatchPlayerRepository
 import com.neekhar.pccontrol.feature.watch.player.WatchRemoteSubtitle
 import com.neekhar.pccontrol.feature.watch.player.WatchSubtitleCue
 import com.neekhar.pccontrol.feature.watch.player.WatchTrickplayInfo
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayHelpers
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayOpenGroup
 import kotlin.math.roundToLong
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -80,7 +82,16 @@ data class TvRemoteUiState(
     val projectorRemoteError: String? = null,
     val projectorRemoteSendingText: Boolean = false,
     val projectorRemoteLaunchingApp: String? = null,
+    val syncPlayGroups: List<SyncPlayOpenGroup> = emptyList(),
 ) {
+    val activeSyncPlayGroup: SyncPlayOpenGroup?
+        get() = SyncPlayHelpers.findGroupForTvSession(
+            groups = syncPlayGroups,
+            sessionId = session?.sessionId,
+            nowPlayingItemId = session?.nowPlaying?.itemId,
+            nowPlayingSeriesId = session?.nowPlaying?.seriesId,
+            deviceName = deviceName,
+        )
     val isProjectorOn: Boolean
         get() = projectorPowerState == ProjectorPowerStatus.ON
 
@@ -195,6 +206,7 @@ class TvRemoteViewModel(
     private var projectorRemotePollJob: Job? = null
     private var projectorRemoteKeyRefreshJob: Job? = null
     private var clearRemoteErrorJob: Job? = null
+    private var syncPlayPollJob: Job? = null
     private var seekPositionLockUntilMs: Long = 0L
 
     // Preserves newly downloaded subtitle tracks against any transient stale /Sessions snapshot
@@ -461,6 +473,7 @@ class TvRemoteViewModel(
             fetchSessionInternal()
             fetchProjectorPowerInternal(forceRefresh = userInitiated)
             fetchProjectorRemoteStatusInternal()
+            fetchSyncPlayGroupsInternal()
             if (userInitiated) {
                 _uiState.update { it.copy(refreshing = false) }
             }
@@ -1489,9 +1502,37 @@ class TvRemoteViewModel(
         }
     }
 
+    private suspend fun fetchSyncPlayGroupsInternal() {
+        val repo = watchPlayerRepository ?: return
+        when (val res = repo.getSyncPlayGroups()) {
+            is ApiResult.Success -> {
+                _uiState.update { it.copy(syncPlayGroups = res.data.groups) }
+            }
+            is ApiResult.Error -> Unit
+        }
+    }
+
+    private fun reconcileSyncPlayPoll(active: Boolean) {
+        if (!active || watchPlayerRepository == null) {
+            syncPlayPollJob?.cancel()
+            syncPlayPollJob = null
+            return
+        }
+        if (syncPlayPollJob?.isActive == true) return
+        syncPlayPollJob = viewModelScope.launch {
+            fetchSyncPlayGroupsInternal()
+            while (isActive && (fullScreenActive || miniBarOwners.isNotEmpty())) {
+                delay(10_000L)
+                if (!fullScreenActive && miniBarOwners.isEmpty()) break
+                fetchSyncPlayGroupsInternal()
+            }
+        }
+    }
+
     private fun reconcileLiveConnection(forceRestart: Boolean) {
         val active = fullScreenActive || miniBarOwners.isNotEmpty()
         TvMediaControlController.setViewModelStreamActive(active)
+        reconcileSyncPlayPoll(active)
         if (!active) {
             streamJob?.cancel()
             streamJob = null

@@ -157,6 +157,12 @@ import com.neekhar.pccontrol.feature.watch.downloads.OfflineDownloadStatus
 import com.neekhar.pccontrol.feature.watch.downloads.OfflineWatchItem
 import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadProfile
 import com.neekhar.pccontrol.feature.watch.downloads.WatchOfflineHelpers
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayHelpers
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayOpenGroup
+import com.neekhar.pccontrol.feature.watch.voice.ActiveSyncPlayRoomCard
+import com.neekhar.pccontrol.feature.watch.voice.VoiceCallUiState
+import com.neekhar.pccontrol.feature.watch.voice.VoiceChatManager
+import com.neekhar.pccontrol.feature.watch.voice.rememberVoiceJoinAction
 import java.io.File
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -170,8 +176,10 @@ fun SeerrScreen(
     onBack: () -> Unit,
     onOpenDetail: (mediaType: String, id: Int, seed: SeerrItem?) -> Unit,
     onPlayOnPhone: (jellyfinItemId: String?, tmdbId: Int?, mediaType: String?, season: Int?, episode: Int?, preferOffline: Boolean) -> Unit = { _, _, _, _, _, _ -> },
+    onJoinSyncPlayOnPhone: (groupId: String, jellyfinItemId: String?, mediaType: String?) -> Unit = { _, _, _ -> },
     tvRemoteViewModel: TvRemoteViewModel? = null,
     onOpenTvRemote: () -> Unit = {},
+    voiceChatManager: VoiceChatManager? = null,
     mediaDetailPane: (@Composable (
         mediaType: String,
         id: Int,
@@ -196,6 +204,12 @@ fun SeerrScreen(
     } else {
         null
     }
+    val voiceState: VoiceCallUiState = if (voiceChatManager != null) {
+        voiceChatManager.state.collectAsStateWithLifecycle().value
+    } else {
+        VoiceCallUiState()
+    }
+    val joinVoiceWithPermission = rememberVoiceJoinAction(voiceChatManager)
     val tvConnected = tvState?.connected == true
     val colors = LocalPcColors.current
     val type = LocalPcType.current
@@ -249,9 +263,12 @@ fun SeerrScreen(
 
     LifecycleResumeEffect(viewModel) {
         viewModel.onScreenResume()
+        viewModel.setWatchScreenVisible(true)
         viewModel.reprobeTailscaleIfVpnActive()
         viewModel.refreshHomeQuietly()
-        onPauseOrDispose {}
+        onPauseOrDispose {
+            viewModel.setWatchScreenVisible(false)
+        }
     }
 
     if (tvRemoteViewModel != null) {
@@ -298,10 +315,12 @@ fun SeerrScreen(
         }
     }
 
+    val showSyncPlayCards = state.syncPlayGroups.isNotEmpty() && !state.isSearchMode
     val searchBarIndex =
         (if (!state.tailscaleNotice.isNullOrBlank()) 1 else 0) +
             (if (!state.error.isNullOrBlank()) 1 else 0) +
-            (if (showNowPlayingSlot && tvRemoteViewModel != null && tvState != null) 1 else 0)
+            (if (showNowPlayingSlot && tvRemoteViewModel != null && tvState != null) 1 else 0) +
+            (if (showSyncPlayCards) state.syncPlayGroups.size else 0)
 
     LaunchedEffect(state.isSearchMode) {
         if (state.isSearchMode && !wasSearchMode) {
@@ -453,6 +472,13 @@ fun SeerrScreen(
                 }
 
                 if (showNowPlayingSlot && tvRemoteViewModel != null && tvState != null) {
+                    val matchedTvGroup = SyncPlayHelpers.findGroupForTvSession(
+                        groups = state.syncPlayGroups.ifEmpty { tvState.syncPlayGroups },
+                        sessionId = tvState.session?.sessionId,
+                        nowPlayingItemId = tvState.session?.nowPlaying?.itemId,
+                        nowPlayingSeriesId = tvState.session?.nowPlaying?.seriesId,
+                        deviceName = tvState.deviceName,
+                    )
                     item(key = "tv_now_playing_bar") {
                         Box(modifier = Modifier.padding(horizontal = PcDimens.ScreenPad)) {
                             TvNowPlayingBar(
@@ -461,6 +487,62 @@ fun SeerrScreen(
                                 onTogglePlayPause = tvRemoteViewModel::togglePlayPause,
                                 onOpenRemote = onOpenTvRemote,
                                 onSkipSegment = { seg -> tvRemoteViewModel.seekToPositionMs(seg.endMs) },
+                                syncPlayGroup = matchedTvGroup,
+                                voiceState = voiceState,
+                                onToggleVoice = if (voiceChatManager != null) {
+                                    { group: SyncPlayOpenGroup ->
+                                        if (voiceState.isInRoom(group.groupId)) {
+                                            voiceChatManager.toggleMute()
+                                        } else {
+                                            joinVoiceWithPermission(
+                                                group.groupId,
+                                                group.nowPlayingTitle ?: group.groupName,
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    null
+                                },
+                            )
+                        }
+                    }
+                }
+
+                // Active SyncPlay Room Card(s) at the top of Watch Home (visible even when watching on Lumio Projector)
+                if (showSyncPlayCards) {
+                    items(
+                        items = state.syncPlayGroups,
+                        key = { "syncplay_room:${it.groupId}" },
+                    ) { group ->
+                        Box(modifier = Modifier.padding(horizontal = PcDimens.ScreenPad)) {
+                            ActiveSyncPlayRoomCard(
+                                group = group,
+                                voiceState = voiceState,
+                                onJoinVoice = {
+                                    joinVoiceWithPermission(
+                                        group.groupId,
+                                        group.nowPlayingTitle ?: group.groupName,
+                                    )
+                                },
+                                onToggleMute = { voiceChatManager?.toggleMute() },
+                                onCycleAudioRoute = { voiceChatManager?.cycleAudioRoute() },
+                                onLeaveVoice = { voiceChatManager?.leaveRoom() },
+                                onOpenTvRemote = if (tvRemoteViewModel != null && (group.hasProjectorParticipant || tvPlayingNow)) {
+                                    onOpenTvRemote
+                                } else {
+                                    null
+                                },
+                                onWatchOnPhone = if (!group.nowPlayingItemId.isNullOrBlank()) {
+                                    {
+                                        onJoinSyncPlayOnPhone(
+                                            group.groupId,
+                                            group.nowPlayingItemId,
+                                            group.nowPlayingMediaType,
+                                        )
+                                    }
+                                } else {
+                                    null
+                                },
                             )
                         }
                     }

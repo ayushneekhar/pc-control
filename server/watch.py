@@ -3839,6 +3839,78 @@ class WatchService:
                 pass
             return record
 
+    @staticmethod
+    def _derive_voice_signaling_url(pub_url):
+        override = str(os.environ.get("WATCH_TOGETHER_VOICE_URL") or "").strip()
+        if override:
+            return override
+        raw = str(pub_url or "").strip()
+        if not raw:
+            return ""
+        parsed = urllib.parse.urlsplit(raw)
+        host = parsed.hostname
+        if not host:
+            return ""
+        scheme = "wss" if parsed.scheme.lower() == "https" else "ws"
+        host_part = f"[{host}]" if ":" in host else host
+        return f"{scheme}://{host_part}:8925/api/voice/ws"
+
+    @staticmethod
+    def _is_projector_session(device_name, client):
+        combined = f"{device_name or ''} {client or ''}".strip().lower()
+        if not combined:
+            return False
+        return ("lumio" in combined) or ("projector" in combined)
+
+    @staticmethod
+    def _is_internal_observer_session(session):
+        if not isinstance(session, dict):
+            return True
+        dev_id = str(session.get("DeviceId") or "").strip().lower()
+        if dev_id in (SYNCPLAY_OBSERVER_DEVICE_ID.lower(), "pc-control-transcoder"):
+            return True
+        dev_name = str(session.get("DeviceName") or "").strip().lower()
+        if dev_name in ("pc control observer", "pc control server"):
+            return True
+        return False
+
+    def _fetch_voice_rooms(self, timeout=1.5):
+        url = str(os.environ.get("WATCH_TOGETHER_VOICE_ROOMS_URL") or "").strip()
+        if not url:
+            url = f"{self._transcoder_base_url()}/api/voice/rooms"
+        try:
+            data = _http_pool.request_json("GET", url, timeout=timeout)
+        except Exception:
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        raw_rooms = data.get("rooms")
+        if not isinstance(raw_rooms, dict):
+            return {}
+        out = {}
+        for room_id, raw_peers in raw_rooms.items():
+            rid = str(room_id or "").strip()
+            if not rid or not isinstance(raw_peers, list):
+                continue
+            cleaned_peers = []
+            for peer in raw_peers:
+                if not isinstance(peer, dict):
+                    continue
+                pid = str(peer.get("peerId") or "").strip()
+                if not pid:
+                    continue
+                cleaned_peers.append({
+                    "peerId": pid,
+                    "userId": str(peer.get("userId") or "").strip(),
+                    "userName": _clip(peer.get("userName") or "", 80),
+                    "deviceName": _clip(peer.get("deviceName") or "", 100),
+                    "muted": bool(peer.get("muted", False)),
+                    "speaking": bool(peer.get("speaking", False)),
+                    "joinedAt": peer.get("joinedAt"),
+                })
+            out[rid] = cleaned_peers
+        return out
+
     def syncplay_session(self, body):
         """POST /pc/api/watch/syncplay/session (Tailscale-only) — bootstrap user Jellyfin session for SyncPlay."""
         if not isinstance(body, dict):
@@ -3872,6 +3944,7 @@ class WatchService:
 
         return 200, {
             "jellyfinUrl": pub_url,
+            "voiceSignalingUrl": self._derive_voice_signaling_url(pub_url),
             "accessToken": rec["accessToken"],
             "userId": rec["userId"],
             "userName": rec["userName"],
@@ -3880,7 +3953,7 @@ class WatchService:
         }
 
     def syncplay_groups(self):
-        """GET /pc/api/watch/syncplay/groups — list open Jellyfin SyncPlay groups enriched with playing item metadata."""
+        """GET /pc/api/watch/syncplay/groups — list open Jellyfin SyncPlay groups enriched with playing item, device, and voice peer metadata."""
         try:
             uid = self._jf_user_id(timeout=5)
             with self._lock:
@@ -3915,24 +3988,42 @@ class WatchService:
         if not isinstance(raw_groups, list):
             raw_groups = []
 
-        # Enrich open groups with active NowPlayingItem metadata from /Sessions (best-effort)
+        # Enrich open groups with active /Sessions metadata and Watch Together voice presence concurrently (best-effort)
         playing_by_user = {}
+        sessions_by_user = {}
+        voice_rooms = {}
         if raw_groups:
-            try:
-                sessions = self._jf_get("/Sessions", timeout=5)
-                if isinstance(sessions, list):
-                    for s in sessions:
-                        if not isinstance(s, dict):
-                            continue
-                        uname = str(s.get("UserName") or "").strip().lower()
-                        npi = s.get("NowPlayingItem")
-                        if not uname or not isinstance(npi, dict) or not npi.get("Id"):
-                            continue
-                        # Prefer the most recent active playing session per user
-                        if uname not in playing_by_user:
-                            playing_by_user[uname] = (npi, s.get("PlayState") or {})
-            except Exception:
-                playing_by_user = {}
+            def _load_sessions():
+                try:
+                    res = self._jf_get("/Sessions", timeout=5)
+                    return res if isinstance(res, list) else []
+                except Exception:
+                    return []
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                fut_sessions = pool.submit(_load_sessions)
+                fut_voice = pool.submit(self._fetch_voice_rooms, 1.5)
+                sessions = fut_sessions.result()
+                voice_rooms = fut_voice.result()
+
+            for s in sessions:
+                if not isinstance(s, dict) or self._is_internal_observer_session(s):
+                    continue
+                uname = str(s.get("UserName") or "").strip().lower()
+                if not uname:
+                    continue
+                sessions_by_user.setdefault(uname, []).append(s)
+                npi = s.get("NowPlayingItem")
+                if isinstance(npi, dict) and npi.get("Id"):
+                    # Prefer the most recent active playing session per user
+                    if uname not in playing_by_user:
+                        playing_by_user[uname] = (npi, s.get("PlayState") or {})
+
+        current_user_names = {
+            str(user_name or "").strip().lower(),
+            str(self._preferred_user_fn() or "").strip().lower(),
+        }
+        current_user_names.discard("")
 
         groups = []
         for g in raw_groups:
@@ -3946,6 +4037,8 @@ class WatchService:
                 for p in (g.get("Participants") if isinstance(g.get("Participants"), list) else [])
                 if p and str(p).strip()
             ]
+            includes_current_user = any(p.lower() in current_user_names for p in participants)
+
             matched_npi = None
             matched_ps = None
             for p in participants:
@@ -3984,11 +4077,49 @@ class WatchService:
                 if isinstance(matched_ps, dict):
                     np_pos_ticks = _safe_int(matched_ps.get("PositionTicks"))
 
+            participant_devices = []
+            seen_device_keys = set()
+            for p in participants:
+                p_low = p.lower()
+                user_sessions = sessions_by_user.get(p_low, [])
+                if not user_sessions:
+                    continue
+                # Prefer sessions playing the matched item, then any playing session, then active/all sessions
+                same_item_sessions = [
+                    s for s in user_sessions
+                    if np_item_id
+                    and isinstance(s.get("NowPlayingItem"), dict)
+                    and normalize_jf_id(s["NowPlayingItem"].get("Id")) == np_item_id
+                ]
+                playing_sessions = [
+                    s for s in user_sessions
+                    if isinstance(s.get("NowPlayingItem"), dict) and s["NowPlayingItem"].get("Id")
+                ]
+                chosen_sessions = same_item_sessions or playing_sessions or user_sessions
+                for s in chosen_sessions:
+                    sid = str(s.get("Id") or "").strip()
+                    dev_name = _clip(s.get("DeviceName") or "", 100)
+                    client_name = _clip(s.get("Client") or "", 80)
+                    dedup_key = (p_low, sid or f"{dev_name.lower()}|{client_name.lower()}")
+                    if dedup_key in seen_device_keys:
+                        continue
+                    seen_device_keys.add(dedup_key)
+                    participant_devices.append({
+                        "userName": str(s.get("UserName") or p).strip(),
+                        "deviceName": dev_name,
+                        "client": client_name,
+                        "sessionId": sid,
+                        "isProjector": self._is_projector_session(dev_name, client_name),
+                    })
+
             groups.append({
                 "groupId": gid,
                 "groupName": _clip(g.get("GroupName") or "SyncPlay group", 120),
                 "state": str(g.get("State") or "Idle"),
                 "participants": participants,
+                "includesCurrentUser": includes_current_user,
+                "participantDevices": participant_devices,
+                "voicePeers": voice_rooms.get(gid, []),
                 "lastUpdatedAt": str(g.get("LastUpdatedAt") or ""),
                 "nowPlayingItemId": np_item_id,
                 "nowPlayingSeriesId": np_series_id,

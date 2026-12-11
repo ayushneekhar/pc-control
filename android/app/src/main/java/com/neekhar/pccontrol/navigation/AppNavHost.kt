@@ -164,6 +164,7 @@ import com.neekhar.pccontrol.feature.tvremote.TvRemoteScreen
 import com.neekhar.pccontrol.feature.tvremote.TvRemoteViewModel
 import com.neekhar.pccontrol.feature.watch.player.WatchPlayerScreen
 import com.neekhar.pccontrol.feature.watch.player.WatchPlayerViewModel
+import com.neekhar.pccontrol.feature.watch.voice.PersistentVoiceCallBar
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -355,6 +356,7 @@ fun PcAppShell(
     }
 
     val rootPendingCount by rootViewModel.waitingCount.collectAsStateWithLifecycle()
+    val voiceState by container.voiceChatManager.state.collectAsStateWithLifecycle()
 
     // Bounded 64-entry LRU in-memory seeds for instant Seerr detail & person headers
     val seerrItemSeeds = remember { createBoundedSeedMap<String, SeerrItem>(maxEntries = 64) }
@@ -389,6 +391,7 @@ fun PcAppShell(
                     onUnlockKeyring = { nav.navigateToTopTab(PcRoute.Settings) },
                     tvRemoteViewModel = tvRemoteViewModel,
                     onOpenTvRemote = { nav.navigate(PcRoute.TvRemote) { launchSingleTop = true } },
+                    voiceChatManager = container.voiceChatManager,
                 )
             },
             system = { nav, route ->
@@ -479,8 +482,18 @@ fun PcAppShell(
                             ),
                         )
                     },
+                    onJoinSyncPlayOnPhone = { groupId, jfId, mediaType ->
+                        nav.navigate(
+                            PcRoute.WatchPlayer(
+                                jellyfinItemId = jfId,
+                                mediaType = mediaType,
+                                syncPlayGroupId = groupId,
+                            ),
+                        )
+                    },
                     tvRemoteViewModel = tvRemoteViewModel,
                     onOpenTvRemote = { nav.navigate(PcRoute.TvRemote) { launchSingleTop = true } },
+                    voiceChatManager = container.voiceChatManager,
                     mediaDetailPane = { mediaType, id, seed, onClosePane, onSelectMedia, onSelectPerson ->
                         if (seed != null) seerrItemSeeds["$mediaType:$id"] = seed
                         val resolvedSeed = seed ?: seerrItemSeeds["$mediaType:$id"]
@@ -743,6 +756,7 @@ fun PcAppShell(
                         if (seed != null) seerrItemSeeds["$mediaType:$id"] = seed
                         nav.navigate(PcRoute.SeerrDetail(mediaType = mediaType, id = id))
                     },
+                    voiceChatManager = container.voiceChatManager,
                 )
             },
             watchPlayer = { nav, route ->
@@ -921,6 +935,33 @@ fun PcAppShell(
                 containerColor = colors.bg,
                 contentColor = colors.text,
                 contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                topBar = {
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = voiceState.isActive && !isInPictureInPictureMode,
+                        enter = expandVertically(
+                            expandFrom = Alignment.Top,
+                            animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                        ) + fadeIn(
+                            animationSpec = tween(durationMillis = 160, easing = LinearOutSlowInEasing),
+                        ),
+                        exit = shrinkVertically(
+                            shrinkTowards = Alignment.Top,
+                            animationSpec = tween(durationMillis = 160, easing = FastOutLinearInEasing),
+                        ) + fadeOut(
+                            animationSpec = tween(durationMillis = 120, easing = FastOutLinearInEasing),
+                        ),
+                    ) {
+                        PersistentVoiceCallBar(
+                            state = voiceState,
+                            onToggleMute = container.voiceChatManager::toggleMute,
+                            onCycleRoute = container.voiceChatManager::cycleAudioRoute,
+                            onLeave = container.voiceChatManager::leaveRoom,
+                            onOpenWatch = {
+                                navController.navigate(PcRoute.Seerr) { launchSingleTop = true }
+                            },
+                        )
+                    }
+                },
                 bottomBar = {
                     androidx.compose.animation.AnimatedVisibility(
                         visible = showBottomBar,

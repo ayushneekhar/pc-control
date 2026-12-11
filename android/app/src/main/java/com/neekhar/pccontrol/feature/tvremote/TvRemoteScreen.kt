@@ -161,6 +161,10 @@ import com.neekhar.pccontrol.feature.watch.player.WatchPlayerHelpers
 import com.neekhar.pccontrol.feature.watch.player.WatchRemoteSubtitle
 import com.neekhar.pccontrol.feature.watch.player.WatchSubtitleCue
 import com.neekhar.pccontrol.feature.watch.player.WatchTrickplayInfo
+import com.neekhar.pccontrol.feature.watch.voice.TvSyncPlayVoicePill
+import com.neekhar.pccontrol.feature.watch.voice.VoiceCallUiState
+import com.neekhar.pccontrol.feature.watch.voice.VoiceChatManager
+import com.neekhar.pccontrol.feature.watch.voice.rememberVoiceJoinAction
 import okhttp3.OkHttpClient
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -186,8 +190,15 @@ fun TvRemoteScreen(
     modifier: Modifier = Modifier,
     httpClient: OkHttpClient? = null,
     onOpenDetail: (mediaType: String, tmdbId: Int, seed: SeerrItem?) -> Unit = { _, _, _ -> },
+    voiceChatManager: VoiceChatManager? = null,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val voiceState: VoiceCallUiState = if (voiceChatManager != null) {
+        voiceChatManager.state.collectAsStateWithLifecycle().value
+    } else {
+        VoiceCallUiState()
+    }
+    val joinVoiceWithPermission = rememberVoiceJoinAction(voiceChatManager)
     val colors = LocalPcColors.current
     val windowInfo = LocalPcWindowInfo.current
     val context = LocalContext.current
@@ -491,6 +502,22 @@ fun TvRemoteScreen(
                                         tone = PcTone.Warn,
                                     )
                                 }
+                            }
+
+                            val activeSyncPlayGroup = state.activeSyncPlayGroup
+                            if (activeSyncPlayGroup != null && voiceChatManager != null) {
+                                TvSyncPlayVoicePill(
+                                    group = activeSyncPlayGroup,
+                                    voiceState = voiceState,
+                                    onJoinVoice = {
+                                        joinVoiceWithPermission(
+                                            activeSyncPlayGroup.groupId,
+                                            activeSyncPlayGroup.nowPlayingTitle ?: activeSyncPlayGroup.groupName,
+                                        )
+                                    },
+                                    onToggleMute = voiceChatManager::toggleMute,
+                                    onLeaveVoice = voiceChatManager::leaveRoom,
+                                )
                             }
 
                 val session = state.session

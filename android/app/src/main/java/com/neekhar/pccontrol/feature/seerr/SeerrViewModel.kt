@@ -11,6 +11,7 @@ import com.neekhar.pccontrol.feature.watch.downloads.OfflineWatchItem
 import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadEnqueueResult
 import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadManager
 import com.neekhar.pccontrol.feature.watch.downloads.WatchOfflineHelpers
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayOpenGroup
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -49,6 +51,7 @@ data class SeerrUiState(
     // Watch Home
     val watchHome: WatchHomeResponse? = null,
     val loadingHome: Boolean = false,
+    val syncPlayGroups: List<SyncPlayOpenGroup> = emptyList(),
     val watchlistIds: Set<String> = emptySet(),
     val busyWatchlistKey: String? = null,
     val playingOnTvKey: String? = null,
@@ -112,6 +115,7 @@ class SeerrViewModel(
     companion object {
         private const val SEARCH_DEBOUNCE_MS = 300L
         private const val MIN_AUTO_SEARCH_LEN = 3
+        private const val SYNCPLAY_POLL_INTERVAL_MS = 10_000L
         const val TAILSCALE_GUARD_MESSAGE = "Connect to Tailscale to stream or download video"
     }
 
@@ -263,6 +267,8 @@ class SeerrViewModel(
     private var collectionJob: Job? = null
     private var boxSetJob: Job? = null
     private var noticeClearJob: Job? = null
+    private var syncPlayPollJob: Job? = null
+    private var watchScreenVisible: Boolean = false
 
     init {
         viewModelScope.launch {
@@ -297,6 +303,43 @@ class SeerrViewModel(
         if (autoLoad) {
             loadWatchHome(forceRefresh = false)
             loadRequests(SeerrRequestFilter.ALL, showSpinner = false)
+            refreshSyncPlayGroupsNow()
+        }
+    }
+
+    fun setWatchScreenVisible(visible: Boolean) {
+        if (watchScreenVisible == visible) return
+        watchScreenVisible = visible
+        if (!visible) {
+            syncPlayPollJob?.cancel()
+            syncPlayPollJob = null
+            return
+        }
+        if (syncPlayPollJob?.isActive == true) return
+        syncPlayPollJob = viewModelScope.launch {
+            fetchSyncPlayGroupsInternal()
+            while (isActive && watchScreenVisible) {
+                delay(SYNCPLAY_POLL_INTERVAL_MS)
+                if (!watchScreenVisible) break
+                fetchSyncPlayGroupsInternal()
+            }
+        }
+    }
+
+    fun refreshSyncPlayGroupsNow() {
+        viewModelScope.launch {
+            fetchSyncPlayGroupsInternal()
+        }
+    }
+
+    private suspend fun fetchSyncPlayGroupsInternal() {
+        when (val res = repository.getSyncPlayGroups()) {
+            is ApiResult.Success -> {
+                _uiState.update { it.copy(syncPlayGroups = res.data.groups) }
+            }
+            is ApiResult.Error -> {
+                // Keep last-known SyncPlay rooms silently on transient poll errors
+            }
         }
     }
 
@@ -548,6 +591,7 @@ class SeerrViewModel(
                     when (st.activeTab) {
                         WatchTab.ALL -> {
                             fetchWatchHomeInternal(forceRefresh = true)
+                            fetchSyncPlayGroupsInternal()
                             fetchRequestsInternal(SeerrRequestFilter.ALL)
                         }
                         WatchTab.DOWNLOADS -> {

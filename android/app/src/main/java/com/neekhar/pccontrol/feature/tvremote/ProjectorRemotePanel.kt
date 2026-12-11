@@ -407,6 +407,7 @@ private fun ProjectorConnectionHeaderCard(
 ) {
     val colors = LocalPcColors.current
     val paired = remoteStatus?.paired == true
+    val connected = remoteStatus?.connected == true
     val pairingActive = remoteStatus?.pairingActive == true
 
     val (dotTone, statusLabel) = when {

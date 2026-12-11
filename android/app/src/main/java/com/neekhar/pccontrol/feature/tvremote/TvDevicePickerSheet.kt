@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
@@ -36,6 +37,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -51,6 +53,7 @@ import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcEmptyState
 import com.neekhar.pccontrol.core.ui.PcIconButton
+import com.neekhar.pccontrol.core.ui.pcPointerHand
 import com.neekhar.pccontrol.core.ui.pcPressScale
 import kotlinx.coroutines.launch
 
@@ -149,6 +152,9 @@ fun rememberSmartCastController(
             onPowerOnProjector = {
                 tvRemoteViewModel.powerOnProjector()
             },
+            onToggleProjectorPower = {
+                tvRemoteViewModel.toggleProjectorPower()
+            },
         )
     }
 
@@ -224,6 +230,7 @@ fun TvDevicePickerSheet(
     projectorIsOn: Boolean = false,
     projectorPowerBusy: Boolean = false,
     onPowerOnProjector: (() -> Unit)? = null,
+    onToggleProjectorPower: (() -> Unit)? = null,
     onSelectWithSyncPlay: ((TvDeviceInfo) -> Unit)? = null,
 ) {
     val colors = LocalPcColors.current
@@ -335,6 +342,17 @@ fun TvDevicePickerSheet(
                         }.joinToString(" · ")
                     }
 
+                    val isProjectorDevice = isStandby ||
+                        device.deviceName.contains(projectorName, ignoreCase = true) ||
+                        device.deviceName.contains("lumio", ignoreCase = true) ||
+                        device.deviceName.contains("projector", ignoreCase = true)
+                    val rowPowerAction: (() -> Unit)? = when {
+                        !isProjectorDevice -> null
+                        onToggleProjectorPower != null -> onToggleProjectorPower
+                        !projectorIsOn && onPowerOnProjector != null -> onPowerOnProjector
+                        else -> null
+                    }
+
                     val rowInteraction = remember(device.sessionId, device.deviceName) { MutableInteractionSource() }
                     Row(
                         modifier = Modifier
@@ -349,24 +367,16 @@ fun TvDevicePickerSheet(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(if (isSelected) colors.accentSoft else colors.surface),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = when {
-                                    isStandby -> Icons.Rounded.PowerSettingsNew
-                                    device.isTv -> Icons.Rounded.Tv
-                                    else -> Icons.Rounded.Devices
-                                },
-                                contentDescription = null,
-                                tint = if (isSelected) colors.accent else colors.textDim,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
+                        Icon(
+                            imageVector = when {
+                                isStandby -> Icons.Rounded.PowerSettingsNew
+                                device.isTv -> Icons.Rounded.Tv
+                                else -> Icons.Rounded.Devices
+                            },
+                            contentDescription = null,
+                            tint = colors.textDim,
+                            modifier = Modifier.size(20.dp),
+                        )
 
                         Column(
                             modifier = Modifier.weight(1f),
@@ -385,11 +395,18 @@ fun TvDevicePickerSheet(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f, fill = false),
                                 )
-                                if (device.isPlaying) {
+                                if (isStandby) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(colors.textFaint),
+                                    )
+                                } else {
                                     BreathingDot(
                                         color = colors.accent,
                                         size = 6.dp,
-                                        breathing = true,
+                                        breathing = device.isPlaying,
                                     )
                                 }
                             }
@@ -401,6 +418,44 @@ fun TvDevicePickerSheet(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                            }
+                        }
+
+                        if (rowPowerAction != null) {
+                            val powerInteraction = remember(device.sessionId, "power") { MutableInteractionSource() }
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .pcPressScale(
+                                        interactionSource = powerInteraction,
+                                        pressedScale = 0.92f,
+                                        enabled = !projectorPowerBusy,
+                                    )
+                                    .clip(CircleShape)
+                                    .pcPointerHand(enabled = !projectorPowerBusy)
+                                    .clickable(
+                                        enabled = !projectorPowerBusy,
+                                        role = Role.Button,
+                                        interactionSource = powerInteraction,
+                                        indication = ripple(),
+                                        onClick = rowPowerAction,
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (projectorPowerBusy) {
+                                    CircularProgressIndicator(
+                                        color = colors.accent,
+                                        strokeWidth = 1.75.dp,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PowerSettingsNew,
+                                        contentDescription = if (projectorIsOn) "Turn projector off" else "Turn projector on",
+                                        tint = if (projectorIsOn) colors.accent else colors.textDim,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
                             }
                         }
 
@@ -418,7 +473,7 @@ fun TvDevicePickerSheet(
                         HorizontalDivider(
                             color = colors.hairline,
                             thickness = 0.5.dp,
-                            modifier = Modifier.padding(start = 62.dp),
+                            modifier = Modifier.padding(start = 46.dp),
                         )
                     }
                 }

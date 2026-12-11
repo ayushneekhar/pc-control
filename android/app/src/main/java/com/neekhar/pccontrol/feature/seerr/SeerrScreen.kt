@@ -315,12 +315,30 @@ fun SeerrScreen(
         }
     }
 
-    val showSyncPlayCards = state.syncPlayGroups.isNotEmpty() && !state.isSearchMode
+    val matchedTvGroup = if (showNowPlayingSlot && tvRemoteViewModel != null && tvState != null) {
+        SyncPlayHelpers.findGroupForTvSession(
+            groups = state.syncPlayGroups.ifEmpty { tvState.syncPlayGroups },
+            sessionId = tvState.session?.sessionId,
+            nowPlayingItemId = tvState.session?.nowPlaying?.itemId,
+            nowPlayingSeriesId = tvState.session?.nowPlaying?.seriesId,
+            deviceName = tvState.deviceName,
+        )
+    } else {
+        null
+    }
+    val unshownSyncPlayGroups = remember(state.syncPlayGroups, matchedTvGroup) {
+        if (matchedTvGroup == null) {
+            state.syncPlayGroups
+        } else {
+            state.syncPlayGroups.filterNot { it.groupId == matchedTvGroup.groupId }
+        }
+    }
+    val showSyncPlayCards = unshownSyncPlayGroups.isNotEmpty() && !state.isSearchMode
     val searchBarIndex =
         (if (!state.tailscaleNotice.isNullOrBlank()) 1 else 0) +
             (if (!state.error.isNullOrBlank()) 1 else 0) +
             (if (showNowPlayingSlot && tvRemoteViewModel != null && tvState != null) 1 else 0) +
-            (if (showSyncPlayCards) state.syncPlayGroups.size else 0)
+            (if (showSyncPlayCards) 1 else 0)
 
     LaunchedEffect(state.isSearchMode) {
         if (state.isSearchMode && !wasSearchMode) {
@@ -472,13 +490,6 @@ fun SeerrScreen(
                 }
 
                 if (showNowPlayingSlot && tvRemoteViewModel != null && tvState != null) {
-                    val matchedTvGroup = SyncPlayHelpers.findGroupForTvSession(
-                        groups = state.syncPlayGroups.ifEmpty { tvState.syncPlayGroups },
-                        sessionId = tvState.session?.sessionId,
-                        nowPlayingItemId = tvState.session?.nowPlaying?.itemId,
-                        nowPlayingSeriesId = tvState.session?.nowPlaying?.seriesId,
-                        deviceName = tvState.deviceName,
-                    )
                     item(key = "tv_now_playing_bar") {
                         Box(modifier = Modifier.padding(horizontal = PcDimens.ScreenPad)) {
                             TvNowPlayingBar(
@@ -491,9 +502,7 @@ fun SeerrScreen(
                                 voiceState = voiceState,
                                 onToggleVoice = if (voiceChatManager != null) {
                                     { group: SyncPlayOpenGroup ->
-                                        if (voiceState.isInRoom(group.groupId)) {
-                                            voiceChatManager.toggleMute()
-                                        } else {
+                                        if (!voiceState.isActive) {
                                             joinVoiceWithPermission(
                                                 group.groupId,
                                                 group.nowPlayingTitle ?: group.groupName,
@@ -508,42 +517,44 @@ fun SeerrScreen(
                     }
                 }
 
-                // Active SyncPlay Room Card(s) at the top of Watch Home (visible even when watching on Lumio Projector)
+                // Active SyncPlay Room Card(s) for rooms not already represented by the TV Now Playing bar
                 if (showSyncPlayCards) {
-                    items(
-                        items = state.syncPlayGroups,
-                        key = { "syncplay_room:${it.groupId}" },
-                    ) { group ->
-                        Box(modifier = Modifier.padding(horizontal = PcDimens.ScreenPad)) {
-                            ActiveSyncPlayRoomCard(
-                                group = group,
-                                voiceState = voiceState,
-                                onJoinVoice = {
-                                    joinVoiceWithPermission(
-                                        group.groupId,
-                                        group.nowPlayingTitle ?: group.groupName,
-                                    )
-                                },
-                                onToggleMute = { voiceChatManager?.toggleMute() },
-                                onCycleAudioRoute = { voiceChatManager?.cycleAudioRoute() },
-                                onLeaveVoice = { voiceChatManager?.leaveRoom() },
-                                onOpenTvRemote = if (tvRemoteViewModel != null && (group.hasProjectorParticipant || tvPlayingNow)) {
-                                    onOpenTvRemote
-                                } else {
-                                    null
-                                },
-                                onWatchOnPhone = if (!group.nowPlayingItemId.isNullOrBlank()) {
-                                    {
-                                        onJoinSyncPlayOnPhone(
+                    item(key = "syncplay_watch_parties") {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = PcDimens.ScreenPad),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            PcSectionLabel(label = "Watch parties")
+                            unshownSyncPlayGroups.forEach { group ->
+                                ActiveSyncPlayRoomCard(
+                                    group = group,
+                                    voiceState = voiceState,
+                                    onJoinVoice = {
+                                        joinVoiceWithPermission(
                                             group.groupId,
-                                            group.nowPlayingItemId,
-                                            group.nowPlayingMediaType,
+                                            group.nowPlayingTitle ?: group.groupName,
                                         )
-                                    }
-                                } else {
-                                    null
-                                },
-                            )
+                                    },
+                                    onOpenTvRemote = if (tvRemoteViewModel != null && (group.hasProjectorParticipant || tvPlayingNow)) {
+                                        onOpenTvRemote
+                                    } else {
+                                        null
+                                    },
+                                    onWatchOnPhone = if (!group.nowPlayingItemId.isNullOrBlank()) {
+                                        {
+                                            onJoinSyncPlayOnPhone(
+                                                group.groupId,
+                                                group.nowPlayingItemId,
+                                                group.nowPlayingMediaType,
+                                            )
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                )
+                            }
                         }
                     }
                 }

@@ -6,8 +6,6 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -64,6 +62,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.Forward30
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -88,7 +87,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
@@ -104,11 +102,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -145,6 +139,7 @@ import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcIconButton
 import com.neekhar.pccontrol.core.ui.PcMotion
 import com.neekhar.pccontrol.core.ui.PcScaffold
+import com.neekhar.pccontrol.core.ui.PcSectionLabel
 import com.neekhar.pccontrol.core.ui.PcSegmentedControl
 import com.neekhar.pccontrol.core.ui.PcTone
 import com.neekhar.pccontrol.core.ui.RollingNumberText
@@ -161,11 +156,16 @@ import com.neekhar.pccontrol.feature.watch.player.WatchPlayerHelpers
 import com.neekhar.pccontrol.feature.watch.player.WatchRemoteSubtitle
 import com.neekhar.pccontrol.feature.watch.player.WatchSubtitleCue
 import com.neekhar.pccontrol.feature.watch.player.WatchTrickplayInfo
-import com.neekhar.pccontrol.feature.watch.voice.TvSyncPlayVoicePill
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayGroupState
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayHelpers
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayOpenGroup
+import com.neekhar.pccontrol.feature.watch.voice.SyncPlayAvatarStack
+import com.neekhar.pccontrol.feature.watch.voice.SyncPlaySubtleActionButton
 import com.neekhar.pccontrol.feature.watch.voice.VoiceCallUiState
 import com.neekhar.pccontrol.feature.watch.voice.VoiceChatManager
 import com.neekhar.pccontrol.feature.watch.voice.rememberVoiceJoinAction
 import okhttp3.OkHttpClient
+import java.util.Locale
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
@@ -234,6 +234,9 @@ fun TvRemoteScreen(
                 showDevicePicker = false
                 viewModel.powerOnProjector()
             },
+            onToggleProjectorPower = {
+                viewModel.toggleProjectorPower()
+            },
         )
     }
 
@@ -273,113 +276,37 @@ fun TvRemoteScreen(
         onBack = onBack,
         collapsing = false,
         actions = {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            val switchTvInteraction = remember { MutableInteractionSource() }
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .pcPressScale(interactionSource = switchTvInteraction, pressedScale = 0.92f)
+                    .clip(CircleShape)
+                    .pcPointerHand()
+                    .clickable(
+                        role = Role.Button,
+                        interactionSource = switchTvInteraction,
+                        indication = ripple(),
+                    ) {
+                        viewModel.refreshDevices()
+                        showDevicePicker = true
+                    },
+                contentAlignment = Alignment.Center,
             ) {
-                val reducedMotion = rememberReducedMotion()
-                val powerOn = state.isProjectorOn
-                val powerInteraction = remember { MutableInteractionSource() }
-                val powerBg by animateColorAsState(
-                    targetValue = if (powerOn) colors.accentSoft else colors.surfaceRaised,
-                    animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
-                    label = "tvHeaderPowerBg",
+                Icon(
+                    imageVector = Icons.Rounded.Tv,
+                    contentDescription = "Switch TV",
+                    tint = colors.textDim,
+                    modifier = Modifier.size(22.dp),
                 )
-                val powerBorder by animateColorAsState(
-                    targetValue = if (powerOn) colors.accent.copy(alpha = 0.35f) else colors.hairline,
-                    animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
-                    label = "tvHeaderPowerBorder",
-                )
-                val powerTint by animateColorAsState(
-                    targetValue = if (powerOn) colors.accent else colors.textDim,
-                    animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
-                    label = "tvHeaderPowerTint",
-                )
-                Row(
-                    modifier = Modifier
-                        .pcPressScale(
-                            interactionSource = powerInteraction,
-                            pressedScale = 0.95f,
-                            enabled = !state.projectorPowerBusy,
-                        )
-                        .clip(RoundedCornerShape(PcDimens.RadiusPill))
-                        .background(powerBg)
-                        .border(0.5.dp, powerBorder, RoundedCornerShape(PcDimens.RadiusPill))
-                        .pcPointerHand()
-                        .clickable(
-                            enabled = !state.projectorPowerBusy,
-                            role = Role.Button,
-                            interactionSource = powerInteraction,
-                            indication = ripple(),
-                        ) {
-                            viewModel.toggleProjectorPower()
-                        }
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    if (state.projectorPowerBusy) {
-                        CircularProgressIndicator(
-                            color = colors.accent,
-                            strokeWidth = 1.75.dp,
-                            modifier = Modifier.size(14.dp),
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Rounded.PowerSettingsNew,
-                            contentDescription = if (powerOn) "Turn projector off" else "Turn projector on",
-                            tint = powerTint,
-                            modifier = Modifier.size(14.dp),
-                        )
-                    }
-                    Text(
-                        text = when {
-                            state.projectorPowerBusy && state.projectorPowerPendingAction == "on" -> "Waking"
-                            state.projectorPowerBusy && state.projectorPowerPendingAction == "off" -> "Sleeping"
-                            powerOn -> "On"
-                            state.projectorPowerState == ProjectorPowerStatus.ASLEEP -> "Standby"
-                            else -> "Power"
-                        },
-                        color = if (powerOn) colors.accent else colors.text,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                }
-
-                val devicesInteraction = remember { MutableInteractionSource() }
-                Row(
-                    modifier = Modifier
-                        .pcPressScale(interactionSource = devicesInteraction, pressedScale = 0.95f)
-                        .clip(RoundedCornerShape(PcDimens.RadiusPill))
-                        .background(colors.surfaceRaised)
-                        .border(0.5.dp, colors.hairline, RoundedCornerShape(PcDimens.RadiusPill))
-                        .pcPointerHand()
-                        .clickable(
-                            interactionSource = devicesInteraction,
-                            indication = ripple(),
-                        ) {
-                            viewModel.refreshDevices()
-                            showDevicePicker = true
-                        }
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Tv,
-                        contentDescription = "Switch TV",
-                        tint = if (state.connected || remoteStatus?.connected == true) colors.accent else colors.textDim,
-                        modifier = Modifier.size(14.dp),
-                    )
-                    Text(
-                        text = if (state.availableDevices.size > 1) {
-                            "${state.availableDevices.size} TVs"
-                        } else {
-                            "Devices"
-                        },
-                        color = colors.text,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
+                if (state.availableDevices.size > 1) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 6.dp, end = 6.dp)
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(colors.textFaint),
                     )
                 }
             }
@@ -411,10 +338,10 @@ fun TvRemoteScreen(
                     .padding(
                         start = horizontalPad,
                         end = horizontalPad,
-                        top = topPad + 4.dp,
+                        top = topPad + 8.dp,
                         bottom = PcDimens.Space4,
                     ),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
+                verticalArrangement = Arrangement.spacedBy(20.dp),
             ) {
                 PcSegmentedControl(
                     options = listOf("Now Playing", "Remote"),
@@ -489,7 +416,7 @@ fun TvRemoteScreen(
                     } else {
                         Column(
                             modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(20.dp),
                         ) {
                             PcBannerVisibility(
                                 visible = !state.commandError.isNullOrBlank(),
@@ -505,20 +432,6 @@ fun TvRemoteScreen(
                             }
 
                             val activeSyncPlayGroup = state.activeSyncPlayGroup
-                            if (activeSyncPlayGroup != null && voiceChatManager != null) {
-                                TvSyncPlayVoicePill(
-                                    group = activeSyncPlayGroup,
-                                    voiceState = voiceState,
-                                    onJoinVoice = {
-                                        joinVoiceWithPermission(
-                                            activeSyncPlayGroup.groupId,
-                                            activeSyncPlayGroup.nowPlayingTitle ?: activeSyncPlayGroup.groupName,
-                                        )
-                                    },
-                                    onToggleMute = voiceChatManager::toggleMute,
-                                    onLeaveVoice = voiceChatManager::leaveRoom,
-                                )
-                            }
 
                 val session = state.session
                 val nowPlaying = session?.nowPlaying
@@ -633,6 +546,22 @@ fun TvRemoteScreen(
                                 onVolumeUp = viewModel::volumeUp,
                             )
                         }
+                        if (activeSyncPlayGroup != null) {
+                            TvRoomRow(
+                                group = activeSyncPlayGroup,
+                                voiceState = voiceState,
+                                onJoinVoice = if (voiceChatManager != null) {
+                                    {
+                                        joinVoiceWithPermission(
+                                            activeSyncPlayGroup.groupId,
+                                            activeSyncPlayGroup.nowPlayingTitle ?: activeSyncPlayGroup.groupName,
+                                        )
+                                    }
+                                } else {
+                                    null
+                                },
+                            )
+                        }
                     }
 
                     else -> {
@@ -680,7 +609,24 @@ fun TvRemoteScreen(
                                 nowEpochMs = state.clockEpochMs,
                                 is24Hour = is24Hour,
                                 playbackRate = state.effectivePlaybackRate,
-                            )
+                            )?.replaceFirst("Ends at ", "Ends ")
+                        }
+
+                        val openSubtitlesPicker: () -> Unit = {
+                            viewModel.closeSubtitleSearch()
+                            viewModel.closeSubtitleSync()
+                            activePicker = ActiveTrackPicker.SUBTITLE
+                        }
+
+                        val joinRoomVoiceAction: (() -> Unit)? = if (activeSyncPlayGroup != null && voiceChatManager != null) {
+                            {
+                                joinVoiceWithPermission(
+                                    activeSyncPlayGroup.groupId,
+                                    activeSyncPlayGroup.nowPlayingTitle ?: activeSyncPlayGroup.groupName,
+                                )
+                            }
+                        } else {
+                            null
                         }
 
                         if (useTwoPane) {
@@ -699,6 +645,7 @@ fun TvRemoteScreen(
                                         posterUrl = posterUrl,
                                         durationSeconds = durationSec,
                                         activeChapterTitle = state.activeChapterTitle,
+                                        endsAtText = endsAtText,
                                         posterWidth = 128.dp,
                                         verticalLayout = true,
                                         onOpenDetail = openItemDetail,
@@ -710,10 +657,10 @@ fun TvRemoteScreen(
                                     )
                                 }
 
-                                // Right pane: Scrubber + Transport + Stop + Tracks/Speed + Volume
+                                // Right pane: Scrubber + Transport + Utility Row + Volume + Room Row
                                 Column(
                                     modifier = Modifier.weight(0.58f),
-                                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(20.dp),
                                 ) {
                                     TvScrubberSection(
                                         displayedPositionSeconds = state.displayedPositionSeconds,
@@ -722,7 +669,6 @@ fun TvRemoteScreen(
                                         scrubPositionSeconds = state.scrubPositionSeconds,
                                         canSeek = session.canSeek,
                                         showRemainingTime = state.showRemainingTime,
-                                        endsAtText = endsAtText,
                                         chapters = state.chapters,
                                         trickplay = trickplay,
                                         tileCache = trickplayCache,
@@ -735,25 +681,21 @@ fun TvRemoteScreen(
                                         skipNavMode = state.skipNavMode,
                                         chapters = state.chapters,
                                         displayedPositionMs = state.displayedPositionMs,
-                                        effectivePlaybackRate = state.effectivePlaybackRate,
                                         onPreviousTrack = viewModel::previousTrack,
                                         onNextTrack = viewModel::nextTrack,
                                         onPreviousChapter = viewModel::previousChapter,
                                         onNextChapter = viewModel::nextChapter,
                                         onSeekRelative = viewModel::seekRelative,
                                         onTogglePlayPause = viewModel::togglePlayPause,
-                                        onOpenSpeed = { activePicker = ActiveTrackPicker.SPEED },
-                                        onStop = viewModel::stop,
                                     )
-                                    TvTracksRow(
+                                    TvUtilityRow(
                                         session = session,
                                         subtitleSearchAvailable = state.subtitleSearchAvailable,
+                                        effectivePlaybackRate = state.effectivePlaybackRate,
                                         onOpenAudio = { activePicker = ActiveTrackPicker.AUDIO },
-                                        onOpenSubtitles = {
-                                            viewModel.closeSubtitleSearch()
-                                            viewModel.closeSubtitleSync()
-                                            activePicker = ActiveTrackPicker.SUBTITLE
-                                        },
+                                        onOpenSubtitles = openSubtitlesPicker,
+                                        onOpenSpeed = { activePicker = ActiveTrackPicker.SPEED },
+                                        onStop = viewModel::stop,
                                     )
                                     if (TvRemoteFormatters.isVolumeSupported(session)) {
                                         TvVolumeCard(
@@ -761,6 +703,13 @@ fun TvRemoteScreen(
                                             onVolumeDown = viewModel::volumeDown,
                                             onToggleMute = viewModel::toggleMute,
                                             onVolumeUp = viewModel::volumeUp,
+                                        )
+                                    }
+                                    if (activeSyncPlayGroup != null) {
+                                        TvRoomRow(
+                                            group = activeSyncPlayGroup,
+                                            voiceState = voiceState,
+                                            onJoinVoice = joinRoomVoiceAction,
                                         )
                                     }
                                 }
@@ -772,6 +721,7 @@ fun TvRemoteScreen(
                                 posterUrl = posterUrl,
                                 durationSeconds = durationSec,
                                 activeChapterTitle = state.activeChapterTitle,
+                                endsAtText = endsAtText,
                                 posterWidth = 100.dp,
                                 verticalLayout = false,
                                 onOpenDetail = openItemDetail,
@@ -784,7 +734,6 @@ fun TvRemoteScreen(
                                 scrubPositionSeconds = state.scrubPositionSeconds,
                                 canSeek = session.canSeek,
                                 showRemainingTime = state.showRemainingTime,
-                                endsAtText = endsAtText,
                                 chapters = state.chapters,
                                 trickplay = trickplay,
                                 tileCache = trickplayCache,
@@ -804,26 +753,22 @@ fun TvRemoteScreen(
                                 skipNavMode = state.skipNavMode,
                                 chapters = state.chapters,
                                 displayedPositionMs = state.displayedPositionMs,
-                                effectivePlaybackRate = state.effectivePlaybackRate,
                                 onPreviousTrack = viewModel::previousTrack,
                                 onNextTrack = viewModel::nextTrack,
                                 onPreviousChapter = viewModel::previousChapter,
                                 onNextChapter = viewModel::nextChapter,
                                 onSeekRelative = viewModel::seekRelative,
                                 onTogglePlayPause = viewModel::togglePlayPause,
-                                onOpenSpeed = { activePicker = ActiveTrackPicker.SPEED },
-                                onStop = viewModel::stop,
                             )
 
-                            TvTracksRow(
+                            TvUtilityRow(
                                 session = session,
                                 subtitleSearchAvailable = state.subtitleSearchAvailable,
+                                effectivePlaybackRate = state.effectivePlaybackRate,
                                 onOpenAudio = { activePicker = ActiveTrackPicker.AUDIO },
-                                onOpenSubtitles = {
-                                    viewModel.closeSubtitleSearch()
-                                    viewModel.closeSubtitleSync()
-                                    activePicker = ActiveTrackPicker.SUBTITLE
-                                },
+                                onOpenSubtitles = openSubtitlesPicker,
+                                onOpenSpeed = { activePicker = ActiveTrackPicker.SPEED },
+                                onStop = viewModel::stop,
                             )
 
                             if (TvRemoteFormatters.isVolumeSupported(session)) {
@@ -832,6 +777,14 @@ fun TvRemoteScreen(
                                     onVolumeDown = viewModel::volumeDown,
                                     onToggleMute = viewModel::toggleMute,
                                     onVolumeUp = viewModel::volumeUp,
+                                )
+                            }
+
+                            if (activeSyncPlayGroup != null) {
+                                TvRoomRow(
+                                    group = activeSyncPlayGroup,
+                                    voiceState = voiceState,
+                                    onJoinVoice = joinRoomVoiceAction,
                                 )
                             }
                         }
@@ -961,6 +914,7 @@ private fun TvMediaHeroSection(
     posterUrl: String?,
     durationSeconds: Long,
     activeChapterTitle: String?,
+    endsAtText: String?,
     posterWidth: Dp,
     verticalLayout: Boolean,
     onOpenDetail: (() -> Unit)?,
@@ -1064,6 +1018,18 @@ private fun TvMediaHeroSection(
                     modifier = Modifier.padding(top = 2.dp),
                 )
             }
+            if (!endsAtText.isNullOrBlank()) {
+                Text(
+                    text = endsAtText,
+                    color = colors.textFaint,
+                    style = TabularNumStyle.copy(
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Normal,
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             if (onOpenDetail != null) {
                 val detailLinkInteraction = remember { MutableInteractionSource() }
                 Row(
@@ -1131,7 +1097,6 @@ private fun TvScrubberSection(
     scrubPositionSeconds: Float,
     canSeek: Boolean,
     showRemainingTime: Boolean,
-    endsAtText: String?,
     chapters: List<WatchChapter>,
     trickplay: WatchTrickplayInfo?,
     tileCache: TrickplayTileCache,
@@ -1199,18 +1164,6 @@ private fun TvScrubberSection(
                     fontWeight = FontWeight.Medium,
                 ),
             )
-            if (!endsAtText.isNullOrBlank()) {
-                Text(
-                    text = endsAtText,
-                    color = colors.textFaint,
-                    style = TabularNumStyle.copy(
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                    ),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
             Text(
                 text = if (showRemainingTime) {
                     TvRemoteFormatters.formatRemaining(displayedSec, durationSec)
@@ -1439,15 +1392,12 @@ private fun TvTransportSection(
     skipNavMode: TvSkipNavMode,
     chapters: List<WatchChapter>,
     displayedPositionMs: Long,
-    effectivePlaybackRate: Float,
     onPreviousTrack: () -> Unit,
     onNextTrack: () -> Unit,
     onPreviousChapter: () -> Unit,
     onNextChapter: () -> Unit,
     onSeekRelative: (Double) -> Unit,
     onTogglePlayPause: () -> Unit,
-    onOpenSpeed: () -> Unit,
-    onStop: () -> Unit,
 ) {
     val colors = LocalPcColors.current
     val prevChapterTarget = remember(chapters, displayedPositionMs, skipNavMode) {
@@ -1464,86 +1414,65 @@ private fun TvTransportSection(
             null
         }
     }
-    val showSpeed = TvRemoteFormatters.isPlaybackRateSupported(session)
 
-    Column(
+    Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = if (skipNavMode == TvSkipNavMode.NONE) {
+            Arrangement.spacedBy(24.dp, Alignment.CenterHorizontally)
+        } else {
+            Arrangement.SpaceEvenly
+        },
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = if (skipNavMode == TvSkipNavMode.NONE) {
-                Arrangement.spacedBy(24.dp, Alignment.CenterHorizontally)
-            } else {
-                Arrangement.SpaceEvenly
-            },
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (skipNavMode != TvSkipNavMode.NONE) {
-                val isChapter = skipNavMode == TvSkipNavMode.CHAPTER
-                TvTransportIconButton(
-                    icon = Icons.Rounded.SkipPrevious,
-                    contentDescription = if (isChapter) "Previous chapter" else "Previous episode",
-                    onClick = if (isChapter) onPreviousChapter else onPreviousTrack,
-                    enabled = if (isChapter) session.canSeek && prevChapterTarget != null else true,
-                    tint = colors.text,
-                    iconSize = 26.dp,
-                    visualSize = 44.dp,
-                )
-            }
-
+        if (skipNavMode != TvSkipNavMode.NONE) {
+            val isChapter = skipNavMode == TvSkipNavMode.CHAPTER
             TvTransportIconButton(
-                icon = Icons.Rounded.Replay10,
-                contentDescription = "Rewind 10 seconds",
-                onClick = { onSeekRelative(-10.0) },
-                enabled = session.canSeek,
+                icon = Icons.Rounded.SkipPrevious,
+                contentDescription = if (isChapter) "Previous chapter" else "Previous episode",
+                onClick = if (isChapter) onPreviousChapter else onPreviousTrack,
+                enabled = if (isChapter) session.canSeek && prevChapterTarget != null else true,
                 tint = colors.text,
-                iconSize = 28.dp,
+                iconSize = 26.dp,
                 visualSize = 44.dp,
             )
-
-            PlayPausePrimaryButton(
-                isPaused = session.isPaused,
-                onClick = onTogglePlayPause,
-            )
-
-            TvTransportIconButton(
-                icon = Icons.Rounded.Forward30,
-                contentDescription = "Forward 30 seconds",
-                onClick = { onSeekRelative(30.0) },
-                enabled = session.canSeek,
-                tint = colors.text,
-                iconSize = 28.dp,
-                visualSize = 44.dp,
-            )
-
-            if (skipNavMode != TvSkipNavMode.NONE) {
-                val isChapter = skipNavMode == TvSkipNavMode.CHAPTER
-                TvTransportIconButton(
-                    icon = Icons.Rounded.SkipNext,
-                    contentDescription = if (isChapter) "Next chapter" else "Next episode",
-                    onClick = if (isChapter) onNextChapter else onNextTrack,
-                    enabled = if (isChapter) session.canSeek && nextChapterTarget != null else true,
-                    tint = colors.text,
-                    iconSize = 26.dp,
-                    visualSize = 44.dp,
-                )
-            }
         }
 
-        // Secondary action row: optional Speed pill (only if supported) + lighter destructive Stop pill
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (showSpeed) {
-                TvSpeedPillButton(
-                    rate = effectivePlaybackRate,
-                    onClick = onOpenSpeed,
-                )
-            }
-            TvStopPlaybackButton(onClick = onStop)
+        TvTransportIconButton(
+            icon = Icons.Rounded.Replay10,
+            contentDescription = "Rewind 10 seconds",
+            onClick = { onSeekRelative(-10.0) },
+            enabled = session.canSeek,
+            tint = colors.text,
+            iconSize = 28.dp,
+            visualSize = 44.dp,
+        )
+
+        PlayPausePrimaryButton(
+            isPaused = session.isPaused,
+            onClick = onTogglePlayPause,
+        )
+
+        TvTransportIconButton(
+            icon = Icons.Rounded.Forward30,
+            contentDescription = "Forward 30 seconds",
+            onClick = { onSeekRelative(30.0) },
+            enabled = session.canSeek,
+            tint = colors.text,
+            iconSize = 28.dp,
+            visualSize = 44.dp,
+        )
+
+        if (skipNavMode != TvSkipNavMode.NONE) {
+            val isChapter = skipNavMode == TvSkipNavMode.CHAPTER
+            TvTransportIconButton(
+                icon = Icons.Rounded.SkipNext,
+                contentDescription = if (isChapter) "Next chapter" else "Next episode",
+                onClick = if (isChapter) onNextChapter else onNextTrack,
+                enabled = if (isChapter) session.canSeek && nextChapterTarget != null else true,
+                tint = colors.text,
+                iconSize = 26.dp,
+                visualSize = 44.dp,
+            )
         }
     }
 }
@@ -1603,125 +1532,6 @@ private fun TvTransportIconButton(
 }
 
 @Composable
-private fun TvSpeedPillButton(
-    rate: Float,
-    onClick: () -> Unit,
-) {
-    val colors = LocalPcColors.current
-    val reducedMotion = rememberReducedMotion()
-    val shape = RoundedCornerShape(PcDimens.RadiusPill)
-    val isCustom = kotlin.math.abs(rate - 1.0f) >= 0.01f
-    val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-    val pillBg by animateColorAsState(
-        targetValue = if (isCustom) colors.accentSoft else colors.surface,
-        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
-        label = "tvSpeedPillBg",
-    )
-    val pillBorder by animateColorAsState(
-        targetValue = if (isCustom) colors.accent.copy(alpha = 0.55f) else colors.hairline,
-        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
-        label = "tvSpeedPillBorder",
-    )
-
-    Box(
-        modifier = Modifier
-            .minimumInteractiveComponentSize()
-            .pcPressScale(interactionSource = interactionSource, pressedScale = 0.95f)
-            .pcPointerHand()
-            .clickable(
-                role = Role.Button,
-                interactionSource = interactionSource,
-                indication = null,
-                onClick = onClick,
-            ),
-        contentAlignment = Alignment.Center,
-    ) {
-        Row(
-            modifier = Modifier
-                .height(36.dp)
-                .clip(shape)
-                .background(pillBg)
-                .tvRadialPressOverlay(pressed = pressed, color = colors.accent, maxAlpha = 0.18f)
-                .border(
-                    width = 1.dp,
-                    color = pillBorder,
-                    shape = shape,
-                )
-                .padding(horizontal = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Speed,
-                contentDescription = "Playback speed",
-                tint = if (isCustom) colors.accent else colors.textDim,
-                modifier = Modifier.size(16.dp),
-            )
-            Text(
-                text = WatchPlayerHelpers.formatSpeed(rate),
-                color = if (isCustom) colors.accent else colors.text,
-                style = TabularNumStyle.copy(
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                ),
-                maxLines = 1,
-            )
-        }
-    }
-}
-
-@Composable
-private fun TvStopPlaybackButton(
-    onClick: () -> Unit,
-) {
-    val colors = LocalPcColors.current
-    val shape = RoundedCornerShape(PcDimens.RadiusPill)
-    val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-
-    Box(
-        modifier = Modifier
-            .minimumInteractiveComponentSize()
-            .pcPressScale(interactionSource = interactionSource, pressedScale = 0.95f)
-            .pcPointerHand()
-            .clickable(
-                role = Role.Button,
-                interactionSource = interactionSource,
-                indication = null,
-                onClick = onClick,
-            ),
-        contentAlignment = Alignment.Center,
-    ) {
-        Row(
-            modifier = Modifier
-                .height(36.dp)
-                .clip(shape)
-                .background(colors.surface)
-                .tvRadialPressOverlay(pressed = pressed, color = colors.bad, maxAlpha = 0.20f)
-                .border(1.dp, colors.bad.copy(alpha = 0.45f), shape)
-                .padding(horizontal = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Stop,
-                contentDescription = null,
-                tint = colors.bad,
-                modifier = Modifier.size(16.dp),
-            )
-            Text(
-                text = "Stop playback",
-                color = colors.bad,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-            )
-        }
-    }
-}
-
-@Composable
 private fun PlayPausePrimaryButton(
     isPaused: Boolean,
     onClick: () -> Unit,
@@ -1774,97 +1584,198 @@ private fun PlayPausePrimaryButton(
     }
 }
 
+private fun shortLanguageCode(
+    rawLanguage: String?,
+    displayTitle: String,
+    fallback: String,
+): String {
+    val cleanLang = rawLanguage?.trim()?.lowercase(Locale.US).orEmpty()
+    if (cleanLang.isNotEmpty() && cleanLang != "und" && cleanLang != "unknown") {
+        val base = cleanLang.substringBefore('-').substringBefore('_')
+        val code = when (base) {
+            "en" -> "ENG"
+            "hi" -> "HIN"
+            "ja", "jp" -> "JPN"
+            "es" -> "SPA"
+            "fr" -> "FRE"
+            "de" -> "GER"
+            "ko" -> "KOR"
+            "zh" -> "CHI"
+            "it" -> "ITA"
+            "pt" -> "POR"
+            "ru" -> "RUS"
+            "ar" -> "ARA"
+            "ta" -> "TAM"
+            "te" -> "TEL"
+            else -> base.take(3).uppercase(Locale.US)
+        }
+        if (code.isNotEmpty()) return code
+    }
+    val firstWord = displayTitle.trim()
+        .split(Regex("""[\s\-·|,()\[\]/]+"""))
+        .firstOrNull { it.length >= 2 && it.all(Char::isLetter) && !it.equals("und", ignoreCase = true) }
+    if (firstWord != null) {
+        return when (firstWord.lowercase(Locale.US)) {
+            "english" -> "ENG"
+            "hindi" -> "HIN"
+            "japanese" -> "JPN"
+            "spanish" -> "SPA"
+            "french" -> "FRE"
+            "german" -> "GER"
+            "korean" -> "KOR"
+            "chinese", "mandarin" -> "CHI"
+            "italian" -> "ITA"
+            "portuguese" -> "POR"
+            "russian" -> "RUS"
+            "arabic" -> "ARA"
+            "tamil" -> "TAM"
+            "telugu" -> "TEL"
+            else -> firstWord.take(3).uppercase(Locale.US)
+        }
+    }
+    return fallback
+}
+
 @Composable
-private fun TvTracksRow(
+private fun TvUtilityRow(
     session: TvSessionResponse,
     subtitleSearchAvailable: Boolean,
+    effectivePlaybackRate: Float,
     onOpenAudio: () -> Unit,
     onOpenSubtitles: () -> Unit,
+    onOpenSpeed: () -> Unit,
+    onStop: () -> Unit,
 ) {
-    val colors = LocalPcColors.current
     val audioEnabled = session.audioTracks.isNotEmpty() &&
         TvRemoteFormatters.supportsCommand(session, "SetAudioStreamIndex")
     val subtitlesEnabled = TvRemoteFormatters.supportsCommand(session, "SetSubtitleStreamIndex") &&
         (session.subtitleTracks.isNotEmpty() || subtitleSearchAvailable)
     val subtitleActive = (session.subtitleStreamIndex ?: -1) >= 0
+    val showSpeed = TvRemoteFormatters.isPlaybackRateSupported(session)
+
+    val activeAudioTrack = session.audioStreamIndex?.let { idx ->
+        session.audioTracks.firstOrNull { it.index == idx }
+    } ?: session.audioTracks.firstOrNull { it.isDefault } ?: session.audioTracks.firstOrNull()
+    val audioLabel = if (activeAudioTrack != null) {
+        shortLanguageCode(activeAudioTrack.language, activeAudioTrack.displayTitle, "Audio")
+    } else {
+        "Audio"
+    }
+
+    val activeSubTrack = session.subtitleStreamIndex?.takeIf { it >= 0 }?.let { idx ->
+        session.subtitleTracks.firstOrNull { it.index == idx }
+    }
+    val subtitleLabel = if (!subtitleActive) {
+        "Off"
+    } else if (activeSubTrack != null) {
+        shortLanguageCode(activeSubTrack.language, activeSubTrack.displayTitle, "On")
+    } else {
+        "On"
+    }
+
+    val speedLabel = WatchPlayerHelpers.formatSpeed(effectivePlaybackRate).replace('x', '×')
 
     Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(56.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        TvTrackSummaryCard(
-            label = "Audio",
-            value = TvRemoteFormatters.activeAudioLabel(session),
+        TvUtilityCell(
             icon = Icons.Rounded.Audiotrack,
-            valueColor = colors.text,
+            label = audioLabel,
+            contentDescription = "Audio track",
             enabled = audioEnabled,
             onClick = onOpenAudio,
             modifier = Modifier.weight(1f),
         )
-        TvTrackSummaryCard(
-            label = "Subtitles",
-            value = TvRemoteFormatters.activeSubtitleLabel(session),
+        TvUtilityCell(
             icon = if (subtitleActive) Icons.Rounded.Subtitles else Icons.Rounded.SubtitlesOff,
-            valueColor = if (subtitleActive) colors.accent else colors.textDim,
+            label = subtitleLabel,
+            contentDescription = "Subtitles",
             enabled = subtitlesEnabled,
             onClick = onOpenSubtitles,
+            modifier = Modifier.weight(1f),
+        )
+        if (showSpeed) {
+            TvUtilityCell(
+                icon = Icons.Rounded.Speed,
+                label = speedLabel,
+                contentDescription = "Playback speed",
+                enabled = true,
+                tabular = true,
+                onClick = onOpenSpeed,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        TvUtilityCell(
+            icon = Icons.Rounded.Stop,
+            label = "Stop",
+            contentDescription = "Stop playback",
+            enabled = true,
+            onClick = onStop,
             modifier = Modifier.weight(1f),
         )
     }
 }
 
 @Composable
-private fun TvTrackSummaryCard(
-    label: String,
-    value: String,
+private fun TvUtilityCell(
     icon: ImageVector,
-    valueColor: Color,
+    label: String,
+    contentDescription: String,
     enabled: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    tabularValue: Boolean = false,
+    tabular: Boolean = false,
 ) {
     val colors = LocalPcColors.current
-    val type = LocalPcType.current
-    PcCard(
-        modifier = modifier.alpha(if (enabled) 1f else 0.5f),
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 11.dp),
-        onClick = if (enabled) onClick else null,
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(9.dp),
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = colors.textDim,
-                modifier = Modifier.size(18.dp),
+    val interactionSource = remember { MutableInteractionSource() }
+    val fg = if (enabled) colors.textDim else colors.textFaint
+    Column(
+        modifier = modifier
+            .height(56.dp)
+            .pcPressScale(
+                interactionSource = interactionSource,
+                pressedScale = 0.94f,
+                enabled = enabled,
             )
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                Text(
-                    text = label,
-                    color = colors.textFaint,
-                    style = type.micro,
-                    maxLines = 1,
+            .clip(RoundedCornerShape(12.dp))
+            .pcPointerHand(enabled = enabled)
+            .clickable(
+                enabled = enabled,
+                role = Role.Button,
+                interactionSource = interactionSource,
+                indication = ripple(),
+                onClick = onClick,
+            ),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = fg,
+            modifier = Modifier.size(20.dp),
+        )
+        Text(
+            text = label,
+            color = fg,
+            style = if (tabular) {
+                TabularNumStyle.copy(
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
                 )
-                Text(
-                    text = value,
-                    color = valueColor,
-                    style = if (tabularValue) {
-                        type.cardTitle.copy(fontSize = 13.5.sp).tabular()
-                    } else {
-                        type.cardTitle.copy(fontSize = 13.5.sp)
-                    },
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+            } else {
+                LocalPcType.current.micro.copy(
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = fg,
                 )
-            }
-        }
+            },
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -1876,122 +1787,76 @@ private fun TvVolumeCard(
     onVolumeUp: () -> Unit,
 ) {
     val colors = LocalPcColors.current
-    val type = LocalPcType.current
     val volDownEnabled = TvRemoteFormatters.supportsCommand(session, "VolumeDown")
     val muteEnabled = TvRemoteFormatters.supportsCommand(session, "ToggleMute")
     val volUpEnabled = TvRemoteFormatters.supportsCommand(session, "VolumeUp")
     val reportedLevel = session.volumeLevel
 
     PcCard(
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+        contentPadding = PaddingValues(horizontal = 16.dp),
     ) {
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(56.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.weight(1f),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
                     text = "Volume",
                     color = colors.text,
-                    style = type.cardTitle,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
                 )
-                when {
-                    session.isMuted -> {
-                        Text(
-                            text = "Muted",
-                            color = colors.warn,
-                            style = type.caption.copy(fontWeight = FontWeight.Medium),
-                        )
-                    }
-                    reportedLevel != null -> {
-                        RollingNumberText(
-                            text = "$reportedLevel%",
-                            color = colors.textDim,
-                            style = TabularNumStyle.copy(
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
-                            ),
-                            label = "tvVolumePct",
-                        )
-                    }
+                val valueText = when {
+                    session.isMuted -> "Muted"
+                    reportedLevel != null -> "$reportedLevel%"
+                    else -> null
                 }
-            }
-
-            if (reportedLevel != null) {
-                val reducedMotion = rememberReducedMotion()
-                val targetFrac = (reportedLevel / 100f).coerceIn(0f, 1f)
-                val animatedFrac by animateFloatAsState(
-                    targetValue = targetFrac,
-                    animationSpec = PcMotion.floatSpec(PcMotion.MeterDuration, reducedMotion),
-                    label = "tvVolumeBarFrac",
-                )
-                val barFillColor by animateColorAsState(
-                    targetValue = if (session.isMuted) colors.textFaint else colors.accent,
-                    animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
-                    label = "tvVolumeBarColor",
-                )
-                Canvas(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(4.dp),
-                ) {
-                    val corner = CornerRadius(size.height / 2f, size.height / 2f)
-                    drawRoundRect(
-                        color = colors.meterTrack,
-                        topLeft = Offset.Zero,
-                        size = size,
-                        cornerRadius = corner,
+                if (valueText != null) {
+                    RollingNumberText(
+                        text = valueText,
+                        color = colors.textDim,
+                        style = TabularNumStyle.copy(
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Normal,
+                        ),
+                        label = "tvVolumePct",
                     )
-                    if (animatedFrac > 0.001f) {
-                        drawRoundRect(
-                            color = barFillColor,
-                            topLeft = Offset.Zero,
-                            size = Size(size.width * animatedFrac, size.height),
-                            cornerRadius = corner,
-                        )
-                    }
                 }
             }
 
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                TvVolumeStepButton(
+                TvGhostIconButton(
                     icon = Icons.Rounded.Remove,
-                    label = "Down",
                     contentDescription = "Volume down",
                     enabled = volDownEnabled,
                     onClick = onVolumeDown,
-                    modifier = Modifier.weight(1f),
                 )
-                TvVolumeStepButton(
+                TvGhostIconButton(
                     icon = if (session.isMuted) {
                         Icons.AutoMirrored.Rounded.VolumeOff
                     } else {
                         Icons.AutoMirrored.Rounded.VolumeUp
                     },
-                    label = if (session.isMuted) "Muted" else "Mute",
                     contentDescription = if (session.isMuted) "Unmute" else "Mute",
                     enabled = muteEnabled,
-                    highlighted = session.isMuted,
-                    highlightBg = colors.warnSoft,
-                    highlightFg = colors.warn,
                     onClick = onToggleMute,
-                    modifier = Modifier.weight(1f),
                 )
-                TvVolumeStepButton(
+                TvGhostIconButton(
                     icon = Icons.Rounded.Add,
-                    label = "Up",
                     contentDescription = "Volume up",
                     enabled = volUpEnabled,
                     onClick = onVolumeUp,
-                    modifier = Modifier.weight(1f),
                 )
             }
         }
@@ -1999,59 +1864,23 @@ private fun TvVolumeCard(
 }
 
 @Composable
-private fun TvVolumeStepButton(
+private fun TvGhostIconButton(
     icon: ImageVector,
-    label: String,
     contentDescription: String,
     enabled: Boolean,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    highlighted: Boolean = false,
-    highlightBg: Color = Color.Transparent,
-    highlightFg: Color = Color.Unspecified,
 ) {
     val colors = LocalPcColors.current
-    val reducedMotion = rememberReducedMotion()
-    val shape = RoundedCornerShape(PcDimens.RadiusMd)
-    val targetBg = when {
-        !enabled -> colors.surfaceRaised.copy(alpha = 0.5f)
-        highlighted -> highlightBg
-        else -> colors.surfaceRaised
-    }
-    val targetFg = when {
-        !enabled -> colors.textFaint
-        highlighted && highlightFg != Color.Unspecified -> highlightFg
-        else -> colors.text
-    }
-    val bg by animateColorAsState(
-        targetValue = targetBg,
-        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
-        label = "tvVolStepBg",
-    )
-    val fg by animateColorAsState(
-        targetValue = targetFg,
-        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
-        label = "tvVolStepFg",
-    )
     val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-    val radialAccent = if (highlighted && highlightFg != Color.Unspecified) highlightFg else colors.accent
-
-    Row(
-        modifier = modifier
+    Box(
+        modifier = Modifier
+            .size(40.dp)
             .pcPressScale(
                 interactionSource = interactionSource,
-                pressedScale = 0.94f,
+                pressedScale = 0.92f,
                 enabled = enabled,
             )
-            .height(44.dp)
-            .clip(shape)
-            .background(bg)
-            .tvRadialPressOverlay(
-                pressed = enabled && pressed,
-                color = radialAccent,
-                maxAlpha = 0.22f,
-            )
+            .clip(CircleShape)
             .pcPointerHand(enabled = enabled)
             .clickable(
                 enabled = enabled,
@@ -2059,43 +1888,98 @@ private fun TvVolumeStepButton(
                 interactionSource = interactionSource,
                 indication = ripple(),
                 onClick = onClick,
-            )
-            .padding(horizontal = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+            ),
+        contentAlignment = Alignment.Center,
     ) {
-        AnimatedContent(
-            targetState = icon,
-            transitionSpec = {
-                if (reducedMotion) {
-                    EnterTransition.None togetherWith ExitTransition.None
-                } else {
-                    (scaleIn(
-                        initialScale = 0.78f,
-                        animationSpec = PcMotion.springSnappy(),
-                    ) + fadeIn(tween(PcMotion.FadeFast))) togetherWith
-                        (scaleOut(
-                            targetScale = 0.82f,
-                            animationSpec = tween(100),
-                        ) + fadeOut(tween(100)))
-                }
-            },
-            label = "tvVolStepIcon",
-        ) { targetIcon ->
-            Icon(
-                imageVector = targetIcon,
-                contentDescription = contentDescription,
-                tint = fg,
-                modifier = Modifier.size(18.dp),
-            )
-        }
-        Text(
-            text = label,
-            color = fg,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = if (enabled) colors.text else colors.textFaint,
+            modifier = Modifier.size(20.dp),
         )
+    }
+}
+
+@Composable
+private fun TvRoomRow(
+    group: SyncPlayOpenGroup,
+    voiceState: VoiceCallUiState,
+    onJoinVoice: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalPcColors.current
+    val inThisRoomVoice = voiceState.isInRoom(group.groupId)
+    val others = group.participants
+        .filterNot { it.equals(voiceState.selfUserName, ignoreCase = true) }
+        .map { SyncPlayHelpers.formatDisplayName(it) }
+        .distinct()
+    val titleText = if (others.isNotEmpty()) {
+        "With ${others.joinToString(", ")}"
+    } else {
+        group.groupName.ifBlank { "Watching together" }
+    }
+    val stateLabel = when (group.parsedState) {
+        SyncPlayGroupState.PLAYING -> "Playing"
+        SyncPlayGroupState.PAUSED -> "Paused"
+        SyncPlayGroupState.WAITING -> "Waiting"
+        SyncPlayGroupState.IDLE -> "Idle"
+    }
+    val subtitleText = when {
+        inThisRoomVoice -> "In voice"
+        group.voicePeers.isNotEmpty() -> SyncPlayHelpers.formatVoicePresenceLabel(group.voicePeers) ?: stateLabel
+        else -> stateLabel
+    }
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        PcSectionLabel(label = "Watching together")
+        PcCard(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 36.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (group.participants.isNotEmpty()) {
+                    SyncPlayAvatarStack(
+                        group = group,
+                        voiceState = voiceState,
+                        avatarSize = 24.dp,
+                        overlap = (-6).dp,
+                    )
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = titleText,
+                        color = colors.text,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = subtitleText,
+                        color = colors.textDim,
+                        fontSize = 12.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (!voiceState.isActive && onJoinVoice != null) {
+                    SyncPlaySubtleActionButton(
+                        label = "Join voice",
+                        icon = Icons.Rounded.Mic,
+                        onClick = onJoinVoice,
+                    )
+                }
+            }
+        }
     }
 }
 

@@ -13,20 +13,18 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -47,6 +45,7 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Cast
+import androidx.compose.material.icons.rounded.Gamepad
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -59,6 +58,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.SmartDisplay
+import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -72,6 +72,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -79,6 +80,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -94,6 +96,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.neekhar.pccontrol.core.theme.LocalPcColors
@@ -110,7 +113,6 @@ import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcMotion
 import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
-import com.neekhar.pccontrol.core.ui.PcSegmentedControl
 import com.neekhar.pccontrol.core.ui.PcStatusDot
 import com.neekhar.pccontrol.core.ui.PcTone
 import com.neekhar.pccontrol.core.ui.pcPointerHand
@@ -172,9 +174,9 @@ fun ProjectorRemotePanel(
     var textInput by remember { mutableStateOf("") }
     var pinInput by remember { mutableStateOf("") }
     var showUnpairDialog by remember { mutableStateOf(false) }
+    var firstTrackpadUse by rememberSaveable { mutableStateOf(true) }
 
     val paired = remoteStatus?.paired == true
-    val connected = remoteStatus?.connected == true
     val pairingActive = remoteStatus?.pairingActive == true
     val imeActive = remoteStatus?.imeActive == true
 
@@ -257,30 +259,28 @@ fun ProjectorRemotePanel(
             )
         }
 
-        // 2. D-pad / Trackpad segmented toggle
-        PcSegmentedControl(
-            options = listOf("D-pad", "Trackpad"),
-            selectedIndex = if (inputMode == ProjectorRemoteInputMode.DPAD) 0 else 1,
-            onSelect = { idx ->
-                onSelectInputMode(
-                    if (idx == 0) ProjectorRemoteInputMode.DPAD else ProjectorRemoteInputMode.TRACKPAD,
-                )
-            },
-        )
-
-        // 3. Tactile D-pad or Trackpad surface
-        PcContentCrossfade(
-            targetState = inputMode,
-            label = "projectorInputModeCrossfade",
-        ) { mode ->
-            if (mode == ProjectorRemoteInputMode.DPAD) {
-                ProjectorDpadCard(
-                    onSendKey = onSendKey,
-                )
-            } else {
-                ProjectorTrackpadCard(
-                    onSendKey = onSendKey,
-                )
+        // 2. Tactile D-pad or Trackpad surface (with inline top-right mode toggle)
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val surfaceSize = maxWidth.coerceAtMost(300.dp)
+            PcContentCrossfade(
+                targetState = inputMode,
+                label = "projectorInputModeCrossfade",
+            ) { mode ->
+                if (mode == ProjectorRemoteInputMode.DPAD) {
+                    ProjectorDpadSurface(
+                        diameter = surfaceSize,
+                        onSendKey = onSendKey,
+                        onSwitchToTrackpad = { onSelectInputMode(ProjectorRemoteInputMode.TRACKPAD) },
+                    )
+                } else {
+                    ProjectorTrackpadCard(
+                        height = surfaceSize,
+                        showHint = paired && firstTrackpadUse,
+                        onFirstUse = { firstTrackpadUse = false },
+                        onSendKey = onSendKey,
+                        onSwitchToDpad = { onSelectInputMode(ProjectorRemoteInputMode.DPAD) },
+                    )
+                }
             }
         }
 
@@ -317,41 +317,18 @@ fun ProjectorRemotePanel(
             )
         }
 
-        // 6. Quick App Launcher Pills
+        // 6. Quick App Launcher Tiles
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            PcSectionLabel(
-                label = if (paired && connected && !remoteStatus?.currentAppLabel.isNullOrBlank()) {
-                    "Quick launch · Now in ${remoteStatus?.currentAppLabel}"
-                } else {
-                    "Quick launch"
-                },
-            )
+            PcSectionLabel(label = "Apps")
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                val reducedMotion = rememberReducedMotion()
                 val activePkg = remoteStatus?.currentApp?.trim()?.lowercase()
                 QUICK_LAUNCH_APPS.forEach { app ->
                     val isActive = activePkg != null && app.packages.any { it.equals(activePkg, ignoreCase = true) }
                     val isLaunching = launchingApp == app.id
                     val appInteraction = remember(app.id) { MutableInteractionSource() }
-                    val appPressed by appInteraction.collectIsPressedAsState()
-                    val bg by animateColorAsState(
-                        targetValue = if (isActive) colors.accentSoft else colors.surface,
-                        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
-                        label = "quickLaunchBg",
-                    )
-                    val borderColor by animateColorAsState(
-                        targetValue = if (isActive) colors.accent.copy(alpha = 0.45f) else colors.hairline,
-                        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
-                        label = "quickLaunchBorder",
-                    )
-                    val contentTint by animateColorAsState(
-                        targetValue = if (isActive) colors.accent else colors.text,
-                        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
-                        label = "quickLaunchTint",
-                    )
                     Row(
                         modifier = Modifier
                             .weight(1f)
@@ -360,11 +337,9 @@ fun ProjectorRemotePanel(
                                 pressedScale = 0.96f,
                                 enabled = launchingApp == null,
                             )
-                            .defaultMinSize(minHeight = 48.dp)
-                            .clip(RoundedCornerShape(PcDimens.RadiusLg))
-                            .background(bg)
-                            .tvRadialPressOverlay(pressed = appPressed, color = colors.accent, maxAlpha = 0.16f)
-                            .border(0.5.dp, borderColor, RoundedCornerShape(PcDimens.RadiusLg))
+                            .height(48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(colors.surface)
                             .pcPointerHand()
                             .clickable(
                                 enabled = launchingApp == null,
@@ -374,7 +349,7 @@ fun ProjectorRemotePanel(
                             ) {
                                 onLaunchApp(app.id)
                             }
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                            .padding(horizontal = 14.dp),
                         horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -385,17 +360,26 @@ fun ProjectorRemotePanel(
                                 modifier = Modifier.size(15.dp),
                             )
                         } else {
+                            if (isActive) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(colors.accent),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                            }
                             Icon(
                                 imageVector = app.icon,
                                 contentDescription = app.label,
-                                tint = if (isActive) colors.accent else colors.textDim,
+                                tint = colors.textDim,
                                 modifier = Modifier.size(17.dp),
                             )
                         }
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = app.label,
-                            color = contentTint,
+                            color = if (isActive) colors.text else colors.textDim,
                             fontSize = 13.5.sp,
                             fontWeight = FontWeight.Medium,
                             maxLines = 1,
@@ -423,7 +407,6 @@ private fun ProjectorConnectionHeaderCard(
 ) {
     val colors = LocalPcColors.current
     val paired = remoteStatus?.paired == true
-    val connected = remoteStatus?.connected == true
     val pairingActive = remoteStatus?.pairingActive == true
 
     val (dotTone, statusLabel) = when {
@@ -601,76 +584,118 @@ private fun ProjectorConnectionHeaderCard(
 }
 
 @Composable
-private fun ProjectorDpadCard(
-    onSendKey: (key: String, direction: String) -> Unit,
+private fun InputModeToggleIcon(
+    icon: ImageVector,
+    contentDescription: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val colors = LocalPcColors.current
-    PcCard(contentPadding = PaddingValues(vertical = 20.dp, horizontal = 16.dp)) {
+    val interaction = remember { MutableInteractionSource() }
+    Box(
+        modifier = modifier
+            .size(36.dp)
+            .pcPressScale(interactionSource = interaction, pressedScale = 0.92f)
+            .clip(CircleShape)
+            .pcPointerHand()
+            .clickable(
+                role = Role.Button,
+                interactionSource = interaction,
+                indication = ripple(),
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = colors.textDim,
+            modifier = Modifier.size(20.dp),
+        )
+    }
+}
+
+@Composable
+private fun ProjectorDpadSurface(
+    diameter: Dp,
+    onSendKey: (key: String, direction: String) -> Unit,
+    onSwitchToTrackpad: () -> Unit,
+) {
+    val colors = LocalPcColors.current
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(diameter),
+        contentAlignment = Alignment.Center,
+    ) {
+        // Circular tactile D-pad sitting directly on bg (surface fill, no outer card or border)
         Box(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .size(diameter)
+                .clip(CircleShape)
+                .background(colors.surface),
             contentAlignment = Alignment.Center,
         ) {
-            // Outer circular tactile D-pad ring
-            Box(
+            // Up
+            DpadDirectionTarget(
+                keyCode = "DPAD_UP",
+                icon = Icons.Rounded.KeyboardArrowUp,
+                contentDescription = "Up",
+                onSendKey = onSendKey,
                 modifier = Modifier
-                    .size(248.dp)
-                    .clip(CircleShape)
-                    .background(colors.surfaceRaised)
-                    .border(0.5.dp, colors.hairline, CircleShape),
-                contentAlignment = Alignment.Center,
-            ) {
-                // Up
-                DpadDirectionTarget(
-                    keyCode = "DPAD_UP",
-                    icon = Icons.Rounded.KeyboardArrowUp,
-                    contentDescription = "Up",
-                    onSendKey = onSendKey,
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = 8.dp)
-                        .size(width = 104.dp, height = 68.dp),
-                )
-                // Down
-                DpadDirectionTarget(
-                    keyCode = "DPAD_DOWN",
-                    icon = Icons.Rounded.KeyboardArrowDown,
-                    contentDescription = "Down",
-                    onSendKey = onSendKey,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 8.dp)
-                        .size(width = 104.dp, height = 68.dp),
-                )
-                // Left
-                DpadDirectionTarget(
-                    keyCode = "DPAD_LEFT",
-                    icon = Icons.Rounded.KeyboardArrowLeft,
-                    contentDescription = "Left",
-                    onSendKey = onSendKey,
-                    modifier = Modifier
-                        .align(Alignment.CenterStart)
-                        .padding(start = 8.dp)
-                        .size(width = 68.dp, height = 104.dp),
-                )
-                // Right
-                DpadDirectionTarget(
-                    keyCode = "DPAD_RIGHT",
-                    icon = Icons.Rounded.KeyboardArrowRight,
-                    contentDescription = "Right",
-                    onSendKey = onSendKey,
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .padding(end = 8.dp)
-                        .size(width = 68.dp, height = 104.dp),
-                )
+                    .align(Alignment.TopCenter)
+                    .padding(top = 10.dp)
+                    .size(width = 112.dp, height = 74.dp),
+            )
+            // Down
+            DpadDirectionTarget(
+                keyCode = "DPAD_DOWN",
+                icon = Icons.Rounded.KeyboardArrowDown,
+                contentDescription = "Down",
+                onSendKey = onSendKey,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 10.dp)
+                    .size(width = 112.dp, height = 74.dp),
+            )
+            // Left
+            DpadDirectionTarget(
+                keyCode = "DPAD_LEFT",
+                icon = Icons.Rounded.KeyboardArrowLeft,
+                contentDescription = "Left",
+                onSendKey = onSendKey,
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(start = 10.dp)
+                    .size(width = 74.dp, height = 112.dp),
+            )
+            // Right
+            DpadDirectionTarget(
+                keyCode = "DPAD_RIGHT",
+                icon = Icons.Rounded.KeyboardArrowRight,
+                contentDescription = "Right",
+                onSendKey = onSendKey,
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 10.dp)
+                    .size(width = 74.dp, height = 112.dp),
+            )
 
-                // Center OK button
-                DpadCenterOkButton(
-                    onSendKey = onSendKey,
-                    modifier = Modifier.size(86.dp),
-                )
-            }
+            // Center OK button
+            DpadCenterOkButton(
+                onSendKey = onSendKey,
+                modifier = Modifier.size(92.dp),
+            )
         }
+
+        InputModeToggleIcon(
+            icon = Icons.Rounded.TouchApp,
+            contentDescription = "Use trackpad",
+            onClick = onSwitchToTrackpad,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(8.dp),
+        )
     }
 }
 
@@ -786,14 +811,9 @@ private fun DpadCenterOkButton(
         label = "dpadOkScale",
     )
     val bgColor by animateColorAsState(
-        targetValue = if (pressed) colors.accentSoft else colors.surface,
+        targetValue = if (pressed) colors.accentSoft else colors.surfaceRaised,
         animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
         label = "dpadOkBg",
-    )
-    val borderColor by animateColorAsState(
-        targetValue = if (pressed) colors.accent else colors.hairline,
-        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
-        label = "dpadOkBorder",
     )
     val labelColor by animateColorAsState(
         targetValue = if (pressed) colors.accent else colors.text,
@@ -810,11 +830,6 @@ private fun DpadCenterOkButton(
             .clip(CircleShape)
             .background(bgColor)
             .tvRadialPressOverlay(pressed = pressed, color = colors.accent, maxAlpha = 0.28f)
-            .border(
-                width = if (pressed) 1.dp else 0.75.dp,
-                color = borderColor,
-                shape = CircleShape,
-            )
             .pcPointerHand()
             .pointerInput("DPAD_CENTER") {
                 awaitEachGesture {
@@ -855,7 +870,11 @@ private fun DpadCenterOkButton(
 
 @Composable
 private fun ProjectorTrackpadCard(
+    height: Dp,
+    showHint: Boolean,
+    onFirstUse: () -> Unit,
     onSendKey: (key: String, direction: String) -> Unit,
+    onSwitchToDpad: () -> Unit,
 ) {
     val colors = LocalPcColors.current
     val haptic = LocalHapticFeedback.current
@@ -863,6 +882,7 @@ private fun ProjectorTrackpadCard(
     val swipeStepPx = remember(density) { with(density) { 40.dp.toPx() } }
     val tapSlopPx = remember(density) { with(density) { 12.dp.toPx() } }
     val currentOnSendKey by rememberUpdatedState(onSendKey)
+    val currentOnFirstUse by rememberUpdatedState(onFirstUse)
 
     var feedbackLabel by remember { mutableStateOf<String?>(null) }
     var feedbackSeq by remember { mutableStateOf(0) }
@@ -874,14 +894,16 @@ private fun ProjectorTrackpadCard(
         }
     }
 
-    PcCard(contentPadding = PaddingValues(14.dp)) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(height)
+            .clip(RoundedCornerShape(PcDimens.RadiusLg))
+            .background(colors.surface),
+    ) {
         Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .height(236.dp)
-                .clip(RoundedCornerShape(PcDimens.RadiusMd))
-                .background(colors.surfaceRaised)
-                .border(0.5.dp, colors.hairline, RoundedCornerShape(PcDimens.RadiusMd))
+                .fillMaxSize()
                 .pointerInput(swipeStepPx, tapSlopPx) {
                     awaitEachGesture {
                         val firstDown = awaitFirstDown(requireUnconsumed = false)
@@ -926,6 +948,7 @@ private fun ProjectorTrackpadCard(
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     feedbackLabel = label
                                     feedbackSeq += 1
+                                    currentOnFirstUse()
                                     currentOnSendKey(dirKey, "SHORT")
                                 }
                             }
@@ -936,11 +959,13 @@ private fun ProjectorTrackpadCard(
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 feedbackLabel = "Back"
                                 feedbackSeq += 1
+                                currentOnFirstUse()
                                 currentOnSendKey("BACK", "SHORT")
                             } else if (totalDistX < tapSlopPx && totalDistY < tapSlopPx) {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 feedbackLabel = "OK"
                                 feedbackSeq += 1
+                                currentOnFirstUse()
                                 currentOnSendKey("DPAD_CENTER", "SHORT")
                             }
                         }
@@ -959,14 +984,25 @@ private fun ProjectorTrackpadCard(
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Medium,
                 )
-                Text(
-                    text = "Swipe to navigate · Tap for OK · Two-finger tap for Back",
-                    color = colors.textFaint,
-                    fontSize = 12.sp,
-                    textAlign = TextAlign.Center,
-                )
+                if (showHint) {
+                    Text(
+                        text = "Swipe to navigate · Tap for OK · Two-finger tap for Back",
+                        color = colors.textFaint,
+                        fontSize = 12.sp,
+                        textAlign = TextAlign.Center,
+                    )
+                }
             }
         }
+
+        InputModeToggleIcon(
+            icon = Icons.Rounded.Gamepad,
+            contentDescription = "Use D-pad",
+            onClick = onSwitchToDpad,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(8.dp),
+        )
     }
 }
 
@@ -984,41 +1020,59 @@ private fun ProjectorHardwareRow(
     val haptic = LocalHapticFeedback.current
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        // Spacious primary row: Back · Home · Play/Pause
+        // Row A: 4 equal circular 52dp buttons (Back · Home · Play/Pause · Keyboard)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            RemoteActionTile(
-                icon = Icons.AutoMirrored.Rounded.ArrowBack,
-                label = "Back",
-                onClick = {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    onSendKey("BACK", "SHORT")
-                },
-                modifier = Modifier.weight(1f),
-            )
-            RemoteActionTile(
-                icon = Icons.Rounded.Home,
-                label = "Home",
-                onClick = {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    onSendKey("HOME", "SHORT")
-                },
-                modifier = Modifier.weight(1f),
-            )
-            RemoteActionTile(
-                icon = Icons.Rounded.PlayArrow,
-                label = "Play/Pause",
-                onClick = {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    onSendKey("MEDIA_PLAY_PAUSE", "SHORT")
-                },
-                modifier = Modifier.weight(1f),
-            )
+            Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                RemoteCircleButton(
+                    icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = "Back",
+                    tint = colors.text,
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onSendKey("BACK", "SHORT")
+                    },
+                )
+            }
+            Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                RemoteCircleButton(
+                    icon = Icons.Rounded.Home,
+                    contentDescription = "Home",
+                    tint = colors.text,
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onSendKey("HOME", "SHORT")
+                    },
+                )
+            }
+            Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                RemoteCircleButton(
+                    icon = Icons.Rounded.PlayArrow,
+                    contentDescription = "Play/Pause",
+                    tint = colors.text,
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onSendKey("MEDIA_PLAY_PAUSE", "SHORT")
+                    },
+                )
+            }
+            Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                RemoteCircleButton(
+                    icon = Icons.Rounded.Keyboard,
+                    contentDescription = "Keyboard",
+                    tint = if (keyboardOpen) colors.accent else colors.text,
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onToggleKeyboard()
+                    },
+                )
+            }
         }
 
-        // Clean Volume (- / Mute / +) pill + Keyboard & Power buttons
+        // Row B: Volume rocker pill (− | mute | +) + Power circular 52dp button
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1026,11 +1080,10 @@ private fun ProjectorHardwareRow(
         ) {
             Row(
                 modifier = Modifier
-                    .weight(1f)
-                    .height(54.dp)
-                    .clip(RoundedCornerShape(PcDimens.RadiusLg))
-                    .background(colors.surface)
-                    .border(0.5.dp, colors.hairline, RoundedCornerShape(PcDimens.RadiusLg)),
+                    .weight(3f)
+                    .height(52.dp)
+                    .clip(CircleShape)
+                    .background(colors.surface),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 VolumePillRepeatableSegment(
@@ -1043,30 +1096,22 @@ private fun ProjectorHardwareRow(
                         .fillMaxHeight(),
                 )
                 VerticalDivider(
-                    modifier = Modifier.height(24.dp),
+                    modifier = Modifier.height(22.dp),
                     thickness = 0.5.dp,
                     color = colors.hairline,
                 )
                 val muteInteraction = remember { MutableInteractionSource() }
-                val mutePressed by muteInteraction.collectIsPressedAsState()
                 val reducedMotion = rememberReducedMotion()
-                val muteBg by animateColorAsState(
-                    targetValue = if (isMuted) colors.accentSoft else colors.surface,
-                    animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
-                    label = "projMuteBg",
-                )
                 val muteTint by animateColorAsState(
-                    targetValue = if (isMuted) colors.accent else colors.textDim,
+                    targetValue = if (isMuted) colors.bad else colors.text,
                     animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
                     label = "projMuteTint",
                 )
                 Box(
                     modifier = Modifier
-                        .weight(0.9f)
+                        .weight(1f)
                         .fillMaxHeight()
                         .pcPressScale(interactionSource = muteInteraction, pressedScale = 0.94f)
-                        .background(muteBg)
-                        .tvRadialPressOverlay(pressed = mutePressed, color = colors.accent, maxAlpha = 0.22f)
                         .pcPointerHand()
                         .clickable(
                             role = Role.Button,
@@ -1100,12 +1145,12 @@ private fun ProjectorHardwareRow(
                             imageVector = if (muted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
                             contentDescription = if (muted) "Unmute" else "Mute",
                             tint = muteTint,
-                            modifier = Modifier.size(20.dp),
+                            modifier = Modifier.size(22.dp),
                         )
                     }
                 }
                 VerticalDivider(
-                    modifier = Modifier.height(24.dp),
+                    modifier = Modifier.height(22.dp),
                     thickness = 0.5.dp,
                     color = colors.hairline,
                 )
@@ -1120,71 +1165,43 @@ private fun ProjectorHardwareRow(
                 )
             }
 
-            RemoteCompactIconButton(
-                icon = Icons.Rounded.Keyboard,
-                contentDescription = "Keyboard",
-                highlighted = keyboardOpen,
-                onClick = {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    onToggleKeyboard()
-                },
-            )
-
-            RemoteCompactIconButton(
-                icon = Icons.Rounded.PowerSettingsNew,
-                contentDescription = if (projectorIsOn) "Turn projector off" else "Turn projector on",
-                highlighted = projectorIsOn,
-                busy = projectorPowerBusy,
-                onClick = {
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    onTogglePower()
-                },
-            )
+            Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                RemoteCircleButton(
+                    icon = Icons.Rounded.PowerSettingsNew,
+                    contentDescription = if (projectorIsOn) "Turn projector off" else "Turn projector on",
+                    tint = if (projectorIsOn) colors.accent else colors.textDim,
+                    busy = projectorPowerBusy,
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onTogglePower()
+                    },
+                )
+            }
         }
     }
 }
 
 @Composable
-private fun RemoteCompactIconButton(
+private fun RemoteCircleButton(
     icon: ImageVector,
     contentDescription: String,
+    tint: Color,
     onClick: () -> Unit,
-    highlighted: Boolean = false,
     busy: Boolean = false,
 ) {
     val colors = LocalPcColors.current
-    val reducedMotion = rememberReducedMotion()
     val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-    val bg by animateColorAsState(
-        targetValue = if (highlighted) colors.accentSoft else colors.surface,
-        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
-        label = "remoteCompactBg",
-    )
-    val border by animateColorAsState(
-        targetValue = if (highlighted) colors.accent.copy(alpha = 0.45f) else colors.hairline,
-        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
-        label = "remoteCompactBorder",
-    )
-    val tint by animateColorAsState(
-        targetValue = if (highlighted) colors.accent else colors.text,
-        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
-        label = "remoteCompactTint",
-    )
-
     Box(
         modifier = Modifier
-            .size(54.dp)
+            .size(52.dp)
             .pcPressScale(
                 interactionSource = interactionSource,
                 pressedScale = 0.93f,
                 enabled = !busy,
             )
-            .clip(RoundedCornerShape(PcDimens.RadiusLg))
-            .background(bg)
-            .tvRadialPressOverlay(pressed = pressed, color = colors.accent, maxAlpha = 0.22f)
-            .border(0.5.dp, border, RoundedCornerShape(PcDimens.RadiusLg))
-            .pcPointerHand()
+            .clip(CircleShape)
+            .background(colors.surface)
+            .pcPointerHand(enabled = !busy)
             .clickable(
                 enabled = !busy,
                 role = Role.Button,
@@ -1205,92 +1222,9 @@ private fun RemoteCompactIconButton(
                 imageVector = icon,
                 contentDescription = contentDescription,
                 tint = tint,
-                modifier = Modifier.size(21.dp),
+                modifier = Modifier.size(22.dp),
             )
         }
-    }
-}
-
-@Composable
-private fun RemoteActionTile(
-    icon: ImageVector,
-    label: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    highlighted: Boolean = false,
-    busy: Boolean = false,
-) {
-    val colors = LocalPcColors.current
-    val reducedMotion = rememberReducedMotion()
-    val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-    val bg by animateColorAsState(
-        targetValue = if (highlighted) colors.accentSoft else colors.surface,
-        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
-        label = "remoteTileBg",
-    )
-    val border by animateColorAsState(
-        targetValue = if (highlighted) colors.accent.copy(alpha = 0.4f) else colors.hairline,
-        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
-        label = "remoteTileBorder",
-    )
-    val iconTint by animateColorAsState(
-        targetValue = if (highlighted) colors.accent else colors.text,
-        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
-        label = "remoteTileIconTint",
-    )
-    val textTint by animateColorAsState(
-        targetValue = if (highlighted) colors.accent else colors.textDim,
-        animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
-        label = "remoteTileTextTint",
-    )
-
-    Column(
-        modifier = modifier
-            .pcPressScale(
-                interactionSource = interactionSource,
-                pressedScale = 0.95f,
-                enabled = !busy,
-            )
-            .defaultMinSize(minHeight = 60.dp)
-            .clip(RoundedCornerShape(PcDimens.RadiusLg))
-            .background(bg)
-            .tvRadialPressOverlay(pressed = pressed, color = colors.accent, maxAlpha = 0.20f)
-            .border(0.5.dp, border, RoundedCornerShape(PcDimens.RadiusLg))
-            .pcPointerHand()
-            .clickable(
-                enabled = !busy,
-                role = Role.Button,
-                interactionSource = interactionSource,
-                indication = ripple(),
-                onClick = onClick,
-            )
-            .padding(vertical = 10.dp, horizontal = 8.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
-    ) {
-        if (busy) {
-            CircularProgressIndicator(
-                color = colors.accent,
-                strokeWidth = 1.75.dp,
-                modifier = Modifier.size(18.dp),
-            )
-        } else {
-            Icon(
-                imageVector = icon,
-                contentDescription = label,
-                tint = iconTint,
-                modifier = Modifier.size(21.dp),
-            )
-        }
-        Text(
-            text = label,
-            color = textTint,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
     }
 }
 

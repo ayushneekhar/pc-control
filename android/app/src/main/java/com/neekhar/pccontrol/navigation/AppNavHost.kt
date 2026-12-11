@@ -937,7 +937,7 @@ fun PcAppShell(
                 contentWindowInsets = WindowInsets(0, 0, 0, 0),
                 topBar = {
                     androidx.compose.animation.AnimatedVisibility(
-                        visible = voiceState.isActive && !isInPictureInPictureMode,
+                        visible = voiceState.isActive && !isInPictureInPictureMode && !isOnWatchPlayer,
                         enter = expandVertically(
                             expandFrom = Alignment.Top,
                             animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
@@ -957,7 +957,12 @@ fun PcAppShell(
                             onCycleRoute = container.voiceChatManager::cycleAudioRoute,
                             onLeave = container.voiceChatManager::leaveRoom,
                             onOpenWatch = {
-                                navController.navigate(PcRoute.Seerr) { launchSingleTop = true }
+                                val tvGroupId = tvRemoteViewModel.uiState.value.activeSyncPlayGroup?.groupId
+                                if (!voiceState.roomId.isNullOrBlank() && tvGroupId == voiceState.roomId) {
+                                    navController.navigate(PcRoute.TvRemote) { launchSingleTop = true }
+                                } else {
+                                    navController.navigate(PcRoute.Seerr) { launchSingleTop = true }
+                                }
                             },
                         )
                     }

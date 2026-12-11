@@ -196,9 +196,7 @@ fun HomeScreen(
         voiceState = voiceState,
         onToggleTvVoice = if (voiceChatManager != null) {
             { group: SyncPlayOpenGroup ->
-                if (voiceState?.isInRoom(group.groupId) == true) {
-                    voiceChatManager.toggleMute()
-                } else {
+                if (voiceState?.isActive != true) {
                     joinVoiceWithPermission(
                         group.groupId,
                         group.nowPlayingTitle ?: group.groupName,

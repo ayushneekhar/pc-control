@@ -5,15 +5,15 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -28,10 +28,12 @@ import androidx.compose.material.icons.rounded.CallEnd
 import androidx.compose.material.icons.rounded.Headset
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PhoneInTalk
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Tv
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -51,11 +53,12 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.neekhar.pccontrol.core.theme.LocalPcColors
-import com.neekhar.pccontrol.core.theme.PcDimens
 import com.neekhar.pccontrol.core.theme.TabularNumStyle
+import com.neekhar.pccontrol.core.ui.PcCard
 import com.neekhar.pccontrol.core.ui.PcMotion
 import com.neekhar.pccontrol.core.ui.pcPointerHand
 import com.neekhar.pccontrol.core.ui.pcPressScale
@@ -113,357 +116,142 @@ fun VoiceAudioRoute.iconVector(): ImageVector = when (this) {
 }
 
 /**
- * Restrained dark Active SyncPlay Room card displayed at the top of Watch Home whenever
- * any SyncPlay room is open (including when Ayush is watching on his Lumio Projector TV).
+ * Overlapping circular participant avatar stack reused by [ActiveSyncPlayRoomCard] (28dp)
+ * and `TvRoomRow` (24dp).
+ *
+ * - `surfaceRaised` circles separated by a 2dp `surface` ring (becomes 2dp `accent` when speaking).
+ * - Projector participant shows a `Tv` icon instead of an initial.
+ * - Muted voice participant shows a bottom-right `MicOff` badge in `bad` on a `surface` circle.
+ * - Shows at most 4 participants, followed by a "+N" circle if more exist.
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun ActiveSyncPlayRoomCard(
+fun SyncPlayAvatarStack(
     group: SyncPlayOpenGroup,
     voiceState: VoiceCallUiState,
-    onJoinVoice: () -> Unit,
-    onToggleMute: () -> Unit,
-    onCycleAudioRoute: () -> Unit,
-    onLeaveVoice: () -> Unit,
-    onOpenTvRemote: (() -> Unit)? = null,
-    onWatchOnPhone: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    avatarSize: Dp = 28.dp,
+    overlap: Dp = (-8).dp,
 ) {
     val colors = LocalPcColors.current
+    if (group.participants.isEmpty()) return
+
     val inThisRoomVoice = voiceState.isInRoom(group.groupId)
-    val isVoiceConnecting = inThisRoomVoice && (
-        voiceState.connectionState == VoiceConnectionState.CONNECTING ||
-            voiceState.connectionState == VoiceConnectionState.RECONNECTING
-        )
-    val stateLabel = when (group.parsedState) {
-        SyncPlayGroupState.PLAYING -> "Playing"
-        SyncPlayGroupState.PAUSED -> "Paused"
-        SyncPlayGroupState.WAITING -> "Waiting"
-        SyncPlayGroupState.IDLE -> "Idle"
-    }
-    val liveDotColor = when {
-        inThisRoomVoice && voiceState.connectionState == VoiceConnectionState.CONNECTED -> colors.accent
-        group.parsedState == SyncPlayGroupState.PLAYING -> colors.accent
-        group.parsedState == SyncPlayGroupState.WAITING -> colors.warn
-        else -> colors.textDim
-    }
-    val headerTitle = if (group.includesCurrentUser) {
-        "In SyncPlay Room"
-    } else {
-        "SyncPlay Room Active"
-    }
     val roomVoicePeers = if (inThisRoomVoice) voiceState.peers else group.voicePeers
-    val voicePresenceLabel = if (!inThisRoomVoice) {
-        SyncPlayHelpers.formatVoicePresenceLabel(group.voicePeers)
-    } else {
-        null
-    }
+    val visibleParticipants = group.participants.take(4)
+    val overflowCount = (group.participants.size - visibleParticipants.size).coerceAtLeast(0)
+    val iconSize = if (avatarSize >= 28.dp) 14.dp else 12.dp
+    val initialFontSize = if (avatarSize >= 28.dp) 12.sp else 11.sp
 
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(PcDimens.RadiusLg))
-            .background(colors.surface)
-            .border(1.dp, colors.hairline, RoundedCornerShape(PcDimens.RadiusLg))
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(overlap),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        // Header: live dot + room title + state pill
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(liveDotColor),
-            )
-            Text(
-                text = headerTitle,
-                color = colors.text,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(PcDimens.RadiusPill))
-                    .background(
-                        if (group.parsedState == SyncPlayGroupState.PLAYING) {
-                            colors.accentSoft
-                        } else {
-                            colors.surfaceRaised
-                        },
-                    )
-                    .padding(horizontal = 9.dp, vertical = 3.dp),
-            ) {
-                Text(
-                    text = stateLabel,
-                    color = if (group.parsedState == SyncPlayGroupState.PLAYING) colors.accent else colors.textDim,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                )
+        visibleParticipants.forEach { participant ->
+            val hasProjector = group.participantDevices.any {
+                it.userName.equals(participant, ignoreCase = true) && it.isProjector
             }
-        }
-
-        // Now playing title & episode
-        val npTitle = group.nowPlayingTitle?.takeIf { it.isNotBlank() }
-        val npEp = group.nowPlayingEpisodeLabel?.takeIf { it.isNotBlank() }
-        if (npTitle != null) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = npTitle,
-                    color = colors.text,
-                    fontSize = 14.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (npEp != null) {
-                    Text(
-                        text = npEp,
-                        color = colors.textDim,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.Normal,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+            val matchingVoicePeer = roomVoicePeers.firstOrNull {
+                it.userName.equals(participant, ignoreCase = true)
             }
-        }
+            val isSelfInVoice = inThisRoomVoice &&
+                participant.equals(voiceState.selfUserName, ignoreCase = true)
+            val isSpeaking = when {
+                isSelfInVoice -> voiceState.isLocalSpeaking && !voiceState.isMuted
+                matchingVoicePeer != null -> matchingVoicePeer.speaking && !matchingVoicePeer.muted
+                else -> false
+            }
+            val isMuted = when {
+                isSelfInVoice -> voiceState.isMuted
+                matchingVoicePeer != null -> matchingVoicePeer.muted
+                else -> false
+            }
+            val initial = SyncPlayHelpers.formatDisplayName(participant)
+                .firstOrNull()
+                ?.uppercaseChar()
+                ?.toString()
+                ?: "?"
 
-        // Participants with device badges + voice speaking indicators
-        if (group.participants.isNotEmpty()) {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+            Box(
+                modifier = Modifier.size(avatarSize),
+                contentAlignment = Alignment.Center,
             ) {
-                group.participants.forEach { participant ->
-                    val hasProjector = group.participantDevices.any {
-                        it.userName.equals(participant, ignoreCase = true) && it.isProjector
-                    }
-                    val matchingVoicePeer = roomVoicePeers.firstOrNull {
-                        it.userName.equals(participant, ignoreCase = true)
-                    }
-                    val isSelfInVoice = inThisRoomVoice &&
-                        participant.equals(voiceState.selfUserName, ignoreCase = true)
-                    val isSpeaking = when {
-                        isSelfInVoice -> voiceState.isLocalSpeaking && !voiceState.isMuted
-                        matchingVoicePeer != null -> matchingVoicePeer.speaking && !matchingVoicePeer.muted
-                        else -> false
-                    }
-                    val isMuted = when {
-                        isSelfInVoice -> voiceState.isMuted
-                        matchingVoicePeer != null -> matchingVoicePeer.muted
-                        else -> false
-                    }
-                    val inVoice = isSelfInVoice || matchingVoicePeer != null
-
-                    val chipBorder = if (isSpeaking) colors.accent else colors.hairline
-                    Row(
+                // 2dp separation / speaking ring achieved via nested circles (no border modifier)
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clip(CircleShape)
+                        .background(if (isSpeaking) colors.accent else colors.surface)
+                        .padding(2.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(PcDimens.RadiusPill))
-                            .background(if (isSpeaking) colors.accentSoft else colors.surfaceRaised)
-                            .border(0.75.dp, chipBorder, RoundedCornerShape(PcDimens.RadiusPill))
-                            .padding(horizontal = 9.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            .fillMaxSize()
+                            .clip(CircleShape)
+                            .background(colors.surfaceRaised),
+                        contentAlignment = Alignment.Center,
                     ) {
                         if (hasProjector) {
                             Icon(
                                 imageVector = Icons.Rounded.Tv,
                                 contentDescription = null,
-                                tint = colors.textDim,
-                                modifier = Modifier.size(13.dp),
+                                tint = colors.text,
+                                modifier = Modifier.size(iconSize),
+                            )
+                        } else {
+                            Text(
+                                text = initial,
+                                color = colors.text,
+                                fontSize = initialFontSize,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
                             )
                         }
-                        Text(
-                            text = SyncPlayHelpers.formatParticipantWithDevice(participant, group.participantDevices),
-                            color = colors.text,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
+                    }
+                }
+                if (isMuted) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .size(14.dp)
+                            .clip(CircleShape)
+                            .background(colors.surface),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.MicOff,
+                            contentDescription = "Muted",
+                            tint = colors.bad,
+                            modifier = Modifier.size(12.dp),
                         )
-                        if (inVoice) {
-                            Icon(
-                                imageVector = if (isMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
-                                contentDescription = if (isMuted) "Muted" else "In voice",
-                                tint = when {
-                                    isMuted -> colors.bad
-                                    isSpeaking -> colors.accent
-                                    else -> colors.textDim
-                                },
-                                modifier = Modifier.size(13.dp),
-                            )
-                        }
                     }
                 }
             }
         }
 
-        // Pre-join voice presence indicator ("Amrita in voice")
-        if (voicePresenceLabel != null) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+        if (overflowCount > 0) {
+            Box(
+                modifier = Modifier
+                    .size(avatarSize)
+                    .clip(CircleShape)
+                    .background(colors.surface)
+                    .padding(2.dp),
+                contentAlignment = Alignment.Center,
             ) {
                 Box(
                     modifier = Modifier
-                        .size(6.dp)
+                        .fillMaxSize()
                         .clip(CircleShape)
-                        .background(colors.accent),
-                )
-                Text(
-                    text = voicePresenceLabel,
-                    color = colors.accent,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-
-        // Inline error message if voice failed
-        if (!voiceState.error.isNullOrBlank() &&
-            (inThisRoomVoice || voiceState.connectionState == VoiceConnectionState.ERROR)
-        ) {
-            Text(
-                text = voiceState.error,
-                color = colors.bad,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Normal,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-
-        // Voice controls + quick actions
-        if (inThisRoomVoice) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (isVoiceConnecting) {
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(40.dp)
-                            .clip(RoundedCornerShape(PcDimens.RadiusMd))
-                            .background(colors.surfaceRaised)
-                            .padding(horizontal = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        CircularProgressIndicator(
-                            color = colors.accent,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(15.dp),
-                        )
-                        Text(
-                            text = if (voiceState.connectionState == VoiceConnectionState.RECONNECTING) {
-                                "Reconnecting voice…"
-                            } else {
-                                "Connecting voice…"
-                            },
-                            color = colors.text,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                        )
-                    }
-                } else {
-                    VoiceCompactActionButton(
-                        label = if (voiceState.isMuted) "Unmute" else "Mute",
-                        icon = if (voiceState.isMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
-                        containerColor = if (voiceState.isMuted) colors.badSoft else colors.surfaceRaised,
-                        contentColor = if (voiceState.isMuted) colors.bad else colors.text,
-                        borderColor = if (voiceState.isLocalSpeaking && !voiceState.isMuted) colors.accent else null,
-                        onClick = onToggleMute,
-                        modifier = Modifier.weight(1f),
-                    )
-                    VoiceCompactActionButton(
-                        label = voiceState.activeRoute.label,
-                        icon = voiceState.activeRoute.iconVector(),
-                        containerColor = colors.surfaceRaised,
-                        contentColor = colors.text,
-                        onClick = onCycleAudioRoute,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-
-                VoiceCompactActionButton(
-                    label = "Leave",
-                    icon = Icons.Rounded.CallEnd,
-                    containerColor = colors.badSoft,
-                    contentColor = colors.bad,
-                    onClick = onLeaveVoice,
-                )
-            }
-
-            if (onOpenTvRemote != null || onWatchOnPhone != null) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        .background(colors.surfaceRaised),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    if (onOpenTvRemote != null) {
-                        VoiceCompactActionButton(
-                            label = "Remote",
-                            icon = Icons.Rounded.Tv,
-                            containerColor = colors.surfaceRaised,
-                            contentColor = colors.textDim,
-                            onClick = onOpenTvRemote,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                    if (onWatchOnPhone != null) {
-                        VoiceCompactActionButton(
-                            label = "Watch on Phone",
-                            icon = Icons.Rounded.Smartphone,
-                            containerColor = colors.surfaceRaised,
-                            contentColor = colors.textDim,
-                            onClick = onWatchOnPhone,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
-            }
-        } else {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                VoiceCompactActionButton(
-                    label = "Join Voice",
-                    icon = Icons.Rounded.Mic,
-                    containerColor = colors.accent,
-                    contentColor = colors.onAccent,
-                    onClick = onJoinVoice,
-                )
-                if (onOpenTvRemote != null) {
-                    VoiceCompactActionButton(
-                        label = "Remote",
-                        icon = Icons.Rounded.Tv,
-                        containerColor = colors.surfaceRaised,
-                        contentColor = colors.text,
-                        onClick = onOpenTvRemote,
-                    )
-                }
-                if (onWatchOnPhone != null) {
-                    VoiceCompactActionButton(
-                        label = "Watch on Phone",
-                        icon = Icons.Rounded.Smartphone,
-                        containerColor = colors.surfaceRaised,
-                        contentColor = colors.text,
-                        onClick = onWatchOnPhone,
+                    Text(
+                        text = "+$overflowCount",
+                        color = colors.text,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
                     )
                 }
             }
@@ -472,127 +260,230 @@ fun ActiveSyncPlayRoomCard(
 }
 
 /**
- * Compact SyncPlay room pill + quick Voice toggle displayed inside [TvRemoteScreen]
- * whenever the active TV/Projector session is part of a SyncPlay room.
+ * Subtle surfaceRaised action button (height 36dp, radius 12dp, no border) used for
+ * "Join voice", "Remote", and "Watch on phone".
  */
 @Composable
-fun TvSyncPlayVoicePill(
+fun SyncPlaySubtleActionButton(
+    label: String,
+    icon: ImageVector,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalPcColors.current
+    val interaction = remember { MutableInteractionSource() }
+    val shape = RoundedCornerShape(12.dp)
+    Row(
+        modifier = modifier
+            .height(36.dp)
+            .pcPressScale(interactionSource = interaction, pressedScale = 0.96f)
+            .clip(shape)
+            .background(colors.surfaceRaised)
+            .pcPointerHand()
+            .clickable(
+                role = Role.Button,
+                interactionSource = interaction,
+                indication = ripple(),
+                onClick = onClick,
+            )
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = colors.textDim,
+            modifier = Modifier.size(16.dp),
+        )
+        Text(
+            text = label,
+            color = colors.text,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/**
+ * Restrained dark Watch party card displayed on Watch Home for active SyncPlay rooms
+ * not already represented by the TV Now Playing bar.
+ *
+ * Call controls (mute, route, leave) live exclusively in [PersistentVoiceCallBar] (R1).
+ */
+@Composable
+fun ActiveSyncPlayRoomCard(
     group: SyncPlayOpenGroup,
     voiceState: VoiceCallUiState,
     onJoinVoice: () -> Unit,
-    onToggleMute: () -> Unit,
-    onLeaveVoice: () -> Unit,
+    onOpenTvRemote: (() -> Unit)? = null,
+    onWatchOnPhone: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalPcColors.current
     val inThisRoomVoice = voiceState.isInRoom(group.groupId)
-    val participantsText = group.participants.joinToString(", ") {
-        SyncPlayHelpers.formatParticipantWithDevice(it, group.participantDevices)
+    val stateLabel = when (group.parsedState) {
+        SyncPlayGroupState.PLAYING -> "Playing"
+        SyncPlayGroupState.PAUSED -> "Paused"
+        SyncPlayGroupState.WAITING -> "Waiting"
+        SyncPlayGroupState.IDLE -> "Idle"
     }
-    val voiceHint = if (!inThisRoomVoice) {
-        SyncPlayHelpers.formatVoicePresenceLabel(group.voicePeers)
-    } else if (voiceState.connectionState == VoiceConnectionState.CONNECTED) {
-        if (voiceState.isMuted) "Voice muted" else "Voice · ${voiceState.activeRoute.label}"
+    val titleText = group.nowPlayingTitle?.takeIf { it.isNotBlank() }
+        ?: group.groupName.ifBlank { "Watch party" }
+    val presenceText = if (inThisRoomVoice) {
+        "In voice"
     } else {
-        "Connecting voice…"
+        SyncPlayHelpers.formatVoicePresenceLabel(group.voicePeers)
     }
+    val metaText = listOfNotNull(
+        group.nowPlayingEpisodeLabel?.takeIf { it.isNotBlank() },
+        presenceText,
+    ).joinToString(" · ")
 
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(colors.surface)
-            .border(1.dp, colors.hairline, RoundedCornerShape(14.dp))
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    PcCard(
+        modifier = modifier,
+        contentPadding = PaddingValues(16.dp),
     ) {
-        Box(
-            modifier = Modifier
-                .size(7.dp)
-                .clip(CircleShape)
-                .background(
-                    when {
-                        inThisRoomVoice -> colors.accent
-                        group.parsedState == SyncPlayGroupState.PLAYING -> colors.accent
-                        group.parsedState == SyncPlayGroupState.WAITING -> colors.warn
-                        else -> colors.textDim
-                    },
-                ),
-        )
         Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text(
-                text = "SyncPlay · ${group.state}",
-                color = colors.text,
-                fontSize = 13.5.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            val subtitle = listOfNotNull(
-                participantsText.takeIf { it.isNotBlank() },
-                voiceHint,
-            ).joinToString(" · ")
-            if (subtitle.isNotBlank()) {
-                Text(
-                    text = subtitle,
-                    color = if (voiceHint != null && !voiceState.isMuted) colors.accent else colors.textDim,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = titleText,
+                        color = colors.text,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = stateLabel,
+                        color = colors.textDim,
+                        fontSize = 12.5.sp,
+                        maxLines = 1,
+                    )
+                }
 
-        if (inThisRoomVoice) {
-            VoiceSmallIconButton(
-                icon = if (voiceState.isMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
-                contentDescription = if (voiceState.isMuted) "Unmute" else "Mute",
-                containerColor = if (voiceState.isMuted) colors.badSoft else colors.surfaceRaised,
-                tint = if (voiceState.isMuted) colors.bad else colors.accent,
-                onClick = onToggleMute,
-            )
-            VoiceSmallIconButton(
-                icon = Icons.Rounded.CallEnd,
-                contentDescription = "Leave voice",
-                containerColor = colors.badSoft,
-                tint = colors.bad,
-                onClick = onLeaveVoice,
-            )
-        } else {
-            val joinInteraction = remember { MutableInteractionSource() }
+                if (metaText.isNotEmpty()) {
+                    Text(
+                        text = metaText,
+                        color = colors.textDim,
+                        fontSize = 12.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                if (!voiceState.error.isNullOrBlank() &&
+                    (inThisRoomVoice || voiceState.connectionState == VoiceConnectionState.ERROR)
+                ) {
+                    Text(
+                        text = voiceState.error,
+                        color = colors.bad,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Normal,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
             Row(
-                modifier = Modifier
-                    .pcPressScale(interactionSource = joinInteraction, pressedScale = 0.95f)
-                    .clip(RoundedCornerShape(PcDimens.RadiusPill))
-                    .background(colors.accent)
-                    .pcPointerHand()
-                    .clickable(
-                        role = Role.Button,
-                        interactionSource = joinInteraction,
-                        indication = ripple(),
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                SyncPlayAvatarStack(
+                    group = group,
+                    voiceState = voiceState,
+                    avatarSize = 28.dp,
+                    overlap = (-8).dp,
+                )
+
+                Spacer(modifier = Modifier.weight(1f))
+
+                if (!voiceState.isActive) {
+                    SyncPlaySubtleActionButton(
+                        label = "Join voice",
+                        icon = Icons.Rounded.Mic,
                         onClick = onJoinVoice,
                     )
-                    .padding(horizontal = 12.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Mic,
-                    contentDescription = null,
-                    tint = colors.onAccent,
-                    modifier = Modifier.size(15.dp),
-                )
-                Text(
-                    text = "Voice",
-                    color = colors.onAccent,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                )
+                }
+
+                when {
+                    onOpenTvRemote != null && onWatchOnPhone != null -> {
+                        SyncPlaySubtleActionButton(
+                            label = "Remote",
+                            icon = Icons.Rounded.Tv,
+                            onClick = onOpenTvRemote,
+                        )
+                        Box {
+                            var menuExpanded by remember { mutableStateOf(false) }
+                            VoiceGhostIconButton(
+                                icon = Icons.Rounded.MoreVert,
+                                contentDescription = "More room actions",
+                                tint = colors.text,
+                                onClick = { menuExpanded = true },
+                            )
+                            DropdownMenu(
+                                expanded = menuExpanded,
+                                onDismissRequest = { menuExpanded = false },
+                                containerColor = colors.surfaceRaised,
+                            ) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = "Watch on phone",
+                                            color = colors.text,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Smartphone,
+                                            contentDescription = null,
+                                            tint = colors.textDim,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onWatchOnPhone()
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    onOpenTvRemote != null -> {
+                        SyncPlaySubtleActionButton(
+                            label = "Remote",
+                            icon = Icons.Rounded.Tv,
+                            onClick = onOpenTvRemote,
+                        )
+                    }
+
+                    onWatchOnPhone != null -> {
+                        SyncPlaySubtleActionButton(
+                            label = "Watch on phone",
+                            icon = Icons.Rounded.Smartphone,
+                            onClick = onWatchOnPhone,
+                        )
+                    }
+                }
             }
         }
     }
@@ -651,11 +542,12 @@ fun PersistentVoiceCallBar(
         }
         else -> "Voice"
     }
+    val secondaryLine = if (elapsedText != null) "$statusLine · $elapsedText" else statusLine
 
     val dotColor by animateColorAsState(
         targetValue = when {
             state.connectionState == VoiceConnectionState.RECONNECTING -> colors.warn
-            state.connectionState == VoiceConnectionState.CONNECTING -> colors.textDim
+            state.connectionState == VoiceConnectionState.CONNECTING -> colors.textFaint
             state.isMuted -> colors.bad
             else -> colors.accent
         },
@@ -672,10 +564,11 @@ fun PersistentVoiceCallBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .height(52.dp)
                 .clickable(onClick = onOpenWatch)
-                .padding(horizontal = 14.dp, vertical = 8.dp),
+                .padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Box(
                 modifier = Modifier
@@ -687,131 +580,61 @@ fun PersistentVoiceCallBar(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(1.dp),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        text = state.roomName?.takeIf { it.isNotBlank() } ?: "SyncPlay Voice",
-                        color = colors.text,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
-                    if (elapsedText != null) {
-                        Text(
-                            text = elapsedText,
-                            color = colors.textDim,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            style = TabularNumStyle,
-                            maxLines = 1,
-                        )
-                    }
-                }
                 Text(
-                    text = statusLine,
-                    color = if (speakingPeer != null || (state.isLocalSpeaking && !state.isMuted)) {
-                        colors.accent
-                    } else {
-                        colors.textDim
-                    },
-                    fontSize = 11.5.sp,
+                    text = state.roomName?.takeIf { it.isNotBlank() } ?: "SyncPlay Voice",
+                    color = colors.text,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = secondaryLine,
+                    color = colors.textDim,
+                    style = TabularNumStyle.copy(fontSize = 12.sp),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
 
-            VoiceSmallIconButton(
-                icon = if (state.isMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
-                contentDescription = if (state.isMuted) "Unmute" else "Mute",
-                containerColor = if (state.isMuted) colors.badSoft else colors.surfaceRaised,
-                tint = if (state.isMuted) colors.bad else colors.text,
-                onClick = onToggleMute,
-            )
-            VoiceSmallIconButton(
-                icon = state.activeRoute.iconVector(),
-                contentDescription = "Audio route: ${state.activeRoute.label}",
-                containerColor = colors.surfaceRaised,
-                tint = colors.text,
-                onClick = onCycleRoute,
-            )
-            VoiceSmallIconButton(
-                icon = Icons.Rounded.CallEnd,
-                contentDescription = "Leave voice",
-                containerColor = colors.badSoft,
-                tint = colors.bad,
-                onClick = onLeave,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                VoiceGhostIconButton(
+                    icon = if (state.isMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
+                    contentDescription = if (state.isMuted) "Unmute" else "Mute",
+                    tint = if (state.isMuted) colors.bad else colors.text,
+                    onClick = onToggleMute,
+                )
+                VoiceGhostIconButton(
+                    icon = state.activeRoute.iconVector(),
+                    contentDescription = "Audio route: ${state.activeRoute.label}",
+                    tint = colors.textDim,
+                    onClick = onCycleRoute,
+                )
+                VoiceLeaveIconButton(
+                    onClick = onLeave,
+                )
+            }
         }
         HorizontalDivider(thickness = 0.75.dp, color = colors.hairline)
     }
 }
 
 @Composable
-private fun VoiceCompactActionButton(
-    label: String,
-    icon: ImageVector,
-    containerColor: Color,
-    contentColor: Color,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    borderColor: Color? = null,
-) {
-    val interaction = remember { MutableInteractionSource() }
-    val shape = RoundedCornerShape(PcDimens.RadiusMd)
-    Row(
-        modifier = modifier
-            .height(40.dp)
-            .pcPressScale(interactionSource = interaction, pressedScale = 0.96f)
-            .clip(shape)
-            .background(containerColor)
-            .then(if (borderColor != null) Modifier.border(1.dp, borderColor, shape) else Modifier)
-            .pcPointerHand()
-            .clickable(
-                role = Role.Button,
-                interactionSource = interaction,
-                indication = ripple(),
-                onClick = onClick,
-            )
-            .padding(horizontal = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = contentColor,
-            modifier = Modifier.size(16.dp),
-        )
-        Text(
-            text = label,
-            color = contentColor,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-    }
-}
-
-@Composable
-private fun VoiceSmallIconButton(
+private fun VoiceGhostIconButton(
     icon: ImageVector,
     contentDescription: String,
-    containerColor: Color,
     tint: Color,
     onClick: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
     Box(
         modifier = Modifier
-            .size(34.dp)
+            .size(40.dp)
             .pcPressScale(interactionSource = interaction, pressedScale = 0.92f)
             .clip(CircleShape)
-            .background(containerColor)
             .pcPointerHand()
             .clickable(
                 role = Role.Button,
@@ -825,7 +648,38 @@ private fun VoiceSmallIconButton(
             imageVector = icon,
             contentDescription = contentDescription,
             tint = tint,
-            modifier = Modifier.size(17.dp),
+            modifier = Modifier.size(20.dp),
+        )
+    }
+}
+
+@Composable
+private fun VoiceLeaveIconButton(
+    onClick: () -> Unit,
+) {
+    val colors = LocalPcColors.current
+    val interaction = remember { MutableInteractionSource() }
+    Box(
+        modifier = Modifier
+            .padding(start = 2.dp)
+            .size(36.dp)
+            .pcPressScale(interactionSource = interaction, pressedScale = 0.92f)
+            .clip(CircleShape)
+            .background(colors.badSoft)
+            .pcPointerHand()
+            .clickable(
+                role = Role.Button,
+                interactionSource = interaction,
+                indication = ripple(),
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.CallEnd,
+            contentDescription = "Leave voice",
+            tint = colors.bad,
+            modifier = Modifier.size(18.dp),
         )
     }
 }

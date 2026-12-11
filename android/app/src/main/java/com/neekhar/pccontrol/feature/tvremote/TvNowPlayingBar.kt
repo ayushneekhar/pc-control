@@ -4,7 +4,6 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -19,7 +18,6 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -39,7 +37,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.Mic
-import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Tv
@@ -157,16 +154,16 @@ fun TvNowPlayingBar(
         val session = snapshot.session
         val nowPlaying = snapshot.nowPlaying
         val posterUrl = resolveImageUrl(nowPlaying.posterUrl)
-        val statusLabel = if (session.isPaused) {
+        val baseStatusLabel = if (session.isPaused) {
             "Paused on ${snapshot.deviceName}"
         } else {
             "Playing on ${snapshot.deviceName}"
         }
-        val statusLabelColor by animateColorAsState(
-            targetValue = if (session.isPaused) colors.textDim else colors.accent,
-            animationSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, reducedMotion),
-            label = "nowPlayingStatusLabelColor",
-        )
+        val statusLabel = if (syncPlayGroup != null) {
+            "$baseStatusLabel · Together"
+        } else {
+            baseStatusLabel
+        }
 
         PcCard(
             modifier = modifier,
@@ -217,28 +214,12 @@ fun TvNowPlayingBar(
                         )
                         Text(
                             text = statusLabel,
-                            color = statusLabelColor,
+                            color = colors.textDim,
                             style = type.micro.copy(fontWeight = FontWeight.Medium),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false),
                         )
-                        if (syncPlayGroup != null) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(colors.accentSoft)
-                                    .padding(horizontal = 6.dp, vertical = 1.dp),
-                            ) {
-                                Text(
-                                    text = "SyncPlay",
-                                    color = colors.accent,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
                     }
                     Text(
                         text = TvRemoteFormatters.miniBarTitle(nowPlaying),
@@ -282,7 +263,6 @@ fun TvNowPlayingBar(
                                 .pcPressScale(interactionSource = skipInteraction, pressedScale = 0.95f)
                                 .clip(RoundedCornerShape(999.dp))
                                 .background(colors.surfaceRaised)
-                                .border(1.dp, colors.accent, RoundedCornerShape(999.dp))
                                 .pcPointerHand()
                                 .clickable(
                                     role = Role.Button,
@@ -310,22 +290,17 @@ fun TvNowPlayingBar(
                     }
                 }
 
-                if (syncPlayGroup != null && onToggleVoice != null) {
-                    val inVoice = voiceState?.isInRoom(syncPlayGroup.groupId) == true
-                    val isMuted = inVoice && voiceState?.isMuted == true
+                if (syncPlayGroup != null &&
+                    onToggleVoice != null &&
+                    voiceState?.isActive != true &&
+                    syncPlayGroup.voicePeers.isNotEmpty()
+                ) {
                     val voiceInteraction = remember { MutableInteractionSource() }
                     Box(
                         modifier = Modifier
                             .size(40.dp)
                             .pcPressScale(interactionSource = voiceInteraction, pressedScale = 0.92f)
                             .clip(CircleShape)
-                            .background(
-                                when {
-                                    isMuted -> colors.badSoft
-                                    inVoice -> colors.accentSoft
-                                    else -> colors.surfaceRaised
-                                },
-                            )
                             .pcPointerHand()
                             .clickable(
                                 role = Role.Button,
@@ -335,18 +310,10 @@ fun TvNowPlayingBar(
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
-                            imageVector = if (isMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
-                            contentDescription = when {
-                                isMuted -> "Unmute voice"
-                                inVoice -> "Mute voice"
-                                else -> "Join voice"
-                            },
-                            tint = when {
-                                isMuted -> colors.bad
-                                inVoice || syncPlayGroup.voicePeers.isNotEmpty() -> colors.accent
-                                else -> colors.text
-                            },
-                            modifier = Modifier.size(19.dp),
+                            imageVector = Icons.Rounded.Mic,
+                            contentDescription = "Join voice",
+                            tint = colors.text,
+                            modifier = Modifier.size(20.dp),
                         )
                     }
                 }

@@ -138,7 +138,7 @@ fun AgentViewScreen(
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
     PcScaffold(
-        title = "Agent view",
+        title = "Capture rules",
         statusText = headerStatus,
         statusColor = if (state.error != null) colors.bad else colors.warn,
         onBack = onBack,
@@ -194,7 +194,7 @@ fun AgentViewScreen(
                                     )
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = "Agent view",
+                                            text = "Capture rules",
                                             color = colors.text,
                                             style = type.cardTitle,
                                         )
@@ -242,7 +242,7 @@ fun AgentViewScreen(
                                         style = type.cardTitle.copy(fontWeight = FontWeight.SemiBold),
                                     )
                                     Text(
-                                        text = "Agent view is turned on, but the local web service on port 1991 has not answered yet.",
+                                        text = "Capture is on, but the local web service on port 1991 has not answered yet.",
                                         color = colors.textDim,
                                         style = type.body,
                                     )

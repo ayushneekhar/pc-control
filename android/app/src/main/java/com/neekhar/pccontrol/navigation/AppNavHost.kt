@@ -141,6 +141,7 @@ import com.neekhar.pccontrol.feature.chat.ChatViewModel
 import com.neekhar.pccontrol.feature.chat.PickedLocalFile
 import com.neekhar.pccontrol.feature.downloads.DownloadsScreen
 import com.neekhar.pccontrol.feature.home.HomeScreen
+import com.neekhar.pccontrol.feature.root.RootApprovalsScreen
 import com.neekhar.pccontrol.feature.root.RootScreen
 import com.neekhar.pccontrol.feature.root.RootViewModel
 import com.neekhar.pccontrol.feature.seerr.SeerrDetailScreen
@@ -211,6 +212,7 @@ class PcScreenRegistry(
     val usageAccountDetail: @Composable (NavHostController, PcRoute.UsageAccountDetail) -> Unit,
     val agentView: @Composable (NavHostController) -> Unit,
     val agentRule: @Composable (NavHostController, PcRoute.AgentRule) -> Unit,
+    val rootApprovals: @Composable (NavHostController) -> Unit,
     val connectionSettings: @Composable (NavHostController) -> Unit,
     val tvRemote: @Composable (NavHostController) -> Unit,
     val watchPlayer: @Composable (NavHostController, PcRoute.WatchPlayer) -> Unit,
@@ -363,6 +365,7 @@ fun PcAppShell(
     val seerrPersonSeeds = remember { createBoundedSeedMap<Int, Pair<String, String?>>(maxEntries = 64) }
     val latestInPip = rememberUpdatedState(isInPictureInPictureMode)
 
+    var focusPcControls by remember { mutableStateOf(false) }
     val screens = remember(
         container,
         chatViewModel,
@@ -377,7 +380,26 @@ fun PcAppShell(
     ) {
         PcScreenRegistry(
             home = { nav ->
+                val watch by seerrViewModel.uiState.collectAsStateWithLifecycle()
                 HomeScreen(
+                    continueWatching = watch.watchHome?.continueWatching?.firstOrNull { it.jellyfinItemId.isNotBlank() },
+                    onResumeWatch = { item ->
+                        nav.navigate(
+                            PcRoute.WatchPlayer(
+                                jellyfinItemId = item.jellyfinItemId,
+                                tmdbId = item.id.takeIf { it > 0 },
+                                mediaType = if (item.isTv) "episode" else "movie",
+                                season = item.seasonNumber,
+                                episode = item.episodeNumber,
+                            ),
+                        )
+                    },
+                    onOpenServiceDetail = { unit -> nav.navigate(PcRoute.ServiceDetail(unit)) },
+                    onOpenConnection = { nav.navigate(PcRoute.ConnectionSettings) },
+                    onOpenControls = {
+                        focusPcControls = true
+                        nav.navigateToTopTab(PcRoute.Settings)
+                    },
                     api = container.apiClient,
                     cache = container.cache,
                     onOpenVitals = { nav.navigateToTopTab(PcRoute.System(initialTab = "vitals")) },
@@ -388,7 +410,11 @@ fun PcAppShell(
                     onOpenDownloads = { nav.navigate(PcRoute.Downloads) { launchSingleTop = true } },
                     onOpenAgentView = { nav.navigate(PcRoute.AgentView) { launchSingleTop = true } },
                     onOpenSettings = { nav.navigateToTopTab(PcRoute.Settings) },
-                    onUnlockKeyring = { nav.navigateToTopTab(PcRoute.Settings) },
+                    onUnlockKeyring = {
+                        focusPcControls = true
+                        nav.navigateToTopTab(PcRoute.Settings)
+                        settingsViewModel.unlockKeyringWithBiometricsOrPrompt()
+                    },
                     tvRemoteViewModel = tvRemoteViewModel,
                     onOpenTvRemote = { nav.navigate(PcRoute.TvRemote) { launchSingleTop = true } },
                     voiceChatManager = container.voiceChatManager,
@@ -398,6 +424,7 @@ fun PcAppShell(
                 SystemScreen(
                     api = container.apiClient,
                     cache = container.cache,
+                    onViewLogs = { unit -> nav.navigate(PcRoute.ServiceDetail(unit, showLogs = true)) },
                     onOpenServiceDetail = { unit -> nav.navigate(PcRoute.ServiceDetail(unit)) },
                     onOpenDownloads = { nav.navigate(PcRoute.Downloads) { launchSingleTop = true } },
                     initialTab = route.initialTab,
@@ -415,6 +442,7 @@ fun PcAppShell(
                     api = container.apiClient,
                     cache = container.cache,
                     onBack = { nav.popBackStack() },
+                    onViewLogs = { unit -> nav.navigate(PcRoute.ServiceDetail(unit, showLogs = true)) },
                     onOpenServiceDetail = { unit -> nav.navigate(PcRoute.ServiceDetail(unit)) },
                     onOpenDownloads = { nav.navigate(PcRoute.Downloads) { launchSingleTop = true } },
                 )
@@ -422,6 +450,7 @@ fun PcAppShell(
             serviceDetail = { nav, route ->
                 ServiceDetailScreen(
                     unit = route.unit,
+                    showLogs = route.showLogs,
                     api = container.apiClient,
                     cache = container.cache,
                     onBack = { nav.popBackStack() },
@@ -438,12 +467,16 @@ fun PcAppShell(
                 RootScreen(
                     viewModel = rootViewModel,
                     initialRequestId = route.requestId,
-                    onOpenSettings = { nav.navigateToTopTab(PcRoute.Settings) },
+                    onOpenRootApprovals = { nav.navigate(PcRoute.RootApprovals) { launchSingleTop = true } },
                 )
             },
             settings = { nav ->
                 SettingsScreen(
                     viewModel = settingsViewModel,
+                    rootViewModel = rootViewModel,
+                    focusPcControls = focusPcControls,
+                    onControlsFocused = { focusPcControls = false },
+                    onOpenRootApprovals = { nav.navigate(PcRoute.RootApprovals) { launchSingleTop = true } },
                     onOpenAgentSettings = { nav.navigate(PcRoute.AgentSettings) { launchSingleTop = true } },
                     onOpenAgentView = { nav.navigate(PcRoute.AgentView) { launchSingleTop = true } },
                     onOpenConnectionSettings = { nav.navigate(PcRoute.ConnectionSettings) { launchSingleTop = true } },
@@ -739,6 +772,9 @@ fun PcAppShell(
                     ruleId = route.ruleId,
                     onBack = { nav.popBackStack() },
                 )
+            },
+            rootApprovals = { nav ->
+                RootApprovalsScreen(viewModel = rootViewModel, onBack = { nav.popBackStack() })
             },
             connectionSettings = { nav ->
                 ConnectionSettingsScreen(
@@ -1210,6 +1246,7 @@ fun AppNavHost(
         composable<PcRoute.UsageAccountDetail> { entry -> screens.usageAccountDetail(navController, entry.toRoute()) }
         composable<PcRoute.AgentView> { screens.agentView(navController) }
         composable<PcRoute.AgentRule> { entry -> screens.agentRule(navController, entry.toRoute()) }
+        composable<PcRoute.RootApprovals> { screens.rootApprovals(navController) }
         composable<PcRoute.ConnectionSettings> { screens.connectionSettings(navController) }
         composable<PcRoute.TvRemote> { screens.tvRemote(navController) }
         composable<PcRoute.WatchPlayer> { entry -> screens.watchPlayer(navController, entry.toRoute()) }

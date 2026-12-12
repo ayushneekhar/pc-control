@@ -88,7 +88,11 @@ class HomeAttentionTest {
                 HealthProblem(kind = "service", severity = "bad", title = "sonarr failed", unit = "sonarr.service"),
             ),
         )
-        assertEquals("Keyring locked · VPN disconnected · 2 service issues", summary?.summaryText)
+        assertEquals("jellyfin failed", summary?.summaryText)
+        assertEquals("jellyfin.service", summary?.primary?.unit)
+        assertEquals(4, summary?.items?.size)
+        assertEquals("sonarr.service", summary?.items?.get(1)?.unit)
+        assertEquals(HomeAttentionAction.UNLOCK_KEYRING, summary?.items?.get(2)?.action)
         assertEquals(HomeAttentionTone.BAD, summary?.tone)
         assertEquals(HomeAttentionAction.OPEN_SERVICES, summary?.primaryAction)
     }

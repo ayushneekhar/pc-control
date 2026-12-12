@@ -107,7 +107,16 @@ sealed interface SignOutcome {
  * remain decoupled from Android Keystore / BiometricPrompt internals.
  */
 interface RootSignerBridge {
+    suspend fun enrollmentKey(replaceInvalid: Boolean): EnrollmentKey
     fun deviceFingerprint(): String?
     fun hasKey(): Boolean
     suspend fun signDecision(decision: Decision, request: RootRequest): SignOutcome
 }
+
+data class EnrollmentKey(val fingerprint: String, val pem: String)
+
+@Serializable
+internal data class EnrollmentRequest(val name: String, val pubkey: String)
+
+@Serializable
+internal data class EnrollmentResponse(val enrolled: Boolean, val fingerprint: String? = null)

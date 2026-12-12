@@ -13,20 +13,26 @@ enum class HomeAttentionAction {
     UNLOCK_KEYRING,
     OPEN_SERVICES,
     OPEN_SETTINGS,
+    OPEN_DOWNLOADS,
+    OPEN_SPACE,
 }
 
 data class HomeAttentionItem(
     val label: String,
     val tone: HomeAttentionTone,
     val action: HomeAttentionAction,
+    val unit: String? = null,
+    val detail: String? = null,
 )
 
 data class HomeAttentionSummary(
     val items: List<HomeAttentionItem>,
-    val summaryText: String,
-    val tone: HomeAttentionTone,
-    val primaryAction: HomeAttentionAction,
-)
+) {
+    val primary: HomeAttentionItem get() = items.first()
+    val primaryAction: HomeAttentionAction get() = primary.action
+    val tone: HomeAttentionTone get() = primary.tone
+    val summaryText: String get() = primary.label
+}
 
 fun formatHomeTitle(host: String?, fallbackUrl: String? = null): String {
     val raw = host?.trim().orEmpty()
@@ -93,43 +99,30 @@ fun buildHomeAttentionSummary(
         problems
     }
 
-    if (remainingProblems.isNotEmpty()) {
-        val hasBad = remainingProblems.any { it.severity == "bad" }
-        val tone = if (hasBad) HomeAttentionTone.BAD else HomeAttentionTone.WARN
-        val label = when {
-            remainingProblems.size == 1 -> {
-                remainingProblems.first().title.takeIf { it.isNotBlank() } ?: "1 service issue"
-            }
-            remainingProblems.all { it.kind == "service" } -> {
-                "${remainingProblems.size} service issues"
-            }
-            else -> {
-                "${remainingProblems.size} issues"
-            }
-        }
+    remainingProblems.forEach { problem ->
+        val unit = problem.unit?.takeIf { it.isNotBlank() }
+        val title = problem.title.ifBlank { "Service issue" }
         items.add(
             HomeAttentionItem(
-                label = label,
-                tone = tone,
-                action = HomeAttentionAction.OPEN_SERVICES,
+                label = if (unit == null || title.contains(unit.removeSuffix(".service"), ignoreCase = true)) {
+                    title
+                } else {
+                    "${unit.removeSuffix(".service")} · $title"
+                },
+                tone = if (problem.severity == "bad") HomeAttentionTone.BAD else HomeAttentionTone.WARN,
+                action = when (problem.kind) {
+                    "downloads", "stalled", "arr" -> HomeAttentionAction.OPEN_DOWNLOADS
+                    "disk" -> HomeAttentionAction.OPEN_SPACE
+                    "vpn" -> HomeAttentionAction.OPEN_SETTINGS
+                    else -> HomeAttentionAction.OPEN_SERVICES
+                },
+                unit = unit,
+                detail = problem.detail?.takeIf { it.isNotBlank() },
             ),
         )
     }
 
     if (items.isEmpty()) return null
 
-    val worstTone = if (items.any { it.tone == HomeAttentionTone.BAD }) {
-        HomeAttentionTone.BAD
-    } else {
-        HomeAttentionTone.WARN
-    }
-    val primaryAction = items.firstOrNull { it.tone == HomeAttentionTone.BAD }?.action
-        ?: items.first().action
-
-    return HomeAttentionSummary(
-        items = items,
-        summaryText = items.joinToString(" · ") { it.label },
-        tone = worstTone,
-        primaryAction = primaryAction,
-    )
+    return HomeAttentionSummary(items.sortedByDescending { it.tone == HomeAttentionTone.BAD })
 }

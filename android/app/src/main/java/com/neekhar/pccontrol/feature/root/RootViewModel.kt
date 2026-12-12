@@ -5,6 +5,9 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.network.PcApiClient
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -29,11 +32,24 @@ data class RootAlert(
     val requiresReenroll: Boolean = false,
 )
 
+enum class EnrollmentState(val label: String) {
+    CHECKING("Checking enrollment…"),
+    MISSING("Set up this phone"),
+    PENDING("Waiting for laptop confirmation"),
+    ENROLLED("Enrolled"),
+    INVALID("Approval key invalidated"),
+    REJECTED("Signature rejected"),
+    UNKNOWN("Enrollment unavailable"),
+}
+
 @Immutable
 data class RootUiState(
     val rootdState: RootdState = RootdState.UNKNOWN,
     val isLive: Boolean = false,
-    val enrolled: Boolean = false,
+    val enrollment: EnrollmentState = EnrollmentState.CHECKING,
+    val enrollmentBusy: Boolean = false,
+    val enrollmentError: String? = null,
+    val host: String = "",
     val deviceFingerprint: String? = null,
     val pending: List<RootRequest> = emptyList(),
     val recentlyResolved: List<RootRequest> = emptyList(),
@@ -71,6 +87,10 @@ class RootViewModel(
         .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
 
+    private val enrollmentMutex = Mutex()
+    private var pendingUntilMs = 0L
+    private var invalidFingerprint: String? = null
+    private var signatureRejected = false
     private var sseJob: Job? = null
     private var fallbackPollJob: Job? = null
     private val resolvedHoldJobs = mutableMapOf<String, Job>()
@@ -100,7 +120,7 @@ class RootViewModel(
         screenVisible = visible
         if (visible) {
             viewModelScope.launch {
-                refreshEnrollmentStateAsync()
+                launch { refreshEnrollmentStateAsync() }
                 if (!_uiState.value.isLive) {
                     fetchPending()
                 }
@@ -256,7 +276,7 @@ class RootViewModel(
         viewModelScope.launch {
             _uiState.update { it.copy(isRefreshing = true) }
             try {
-                refreshEnrollmentStateAsync()
+                launch { refreshEnrollmentStateAsync() }
                 fetchPending()
                 if (_uiState.value.rootdState == RootdState.OK) {
                     fetchHistory()
@@ -273,12 +293,63 @@ class RootViewModel(
         }
     }
 
-    private suspend fun refreshEnrollmentStateAsync() {
-        val (fp, enrolled) = withContext(Dispatchers.IO) {
-            val f = signer.deviceFingerprint()
-            f to (!f.isNullOrBlank() && signer.hasKey())
+    fun requestEnrollment() {
+        if (_uiState.value.enrollmentBusy) return
+        viewModelScope.launch { refreshEnrollmentStateAsync(submit = true) }
+    }
+
+    private suspend fun refreshEnrollmentStateAsync(submit: Boolean = false) = enrollmentMutex.withLock {
+        val host = runCatching { java.net.URI(api.apiBaseUrl).host }.getOrNull().orEmpty()
+        if (_uiState.value.host != host) {
+            pendingUntilMs = 0L
+            signatureRejected = false
         }
-        _uiState.update { it.copy(enrolled = enrolled, deviceFingerprint = fp) }
+        _uiState.update { it.copy(enrollmentBusy = true, enrollmentError = null, host = host) }
+        try {
+            val key = if (submit) withContext(Dispatchers.IO) {
+                val replace = invalidFingerprint != null && invalidFingerprint == signer.deviceFingerprint()
+                signer.enrollmentKey(replaceInvalid = replace)
+            } else null
+            val fp = key?.fingerprint ?: withContext(Dispatchers.IO) { signer.deviceFingerprint() }
+            _uiState.update { it.copy(deviceFingerprint = fp) }
+            val next = when {
+                fp.isNullOrBlank() -> EnrollmentState.MISSING
+                fp == invalidFingerprint -> EnrollmentState.INVALID
+                else -> {
+                    val response = if (key != null) {
+                        api.postJson<EnrollmentRequest, EnrollmentResponse>(
+                            "/pc/api/enroll", EnrollmentRequest(android.os.Build.MODEL, key.pem),
+                        )
+                    } else {
+                        api.getJson<EnrollmentResponse>("/pc/api/enroll/status?fingerprint=$fp")
+                    }
+                    when (response) {
+                        is ApiResult.Error -> error(response.message)
+                        is ApiResult.Success -> {
+                            if (key != null) {
+                                check(response.data.fingerprint == fp) { "Laptop returned a different fingerprint." }
+                                pendingUntilMs = System.currentTimeMillis() + 15 * 60_000L
+                                signatureRejected = false
+                            }
+                            if (response.data.enrolled) pendingUntilMs = 0L
+                            when {
+                                signatureRejected -> EnrollmentState.REJECTED
+                                response.data.enrolled -> EnrollmentState.ENROLLED
+                                System.currentTimeMillis() < pendingUntilMs -> EnrollmentState.PENDING
+                                else -> EnrollmentState.MISSING
+                            }
+                        }
+                    }
+                }
+            }
+            _uiState.update { it.copy(enrollment = next) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            _uiState.update { it.copy(enrollment = EnrollmentState.UNKNOWN, enrollmentError = e.message ?: "Check connection") }
+        } finally {
+            _uiState.update { it.copy(enrollmentBusy = false) }
+        }
     }
 
     private suspend fun fetchPending() {
@@ -417,6 +488,10 @@ class RootViewModel(
                 when (val signed = signer.signDecision(decision, req)) {
                     is SignOutcome.Cancelled -> Unit
                     is SignOutcome.Error -> {
+                        if (signed.requiresReenroll) {
+                            invalidFingerprint = fp
+                            _uiState.update { it.copy(enrollment = EnrollmentState.INVALID) }
+                        }
                         _uiState.update {
                             it.copy(
                                 alert = RootAlert(
@@ -438,6 +513,8 @@ class RootViewModel(
                             payload,
                         )) {
                             is ApiResult.Success -> {
+                                signatureRejected = false
+                                _uiState.update { it.copy(enrollment = EnrollmentState.ENROLLED) }
                                 val updated = res.data.request
                                 if (updated != null) {
                                     applyRequestUpdate(updated)
@@ -448,7 +525,9 @@ class RootViewModel(
                             is ApiResult.Error -> {
                                 val reenroll = res.statusCode == 403
                                 val msg = if (reenroll) {
-                                    "rootd rejected the signature. Is this phone still enrolled? (sudo rootd-admin devices)"
+                                    signatureRejected = true
+                                    _uiState.update { it.copy(enrollment = EnrollmentState.REJECTED) }
+                                    "The laptop rejected this signature. Check this phone’s enrollment."
                                 } else {
                                     res.message
                                 }

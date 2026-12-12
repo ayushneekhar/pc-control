@@ -10,12 +10,10 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -49,6 +47,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -86,7 +85,7 @@ data class VitalsUiState(
     val vitals: VitalsResponse? = null,
     val history: List<VitalsHistPoint> = emptyList(),
     val error: String? = null,
-    val isLive: Boolean = true,
+    val isLive: Boolean = false,
     val showProcesses: Boolean = false,
     val processQuery: String = "",
     val sortKey: ProcessSortKey = ProcessSortKey.CPU,
@@ -94,12 +93,19 @@ data class VitalsUiState(
 ) {
     val statusText: String?
         get() = vitals?.let {
-            if (isLive) "Up ${PcFormatters.formatUptimeFor(it.uptime)} · live"
-            else "Disconnected, retrying…"
+            val timestamp = it.t.takeIf { t -> t > 0.0 } ?: history.lastOrNull()?.t
+            val sample = timestamp?.takeIf { t -> t > 0.0 }?.let { t ->
+                PcFormatters.formatClock(t.toLong()) + ":%02d".format(Locale.US, t.toLong() % 60)
+            }
+            when {
+                isLive -> "Live · every 2 s" + (sample?.let { time -> " · $time" } ?: "")
+                sample != null -> "Stale · last sample $sample"
+                else -> "Waiting for a fresh sample"
+            }
         }
 
     val statusTone: PcTone
-        get() = if (isLive) PcTone.Ok else PcTone.Bad
+        get() = if (isLive) PcTone.Ok else PcTone.Warn
 }
 
 @Composable
@@ -176,127 +182,38 @@ fun VitalsTab(
                 CpuHeroCard(vitals = currentVitals, history = state.history)
             }
 
-            // 2 & 3. Memory / Swap / GPU / VRAM — 4-column row on Expanded DeX, 2x2 on phones & medium
-            if (windowInfo.isExpanded) {
-                item(key = "metrics_4col_row") {
-                    val gib = 1024.0 * 1024.0 * 1024.0
-                    val gpu = currentVitals.gpu
-                    val vramPct = if (gpu != null && gpu.memTotal > 0.0) (gpu.memUsed / gpu.memTotal) * 100.0 else null
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(IntrinsicSize.Min),
-                        horizontalArrangement = Arrangement.spacedBy(PcDimens.Space3),
-                    ) {
-                        MetricTile(
-                            label = "Memory",
-                            value = String.format(Locale.US, "%.1f", currentVitals.mem.used / gib),
-                            unit = String.format(Locale.US, " / %.0f GB", currentVitals.mem.total / gib),
-                            percent = currentVitals.mem.pct,
-                            sub = "${currentVitals.mem.pct.roundToInt()}% used",
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight(),
-                        )
-                        MetricTile(
-                            label = "Swap",
-                            value = String.format(Locale.US, "%.1f", currentVitals.swap.used / gib),
-                            unit = String.format(Locale.US, " / %.0f GB", currentVitals.swap.total / gib),
-                            percent = currentVitals.swap.pct,
-                            sub = "${currentVitals.swap.pct.roundToInt()}% used",
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight(),
-                        )
-                        MetricTile(
-                            label = "GPU",
-                            value = gpu?.let { "${it.util.roundToInt()}" } ?: "–",
-                            unit = if (gpu != null) "%" else null,
-                            percent = gpu?.util,
-                            sub = gpu?.let { "${it.temp.roundToInt()}°C · ${it.power.roundToInt()} W" } ?: "Not available",
-                            barColorOverride = colors.textDim,
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight(),
-                        )
-                        MetricTile(
-                            label = "VRAM",
-                            value = gpu?.let { String.format(Locale.US, "%.1f", it.memUsed / 1024.0) } ?: "–",
-                            unit = gpu?.let { String.format(Locale.US, " / %.0f GB", it.memTotal / 1024.0) },
-                            percent = vramPct,
-                            sub = vramPct?.let { "${it.roundToInt()}% used" } ?: "Not available",
-                            barColorOverride = colors.textDim,
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight(),
-                        )
-                    }
+            item(key = "resources") {
+                val columns = when {
+                    LocalDensity.current.fontScale >= 1.5f -> 1
+                    windowInfo.isExpanded -> 4
+                    else -> 2
                 }
-            } else {
-                // 2. 2x2 Grid: Memory / Swap
-                item(key = "mem_swap_row") {
-                    val gib = 1024.0 * 1024.0 * 1024.0
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(IntrinsicSize.Min),
-                        horizontalArrangement = Arrangement.spacedBy(PcDimens.Space3),
-                    ) {
-                        MetricTile(
-                            label = "Memory",
-                            value = String.format(Locale.US, "%.1f", currentVitals.mem.used / gib),
-                            unit = String.format(Locale.US, " / %.0f GB", currentVitals.mem.total / gib),
-                            percent = currentVitals.mem.pct,
-                            sub = "${currentVitals.mem.pct.roundToInt()}% used",
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight(),
-                        )
-                        MetricTile(
-                            label = "Swap",
-                            value = String.format(Locale.US, "%.1f", currentVitals.swap.used / gib),
-                            unit = String.format(Locale.US, " / %.0f GB", currentVitals.swap.total / gib),
-                            percent = currentVitals.swap.pct,
-                            sub = "${currentVitals.swap.pct.roundToInt()}% used",
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight(),
-                        )
-                    }
-                }
-
-                // 3. 2x2 Grid: GPU / VRAM
-                item(key = "gpu_vram_row") {
-                    val gpu = currentVitals.gpu
-                    val vramPct = if (gpu != null && gpu.memTotal > 0.0) (gpu.memUsed / gpu.memTotal) * 100.0 else null
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(IntrinsicSize.Min),
-                        horizontalArrangement = Arrangement.spacedBy(PcDimens.Space3),
-                    ) {
-                        MetricTile(
-                            label = "GPU",
-                            value = gpu?.let { "${it.util.roundToInt()}" } ?: "–",
-                            unit = if (gpu != null) "%" else null,
-                            percent = gpu?.util,
-                            sub = gpu?.let { "${it.temp.roundToInt()}°C · ${it.power.roundToInt()} W" } ?: "Not available",
-                            barColorOverride = colors.textDim,
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight(),
-                        )
-                        MetricTile(
-                            label = "VRAM",
-                            value = gpu?.let { String.format(Locale.US, "%.1f", it.memUsed / 1024.0) } ?: "–",
-                            unit = gpu?.let { String.format(Locale.US, " / %.0f GB", it.memTotal / 1024.0) },
-                            percent = vramPct,
-                            sub = vramPct?.let { "${it.roundToInt()}% used" } ?: "Not available",
-                            barColorOverride = colors.textDim,
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight(),
-                        )
+                val gpu = currentVitals.gpu
+                val vram = gpu?.takeIf { it.memTotal > 0 }
+                val metrics = listOf(
+                    memoryReading("Memory", currentVitals.mem),
+                    memoryReading("Swap", currentVitals.swap),
+                    ResourceReading(
+                        "GPU", gpu?.let { "${it.util.roundToInt()}%" }, gpu?.util,
+                        gpu?.let { "${it.temp.roundToInt()}°C · ${it.power.roundToInt()} W" },
+                    ),
+                    ResourceReading(
+                        "VRAM", vram?.let { gigabytes(it.memUsed / 1024.0) },
+                        vram?.let { it.memUsed / it.memTotal * 100 },
+                        vram?.let { "of ${gigabytes(it.memTotal / 1024.0)}" },
+                    ),
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PcSectionLabel(label = "Resources", prominent = true)
+                    PcCard {
+                        metrics.chunked(columns).forEachIndexed { index, row ->
+                            if (index > 0) {
+                                HorizontalDivider(Modifier.padding(vertical = 14.dp), color = colors.hairline)
+                            }
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                                row.forEach { reading -> MetricTile(reading, Modifier.weight(1f)) }
+                            }
+                        }
                     }
                 }
             }
@@ -418,7 +335,8 @@ private fun CpuHeroCard(
     val colors = LocalPcColors.current
     val type = LocalPcType.current
     val reducedMotion = rememberReducedMotion()
-    val cpuValues = remember(history) { history.map { it.cpu } }
+    val trace = remember(history) { cpuTrace(history) }
+    val cpuValues = trace.values
     val cpuHeroColor by animateColorAsState(
         targetValue = if (vitals.cpu >= 80.0) colors.warn else colors.text,
         animationSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, reducedMotion),
@@ -469,7 +387,7 @@ private fun CpuHeroCard(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        val cpuSparkMax = remember(cpuValues) { computeCpuSparklineMax(cpuValues) }
+        val cpuSparkMax = remember(cpuValues) { computeCpuSparklineMax(cpuValues, maxPoints = cpuValues.size) }
         VitalsSparkline(
             series = listOf(
                 SparklineSeries(
@@ -481,9 +399,18 @@ private fun CpuHeroCard(
             baselineColor = colors.hairline,
             dotColor = colors.accent,
             maxValue = cpuSparkMax,
+            maxPoints = cpuValues.size,
             height = 48.dp,
         )
 
+        trace.peak?.let { peak ->
+            Text(
+                text = if (trace.seconds > 0) "Last ${trace.seconds} s · peak ${peak.roundToInt()}%"
+                    else "Latest sample · ${peak.roundToInt()}%",
+                style = type.caption.tabular(),
+                modifier = Modifier.padding(top = 6.dp),
+            )
+        }
         if (vitals.load.isNotEmpty()) {
             Spacer(modifier = Modifier.height(8.dp))
             RollingNumberText(
@@ -496,79 +423,59 @@ private fun CpuHeroCard(
     }
 }
 
+internal data class CpuTrace(val values: List<Double?>, val seconds: Int, val peak: Double?)
+
+internal fun cpuTrace(history: List<VitalsHistPoint>): CpuTrace {
+    val end = history.lastOrNull()?.t ?: return CpuTrace(emptyList(), 0, null)
+    val samples = history.filter { it.t > 0 && end - it.t in 0.0..60.0 && it.cpu.isFinite() }
+    val start = samples.firstOrNull()?.t ?: return CpuTrace(emptyList(), 0, null)
+    val seconds = (end - start).roundToInt()
+    // Place samples on the actual timeline. Break the path across missed polls.
+    val values = mutableListOf<Double?>()
+    var previous = start
+    for (sample in samples) {
+        val gap = sample.t - previous
+        if (gap > 4.0) repeat((gap / 2).roundToInt() - 1) { values.add(null) }
+        values.add(sample.cpu)
+        previous = sample.t
+    }
+    return CpuTrace(values, seconds, samples.maxOf { it.cpu })
+}
+
+private data class ResourceReading(val label: String, val value: String?, val percent: Double?, val detail: String?)
+
+private fun gigabytes(value: Double) = String.format(Locale.US, "%.1f GB", value)
+
+private fun memoryReading(label: String, mem: MemInfo): ResourceReading {
+    if (mem.total <= 0L) return ResourceReading(label, null, null, null)
+    val gib = 1024.0 * 1024.0 * 1024.0
+    return ResourceReading(label, gigabytes(mem.used / gib), mem.pct, "of ${gigabytes(mem.total / gib)}")
+}
+
 @Composable
-private fun MetricTile(
-    label: String,
-    value: String,
-    percent: Double?,
-    sub: String,
-    modifier: Modifier = Modifier,
-    unit: String? = null,
-    barColorOverride: Color? = null,
-) {
+private fun MetricTile(reading: ResourceReading, modifier: Modifier) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
-    val reducedMotion = rememberReducedMotion()
-    val over = percent != null && percent >= 80.0
-    val barColor = if (over) colors.warn else (barColorOverride ?: colors.text)
-    val trackColor = vitalsProgressTrackColor()
-    val valueColor by animateColorAsState(
-        targetValue = if (over) colors.warn else colors.text,
-        animationSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, reducedMotion),
-        label = "metricTileValueColor",
-    )
-
-    PcCard(
-        modifier = modifier,
-        contentPadding = PaddingValues(14.dp),
-    ) {
-        Text(
-            text = label,
-            style = type.sectionLabel,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+    val fill = if (reading.label != "GPU" && (reading.percent ?: 0.0) >= 85.0) colors.warn else colors.text
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(reading.label, style = type.sectionLabel)
+        RollingNumberText(
+            text = reading.value ?: "–",
+            color = fill,
+            style = type.metricValue,
+            label = "resource_${reading.label}",
         )
-        Spacer(modifier = Modifier.height(6.dp))
-        Row(
-            verticalAlignment = Alignment.Bottom,
-        ) {
-            RollingNumberText(
-                text = value,
-                color = valueColor,
-                style = type.metricValue.copy(letterSpacing = type.collapsedTitle.letterSpacing),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                label = "metricTileRoll_$label",
-            )
-            if (!unit.isNullOrEmpty()) {
-                Text(
-                    text = unit,
-                    color = colors.textDim,
-                    style = type.caption.tabular(),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(bottom = 1.dp),
-                )
-            }
-        }
-        if (percent != null) {
-            Spacer(modifier = Modifier.height(8.dp))
+        if (reading.percent != null) {
             VitalsProgressBar(
-                percent = percent,
-                trackColor = trackColor,
-                fillColor = barColor,
+                percent = reading.percent,
+                trackColor = vitalsProgressTrackColor(),
+                fillColor = fill,
                 height = 4.dp,
             )
+        } else {
+            Spacer(Modifier.height(4.dp))
         }
-        Spacer(modifier = Modifier.height(6.dp))
-        RollingNumberText(
-            text = sub,
-            color = if (over && sub.contains('%')) colors.warn else colors.textFaint,
-            style = type.caption.tabular(),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            label = "metricTileSubRoll_$label",
-        )
+        Text(reading.detail ?: "Unavailable", style = type.caption.tabular())
     }
 }
 

@@ -44,6 +44,7 @@ import com.neekhar.pccontrol.feature.cams.WebRtcRuntime
 import com.neekhar.pccontrol.feature.chat.ChatRepository
 import com.neekhar.pccontrol.feature.root.Decision
 import com.neekhar.pccontrol.feature.root.RootRequest
+import com.neekhar.pccontrol.feature.root.EnrollmentKey
 import com.neekhar.pccontrol.feature.root.RootSignerBridge
 import com.neekhar.pccontrol.feature.root.SignOutcome
 import com.neekhar.pccontrol.feature.seerr.SeerrRepository
@@ -269,9 +270,15 @@ class AppContainer(
     fun createRootSignerBridge(
         activityProvider: () -> FragmentActivity?,
     ): RootSignerBridge = object : RootSignerBridge {
-        override fun deviceFingerprint(): String? {
-            return PlatformPrefs.deviceFingerprint(appContext)
-                ?: biometricSigner.info()?.fingerprint
+        override fun deviceFingerprint(): String? = biometricSigner.info()?.fingerprint
+
+        override suspend fun enrollmentKey(replaceInvalid: Boolean): EnrollmentKey {
+            check(biometricSigner.biometricStatus(appContext) == BiometricStatus.OK) {
+                "Set up a strong biometric in Android settings and try again."
+            }
+            val key = if (replaceInvalid) biometricSigner.create() else biometricSigner.info() ?: biometricSigner.create()
+            prefs.setDeviceFingerprint(key.fingerprint)
+            return EnrollmentKey(key.fingerprint, key.publicKeyPem)
         }
 
         override fun hasKey(): Boolean = biometricSigner.exists()

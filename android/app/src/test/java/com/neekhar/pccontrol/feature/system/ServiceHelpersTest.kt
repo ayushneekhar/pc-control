@@ -238,4 +238,38 @@ class ServiceHelpersTest {
         assertEquals(0.0, resized[0] ?: -1.0, 0.001)
         assertEquals(100.0, resized[2] ?: -1.0, 0.001)
     }
+
+    @Test
+    fun `inactive scheduled or disabled jobs are distinct from stopped services`() {
+        val stopped = unit("jellyfin.service", active = "inactive")
+        assertTrue(ServiceHelpers.needsAttention(stopped, emptySet()))
+        assertFalse(ServiceHelpers.needsAttention(stopped.copy(timer = true), emptySet()))
+        assertFalse(ServiceHelpers.needsAttention(stopped.copy(type = "oneshot"), emptySet()))
+        assertFalse(ServiceHelpers.needsAttention(stopped.copy(enabled = "disabled"), emptySet()))
+        assertFalse(ServiceHelpers.needsAttention(stopped.copy(active = "unknown"), emptySet()))
+        assertTrue(ServiceHelpers.needsAttention(stopped.copy(enabled = "static"), setOf(stopped.unit)))
+    }
+
+    @Test
+    fun `CPU trace excludes older peaks and leaves a gap during reconnect`() {
+        val trace = cpuTrace(
+            listOf(
+                VitalsHistPoint(t = 10.0, cpu = 99.0),
+                VitalsHistPoint(t = 70.0, cpu = 10.0),
+                VitalsHistPoint(t = 72.0, cpu = 40.0),
+                VitalsHistPoint(t = 80.0, cpu = 15.0),
+            ),
+        )
+        assertEquals(10, trace.seconds)
+        assertEquals(40.0, trace.peak!!, 0.001)
+        assertEquals(listOf(10.0, 40.0, null, null, null, 15.0), trace.values)
+        assertTrue(cpuTrace(emptyList()).values.isEmpty())
+    }
+
+    @Test
+    fun `cached vitals start stale and live readings report the cadence`() {
+        val state = VitalsUiState(vitals = VitalsResponse(t = 1_800_000_000.0))
+        assertTrue(state.statusText.orEmpty().startsWith("Stale · last sample"))
+        assertTrue(state.copy(isLive = true).statusText.orEmpty().startsWith("Live · every 2 s"))
+    }
 }

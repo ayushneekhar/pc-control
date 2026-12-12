@@ -108,7 +108,7 @@ class AgentViewViewModel(
     private suspend fun loadInternal() {
         when (val masterRes = api.getJson<AgentViewMasterState>("/pc/api/agentview/state")) {
             is ApiResult.Error -> {
-                _uiState.update { it.copy(error = "Agent view status unavailable: ${masterRes.message}") }
+                _uiState.update { it.copy(error = "Capture status unavailable: ${masterRes.message}") }
                 return
             }
             is ApiResult.Success -> {
@@ -135,10 +135,10 @@ class AgentViewViewModel(
                 _uiState.update { it.copy(viewState = stateRes.data, urls = urlsRes.data, error = null) }
             }
             stateRes is ApiResult.Error -> {
-                _uiState.update { it.copy(error = "Agent view web UI is unreachable: ${stateRes.message}") }
+                _uiState.update { it.copy(error = "Capture rules web UI is unreachable: ${stateRes.message}") }
             }
             urlsRes is ApiResult.Error -> {
-                _uiState.update { it.copy(error = "Agent view web UI is unreachable: ${urlsRes.message}") }
+                _uiState.update { it.copy(error = "Capture rules web UI is unreachable: ${urlsRes.message}") }
             }
         }
     }

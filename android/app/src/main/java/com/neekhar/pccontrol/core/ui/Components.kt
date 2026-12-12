@@ -71,6 +71,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -231,6 +232,7 @@ fun PcListRow(
 ) {
     val colors = PcTheme.colors
     val type = PcTheme.type
+    val stackValue = LocalDensity.current.fontScale >= 1.3f || (trailing?.length ?: 0) > 18
     val chevronVisible = showChevron ?: (onClick != null && trailing == null && trailingContent == null)
     val isInteractive = onClick != null || onLongClick != null
     val interactionSource = remember { MutableInteractionSource() }
@@ -301,7 +303,7 @@ fun PcListRow(
                     text = title,
                     color = if (danger) colors.bad else colors.text,
                     style = type.cardTitle,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
                 when {
@@ -310,15 +312,18 @@ fun PcListRow(
                         text = subtitle,
                         color = colors.textFaint,
                         style = type.caption,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
+                }
+                if (stackValue && trailing != null) {
+                    Text(trailing, style = type.caption.tabular(), maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
             }
             if (trailingContent != null) {
                 trailingContent()
             }
-            if (trailing != null) {
+            if (!stackValue && trailing != null) {
                 Text(
                     text = trailing,
                     color = colors.textDim,
@@ -1099,6 +1104,7 @@ fun PcSectionLabel(
     label: String,
     modifier: Modifier = Modifier,
     icon: ImageVector? = null,
+    prominent: Boolean = false,
     trailing: (@Composable () -> Unit)? = null,
 ) {
     val colors = PcTheme.colors
@@ -1120,8 +1126,8 @@ fun PcSectionLabel(
         }
         Text(
             text = label,
-            style = type.sectionLabel,
-            maxLines = 1,
+            style = if (prominent) type.collapsedTitle.copy(color = colors.text) else type.sectionLabel,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis,
             modifier = if (trailing != null) Modifier.weight(1f) else Modifier,
         )

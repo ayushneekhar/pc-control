@@ -160,11 +160,13 @@ fun SettingsScreen(
                         val name = when (a.engine) {
                             "gemini" -> "Gemini"
                             "kiro" -> "Kiro"
+                            "codex" -> "Codex"
                             else -> "Claude"
                         }
                         val active = when (a.engine) {
                             "gemini" -> a.geminiActive
                             "kiro" -> a.kiroActive
+                            "codex" -> a.codexActive
                             else -> a.claudeActive
                         }
                         when {

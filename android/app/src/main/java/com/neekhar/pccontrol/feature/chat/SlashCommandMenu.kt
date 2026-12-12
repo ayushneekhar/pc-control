@@ -16,6 +16,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BookmarkAdd
+import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Compress
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.FactCheck
@@ -53,6 +54,7 @@ enum class SlashCommandAction {
     SWITCH_CLAUDE,
     SWITCH_GEMINI,
     SWITCH_KIRO,
+    SWITCH_CODEX,
     OPEN_SEARCH,
     STOP_GENERATION,
     STASH_DRAFT,
@@ -133,6 +135,13 @@ object SlashCommands {
             icon = Icons.Rounded.Terminal,
             action = SlashCommandAction.SWITCH_KIRO,
             aliases = listOf("aws", "kiro-cli"),
+        ),
+        SlashCommandSpec(
+            command = "/codex",
+            description = "Switch active engine to Codex",
+            icon = Icons.Rounded.Code,
+            action = SlashCommandAction.SWITCH_CODEX,
+            aliases = listOf("openai", "gpt", "chatgpt"),
         ),
         SlashCommandSpec(
             command = "/search",

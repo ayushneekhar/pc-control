@@ -735,5 +735,290 @@ class OpenCodeGoogleAiPlanTests(unittest.TestCase):
             self.assertIn("Google AI Ultra (billlangston64@gmail.com): connected · 0 msgs (30d pilot)", summary)
 
 
+def _make_fake_jwt(payload: dict) -> str:
+    import base64
+    hdr = base64.urlsafe_b64encode(json.dumps({"alg": "none"}).encode()).decode().rstrip("=")
+    body = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+    return f"{hdr}.{body}.sig"
+
+
+class CodexUsageTests(unittest.TestCase):
+    def test_discover_codex_instances_custom_home_and_cache(self):
+        import t3client
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            settings_p = tmp_p / "settings.json"
+            providers_p = tmp_p / "providers" / "codex"
+            caches_p = tmp_p / "caches"
+            caches_p.mkdir(parents=True)
+            default_home = tmp_p / "default-codex"
+            default_home.mkdir()
+            custom_home = tmp_p / "custom-codex-2"
+            custom_home.mkdir()
+
+            id_tok = _make_fake_jwt(
+                {
+                    "email": "codex1@example.com",
+                    "https://api.openai.com/auth": {
+                        "chatgpt_account_id": "acct-111",
+                        "chatgpt_plan_type": "plus",
+                    },
+                }
+            )
+            auth_payload = {
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "id_token": id_tok,
+                    "access_token": "tok-secret-abc",
+                    "refresh_token": "ref-secret-xyz",
+                    "account_id": "acct-111",
+                },
+            }
+            auth_file = default_home / "auth.json"
+            auth_file.write_text(json.dumps(auth_payload), encoding="utf-8")
+            orig_bytes = auth_file.read_bytes()
+
+            # Second instance signed in via T3 cache only (no auth.json)
+            (caches_p / "codex-2.json").write_text(
+                json.dumps(
+                    {
+                        "displayName": "Codex Work",
+                        "auth": {"status": "authenticated", "email": "work@example.com", "label": "ChatGPT Pro Subscription"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # Third instance unauthenticated
+            (caches_p / "codex-3.json").write_text(
+                json.dumps({"auth": {"status": "unauthenticated"}}),
+                encoding="utf-8",
+            )
+
+            settings_p.write_text(
+                json.dumps(
+                    {
+                        "providerInstances": {
+                            "codex": {"driver": "codex", "usageAccess": "allowed"},
+                            "codex-2": {
+                                "driver": "codex",
+                                "displayName": "Codex 2",
+                                "environment": [{"name": "CODEX_HOME", "value": str(custom_home)}],
+                            },
+                            "codex-3": {
+                                "driver": "codex",
+                                "environment": [{"name": "CODEX_HOME", "value": str(tmp_p / "missing-home")}],
+                            },
+                            "codex-disabled": {"driver": "codex", "enabled": False},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            insts = t3client.list_t3_codex_instances(
+                t3_settings_path=settings_p,
+                t3_codex_providers_dir=providers_p,
+                t3_caches_dir=caches_p,
+                default_codex_home=default_home,
+                include_paths=True,
+            )
+            self.assertEqual([i["id"] for i in insts], ["codex", "codex-2", "codex-3"])
+            self.assertEqual(insts[0]["label"], "Codex")
+            self.assertTrue(insts[0]["signed_in"])
+            self.assertEqual(insts[0]["email"], "codex1@example.com")
+            self.assertEqual(insts[0]["codex_home"], default_home)
+
+            self.assertEqual(insts[1]["label"], "Codex 2")
+            self.assertTrue(insts[1]["signed_in"])
+            self.assertEqual(insts[1]["email"], "work@example.com")
+            self.assertEqual(insts[1]["codex_home"], custom_home)
+
+            self.assertFalse(insts[2]["signed_in"])
+            # Read-only guarantee: auth.json untouched
+            self.assertEqual(auth_file.read_bytes(), orig_bytes)
+
+    def test_fetch_codex_usage_wham_api_cache_fallback_and_unauthenticated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            now = datetime.datetime(2026, 12, 12, 13, 0, 0, tzinfo=datetime.timezone.utc)
+            home1 = tmp_p / "codex-1"
+            home1.mkdir()
+            id_tok = _make_fake_jwt(
+                {
+                    "email": "user@example.com",
+                    "https://api.openai.com/auth": {
+                        "chatgpt_account_id": "acct-999",
+                        "chatgpt_plan_type": "plus",
+                    },
+                }
+            )
+            (home1 / "auth.json").write_text(
+                json.dumps(
+                    {
+                        "auth_mode": "chatgpt",
+                        "tokens": {
+                            "id_token": id_tok,
+                            "access_token": "tok-super-secret",
+                            "account_id": "acct-999",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cache1 = tmp_p / "codex.json"
+            cache1.write_text(
+                json.dumps(
+                    {
+                        "auth": {"status": "authenticated", "label": "ChatGPT Plus Subscription"},
+                        "usageLimits": {
+                            "checkedAt": "2026-12-12T12:55:00Z",
+                            "windows": [
+                                {
+                                    "id": "primary",
+                                    "kind": "session",
+                                    "label": "Session",
+                                    "usedPercent": 12,
+                                    "windowDurationMins": 300,
+                                    "resetsAt": "2026-12-12T17:00:00Z",
+                                },
+                                {
+                                    "id": "secondary",
+                                    "kind": "weekly",
+                                    "label": "Weekly",
+                                    "usedPercent": 25,
+                                    "windowDurationMins": 10080,
+                                    "resetsAt": "2026-12-19T12:00:00Z",
+                                },
+                            ],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            seen_headers = {}
+
+            class FakeResp:
+                def __init__(self, body_dict):
+                    self._raw = json.dumps(body_dict).encode("utf-8")
+
+                def read(self):
+                    return self._raw
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            def fake_urlopen(req, timeout=15):
+                seen_headers.update(dict(req.header_items()))
+                return FakeResp(
+                    {
+                        "plan_type": "plus",
+                        "rate_limit": {
+                            "primary_window": {
+                                "used_percent": 15,
+                                "limit_window_seconds": 18000,
+                                "reset_at": int((now + datetime.timedelta(hours=4)).timestamp()),
+                            },
+                            "secondary_window": {
+                                "used_percent": 40,
+                                "limit_window_seconds": 604800,
+                                "reset_at": int((now + datetime.timedelta(days=5)).timestamp()),
+                            },
+                        },
+                        "credits": {"has_credits": False, "unlimited": False, "balance": "0"},
+                    }
+                )
+
+            inst = {
+                "instance_id": "codex",
+                "display_name": "Codex",
+                "codex_home": home1,
+                "auth_path": home1 / "auth.json",
+                "cache_path": cache1,
+            }
+            res = usage_mod.fetch_t3_codex_instance_usage(inst, now=now, urlopen_fn=fake_urlopen)
+            self.assertTrue(res["signed_in"])
+            self.assertEqual(res["source"], "codex_api")
+            self.assertEqual(res["account"], "user@example.com")
+            self.assertEqual(res["plan"], "Plus")
+            self.assertEqual(res["five_hour"]["remaining_pct"], 85.0)
+            self.assertEqual(res["weekly"]["remaining_pct"], 60.0)
+            self.assertEqual(seen_headers.get("Chatgpt-account-id"), "acct-999")
+
+            # Fallback to T3 cache when wham API fails
+            def fail_urlopen(req, timeout=15):
+                raise RuntimeError("network down tok-super-secret")
+
+            res_fb = usage_mod.fetch_t3_codex_instance_usage(inst, now=now, urlopen_fn=fail_urlopen)
+            self.assertTrue(res_fb["signed_in"])
+            self.assertEqual(res_fb["source"], "t3_cache")
+            self.assertEqual(res_fb["five_hour"]["remaining_pct"], 88.0)
+            self.assertEqual(res_fb["weekly"]["remaining_pct"], 75.0)
+
+            # Error redacts token when cache has no windows
+            empty_cache = tmp_p / "empty-cache.json"
+            empty_cache.write_text(json.dumps({"auth": {"status": "authenticated"}, "usageLimits": {"windows": []}}), encoding="utf-8")
+            res_err = usage_mod.fetch_t3_codex_instance_usage(
+                {**inst, "cache_path": empty_cache},
+                now=now,
+                urlopen_fn=fail_urlopen,
+            )
+            self.assertIn("error", res_err)
+            self.assertNotIn("tok-super-secret", res_err["error"])
+
+            # Unauthenticated instance handled cleanly with no error
+            unauth_res = usage_mod.fetch_t3_codex_instance_usage(
+                {
+                    "instance_id": "codex-unauth",
+                    "display_name": "Codex Unauth",
+                    "codex_home": tmp_p / "none",
+                    "auth_path": tmp_p / "none" / "auth.json",
+                    "cache_path": tmp_p / "none" / "cache.json",
+                },
+                now=now,
+            )
+            self.assertFalse(unauth_res["signed_in"])
+            self.assertEqual(unauth_res["status"], "not signed in")
+            self.assertNotIn("error", unauth_res)
+
+            # API-key auth mode handled cleanly
+            api_home = tmp_p / "api-codex"
+            api_home.mkdir()
+            (api_home / "auth.json").write_text(json.dumps({"OPENAI_API_KEY": "sk-test-123"}), encoding="utf-8")
+            api_res = usage_mod.fetch_t3_codex_instance_usage(
+                {
+                    "instance_id": "codex-api",
+                    "display_name": "Codex API",
+                    "codex_home": api_home,
+                    "auth_path": api_home / "auth.json",
+                    "cache_path": tmp_p / "missing-cache.json",
+                },
+                now=now,
+            )
+            self.assertTrue(api_res["signed_in"])
+            self.assertEqual(api_res["status"], "API key auth")
+            self.assertEqual(api_res["plan"], "API")
+
+            # Aggregation, summary formatting, and pcapi normalization
+            report = {"codex": res, "codex_accounts": [res, unauth_res]}
+            self.assertTrue(usage_mod._any_succeeded(report))
+            summary = usage_mod.format_usage_summary(report)
+            self.assertIn("Codex:", summary)
+            self.assertIn("Codex (user@example.com): 5h 85%", summary)
+            self.assertIn("Codex Unauth: not signed in", summary)
+
+            normalized, emails = pcapi._normalize_usage_report(report)
+            codex_norm = [a for a in normalized if a["harness"] == "codex"]
+            self.assertEqual(len(codex_norm), 2)
+            self.assertEqual(emails.get("codex"), "user@example.com")
+            self.assertEqual(codex_norm[0]["five_hour"]["remaining_pct"], 85.0)
+            self.assertEqual(codex_norm[0]["codex"]["plan"], "Plus")
+            self.assertFalse(codex_norm[1]["signed_in"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -48,6 +48,7 @@ data class AgentSettingsUiState(
             when (selectedEngine) {
                 "claude" -> it.claudeActive
                 "kiro" -> it.kiroActive
+                "codex" -> it.codexActive
                 else -> it.geminiActive
             }
         } ?: false
@@ -250,6 +251,7 @@ class AgentSettingsViewModel(
         val targetActive = when (target) {
             "claude" -> cur.claudeActive
             "kiro" -> cur.kiroActive
+            "codex" -> cur.codexActive
             else -> cur.geminiActive
         }
         if (target == cur.engine && targetActive) return
@@ -283,6 +285,7 @@ class AgentSettingsViewModel(
                         val active = when (target) {
                             "claude" -> next.claudeActive
                             "kiro" -> next.kiroActive
+                            "codex" -> next.codexActive
                             else -> next.geminiActive
                         }
                         if (active) {
@@ -299,6 +302,7 @@ class AgentSettingsViewModel(
             val label = when (target) {
                 "claude" -> "Claude"
                 "kiro" -> "Kiro"
+                "codex" -> "Codex"
                 else -> "Gemini"
             }
             _uiState.update {

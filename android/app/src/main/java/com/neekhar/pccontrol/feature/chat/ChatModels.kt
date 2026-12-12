@@ -18,10 +18,12 @@ object ChatEngines {
     const val CLAUDE = "claude"
     const val GEMINI = "gemini"
     const val KIRO = "kiro"
+    const val CODEX = "codex"
 
     fun normalize(raw: String?): String = when (raw?.trim()?.lowercase()) {
         GEMINI -> GEMINI
         KIRO -> KIRO
+        CODEX -> CODEX
         else -> CLAUDE
     }
 }
@@ -384,6 +386,7 @@ data class AgentModelOption(
     val id: String,
     val label: String,
     val efforts: List<String>? = null,
+    @SerialName("supports_fast_mode") val supportsFastMode: Boolean = false,
 )
 
 @Immutable
@@ -398,6 +401,15 @@ data class GeminiInstanceOption(
 @Immutable
 @Serializable
 data class KiroInstanceOption(
+    val id: String,
+    val label: String,
+    @SerialName("signed_in") val signedIn: Boolean = false,
+    val email: String? = null,
+)
+
+@Immutable
+@Serializable
+data class CodexInstanceOption(
     val id: String,
     val label: String,
     @SerialName("signed_in") val signedIn: Boolean = false,
@@ -441,10 +453,25 @@ data class KiroAgentConfig(
 
 @Immutable
 @Serializable
+data class CodexAgentConfig(
+    @SerialName("instance_id") val instanceId: String = "codex",
+    val model: String = "gpt-6.3-astra",
+    @SerialName("reasoning_effort") val reasoningEffort: String = "medium",
+    @SerialName("fast_mode") val fastMode: Boolean = false,
+    @SerialName("service_tier") val serviceTier: String = "default",
+    val instances: List<CodexInstanceOption> = emptyList(),
+    val models: List<AgentModelOption> = emptyList(),
+    val efforts: List<String> = emptyList(),
+    @SerialName("service_tiers") val serviceTiers: List<String> = emptyList(),
+)
+
+@Immutable
+@Serializable
 data class ChatAgentSettings(
     val claude: ClaudeAgentConfig = ClaudeAgentConfig(),
     val gemini: GeminiAgentConfig = GeminiAgentConfig(),
     val kiro: KiroAgentConfig = KiroAgentConfig(),
+    val codex: CodexAgentConfig = CodexAgentConfig(),
 )
 
 @Serializable
@@ -469,12 +496,22 @@ data class KiroSettingsPatch(
 )
 
 @Serializable
+data class CodexSettingsPatch(
+    @SerialName("instance_id") val instanceId: String? = null,
+    val model: String? = null,
+    @SerialName("reasoning_effort") val reasoningEffort: String? = null,
+    @SerialName("fast_mode") val fastMode: Boolean? = null,
+    @SerialName("service_tier") val serviceTier: String? = null,
+)
+
+@Serializable
 data class ChatAgentSettingsPatch(
     val claude: ClaudeSettingsPatch? = null,
     val gemini: GeminiSettingsPatch? = null,
     val kiro: KiroSettingsPatch? = null,
+    val codex: CodexSettingsPatch? = null,
 ) {
-    val isEmpty: Boolean get() = claude == null && gemini == null && kiro == null
+    val isEmpty: Boolean get() = claude == null && gemini == null && kiro == null && codex == null
 }
 
 @Serializable
@@ -488,6 +525,7 @@ data class ChatAgentState(
     @SerialName("claude_active") val claudeActive: Boolean = false,
     @SerialName("gemini_active") val geminiActive: Boolean = false,
     @SerialName("kiro_active") val kiroActive: Boolean = false,
+    @SerialName("codex_active") val codexActive: Boolean = false,
     val available: Boolean = true,
     val switching: Boolean = false,
 )

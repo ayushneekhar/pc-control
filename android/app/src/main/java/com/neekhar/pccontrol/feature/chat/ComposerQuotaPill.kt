@@ -97,12 +97,14 @@ object QuotaStatusResolver {
         val activeInstanceId = when (normEngine) {
             ChatEngines.GEMINI -> settings?.gemini?.instanceId?.trim()?.takeIf { it.isNotEmpty() }
             ChatEngines.KIRO -> settings?.kiro?.instanceId?.trim()?.takeIf { it.isNotEmpty() }
+            ChatEngines.CODEX -> settings?.codex?.instanceId?.trim()?.takeIf { it.isNotEmpty() }
             else -> null
         }
 
         val targetHarness = when (normEngine) {
             ChatEngines.GEMINI -> "gemini"
             ChatEngines.KIRO -> "kiro"
+            ChatEngines.CODEX -> "codex"
             else -> "claude"
         }
         val matchingHarnessAccounts = usage.accounts.filter {
@@ -140,6 +142,7 @@ object QuotaStatusResolver {
             ?: when (normEngine) {
                 ChatEngines.GEMINI -> "Antigravity"
                 ChatEngines.KIRO -> "Kiro"
+                ChatEngines.CODEX -> "Codex"
                 else -> "Claude"
             }
 
@@ -227,13 +230,62 @@ object QuotaStatusResolver {
                     targetRemainingPct = reading.remainingPct.roundToInt(),
                 )
             }
+        } else if (normEngine == ChatEngines.CODEX) {
+            val configuredIds = settings?.codex?.instances
+                ?.filter { it.signedIn }
+                ?.map { it.id }
+                ?.toSet()
+                .orEmpty()
+            val codexCandidates = usage.accounts
+                .filter { acc ->
+                    acc.harness.equals("codex", ignoreCase = true) &&
+                        !acc.id.equals(activeAccount.id, ignoreCase = true) &&
+                        acc.signedIn &&
+                        (configuredIds.isEmpty() || acc.id in configuredIds)
+                }
+                .mapNotNull { acc ->
+                    val r = constrainingWindow(acc, nowMs) ?: return@mapNotNull null
+                    acc to r
+                }
+                .filter { (_, r) -> r.usedPct < NEAR_LIMIT_USED_PCT }
+                .sortedByDescending { (_, r) -> r.remainingPct }
+
+            codexCandidates.firstOrNull()?.let { (bestAcc, reading) ->
+                val instLabel = settings?.codex?.instances
+                    ?.firstOrNull { it.id.equals(bestAcc.id, ignoreCase = true) }
+                    ?.label
+                    ?: bestAcc.label
+                return SuggestedInstanceSwitch(
+                    targetEngine = ChatEngines.CODEX,
+                    targetInstanceId = bestAcc.id,
+                    targetLabel = instLabel.ifBlank { bestAcc.id },
+                    targetRemainingPct = reading.remainingPct.roundToInt(),
+                )
+            }
         }
 
         // 2. Otherwise check alternate engines
         val alternateSpecs = when (normEngine) {
-            ChatEngines.GEMINI -> listOf("claude" to ChatEngines.CLAUDE, "kiro" to ChatEngines.KIRO)
-            ChatEngines.KIRO -> listOf("claude" to ChatEngines.CLAUDE, "gemini" to ChatEngines.GEMINI)
-            else -> listOf("gemini" to ChatEngines.GEMINI, "kiro" to ChatEngines.KIRO)
+            ChatEngines.GEMINI -> listOf(
+                "claude" to ChatEngines.CLAUDE,
+                "codex" to ChatEngines.CODEX,
+                "kiro" to ChatEngines.KIRO,
+            )
+            ChatEngines.KIRO -> listOf(
+                "claude" to ChatEngines.CLAUDE,
+                "gemini" to ChatEngines.GEMINI,
+                "codex" to ChatEngines.CODEX,
+            )
+            ChatEngines.CODEX -> listOf(
+                "claude" to ChatEngines.CLAUDE,
+                "gemini" to ChatEngines.GEMINI,
+                "kiro" to ChatEngines.KIRO,
+            )
+            else -> listOf(
+                "gemini" to ChatEngines.GEMINI,
+                "codex" to ChatEngines.CODEX,
+                "kiro" to ChatEngines.KIRO,
+            )
         }
         for ((altHarness, altEngine) in alternateSpecs) {
             val altCandidates = usage.accounts
@@ -253,6 +305,7 @@ object QuotaStatusResolver {
                         when (altEngine) {
                             ChatEngines.CLAUDE -> "Claude"
                             ChatEngines.KIRO -> "Kiro"
+                            ChatEngines.CODEX -> "Codex"
                             else -> "Antigravity"
                         }
                     },

@@ -111,6 +111,11 @@ fun ProviderUsageIcon(
             tint = tint,
             modifier = modifier,
         )
+        UsageProviderKey.CODEX -> ProviderBrandIcon(
+            provider = "codex",
+            tint = tint,
+            modifier = modifier,
+        )
         UsageProviderKey.OPENCODE -> Icon(
             imageVector = Icons.Rounded.Code,
             contentDescription = null,

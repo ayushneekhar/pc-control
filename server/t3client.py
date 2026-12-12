@@ -6,12 +6,13 @@ Provides:
   SSE subscription and binary attachment upload.
 - `get_shared_client()`: process-wide singleton `T3Client` shared by `chat.py` and `pcapi.py`.
 - `load_t3_token()` & `read_t3_oauth_expiry_ms()`: credentials helpers for `~/.claude/.credentials.json`.
-- `list_t3_antigravity_instances()` & `list_t3_kiro_instances()`: shared discovery of enabled
-  T3 Antigravity and Kiro provider instances.
+- `list_t3_antigravity_instances()`, `list_t3_kiro_instances()`, & `list_t3_codex_instances()`:
+  shared discovery of enabled T3 Antigravity, Kiro, and Codex provider instances.
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import http.client
 import io
@@ -51,6 +52,15 @@ T3_PROVIDERS_DIR = os.environ.get(
 )
 T3_KIRO_PROVIDERS_DIR = os.environ.get(
     "PCAPI_T3_KIRO_PROVIDERS_DIR", os.path.join(HOME, ".t3", "userdata", "providers", "kiro")
+)
+T3_CODEX_PROVIDERS_DIR = os.environ.get(
+    "PCAPI_T3_CODEX_PROVIDERS_DIR", os.path.join(HOME, ".t3", "userdata", "providers", "codex")
+)
+T3_CACHES_DIR = os.environ.get(
+    "PCAPI_T3_CACHES_DIR", os.path.join(HOME, ".t3", "caches")
+)
+DEFAULT_CODEX_HOME = os.environ.get(
+    "PCAPI_CODEX_HOME", os.environ.get("CODEX_HOME", os.path.join(HOME, ".codex"))
 )
 T3_PROTOCOL_VERSION = "2026-07-28"
 
@@ -320,6 +330,321 @@ def list_t3_kiro_instances(
             row["display_name"] = label
             row["xdg_data_home"] = xdg_home
             row["db_path"] = db_path
+        out.append(row)
+    return out
+
+
+_CODEX_INSTANCES_CACHE_LOCK = threading.Lock()
+_CODEX_INSTANCES_CACHE: dict[
+    tuple[str, str, str, str],
+    tuple[tuple[int, int, int], list[tuple[str, str | None, Path, Path, Path]]],
+] = {}
+
+
+def _decode_jwt_payload(token: str | None) -> dict[str, Any]:
+    """Decode a JWT payload segment read-only without verification (returns {} on failure)."""
+    if not token or not isinstance(token, str):
+        return {}
+    parts = token.strip().split(".")
+    if len(parts) < 2 or not parts[1]:
+        return {}
+    seg = parts[1]
+    pad = "=" * ((4 - len(seg) % 4) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(seg + pad)
+        parsed = json.loads(raw.decode("utf-8", errors="replace"))
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _format_codex_plan(raw_plan: str | None) -> str | None:
+    if not raw_plan or not isinstance(raw_plan, str):
+        return None
+    val = raw_plan.strip()
+    if not val:
+        return None
+    low = val.lower()
+    if low.startswith("chatgpt "):
+        val = val[8:].strip()
+        low = val.lower()
+    if low.endswith(" subscription"):
+        val = val[:-13].strip()
+        low = val.lower()
+    mapping = {
+        "plus": "Plus",
+        "pro": "Pro",
+        "team": "Team",
+        "enterprise": "Enterprise",
+        "edu": "Edu",
+        "free": "Free",
+        "go": "Go",
+        "business": "Business",
+    }
+    return mapping.get(low, val.replace("_", " ").replace("-", " ").title())
+
+
+def read_codex_auth_info(auth_path: str | Path) -> dict[str, Any]:
+    """Read `<CODEX_HOME>/auth.json` strictly read-only and extract auth state & metadata."""
+    empty: dict[str, Any] = {
+        "signed_in": False,
+        "auth_mode": None,
+        "access_token": None,
+        "refresh_token": None,
+        "id_token": None,
+        "api_key": None,
+        "account_id": None,
+        "email": None,
+        "plan": None,
+    }
+    p = Path(os.path.expanduser(str(auth_path)))
+    if not p.is_file():
+        return empty
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return empty
+    if not isinstance(raw, dict):
+        return empty
+
+    tokens = raw.get("tokens") if isinstance(raw.get("tokens"), dict) else {}
+    access_token = str(tokens.get("access_token") or raw.get("access_token") or "").strip() or None
+    refresh_token = str(tokens.get("refresh_token") or raw.get("refresh_token") or "").strip() or None
+    id_token = str(tokens.get("id_token") or raw.get("id_token") or "").strip() or None
+    api_key = str(raw.get("OPENAI_API_KEY") or raw.get("api_key") or "").strip() or None
+    account_id = str(tokens.get("account_id") or raw.get("account_id") or "").strip() or None
+
+    raw_mode = str(raw.get("auth_mode") or "").strip().lower() or None
+    if raw_mode is None:
+        if access_token or refresh_token or id_token:
+            raw_mode = "chatgpt"
+        elif api_key:
+            raw_mode = "api_key"
+
+    email: str | None = None
+    plan: str | None = None
+    for tok in (id_token, access_token):
+        claims = _decode_jwt_payload(tok)
+        if not claims:
+            continue
+        if not email:
+            prof = claims.get("https://api.openai.com/profile")
+            cand_email = (
+                claims.get("email")
+                or (prof.get("email") if isinstance(prof, dict) else None)
+            )
+            if isinstance(cand_email, str) and cand_email.strip():
+                email = cand_email.strip()
+        auth_claims = claims.get("https://api.openai.com/auth")
+        if isinstance(auth_claims, dict):
+            if not account_id:
+                cand_aid = auth_claims.get("chatgpt_account_id")
+                if isinstance(cand_aid, str) and cand_aid.strip():
+                    account_id = cand_aid.strip()
+            if not plan:
+                cand_plan = auth_claims.get("chatgpt_plan_type")
+                if isinstance(cand_plan, str) and cand_plan.strip():
+                    plan = _format_codex_plan(cand_plan)
+
+    signed_in = bool(access_token or refresh_token or id_token or api_key)
+    return {
+        "signed_in": signed_in,
+        "auth_mode": raw_mode,
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "id_token": id_token,
+        "api_key": api_key,
+        "account_id": account_id,
+        "email": email,
+        "plan": plan,
+    }
+
+
+def read_t3_codex_cache(
+    instance_id: str = "codex",
+    t3_caches_dir: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Read `~/.t3/caches/<instanceId>.json` safely (read-only), returning None if absent/invalid."""
+    caches_p = Path(
+        os.path.expanduser(str(t3_caches_dir if t3_caches_dir is not None else T3_CACHES_DIR))
+    )
+    inst = str(instance_id or "codex").strip() or "codex"
+    cache_path = caches_p / f"{inst}.json"
+    if not cache_path.is_file():
+        return None
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def extract_codex_models_from_cache(cache_data: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Extract normalized model descriptors (id, label, efforts, fast_mode/service_tiers) from T3 Codex cache."""
+    if not isinstance(cache_data, dict):
+        return []
+    raw_models = cache_data.get("models")
+    if not isinstance(raw_models, list) or not raw_models:
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for m in raw_models:
+        if not isinstance(m, dict):
+            continue
+        slug = str(m.get("slug") or m.get("id") or "").strip()
+        if not slug or slug in seen:
+            continue
+        seen.add(slug)
+        label = str(m.get("name") or m.get("label") or slug).strip() or slug
+        efforts: list[str] = []
+        supports_fast_mode = False
+        service_tiers: list[str] = []
+        caps = m.get("capabilities") if isinstance(m.get("capabilities"), dict) else {}
+        descriptors = caps.get("optionDescriptors") if isinstance(caps.get("optionDescriptors"), list) else []
+        for desc in descriptors:
+            if not isinstance(desc, dict):
+                continue
+            did = str(desc.get("id") or "").strip()
+            did_low = did.lower()
+            role = str(desc.get("role") or "").strip().lower()
+            opts = desc.get("options") if isinstance(desc.get("options"), list) else []
+            opt_ids = [
+                str(o.get("id")).strip()
+                for o in opts
+                if isinstance(o, dict) and str(o.get("id") or "").strip()
+            ]
+            if role == "reasoning" or did_low in ("reasoningeffort", "reasoning_effort", "effort"):
+                efforts = opt_ids
+            elif did_low in ("fastmode", "fast_mode"):
+                supports_fast_mode = True
+            elif did_low in ("servicetier", "service_tier"):
+                service_tiers = opt_ids
+                if any(t.lower() in ("fast", "priority") for t in opt_ids):
+                    supports_fast_mode = True
+        entry: dict[str, Any] = {
+            "id": slug,
+            "label": label,
+            "efforts": efforts,
+        }
+        if m.get("isDefault"):
+            entry["is_default"] = True
+        if supports_fast_mode:
+            entry["supports_fast_mode"] = True
+        if service_tiers:
+            entry["service_tiers"] = service_tiers
+        out.append(entry)
+    return out
+
+
+def list_t3_codex_instances(
+    t3_settings_path: str | Path | None = None,
+    t3_codex_providers_dir: str | Path | None = None,
+    t3_caches_dir: str | Path | None = None,
+    default_codex_home: str | Path | None = None,
+    email_map: dict[str, str] | None = None,
+    *,
+    include_paths: bool = False,
+) -> list[dict[str, Any]]:
+    """List enabled T3 Code Codex provider instances and whether each is signed in."""
+    settings_p = Path(
+        os.path.expanduser(str(t3_settings_path if t3_settings_path is not None else T3_SETTINGS_FILE))
+    )
+    providers_p = Path(
+        os.path.expanduser(
+            str(t3_codex_providers_dir if t3_codex_providers_dir is not None else T3_CODEX_PROVIDERS_DIR)
+        )
+    )
+    caches_p = Path(
+        os.path.expanduser(str(t3_caches_dir if t3_caches_dir is not None else T3_CACHES_DIR))
+    )
+    default_home_p = Path(
+        os.path.expanduser(
+            str(default_codex_home if default_codex_home is not None else DEFAULT_CODEX_HOME)
+        )
+    )
+    cache_key = (str(settings_p), str(providers_p), str(caches_p), str(default_home_p))
+    try:
+        st = os.stat(settings_p)
+    except OSError:
+        with _CODEX_INSTANCES_CACHE_LOCK:
+            _CODEX_INSTANCES_CACHE.pop(cache_key, None)
+        return []
+    sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+
+    entries: list[tuple[str, str | None, Path, Path, Path]] | None = None
+    with _CODEX_INSTANCES_CACHE_LOCK:
+        cached = _CODEX_INSTANCES_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            entries = cached[1]
+
+    if entries is None:
+        try:
+            raw = json.loads(settings_p.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+        providers = raw.get("providerInstances") if isinstance(raw, dict) else None
+        if not isinstance(providers, dict):
+            return []
+        parsed_entries: list[tuple[str, str | None, Path, Path, Path]] = []
+        for iid, entry in providers.items():
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("driver") != "codex" or entry.get("enabled") is False:
+                continue
+            inst_id = str(iid)
+            raw_label = entry.get("displayName")
+            explicit_label = str(raw_label).strip() if isinstance(raw_label, str) and raw_label.strip() else None
+            env_home = _extract_env_var(entry, "CODEX_HOME")
+            if env_home:
+                codex_home = Path(env_home)
+            elif inst_id != "codex" and (providers_p / inst_id).is_dir():
+                codex_home = providers_p / inst_id
+            else:
+                codex_home = default_home_p
+            auth_path = codex_home / "auth.json"
+            cache_path = caches_p / f"{inst_id}.json"
+            parsed_entries.append((inst_id, explicit_label, codex_home, auth_path, cache_path))
+        entries = parsed_entries
+        with _CODEX_INSTANCES_CACHE_LOCK:
+            if len(_CODEX_INSTANCES_CACHE) > 32:
+                _CODEX_INSTANCES_CACHE.clear()
+            _CODEX_INSTANCES_CACHE[cache_key] = (sig, entries)
+
+    out: list[dict[str, Any]] = []
+    emap = email_map or {}
+    for inst_id, explicit_label, codex_home, auth_path, cache_path in entries:
+        auth_info = read_codex_auth_info(auth_path)
+        cache_data = read_t3_codex_cache(inst_id, t3_caches_dir=caches_p)
+        cache_auth = cache_data.get("auth") if isinstance(cache_data, dict) and isinstance(cache_data.get("auth"), dict) else {}
+        cache_auth_status = str(cache_auth.get("status") or "").strip().lower()
+        signed_in = bool(auth_info["signed_in"] or cache_auth_status == "authenticated")
+        cache_display = (
+            str(cache_data.get("displayName")).strip()
+            if isinstance(cache_data, dict) and isinstance(cache_data.get("displayName"), str) and cache_data.get("displayName").strip()
+            else None
+        )
+        default_label = "Codex" if inst_id == "codex" else (
+            f"Codex {inst_id.split('-', 1)[1]}" if inst_id.startswith("codex-") else inst_id
+        )
+        label = explicit_label or cache_display or default_label
+        cache_email = (
+            str(cache_auth.get("email")).strip()
+            if isinstance(cache_auth.get("email"), str) and cache_auth.get("email").strip()
+            else None
+        )
+        email = emap.get(inst_id) or auth_info["email"] or cache_email
+        row: dict[str, Any] = {
+            "id": inst_id,
+            "label": label,
+            "signed_in": signed_in,
+            "email": email,
+        }
+        if include_paths:
+            row["instance_id"] = inst_id
+            row["display_name"] = label
+            row["codex_home"] = codex_home
+            row["auth_path"] = auth_path
+            row["cache_path"] = cache_path
         out.append(row)
     return out
 

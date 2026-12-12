@@ -5158,5 +5158,117 @@ class KiroChatSupportTests(unittest.TestCase):
             self.assertEqual(peek["status"], "completed")
 
 
+class CodexChatTests(unittest.TestCase):
+    def test_build_codex_model_selection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = os.path.join(tmp, "codex-settings.json")
+            # Missing settings file falls back cleanly to defaults
+            sel0 = chat_mod.build_codex_model_selection(cfg_path)
+            self.assertEqual(sel0["instanceId"], "codex")
+            self.assertEqual(sel0["model"], chat_mod.DEFAULT_CODEX_MODEL)
+            self.assertNotIn("options", sel0)
+
+            # Fast mode maps to serviceTier=priority alongside reasoningEffort
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "instance_id": "codex-2",
+                        "model": "gpt-6.3-astra",
+                        "reasoning_effort": "persistent",
+                        "fast_mode": True,
+                    },
+                    f,
+                )
+            sel1 = chat_mod.build_codex_model_selection(cfg_path)
+            self.assertEqual(sel1["instanceId"], "codex-2")
+            self.assertEqual(sel1["model"], "gpt-6.3-astra")
+            self.assertEqual(
+                sel1["options"],
+                [
+                    {"id": "reasoningEffort", "value": "persistent"},
+                    {"id": "serviceTier", "value": "priority"},
+                ],
+            )
+
+            # Standard service_tier omits serviceTier option
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "instance_id": "codex",
+                        "model": "gpt-6.2-sol",
+                        "reasoning_effort": "high",
+                        "fast_mode": False,
+                        "service_tier": "default",
+                    },
+                    f,
+                )
+            sel2 = chat_mod.build_codex_model_selection(cfg_path)
+            self.assertEqual(sel2["options"], [{"id": "reasoningEffort", "value": "high"}])
+
+    def test_chat_manager_dispatches_codex_and_peeks_codex_thread(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hist_path = os.path.join(tmp, "chat.jsonl")
+            seen_prompts = []
+
+            class FakeCodexAdapter:
+                def __init__(self):
+                    self.client = self
+
+                def send(self, text, fresh=False, attachments=None):
+                    seen_prompts.append(text)
+                    return "Hello from Codex!"
+
+                def active_thread_id(self):
+                    return "mcp:codex-thread-1"
+
+                def call_tool(self, name, arguments=None):
+                    if name == "t3_thread_read":
+                        return {
+                            "thread": {
+                                "title": "Codex work",
+                                "status": "completed",
+                                "modelSelection": {
+                                    "instanceId": "codex-2",
+                                    "model": "gpt-6.3-astra",
+                                },
+                            },
+                            "recentRuns": [{"runId": "r1", "status": "completed", "durationMs": 3100}],
+                            "items": [
+                                {"itemId": "m1", "type": "assistant_message", "text": "Done via Codex."}
+                            ],
+                        }
+                    return {}
+
+            mgr = chat_mod.ChatManager(
+                store=chat_mod.ChatHistoryStore(hist_path),
+                engine_fn=lambda: "codex",
+                claude_adapter=FakeAdapter(),
+                gemini_adapter=FakeAdapter(),
+                kiro_adapter=FakeAdapter(),
+                codex_adapter=FakeCodexAdapter(),
+                uploads_dir=os.path.join(tmp, "uploads"),
+            )
+            self.addCleanup(mgr.stop)
+
+            code, sent = mgr.handle_send({"text": "ping codex", "client_id": "x-1"})
+            self.assertEqual(code, 202)
+            self.assertEqual(sent["engine"], "codex")
+            self.assertTrue(mgr.wait_idle(timeout=3.0))
+            self.assertEqual(seen_prompts, ["ping codex"])
+
+            _, msgs_payload = mgr.handle_get_messages({})
+            self.assertEqual(msgs_payload["engine"], "codex")
+            asst = [m for m in msgs_payload["messages"] if m["role"] == "assistant"]
+            self.assertEqual(len(asst), 1)
+            self.assertEqual(asst[0]["engine"], "codex")
+            self.assertEqual(asst[0]["text"], "Hello from Codex!")
+
+            pcode, peek = mgr.handle_t3_thread_peek({"threadId": ["mcp:codex-thread-1"]})
+            self.assertEqual(pcode, 200)
+            self.assertEqual(peek["provider"], "codex-2")
+            self.assertEqual(peek["model"], "gpt-6.3-astra")
+            self.assertEqual(peek["status"], "completed")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -662,6 +662,7 @@ object ChatLogic {
                             ChatEngines.GEMINI -> ChatEngines.GEMINI
                             ChatEngines.CLAUDE -> ChatEngines.CLAUDE
                             ChatEngines.KIRO -> ChatEngines.KIRO
+                            ChatEngines.CODEX -> ChatEngines.CODEX
                             else -> null
                         }
                         val delta = (obj["delta"] as? JsonPrimitive)?.contentOrNull
@@ -694,6 +695,7 @@ object ChatLogic {
                         ChatEngines.GEMINI -> ChatEngines.GEMINI
                         ChatEngines.CLAUDE -> ChatEngines.CLAUDE
                         ChatEngines.KIRO -> ChatEngines.KIRO
+                        ChatEngines.CODEX -> ChatEngines.CODEX
                         else -> null
                     }
                     val hasProgressField = obj.containsKey("progress")
@@ -747,6 +749,7 @@ object ChatLogic {
                         ChatEngines.GEMINI -> ChatEngines.GEMINI
                         ChatEngines.CLAUDE -> ChatEngines.CLAUDE
                         ChatEngines.KIRO -> ChatEngines.KIRO
+                        ChatEngines.CODEX -> ChatEngines.CODEX
                         else -> null
                     }
                     val queuedIds = (obj["queued_ids"] as? JsonArray)
@@ -1764,6 +1767,7 @@ object ChatLogic {
     fun formatEngineLabel(engine: String?): String = when (engine?.trim()?.lowercase(Locale.US)) {
         ChatEngines.GEMINI -> "Gemini"
         ChatEngines.KIRO -> "Kiro"
+        ChatEngines.CODEX -> "Codex"
         else -> "Claude"
     }
 
@@ -1809,8 +1813,10 @@ object ChatLogic {
         if (v.isEmpty()) return ""
         return when (v) {
             "none" -> "Off"
+            "minimal" -> "Min"
             "medium" -> "Med"
             "xhigh" -> "XHigh"
+            "persistent" -> "Persist"
             else -> v.replaceFirstChar { it.uppercaseChar() }
         }
     }

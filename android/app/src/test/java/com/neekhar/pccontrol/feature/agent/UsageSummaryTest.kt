@@ -27,6 +27,7 @@ class UsageSummaryTest {
         monthly: AgentUsageWindow? = null,
         groups: List<AgentUsageGroup>? = null,
         kiro: AgentUsageKiro? = null,
+        codex: AgentUsageCodex? = null,
     ) = AgentUsageAccount(
         id = id,
         harness = harness,
@@ -40,6 +41,7 @@ class UsageSummaryTest {
         monthly = monthly,
         groups = groups,
         kiro = kiro,
+        codex = codex,
     )
 
     @Test
@@ -477,5 +479,44 @@ class UsageSummaryTest {
         assertEquals(112_000L, gap.sevenDay?.tokens?.total)
         assertEquals(42, gap.monthly?.messages)
         assertEquals("google-ai-plan/gemini-4-neon", gap.monthly?.models?.firstOrNull()?.model)
+    }
+
+    @Test
+    fun groupAccountsByProviderIncludesCodexWithPlanSubtitle() {
+        val now = Instant.parse("2026-12-12T13:00:00Z")
+        val accounts = listOf(
+            makeAcc(id = "opencode", harness = "opencode", label = "OpenCode / DeepSeek"),
+            makeAcc(
+                id = "codex",
+                harness = "codex",
+                label = "Codex",
+                email = "dev@example.com",
+                fiveHour = AgentUsageWindow(
+                    remainingPct = 98.0,
+                    usedPct = 2.0,
+                    resetsAt = "2026-12-12T17:51:36Z",
+                ),
+                weekly = AgentUsageWindow(
+                    remainingPct = 100.0,
+                    usedPct = 0.0,
+                    resetsAt = "2026-12-19T12:51:36Z",
+                ),
+                codex = AgentUsageCodex(plan = "Plus", hasCredits = false, unlimited = false, balance = 0.0),
+            ),
+            makeAcc(id = "claude", harness = "claude", label = "Claude"),
+        )
+
+        val groups = UsageSummary.groupAccountsByProvider(accounts)
+        assertEquals(
+            listOf(UsageProviderKey.CLAUDE, UsageProviderKey.CODEX, UsageProviderKey.OPENCODE),
+            groups.map { it.key },
+        )
+
+        val detail = UsageSummary.getAccountDetailSummary(accounts, "codex", now, utc)
+        assertNotNull(detail)
+        assertEquals(UsageProviderKey.CODEX, detail!!.providerKey)
+        assertEquals("OpenAI · Codex · Plus", detail.providerSubtitle)
+        assertEquals(98.0, detail.fiveHour.remainingPct!!, 0.01)
+        assertEquals(100.0, detail.weekly.remainingPct!!, 0.01)
     }
 }

@@ -1,10 +1,11 @@
-"""AI quota & usage collector (Antigravity official CLI probe, Claude Code, Kiro, OpenCode / DeepSeek).
+"""AI quota & usage collector (Antigravity official CLI probe, Claude Code, Kiro, Codex, OpenCode / DeepSeek).
 
 Consolidates `ai-usage` into an importable stdlib module for `pc-api` and the thin
 `~/remote-pc/bin/ai-usage` CLI wrapper. Uses the official DeepMind Antigravity CLI probe
 (`antigravity usage --json`), direct Anthropic OAuth usage API, Kiro CodeWhisperer
-`GetUsageLimits` API, and DeepSeek/OpenCode APIs — zero tmux screen scraping — and shares
-T3 Antigravity and Kiro instance discovery from `t3client.py`.
+`GetUsageLimits` API, OpenAI Codex ChatGPT wham usage API / T3 cache, and DeepSeek/OpenCode
+APIs — zero tmux screen scraping — and shares T3 Antigravity, Kiro, and Codex instance
+discovery from `t3client.py`.
 """
 
 from __future__ import annotations
@@ -32,11 +33,18 @@ from pathlib import Path
 from typing import Any
 
 from t3client import (
+    DEFAULT_CODEX_HOME,
+    T3_CACHES_DIR,
+    T3_CODEX_PROVIDERS_DIR,
     T3_KIRO_PROVIDERS_DIR,
     T3_PROVIDERS_DIR,
     T3_SETTINGS_FILE,
+    _format_codex_plan,
     list_t3_antigravity_instances,
+    list_t3_codex_instances,
     list_t3_kiro_instances,
+    read_codex_auth_info,
+    read_t3_codex_cache,
 )
 
 ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
@@ -90,6 +98,8 @@ DEFAULT_DEEPSEEK_BALANCE_URL = "https://api.deepseek.com/user/balance"
 DEFAULT_KIRO_REGION = "us-east-1"
 DEFAULT_KIRO_USAGE_URL_TEMPLATE = "https://management.{region}.kiro.dev/"
 DEFAULT_KIRO_API_TIMEOUT_S = 15.0
+DEFAULT_CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
+DEFAULT_CODEX_API_TIMEOUT_S = 15.0
 
 
 def strip_ansi(text: str) -> str:
@@ -2253,6 +2263,481 @@ def fetch_t3_kiro_instance_usage(
 
 
 # ---------------------------------------------------------------------------
+# 5. Codex (OpenAI ChatGPT wham usage API + T3 usageLimits cache, read-only)
+# ---------------------------------------------------------------------------
+
+
+class _CodexAuthError(RuntimeError):
+    """Raised when Codex bearer authentication fails (401/403)."""
+
+
+def discover_t3_codex_instances(
+    t3_settings_path: Path | str,
+    t3_codex_providers_dir: Path | str | None = None,
+    t3_caches_dir: Path | str | None = None,
+    default_codex_home: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """Shared T3 Codex instance discovery backed by `t3client.list_t3_codex_instances`."""
+    return list_t3_codex_instances(
+        t3_settings_path=t3_settings_path,
+        t3_codex_providers_dir=t3_codex_providers_dir,
+        t3_caches_dir=t3_caches_dir,
+        default_codex_home=default_codex_home,
+        include_paths=True,
+    )
+
+
+def _build_codex_window(
+    used_pct_raw: Any,
+    *,
+    resets_at: str | None = None,
+    reset_after_s: float | None = None,
+    now: datetime.datetime | None = None,
+) -> dict[str, Any] | None:
+    if isinstance(used_pct_raw, bool) or not isinstance(used_pct_raw, (int, float)):
+        try:
+            used_val = float(used_pct_raw)
+        except (TypeError, ValueError):
+            return None
+    else:
+        used_val = float(used_pct_raw)
+    if math.isnan(used_val) or math.isinf(used_val):
+        return None
+    used_clamped = round(max(0.0, min(100.0, used_val)), 2)
+    rem_clamped = round(max(0.0, 100.0 - used_clamped), 2)
+
+    ref_now = now or datetime.datetime.now(datetime.timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=datetime.timezone.utc)
+
+    iso_reset = resets_at
+    if not iso_reset and reset_after_s is not None and reset_after_s > 0:
+        dt = ref_now + datetime.timedelta(seconds=float(reset_after_s))
+        iso_reset = dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+    refreshes_in = format_duration_until(iso_reset, now=ref_now) if iso_reset else None
+    if refreshes_in:
+        status = f"Resets in {refreshes_in}"
+    elif rem_clamped <= 0:
+        status = "Limit reached"
+    else:
+        status = "Quota available"
+
+    return {
+        "remaining_pct": rem_clamped,
+        "used_pct": used_clamped,
+        "resets_at": iso_reset,
+        "refreshes_in": refreshes_in,
+        "status": status,
+    }
+
+
+def parse_codex_t3_usage_limits(
+    usage_limits: dict[str, Any] | None,
+    *,
+    now: datetime.datetime | None = None,
+) -> dict[str, Any]:
+    """Parse T3 cache `usageLimits` (`windows` array) into standard five_hour / weekly dicts."""
+    if not isinstance(usage_limits, dict):
+        return {"five_hour": None, "weekly": None, "checked_at": None, "unavailable": None}
+
+    five_hour: dict[str, Any] | None = None
+    weekly: dict[str, Any] | None = None
+    windows = usage_limits.get("windows")
+    if isinstance(windows, list):
+        for w in windows:
+            if not isinstance(w, dict):
+                continue
+            used = w.get("usedPercent")
+            if used is None:
+                used = w.get("used_percent")
+            if used is None and w.get("remainingPercent") is not None:
+                try:
+                    used = 100.0 - float(w["remainingPercent"])
+                except (TypeError, ValueError):
+                    used = None
+            resets_raw = w.get("resetsAt") or w.get("resets_at")
+            resets_at: str | None = None
+            if isinstance(resets_raw, str) and resets_raw.strip():
+                resets_at = resets_raw.strip()
+            elif isinstance(resets_raw, (int, float)) and not isinstance(resets_raw, bool):
+                resets_at = _epoch_to_iso_utc(resets_raw)
+
+            win_obj = _build_codex_window(used, resets_at=resets_at, now=now)
+            if win_obj is None:
+                continue
+
+            wid = str(w.get("id") or "").strip().lower()
+            kind = str(w.get("kind") or "").strip().lower()
+            label = str(w.get("label") or "").strip().lower()
+            dur_mins = w.get("windowDurationMins")
+            dur_val = float(dur_mins) if isinstance(dur_mins, (int, float)) and not isinstance(dur_mins, bool) else None
+
+            is_weekly = (
+                kind == "weekly"
+                or "week" in wid
+                or "seven_day" in wid
+                or "7d" in wid
+                or "secondary" in wid
+                or "week" in label
+                or (dur_val is not None and dur_val >= 1440.0)
+            )
+            is_session = (
+                kind == "session"
+                or "five_hour" in wid
+                or "5h" in wid
+                or "primary" in wid
+                or "session" in label
+                or "5-hour" in label
+                or (dur_val is not None and 0 < dur_val < 1440.0)
+            )
+            if is_weekly and weekly is None:
+                weekly = win_obj
+            elif is_session and five_hour is None:
+                five_hour = win_obj
+            elif five_hour is None:
+                five_hour = win_obj
+            elif weekly is None:
+                weekly = win_obj
+
+    unavailable_msg: str | None = None
+    unavail = usage_limits.get("unavailable")
+    if isinstance(unavail, dict):
+        msg = str(unavail.get("message") or unavail.get("reason") or "").strip()
+        if msg:
+            unavailable_msg = msg
+    elif isinstance(unavail, str) and unavail.strip():
+        unavailable_msg = unavail.strip()
+
+    checked_at = usage_limits.get("checkedAt")
+    return {
+        "five_hour": five_hour,
+        "weekly": weekly,
+        "checked_at": str(checked_at).strip() if isinstance(checked_at, str) and checked_at.strip() else None,
+        "unavailable": unavailable_msg,
+    }
+
+
+def parse_codex_wham_usage(
+    data: dict[str, Any],
+    *,
+    now: datetime.datetime | None = None,
+) -> dict[str, Any]:
+    """Parse `GET https://chatgpt.com/backend-api/wham/usage` response into normalized usage dict."""
+    if not isinstance(data, dict):
+        raise RuntimeError("Codex usage payload must be a JSON object")
+
+    ref_now = now or datetime.datetime.now(datetime.timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=datetime.timezone.utc)
+
+    raw_plan = data.get("plan_type") or data.get("planType") or data.get("plan")
+    plan = _format_codex_plan(str(raw_plan)) if isinstance(raw_plan, str) and raw_plan.strip() else None
+
+    raw_email = data.get("email")
+    email = str(raw_email).strip() if isinstance(raw_email, str) and raw_email.strip() else None
+
+    rate_limit = data.get("rate_limit")
+    if not isinstance(rate_limit, dict):
+        rate_limit = data.get("rateLimit") if isinstance(data.get("rateLimit"), dict) else {}
+
+    def _parse_wham_window(raw_win: Any) -> tuple[dict[str, Any] | None, float | None]:
+        if not isinstance(raw_win, dict):
+            return None, None
+        used = raw_win.get("used_percent")
+        if used is None:
+            used = raw_win.get("usedPercent")
+        reset_at_raw = raw_win.get("reset_at")
+        if reset_at_raw is None:
+            reset_at_raw = raw_win.get("resetAt")
+        resets_at: str | None = None
+        if isinstance(reset_at_raw, str) and reset_at_raw.strip():
+            resets_at = reset_at_raw.strip()
+        elif isinstance(reset_at_raw, (int, float)) and not isinstance(reset_at_raw, bool) and reset_at_raw > 0:
+            resets_at = _epoch_to_iso_utc(reset_at_raw)
+        reset_after_raw = raw_win.get("reset_after_seconds")
+        if reset_after_raw is None:
+            reset_after_raw = raw_win.get("resetAfterSeconds")
+        reset_after_s = (
+            float(reset_after_raw)
+            if isinstance(reset_after_raw, (int, float)) and not isinstance(reset_after_raw, bool)
+            else None
+        )
+        lim_sec_raw = raw_win.get("limit_window_seconds")
+        if lim_sec_raw is None:
+            lim_sec_raw = raw_win.get("limitWindowSeconds")
+        lim_sec = (
+            float(lim_sec_raw)
+            if isinstance(lim_sec_raw, (int, float)) and not isinstance(lim_sec_raw, bool)
+            else None
+        )
+        win = _build_codex_window(used, resets_at=resets_at, reset_after_s=reset_after_s, now=ref_now)
+        return win, lim_sec
+
+    primary_win, primary_secs = _parse_wham_window(
+        rate_limit.get("primary_window") or rate_limit.get("primaryWindow")
+    )
+    secondary_win, secondary_secs = _parse_wham_window(
+        rate_limit.get("secondary_window") or rate_limit.get("secondaryWindow")
+    )
+
+    five_hour: dict[str, Any] | None = None
+    weekly: dict[str, Any] | None = None
+    if primary_win is not None and secondary_win is not None:
+        if primary_secs is not None and secondary_secs is not None and primary_secs > secondary_secs:
+            weekly = primary_win
+            five_hour = secondary_win
+        else:
+            five_hour = primary_win
+            weekly = secondary_win
+    elif primary_win is not None:
+        if primary_secs is not None and primary_secs >= 86400.0:
+            weekly = primary_win
+        else:
+            five_hour = primary_win
+    elif secondary_win is not None:
+        weekly = secondary_win
+
+    credits_out: dict[str, Any] | None = None
+    raw_credits = data.get("credits")
+    if isinstance(raw_credits, dict):
+        bal_raw = raw_credits.get("balance")
+        bal_val: float | None = None
+        if isinstance(bal_raw, (int, float)) and not isinstance(bal_raw, bool):
+            bal_val = float(bal_raw)
+        elif isinstance(bal_raw, str) and bal_raw.strip():
+            try:
+                bal_val = float(bal_raw.strip())
+            except ValueError:
+                bal_val = None
+        credits_out = {
+            "has_credits": bool(raw_credits.get("has_credits", False)),
+            "unlimited": bool(raw_credits.get("unlimited", False)),
+            "balance": bal_val,
+        }
+
+    return {
+        "source": "codex_api",
+        "account": email,
+        "plan": plan,
+        "five_hour": five_hour,
+        "weekly": weekly,
+        "credits": credits_out,
+    }
+
+
+def _call_codex_wham_usage(
+    access_token: str,
+    *,
+    account_id: str | None = None,
+    timeout: float = DEFAULT_CODEX_API_TIMEOUT_S,
+    usage_url: str | None = None,
+    urlopen_fn: Any = None,
+) -> dict[str, Any]:
+    url = usage_url or os.environ.get("AI_USAGE_CODEX_URL", DEFAULT_CODEX_USAGE_URL)
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Accept": "application/json",
+        "User-Agent": "codex-cli",
+    }
+    if account_id:
+        headers["ChatGPT-Account-Id"] = account_id
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    opener = urlopen_fn or urllib.request.urlopen
+    try:
+        with opener(req, timeout=timeout) as resp:
+            raw_body = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")[:200]
+        msg = redact(f"Codex usage HTTP {exc.code}: {err_body}", access_token)
+        if exc.code in (401, 403):
+            raise _CodexAuthError(msg) from None
+        raise RuntimeError(msg) from None
+    except Exception as exc:
+        raise RuntimeError(redact(f"Codex usage request failed: {exc}", access_token)) from None
+    parsed = json.loads(raw_body)
+    if not isinstance(parsed, dict):
+        raise RuntimeError("unexpected Codex usage JSON shape")
+    return parsed
+
+
+def fetch_t3_codex_instance_usage(
+    instance: dict[str, Any],
+    *,
+    timeout: float = DEFAULT_CODEX_API_TIMEOUT_S,
+    usage_url: str | None = None,
+    now: datetime.datetime | None = None,
+    urlopen_fn: Any = None,
+) -> dict[str, Any]:
+    """Fetch quota usage for one T3 Codex instance (read-only ChatGPT wham API + T3 cache fallback)."""
+    instance_id = str(instance.get("instance_id") or instance.get("id") or "codex")
+    display_name = str(instance.get("display_name") or instance.get("label") or instance_id)
+    codex_home = Path(instance.get("codex_home") or DEFAULT_CODEX_HOME)
+    auth_path = Path(instance.get("auth_path") or (codex_home / "auth.json"))
+    cache_path = instance.get("cache_path")
+
+    auth_info = read_codex_auth_info(auth_path)
+    cache_data: dict[str, Any] | None = None
+    if cache_path is not None:
+        cp = Path(cache_path)
+        if cp.is_file():
+            try:
+                loaded = json.loads(cp.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cache_data = loaded
+            except Exception:
+                cache_data = None
+    else:
+        cache_data = read_t3_codex_cache(instance_id)
+
+    cache_auth = cache_data.get("auth") if isinstance(cache_data, dict) and isinstance(cache_data.get("auth"), dict) else {}
+    cache_auth_status = str(cache_auth.get("status") or "").strip().lower()
+    cache_email = (
+        str(cache_auth.get("email")).strip()
+        if isinstance(cache_auth.get("email"), str) and cache_auth.get("email").strip()
+        else None
+    )
+    cache_plan_raw = cache_auth.get("plan") or cache_auth.get("label")
+    cache_plan = (
+        _format_codex_plan(str(cache_plan_raw))
+        if isinstance(cache_plan_raw, str) and cache_plan_raw.strip()
+        else None
+    )
+    cache_limits = parse_codex_t3_usage_limits(
+        cache_data.get("usageLimits") if isinstance(cache_data, dict) else None,
+        now=now,
+    )
+    cache_has_windows = bool(cache_limits["five_hour"] or cache_limits["weekly"])
+
+    email = auth_info["email"] or cache_email
+    plan = auth_info["plan"] or cache_plan
+    signed_in = bool(auth_info["signed_in"] or cache_auth_status == "authenticated")
+
+    if not signed_in:
+        return {
+            "instance_id": instance_id,
+            "display_name": display_name,
+            "signed_in": False,
+            "source": "t3_cache" if cache_data is not None else "codex_api",
+            "status": "not signed in",
+            "account": email,
+            "plan": plan,
+            "five_hour": None,
+            "weekly": None,
+        }
+
+    access_token = auth_info.get("access_token")
+    if access_token and auth_info.get("auth_mode") != "api_key":
+        eff_timeout = min(float(timeout), DEFAULT_CODEX_API_TIMEOUT_S)
+        try:
+            raw = _call_codex_wham_usage(
+                access_token,
+                account_id=auth_info.get("account_id"),
+                timeout=eff_timeout,
+                usage_url=usage_url,
+                urlopen_fn=urlopen_fn,
+            )
+            parsed = parse_codex_wham_usage(raw, now=now)
+            out: dict[str, Any] = {
+                "instance_id": instance_id,
+                "display_name": display_name,
+                "signed_in": True,
+                "source": "codex_api",
+                "account": parsed.get("account") or email,
+                "plan": parsed.get("plan") or plan,
+                "five_hour": parsed.get("five_hour"),
+                "weekly": parsed.get("weekly"),
+            }
+            if parsed.get("credits") is not None:
+                out["credits"] = parsed["credits"]
+            return out
+        except _CodexAuthError as exc:
+            if cache_has_windows:
+                return {
+                    "instance_id": instance_id,
+                    "display_name": display_name,
+                    "signed_in": True,
+                    "source": "t3_cache",
+                    "account": email,
+                    "plan": plan,
+                    "five_hour": cache_limits["five_hour"],
+                    "weekly": cache_limits["weekly"],
+                }
+            return {
+                "instance_id": instance_id,
+                "display_name": display_name,
+                "signed_in": False,
+                "source": "codex_api",
+                "status": "Session expired — sign in with `codex login`",
+                "account": email,
+                "plan": plan,
+                "five_hour": None,
+                "weekly": None,
+                "error": str(exc),
+            }
+        except Exception as exc:
+            if cache_has_windows:
+                return {
+                    "instance_id": instance_id,
+                    "display_name": display_name,
+                    "signed_in": True,
+                    "source": "t3_cache",
+                    "account": email,
+                    "plan": plan,
+                    "five_hour": cache_limits["five_hour"],
+                    "weekly": cache_limits["weekly"],
+                }
+            return {
+                "instance_id": instance_id,
+                "display_name": display_name,
+                "signed_in": True,
+                "source": "codex_api",
+                "account": email,
+                "plan": plan,
+                "five_hour": None,
+                "weekly": None,
+                "error": str(exc),
+            }
+
+    if cache_has_windows:
+        return {
+            "instance_id": instance_id,
+            "display_name": display_name,
+            "signed_in": True,
+            "source": "t3_cache",
+            "account": email,
+            "plan": plan,
+            "five_hour": cache_limits["five_hour"],
+            "weekly": cache_limits["weekly"],
+        }
+
+    if auth_info.get("auth_mode") == "api_key" or auth_info.get("api_key"):
+        return {
+            "instance_id": instance_id,
+            "display_name": display_name,
+            "signed_in": True,
+            "source": "codex_auth",
+            "status": "API key auth",
+            "account": email,
+            "plan": plan or "API",
+            "five_hour": None,
+            "weekly": None,
+        }
+
+    return {
+        "instance_id": instance_id,
+        "display_name": display_name,
+        "signed_in": True,
+        "source": "t3_cache",
+        "status": cache_limits.get("unavailable") or "Usage unavailable",
+        "account": email,
+        "plan": plan,
+        "five_hour": None,
+        "weekly": None,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Aggregation & Formatting
 # ---------------------------------------------------------------------------
 
@@ -2283,12 +2768,17 @@ def collect_all_usage(
     t3_settings: Path | str | None = None,
     t3_providers_dir: Path | str | None = None,
     t3_kiro_providers_dir: Path | str | None = None,
+    t3_codex_providers_dir: Path | str | None = None,
+    t3_caches_dir: Path | str | None = None,
+    default_codex_home: Path | str | None = None,
     claude_config: Path | None = None,
     claude_state: Path | None = None,
     agy_run_fn: Any = None,
     kiro_usage_url: str | None = None,
     kiro_urlopen_fn: Any = None,
     kiro_run_fn: Any = None,
+    codex_usage_url: str | None = None,
+    codex_urlopen_fn: Any = None,
 ) -> dict[str, Any]:
     home = Path.home()
     resolved_opencode = (
@@ -2345,6 +2835,33 @@ def collect_all_usage(
             )
         )
     )
+    resolved_t3_codex_providers = Path(
+        os.path.expanduser(
+            str(
+                t3_codex_providers_dir
+                if t3_codex_providers_dir is not None
+                else os.environ.get("AI_USAGE_T3_CODEX_PROVIDERS_DIR", T3_CODEX_PROVIDERS_DIR)
+            )
+        )
+    )
+    resolved_t3_caches = Path(
+        os.path.expanduser(
+            str(
+                t3_caches_dir
+                if t3_caches_dir is not None
+                else os.environ.get("AI_USAGE_T3_CACHES_DIR", T3_CACHES_DIR)
+            )
+        )
+    )
+    resolved_codex_home = Path(
+        os.path.expanduser(
+            str(
+                default_codex_home
+                if default_codex_home is not None
+                else os.environ.get("AI_USAGE_CODEX_HOME", DEFAULT_CODEX_HOME)
+            )
+        )
+    )
     eff_anthropic_url = anthropic_url or os.environ.get("AI_USAGE_ANTHROPIC_URL", DEFAULT_ANTHROPIC_USAGE_URL)
     eff_anthropic_tok_url = anthropic_token_url or os.environ.get(
         "AI_USAGE_ANTHROPIC_TOKEN_URL", DEFAULT_ANTHROPIC_TOKEN_URL
@@ -2353,6 +2870,12 @@ def collect_all_usage(
 
     t3_instances = discover_t3_antigravity_instances(resolved_t3_settings, resolved_t3_providers)
     kiro_instances = discover_t3_kiro_instances(resolved_t3_settings, resolved_t3_kiro_providers)
+    codex_instances = discover_t3_codex_instances(
+        resolved_t3_settings,
+        t3_codex_providers_dir=resolved_t3_codex_providers,
+        t3_caches_dir=resolved_t3_caches,
+        default_codex_home=resolved_codex_home,
+    )
 
     def _run_t3_instance(inst: dict[str, Any]) -> dict[str, Any]:
         return fetch_t3_antigravity_instance_usage(
@@ -2371,6 +2894,14 @@ def collect_all_usage(
             usage_url=kiro_usage_url,
             urlopen_fn=kiro_urlopen_fn,
             run_fn=kiro_run_fn,
+        )
+
+    def _run_codex_instance(inst: dict[str, Any]) -> dict[str, Any]:
+        return fetch_t3_codex_instance_usage(
+            inst,
+            timeout=timeout,
+            usage_url=codex_usage_url,
+            urlopen_fn=codex_urlopen_fn,
         )
 
     def _run_claude() -> dict[str, Any]:
@@ -2420,7 +2951,7 @@ def collect_all_usage(
         except Exception as exc:
             return {"error": str(exc)}
 
-    workers = max(3, len(t3_instances) + len(kiro_instances) + 2)
+    workers = max(3, len(t3_instances) + len(kiro_instances) + len(codex_instances) + 2)
     overall_budget = max(float(timeout) + 2.0, 2.0)
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
     timed_out_any = False
@@ -2429,11 +2960,13 @@ def collect_all_usage(
         f_oc = pool.submit(_run_opencode)
         f_instances = [(inst, pool.submit(_run_t3_instance, inst)) for inst in t3_instances]
         f_kiro_instances = [(inst, pool.submit(_run_kiro_instance, inst)) for inst in kiro_instances]
+        f_codex_instances = [(inst, pool.submit(_run_codex_instance, inst)) for inst in codex_instances]
 
         all_futures = (
             [f_claude, f_oc]
             + [f for _, f in f_instances]
             + [f for _, f in f_kiro_instances]
+            + [f for _, f in f_codex_instances]
         )
         _, not_done = concurrent.futures.wait(all_futures, timeout=overall_budget)
         timed_out_any = bool(not_done)
@@ -2481,6 +3014,23 @@ def collect_all_usage(
             )
             for inst, f in f_kiro_instances
         ]
+        codex_accounts = [
+            _collect_future(
+                f,
+                {
+                    "instance_id": str(inst.get("instance_id") or inst.get("id") or "codex"),
+                    "display_name": str(inst.get("display_name") or inst.get("label") or "Codex"),
+                    "signed_in": bool(inst.get("signed_in", False)),
+                    "source": "codex_api",
+                    "account": inst.get("email"),
+                    "plan": None,
+                    "five_hour": None,
+                    "weekly": None,
+                    "error": f"Codex usage probe timed out after {timeout:.0f}s",
+                },
+            )
+            for inst, f in f_codex_instances
+        ]
         claude_res = _collect_future(
             f_claude,
             {
@@ -2521,6 +3071,19 @@ def collect_all_usage(
             out["kiro_accounts"] = kiro_accounts
         else:
             out["kiro_accounts"] = []
+        if codex_accounts:
+            primary_codex = next(
+                (
+                    a
+                    for a in codex_accounts
+                    if a.get("signed_in") and not a.get("error") and (a.get("five_hour") or a.get("weekly"))
+                ),
+                codex_accounts[0],
+            )
+            out["codex"] = primary_codex
+            out["codex_accounts"] = codex_accounts
+        else:
+            out["codex_accounts"] = []
         return out
     finally:
         pool.shutdown(wait=not timed_out_any, cancel_futures=True)
@@ -2732,6 +3295,39 @@ def format_usage_summary(report: dict[str, Any]) -> str:
                     lines.append(f"  {acc_label}: n/a")
         blocks.append("\n".join(lines) if len(lines) > 1 else "Kiro: n/a")
 
+    codex_accounts = report.get("codex_accounts")
+    if isinstance(codex_accounts, list) and codex_accounts:
+        lines = ["Codex:"]
+        for acc in codex_accounts:
+            if not isinstance(acc, dict):
+                continue
+            name = str(acc.get("display_name") or acc.get("instance_id") or "Codex")
+            email = acc.get("account")
+            acc_label = f"{name} ({email})" if email else name
+            if acc.get("signed_in") is False:
+                status = str(acc.get("status") or "not signed in")
+                lines.append(f"  {acc_label}: {status}")
+            elif acc.get("error"):
+                lines.append(f"  {acc_label}: error ({_short_err(str(acc['error']))})")
+            else:
+                parts = []
+                l5 = _fmt_agy_inline(acc.get("five_hour"))
+                lw = _fmt_agy_inline(acc.get("weekly"))
+                if l5:
+                    parts.append(f"5h {l5}")
+                if lw:
+                    parts.append(f"Weekly {lw}")
+                plan = acc.get("plan")
+                if plan:
+                    parts.append(str(plan))
+                if parts:
+                    lines.append(f"  {acc_label}: {' · '.join(parts)}")
+                elif acc.get("status"):
+                    lines.append(f"  {acc_label}: {acc['status']}")
+                else:
+                    lines.append(f"  {acc_label}: n/a")
+        blocks.append("\n".join(lines) if len(lines) > 1 else "Codex: n/a")
+
     return "\n\n".join(blocks)
 
 
@@ -2741,6 +3337,9 @@ def _any_succeeded(report: dict[str, Any]) -> bool:
             return True
     for acc in report.get("kiro_accounts") or []:
         if isinstance(acc, dict) and not acc.get("error") and (acc.get("credits") or acc.get("monthly")):
+            return True
+    for acc in report.get("codex_accounts") or []:
+        if isinstance(acc, dict) and not acc.get("error") and (acc.get("five_hour") or acc.get("weekly")):
             return True
     agy = report.get("antigravity") or {}
     if not agy.get("error") and (agy.get("sections") or {}):
@@ -2807,6 +3406,18 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("AI_USAGE_T3_KIRO_PROVIDERS_DIR", T3_KIRO_PROVIDERS_DIR),
     )
     parser.add_argument(
+        "--t3-codex-providers-dir",
+        default=os.environ.get("AI_USAGE_T3_CODEX_PROVIDERS_DIR", T3_CODEX_PROVIDERS_DIR),
+    )
+    parser.add_argument(
+        "--t3-caches-dir",
+        default=os.environ.get("AI_USAGE_T3_CACHES_DIR", T3_CACHES_DIR),
+    )
+    parser.add_argument(
+        "--codex-home",
+        default=os.environ.get("AI_USAGE_CODEX_HOME", DEFAULT_CODEX_HOME),
+    )
+    parser.add_argument(
         "--kiro-bin",
         default=os.environ.get("AI_USAGE_KIRO_BIN"),
         help="Path to the kiro-cli executable (optional fallback for token refresh).",
@@ -2833,6 +3444,9 @@ def main(argv: list[str] | None = None) -> int:
         t3_settings=Path(args.t3_settings).expanduser() if args.t3_settings else None,
         t3_providers_dir=Path(args.t3_providers_dir).expanduser() if args.t3_providers_dir else None,
         t3_kiro_providers_dir=Path(args.t3_kiro_providers_dir).expanduser() if args.t3_kiro_providers_dir else None,
+        t3_codex_providers_dir=Path(args.t3_codex_providers_dir).expanduser() if args.t3_codex_providers_dir else None,
+        t3_caches_dir=Path(args.t3_caches_dir).expanduser() if args.t3_caches_dir else None,
+        default_codex_home=Path(args.codex_home).expanduser() if args.codex_home else None,
         claude_config=Path(args.claude_config).expanduser() if args.claude_config else None,
         claude_state=Path(args.claude_state).expanduser() if args.claude_state else None,
     )

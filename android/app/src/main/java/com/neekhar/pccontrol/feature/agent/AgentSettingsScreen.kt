@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Autorenew
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ExpandLess
@@ -109,6 +110,13 @@ private fun formatKiroMode(v: String): String = when (v.trim().lowercase()) {
     else -> v.replace('-', ' ').replace('_', ' ').replaceFirstChar { it.uppercase() }
 }
 
+private fun formatCodexTier(v: String): String = when (v.trim().lowercase()) {
+    "default", "" -> "Standard"
+    "priority", "fast" -> "Fast (2×)"
+    "flex" -> "Flex"
+    else -> v.replaceFirstChar { it.uppercase() }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AgentSettingsScreen(
@@ -146,16 +154,22 @@ fun AgentSettingsScreen(
     val claude = state.settings?.claude
     val gemini = state.settings?.gemini
     val kiro = state.settings?.kiro
+    val codex = state.settings?.codex
     val alerts = state.settings?.usageAlerts
     val claudeModelLabel = claude?.models?.find { it.id == claude.model }?.label ?: claude?.model?.ifBlank { "—" } ?: "—"
     val geminiModelLabel = gemini?.models?.find { it.id == gemini.model }?.label ?: gemini?.model?.ifBlank { "—" } ?: "—"
     val kiroModelObj = kiro?.models?.find { it.id == kiro.model }
     val kiroModelLabel = kiroModelObj?.label ?: kiro?.model?.ifBlank { "—" } ?: "—"
+    val codexModelObj = codex?.models?.find { it.id == codex.model }
+    val codexModelLabel = codexModelObj?.label ?: codex?.model?.ifBlank { "—" } ?: "—"
     val geminiInst = gemini?.instances?.find { it.id == gemini.instanceId }
     val kiroInst = kiro?.instances?.find { it.id == kiro.instanceId }
+    val codexInst = codex?.instances?.find { it.id == codex.instanceId }
     val isGeminiSelected = state.selectedEngine == "gemini"
     val isKiroSelected = state.selectedEngine == "kiro"
+    val isCodexSelected = state.selectedEngine == "codex"
     val preferredProvider = when {
+        isCodexSelected -> UsageProviderKey.CODEX
         isKiroSelected -> UsageProviderKey.KIRO
         isGeminiSelected -> UsageProviderKey.GEMINI
         else -> UsageProviderKey.CLAUDE
@@ -166,6 +180,7 @@ fun AgentSettingsScreen(
             AgentOption(id = "claude", label = "Claude"),
             AgentOption(id = "gemini", label = "Gemini"),
             AgentOption(id = "kiro", label = "Kiro"),
+            AgentOption(id = "codex", label = "Codex"),
         )
     }
     val selectedHarnessIdx = harnessOptions.indexOfFirst { it.id == state.selectedEngine }.coerceAtLeast(0)
@@ -289,6 +304,20 @@ fun AgentSettingsScreen(
                     // ---- Active provider settings in focus ----
                     item(key = "section_active_provider") {
                         when {
+                            isCodexSelected -> {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    PcSectionLabel(label = "Codex")
+                                    CodexSettingsCard(
+                                        codex = codex,
+                                        codexModelLabel = codexModelLabel,
+                                        codexModelEfforts = codexModelObj?.efforts,
+                                        codexInst = codexInst,
+                                        saving = state.saving,
+                                        onOpenPicker = { activePicker = it },
+                                        onUpdateSettings = viewModel::updateSettings,
+                                    )
+                                }
+                            }
                             isKiroSelected -> {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     PcSectionLabel(label = "Kiro")
@@ -335,7 +364,7 @@ fun AgentSettingsScreen(
                     }
 
                     // ---- Inactive provider settings collapsed cleanly to keep layout tight ----
-                    val inactiveProviders = listOf("claude", "gemini", "kiro").filter { it != state.selectedEngine }
+                    val inactiveProviders = listOf("claude", "gemini", "kiro", "codex").filter { it != state.selectedEngine }
                     item(key = "section_other_providers") {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             inactiveProviders.forEach { providerKey ->
@@ -343,6 +372,7 @@ fun AgentSettingsScreen(
                                 val otherTitle = when (providerKey) {
                                     "claude" -> "Claude defaults"
                                     "kiro" -> "Kiro defaults"
+                                    "codex" -> "Codex defaults"
                                     else -> "Gemini defaults"
                                 }
                                 val otherSubtitle = when (providerKey) {
@@ -353,6 +383,10 @@ fun AgentSettingsScreen(
                                     "kiro" -> {
                                         val acc = kiroInst?.label ?: kiro?.instanceId?.ifBlank { "—" } ?: "—"
                                         "$kiroModelLabel · $acc"
+                                    }
+                                    "codex" -> {
+                                        val effort = codex?.let { formatEffort(it.reasoningEffort) } ?: "—"
+                                        "$codexModelLabel · $effort"
                                     }
                                     else -> {
                                         val acc = geminiInst?.label ?: gemini?.instanceId?.ifBlank { "—" } ?: "—"
@@ -378,7 +412,7 @@ fun AgentSettingsScreen(
                                     ) {
                                         ProviderBrandIcon(
                                             provider = providerKey,
-                                            tint = if (providerKey == "kiro") colors.textDim else Color.Unspecified,
+                                            tint = if (providerKey == "kiro" || providerKey == "codex") colors.textDim else Color.Unspecified,
                                             modifier = Modifier.size(20.dp),
                                         )
                                         Column(
@@ -430,6 +464,15 @@ fun AgentSettingsScreen(
                                                 kiroModelLabel = kiroModelLabel,
                                                 kiroModelEfforts = kiroModelObj?.efforts,
                                                 kiroInst = kiroInst,
+                                                saving = state.saving,
+                                                onOpenPicker = { activePicker = it },
+                                                onUpdateSettings = viewModel::updateSettings,
+                                            )
+                                            "codex" -> CodexSettingsRows(
+                                                codex = codex,
+                                                codexModelLabel = codexModelLabel,
+                                                codexModelEfforts = codexModelObj?.efforts,
+                                                codexInst = codexInst,
                                                 saving = state.saving,
                                                 onOpenPicker = { activePicker = it },
                                                 onUpdateSettings = viewModel::updateSettings,
@@ -1093,4 +1136,168 @@ private fun KiroSettingsRows(
             }
         } else null,
     )
+}
+
+@Composable
+private fun CodexSettingsCard(
+    codex: CodexSettings?,
+    codexModelLabel: String,
+    codexModelEfforts: List<String>?,
+    codexInst: CodexInstanceOption?,
+    saving: Boolean,
+    onOpenPicker: (PickerRequest) -> Unit,
+    onUpdateSettings: (AgentSettingsPatch) -> Unit,
+) {
+    PcListCard {
+        CodexSettingsRows(
+            codex = codex,
+            codexModelLabel = codexModelLabel,
+            codexModelEfforts = codexModelEfforts,
+            codexInst = codexInst,
+            saving = saving,
+            onOpenPicker = onOpenPicker,
+            onUpdateSettings = onUpdateSettings,
+        )
+    }
+}
+
+@Composable
+private fun CodexSettingsRows(
+    codex: CodexSettings?,
+    codexModelLabel: String,
+    codexModelEfforts: List<String>?,
+    codexInst: CodexInstanceOption?,
+    saving: Boolean,
+    onOpenPicker: (PickerRequest) -> Unit,
+    onUpdateSettings: (AgentSettingsPatch) -> Unit,
+) {
+    val colors = LocalPcColors.current
+    val type = LocalPcType.current
+    val supportedEfforts = codexModelEfforts?.takeIf { it.isNotEmpty() } ?: codex?.efforts.orEmpty()
+    val hasEffortOption = supportedEfforts.isNotEmpty()
+    val hasMultipleInstances = (codex?.instances?.size ?: 0) > 1
+
+    PcListRow(
+        leading = {
+            ProviderBrandIcon(
+                provider = "codex",
+                tint = colors.textDim,
+                modifier = Modifier.size(20.dp),
+            )
+        },
+        title = "Account",
+        subtitle = codexInst?.email ?: if (codexInst?.signedIn == false) "Not signed in" else null,
+        trailing = codexInst?.label ?: codex?.instanceId?.ifBlank { "—" } ?: "—",
+        showChevron = hasMultipleInstances,
+        showDivider = true,
+        onClick = if (codex != null && !saving && hasMultipleInstances) {
+            {
+                onOpenPicker(
+                    PickerRequest(
+                        title = "Codex account",
+                        selectedId = codex.instanceId,
+                        options = codex.instances.map { inst ->
+                            PickerOption(
+                                id = inst.id,
+                                label = inst.label,
+                                subtitle = inst.email ?: if (inst.signedIn) inst.id else "Not signed in",
+                                disabled = !inst.signedIn,
+                            )
+                        },
+                        onSelect = { id ->
+                            onUpdateSettings(AgentSettingsPatch(codex = CodexPatch(instanceId = id)))
+                        },
+                    ),
+                )
+            }
+        } else null,
+    )
+    PcListRow(
+        icon = Icons.Rounded.Tune,
+        title = "Model",
+        trailing = codexModelLabel,
+        showChevron = true,
+        showDivider = true,
+        onClick = if (codex != null && !saving) {
+            {
+                onOpenPicker(
+                    PickerRequest(
+                        title = "Codex model",
+                        selectedId = codex.model,
+                        options = codex.models.map { PickerOption(it.id, it.label, it.id) },
+                        onSelect = { id ->
+                            onUpdateSettings(AgentSettingsPatch(codex = CodexPatch(model = id)))
+                        },
+                    ),
+                )
+            }
+        } else null,
+    )
+    if (hasEffortOption) {
+        PcListRow(
+            icon = Icons.Rounded.Speed,
+            title = "Reasoning effort",
+            trailing = codex?.let { formatEffort(it.reasoningEffort) } ?: "—",
+            showChevron = true,
+            showDivider = true,
+            onClick = if (codex != null && !saving) {
+                {
+                    onOpenPicker(
+                        PickerRequest(
+                            title = "Codex reasoning effort",
+                            selectedId = codex.reasoningEffort,
+                            options = supportedEfforts.map { PickerOption(it, formatEffort(it)) },
+                            onSelect = { id ->
+                                onUpdateSettings(AgentSettingsPatch(codex = CodexPatch(reasoningEffort = id)))
+                            },
+                        ),
+                    )
+                }
+            } else null,
+        )
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 56.dp)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Bolt,
+            contentDescription = null,
+            tint = colors.textDim,
+            modifier = Modifier.size(20.dp),
+        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            Text(
+                text = "Fast mode",
+                color = colors.text,
+                style = type.cardTitle,
+            )
+            Text(
+                text = formatCodexTier(codex?.serviceTier ?: if (codex?.fastMode == true) "priority" else "default"),
+                color = colors.textFaint,
+                style = type.caption,
+            )
+        }
+        PcSwitch(
+            checked = codex?.fastMode ?: false,
+            enabled = codex != null && !saving,
+            onCheckedChange = { enabled ->
+                onUpdateSettings(
+                    AgentSettingsPatch(
+                        codex = CodexPatch(
+                            fastMode = enabled,
+                            serviceTier = if (enabled) "priority" else "default",
+                        ),
+                    ),
+                )
+            },
+        )
+    }
 }

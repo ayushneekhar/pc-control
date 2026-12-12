@@ -252,23 +252,33 @@ private fun PickerBody(
     val isClaudeActive = activeEngine == ChatEngines.CLAUDE
     val isGeminiActive = activeEngine == ChatEngines.GEMINI
     val isKiroActive = activeEngine == ChatEngines.KIRO
+    val isCodexActive = activeEngine == ChatEngines.CODEX
     val activeKiroModel = if (isKiroActive) {
         settings.kiro.models.firstOrNull { it.id == settings.kiro.model }
+    } else {
+        null
+    }
+    val activeCodexModel = if (isCodexActive) {
+        settings.codex.models.firstOrNull { it.id == settings.codex.model }
     } else {
         null
     }
     val efforts = when (activeEngine) {
         ChatEngines.CLAUDE -> settings.claude.efforts
         ChatEngines.KIRO -> activeKiroModel?.efforts ?: emptyList()
+        ChatEngines.CODEX -> activeCodexModel?.efforts?.takeIf { it.isNotEmpty() } ?: settings.codex.efforts
         else -> settings.gemini.efforts
     }
     val activeEffort = when (activeEngine) {
         ChatEngines.CLAUDE -> settings.claude.effort
         ChatEngines.KIRO -> settings.kiro.reasoningEffort
+        ChatEngines.CODEX -> settings.codex.reasoningEffort
         else -> settings.gemini.thoughtLevel
     }
     val kiroModes = if (isKiroActive) settings.kiro.modes else emptyList()
     val activeKiroMode = settings.kiro.mode
+    val showCodexSpeed = isCodexActive && (activeCodexModel?.supportsFastMode == true || settings.codex.serviceTiers.isNotEmpty())
+    val activeCodexFast = settings.codex.fastMode || settings.codex.serviceTier.equals("priority", ignoreCase = true)
 
     // Build provider groups (labels only — never show account emails)
     val providers = remember(engine, settings) {
@@ -342,6 +352,36 @@ private fun PickerBody(
                         isActiveProvider = isKiroActive,
                         activeModelId = if (isKiroActive) settings.kiro.model else null,
                         models = settings.kiro.models,
+                    ),
+                )
+            }
+            if (settings.codex.instances.isNotEmpty()) {
+                for (inst in settings.codex.instances) {
+                    val isInstActive = isCodexActive && settings.codex.instanceId == inst.id
+                    add(
+                        ProviderAccordionGroup(
+                            key = "codex:${inst.id}",
+                            engine = ChatEngines.CODEX,
+                            label = inst.label,
+                            instanceId = inst.id,
+                            signedIn = inst.signedIn,
+                            isActiveProvider = isInstActive,
+                            activeModelId = if (isInstActive) settings.codex.model else null,
+                            models = settings.codex.models,
+                        ),
+                    )
+                }
+            } else if (settings.codex.models.isNotEmpty()) {
+                add(
+                    ProviderAccordionGroup(
+                        key = "codex:${settings.codex.instanceId}",
+                        engine = ChatEngines.CODEX,
+                        label = "Codex",
+                        instanceId = settings.codex.instanceId,
+                        signedIn = true,
+                        isActiveProvider = isCodexActive,
+                        activeModelId = if (isCodexActive) settings.codex.model else null,
+                        models = settings.codex.models,
                     ),
                 )
             }
@@ -465,6 +505,28 @@ private fun PickerBody(
                                             ),
                                         )
                                     }
+                                    ChatEngines.CODEX -> {
+                                        val instDiff = group.instanceId?.takeIf {
+                                            it.isNotEmpty() && it != settings.codex.instanceId
+                                        }
+                                        val modelDiff = model.id.takeIf { it != settings.codex.model }
+                                        val patch = if (instDiff != null || modelDiff != null) {
+                                            ChatAgentSettingsPatch(
+                                                codex = CodexSettingsPatch(
+                                                    instanceId = instDiff,
+                                                    model = modelDiff,
+                                                ),
+                                            )
+                                        } else {
+                                            ChatAgentSettingsPatch()
+                                        }
+                                        onApply(
+                                            AgentSelectionResult(
+                                                engine = ChatEngines.CODEX,
+                                                patch = patch,
+                                            ),
+                                        )
+                                    }
                                     else -> {
                                         val instDiff = group.instanceId?.takeIf {
                                             it.isNotEmpty() && it != settings.gemini.instanceId
@@ -512,11 +574,13 @@ private fun PickerBody(
                     .padding(start = 18.dp, end = 18.dp, top = 12.dp),
             ) {
                 Text(
-                    text = if (isKiroActive) "Reasoning effort" else "Effort",
+                    text = if (isKiroActive || isCodexActive) "Reasoning effort" else "Effort",
                     color = colors.textDim,
                     style = type.sectionLabel,
                     modifier = Modifier.padding(horizontal = 2.dp),
                 )
+                val scrollEfforts = efforts.size > 5
+                val effortScrollState = rememberScrollState()
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(3.dp),
                     modifier = Modifier
@@ -524,14 +588,15 @@ private fun PickerBody(
                         .clip(RoundedCornerShape(12.dp))
                         .background(colors.bg)
                         .border(0.5.dp, colors.hairline, RoundedCornerShape(12.dp))
+                        .then(if (scrollEfforts) Modifier.horizontalScroll(effortScrollState) else Modifier)
                         .padding(3.dp),
                 ) {
                     for (eff in efforts) {
                         val selected = eff == activeEffort
+                        val baseMod = if (scrollEfforts) Modifier else Modifier.weight(1f)
                         Box(
                             contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .weight(1f)
+                            modifier = baseMod
                                 .height(36.dp)
                                 .clip(RoundedCornerShape(9.dp))
                                 .background(if (selected) colors.surfaceRaised else Color.Transparent)
@@ -545,6 +610,9 @@ private fun PickerBody(
                                             ChatEngines.KIRO -> ChatAgentSettingsPatch(
                                                 kiro = KiroSettingsPatch(reasoningEffort = eff),
                                             )
+                                            ChatEngines.CODEX -> ChatAgentSettingsPatch(
+                                                codex = CodexSettingsPatch(reasoningEffort = eff),
+                                            )
                                             else -> ChatAgentSettingsPatch(
                                                 gemini = GeminiSettingsPatch(thoughtLevel = eff),
                                             )
@@ -557,7 +625,7 @@ private fun PickerBody(
                                         )
                                     }
                                 }
-                                .padding(horizontal = 4.dp),
+                                .padding(horizontal = if (scrollEfforts) 12.dp else 4.dp),
                         ) {
                             Text(
                                 text = ChatLogic.shortEffortLabel(eff),
@@ -566,6 +634,75 @@ private fun PickerBody(
                                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Codex speed / service tier selector cleanly pinned at the bottom with instant apply
+        if (showCodexSpeed) {
+            HorizontalDivider(
+                color = colors.hairline,
+                thickness = 0.5.dp,
+                modifier = Modifier.padding(top = if (efforts.isNotEmpty()) 12.dp else 0.dp),
+            )
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 18.dp, end = 18.dp, top = 12.dp),
+            ) {
+                Text(
+                    text = "Speed",
+                    color = colors.textDim,
+                    style = type.sectionLabel,
+                    modifier = Modifier.padding(horizontal = 2.dp),
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(colors.bg)
+                        .border(0.5.dp, colors.hairline, RoundedCornerShape(12.dp))
+                        .padding(3.dp),
+                ) {
+                    val speedOptions = listOf(false to "Standard", true to "Fast (2×)")
+                    for ((fastVal, speedLabel) in speedOptions) {
+                        val selected = activeCodexFast == fastVal
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(36.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(if (selected) colors.surfaceRaised else Color.Transparent)
+                                .clickable {
+                                    if (!selected) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onApply(
+                                            AgentSelectionResult(
+                                                engine = ChatEngines.CODEX,
+                                                patch = ChatAgentSettingsPatch(
+                                                    codex = CodexSettingsPatch(
+                                                        fastMode = fastVal,
+                                                        serviceTier = if (fastVal) "priority" else "default",
+                                                    ),
+                                                ),
+                                            ),
+                                        )
+                                    }
+                                }
+                                .padding(horizontal = 8.dp),
+                        ) {
+                            Text(
+                                text = speedLabel,
+                                color = if (selected) colors.text else colors.textDim,
+                                fontSize = 13.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1,
                             )
                         }
                     }
@@ -668,7 +805,7 @@ private fun ProviderAccordionSection(
         ) {
             ProviderBrandIcon(
                 provider = group.engine,
-                tint = if (group.engine == ChatEngines.KIRO) {
+                tint = if (group.engine == ChatEngines.KIRO || group.engine == ChatEngines.CODEX) {
                     if (group.isActiveProvider) colors.text else colors.textDim
                 } else {
                     Color.Unspecified

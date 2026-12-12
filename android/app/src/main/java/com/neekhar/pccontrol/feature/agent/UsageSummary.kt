@@ -124,9 +124,17 @@ data class AgentUsageKiro(
 )
 
 @Serializable
+data class AgentUsageCodex(
+    val plan: String? = null,
+    @SerialName("has_credits") val hasCredits: Boolean = false,
+    val unlimited: Boolean = false,
+    val balance: Double? = null,
+)
+
+@Serializable
 data class AgentUsageAccount(
     val id: String,
-    val harness: String, // "claude" | "gemini" | "kiro" | "opencode"
+    val harness: String, // "claude" | "gemini" | "kiro" | "codex" | "opencode"
     val label: String,
     val email: String? = null,
     @SerialName("signed_in") val signedIn: Boolean = true,
@@ -140,6 +148,7 @@ data class AgentUsageAccount(
     val zen: AgentUsageZen? = null,
     @SerialName("google_ai_plan") val googleAiPlan: AgentUsageGoogleAiPlan? = null,
     val kiro: AgentUsageKiro? = null,
+    val codex: AgentUsageCodex? = null,
 )
 
 @Serializable
@@ -171,12 +180,14 @@ enum class UsageProviderKey(val wireValue: String, val displayName: String, val 
     CLAUDE("claude", "Claude", "Claude", "Anthropic · Claude"),
     GEMINI("gemini", "Antigravity", "Gemini", "Google account · Antigravity"),
     KIRO("kiro", "Kiro", "Kiro", "AWS · Kiro"),
+    CODEX("codex", "Codex", "Codex", "OpenAI · Codex"),
     OPENCODE("opencode", "OpenCode", "OpenCode", "OpenCode · DeepSeek");
 
     companion object {
         fun forHarness(harness: String): UsageProviderKey = when (harness) {
             "claude" -> CLAUDE
             "kiro" -> KIRO
+            "codex" -> CODEX
             "opencode" -> OPENCODE
             else -> GEMINI
         }
@@ -311,6 +322,7 @@ object UsageSummary {
         UsageProviderKey.CLAUDE,
         UsageProviderKey.GEMINI,
         UsageProviderKey.KIRO,
+        UsageProviderKey.CODEX,
         UsageProviderKey.OPENCODE,
     )
     private val MODEL_GROUP_ORDER = listOf("gemini", "claude_gpt", "argon")
@@ -775,10 +787,12 @@ object UsageSummary {
                         null
                     }
                 }
-                val subtitle = if (group.key == UsageProviderKey.KIRO && !account.kiro?.plan.isNullOrBlank()) {
-                    "${group.key.subtitle} · ${account.kiro!!.plan}"
-                } else {
-                    group.key.subtitle
+                val subtitle = when {
+                    group.key == UsageProviderKey.KIRO && !account.kiro?.plan.isNullOrBlank() ->
+                        "${group.key.subtitle} · ${account.kiro!!.plan}"
+                    group.key == UsageProviderKey.CODEX && !account.codex?.plan.isNullOrBlank() ->
+                        "${group.key.subtitle} · ${account.codex!!.plan}"
+                    else -> group.key.subtitle
                 }
                 return AccountDetailSummary(
                     account = account,

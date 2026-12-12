@@ -358,4 +358,71 @@ class ChatWave2Test {
         val uiState = ChatUiState(engine = ChatEngines.KIRO, agentSettings = settings)
         assertEquals("Opus 5.5 · High · Spec", uiState.modelChipLabel)
     }
+
+    @Test
+    fun codexEngineQuotaResolverSlashCommandAndChipLabelWorkCleanly() {
+        assertEquals(ChatEngines.CODEX, ChatEngines.normalize("codex"))
+        assertEquals("Codex", ChatLogic.formatEngineLabel(ChatEngines.CODEX))
+        assertTrue(SlashCommands.match("/codex", running = false).any { it.action == SlashCommandAction.SWITCH_CODEX })
+        assertTrue(SlashCommands.match("/openai", running = false).any { it.action == SlashCommandAction.SWITCH_CODEX })
+
+        val settings = ChatAgentSettings(
+            codex = CodexAgentConfig(
+                instanceId = "codex",
+                model = "gpt-6.3-astra",
+                reasoningEffort = "persistent",
+                fastMode = true,
+                serviceTier = "priority",
+                instances = listOf(
+                    CodexInstanceOption(id = "codex", label = "Codex", signedIn = true),
+                    CodexInstanceOption(id = "codex-2", label = "Codex 2", signedIn = true),
+                ),
+                models = listOf(
+                    AgentModelOption(
+                        id = "gpt-6.3-astra",
+                        label = "GPT-6.3-Astra",
+                        efforts = listOf("low", "medium", "high", "xhigh", "max", "ultra", "persistent"),
+                        supportsFastMode = true,
+                    ),
+                ),
+            ),
+        )
+        val usage = AgentUsageResponse(
+            accounts = listOf(
+                AgentUsageAccount(
+                    id = "codex",
+                    harness = "codex",
+                    label = "Codex",
+                    signedIn = true,
+                    fiveHour = AgentUsageWindow(remainingPct = 4.0, usedPct = 96.0),
+                    weekly = AgentUsageWindow(remainingPct = 55.0, usedPct = 45.0),
+                ),
+                AgentUsageAccount(
+                    id = "codex-2",
+                    harness = "codex",
+                    label = "Codex 2",
+                    signedIn = true,
+                    fiveHour = AgentUsageWindow(remainingPct = 92.0, usedPct = 8.0),
+                ),
+            ),
+        )
+
+        val status = QuotaStatusResolver.resolve(
+            engine = ChatEngines.CODEX,
+            settings = settings,
+            usage = usage,
+            now = Instant.ofEpochSecond(1_700_000_000L),
+        )
+        assertNotNull(status)
+        assertEquals(96, status!!.usedPct)
+        assertEquals(4, status.remainingPct)
+        assertEquals("5h", status.windowShortLabel)
+        assertTrue(status.isNearLimit)
+        assertEquals(ChatEngines.CODEX, status.suggestedSwitch?.targetEngine)
+        assertEquals("codex-2", status.suggestedSwitch?.targetInstanceId)
+        assertEquals("Codex 2", status.suggestedSwitch?.targetLabel)
+
+        val uiState = ChatUiState(engine = ChatEngines.CODEX, agentSettings = settings)
+        assertEquals("GPT-6.3-Astra · Persist · Fast", uiState.modelChipLabel)
+    }
 }

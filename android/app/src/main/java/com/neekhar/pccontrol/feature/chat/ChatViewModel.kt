@@ -1138,7 +1138,8 @@ class ChatViewModel(
         settings == null ||
             settings.claude.models.isEmpty() ||
             settings.gemini.models.isEmpty() ||
-            settings.kiro.models.isEmpty()
+            settings.kiro.models.isEmpty() ||
+            settings.codex.models.isEmpty()
 
     fun refreshAgentSettingsOnPickerOpen() {
         val cur = _uiState.value.agentSettings
@@ -1217,6 +1218,17 @@ class ChatViewModel(
                             mode = p.mode ?: cur.kiro.mode,
                         )
                     } ?: cur.kiro,
+                    codex = selection.patch.codex?.let { p ->
+                        val nextTier = p.serviceTier ?: p.fastMode?.let { if (it) "priority" else "default" } ?: cur.codex.serviceTier
+                        val nextFast = p.fastMode ?: p.serviceTier?.let { it.equals("priority", ignoreCase = true) || it.equals("fast", ignoreCase = true) } ?: cur.codex.fastMode
+                        cur.codex.copy(
+                            instanceId = p.instanceId ?: cur.codex.instanceId,
+                            model = p.model ?: cur.codex.model,
+                            reasoningEffort = p.reasoningEffort ?: cur.codex.reasoningEffort,
+                            fastMode = nextFast,
+                            serviceTier = nextTier,
+                        )
+                    } ?: cur.codex,
                 )
             }
             state.copy(
@@ -1763,6 +1775,11 @@ class ChatViewModel(
             target.targetEngine == ChatEngines.KIRO && !target.targetInstanceId.isNullOrBlank() -> {
                 ChatAgentSettingsPatch(
                     kiro = KiroSettingsPatch(instanceId = target.targetInstanceId),
+                )
+            }
+            target.targetEngine == ChatEngines.CODEX && !target.targetInstanceId.isNullOrBlank() -> {
+                ChatAgentSettingsPatch(
+                    codex = CodexSettingsPatch(instanceId = target.targetInstanceId),
                 )
             }
             else -> ChatAgentSettingsPatch()

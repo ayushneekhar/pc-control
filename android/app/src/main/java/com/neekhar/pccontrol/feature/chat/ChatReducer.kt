@@ -115,6 +115,7 @@ data class ChatUiState(
             val inst = when (engine) {
                 ChatEngines.GEMINI -> agentSettings?.gemini?.instanceId.orEmpty()
                 ChatEngines.KIRO -> agentSettings?.kiro?.instanceId.orEmpty()
+                ChatEngines.CODEX -> agentSettings?.codex?.instanceId.orEmpty()
                 else -> "claude"
             }
             return "$engine:$inst"
@@ -209,6 +210,21 @@ data class ChatUiState(
                     val modeTag = s.kiro.mode.takeIf { it.isNotBlank() && !it.equals("vibe", ignoreCase = true) }
                         ?.let { ChatLogic.shortModeLabel(it) }
                     if (!modeTag.isNullOrBlank()) "$base · $modeTag" else base
+                }
+                ChatEngines.CODEX -> {
+                    val modelObj = s.codex.models.firstOrNull { it.id == s.codex.model }
+                    val supportsEffort = modelObj?.efforts?.isNotEmpty() != false
+                    val base = ChatLogic.formatComposerChipLabel(
+                        engine = ChatEngines.CODEX,
+                        modelId = s.codex.model,
+                        modelLabel = modelObj?.label,
+                        effort = if (supportsEffort) s.codex.reasoningEffort else null,
+                    )
+                    if (s.codex.fastMode || s.codex.serviceTier.equals("priority", ignoreCase = true)) {
+                        "$base · Fast"
+                    } else {
+                        base
+                    }
                 }
                 else -> {
                     val modelLabel = s.gemini.models.firstOrNull { it.id == s.gemini.model }?.label

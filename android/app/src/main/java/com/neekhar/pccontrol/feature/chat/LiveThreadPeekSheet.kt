@@ -496,6 +496,7 @@ private fun formatT3ProviderLabel(raw: String): String {
         low.startsWith("antigravity-") -> "Antigravity ${clean.substring(12)}"
         low == "opencode" -> "OpenCode"
         low == "codex" -> "Codex"
+        low.startsWith("codex-") -> "Codex ${clean.substring(6)}"
         else -> clean.replaceFirstChar { it.uppercaseChar() }
     }
 }

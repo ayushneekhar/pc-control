@@ -15,7 +15,7 @@ import com.neekhar.pccontrol.core.theme.LocalPcColors
 
 /**
  * Renders the official colored Claude starburst (`#D97757`), Google Antigravity multicolor arch,
- * or minimalist monochrome Kiro ghost icon.
+ * minimalist monochrome Kiro ghost icon, or minimalist monochrome OpenAI Codex blossom icon.
  */
 @Composable
 fun ProviderBrandIcon(
@@ -41,13 +41,15 @@ fun ProviderBrandIcon(
 ) {
     val norm = provider.trim().lowercase()
     val isKiro = norm == "kiro" || norm.startsWith("kiro-") || norm.startsWith("kiro_")
+    val isCodex = norm == "codex" || norm == "openai" || norm.startsWith("codex-") || norm.startsWith("codex_")
     val isClaude = norm == "claude" || norm == "claudeagent" || norm.startsWith("claude")
     val drawableId = when {
         isKiro -> R.drawable.ic_brand_kiro
+        isCodex -> R.drawable.ic_brand_codex
         isClaude -> R.drawable.ic_brand_claude
         else -> R.drawable.ic_brand_antigravity
     }
-    val effectiveTint = if (isKiro && tint == Color.Unspecified) {
+    val effectiveTint = if ((isKiro || isCodex) && tint == Color.Unspecified) {
         LocalPcColors.current.text
     } else {
         tint

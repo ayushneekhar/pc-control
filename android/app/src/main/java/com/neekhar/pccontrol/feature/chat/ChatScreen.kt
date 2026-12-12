@@ -691,6 +691,10 @@ fun ChatScreen(
                     viewModel.quickSwitchEngine(ChatEngines.KIRO)
                 }
 
+                SlashCommandAction.SWITCH_CODEX -> {
+                    viewModel.quickSwitchEngine(ChatEngines.CODEX)
+                }
+
                 SlashCommandAction.OPEN_SEARCH -> {
                     viewModel.setDraftText("")
                     viewModel.openSearch()

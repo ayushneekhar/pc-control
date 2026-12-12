@@ -2067,6 +2067,7 @@ AGENT_OPTIONS = (
     {"id": "claude", "label": "Claude", "model": "Opus 5.5"},
     {"id": "gemini", "label": "Gemini", "model": "Gemini 4 Neon"},
     {"id": "kiro", "label": "Kiro", "model": "Auto"},
+    {"id": "codex", "label": "Codex", "model": "GPT-6.3-Astra"},
 )
 AGENT_ENGINES = frozenset(o["id"] for o in AGENT_OPTIONS)
 AGENT_SWITCH_TTL = 35.0
@@ -2130,6 +2131,7 @@ class AgentManager:
             "claude_active": engine == "claude",
             "gemini_active": engine == "gemini",
             "kiro_active": engine == "kiro",
+            "codex_active": engine == "codex",
             "available": True,
             "switching": False,
             "options": self._options(),
@@ -2142,7 +2144,7 @@ class AgentManager:
 
     def switch(self, engine, timeout=10):
         if not isinstance(engine, str) or engine not in AGENT_ENGINES:
-            return 400, {"error": "engine must be 'claude', 'gemini', or 'kiro'"}
+            return 400, {"error": "engine must be 'claude', 'gemini', 'kiro', or 'codex'"}
         try:
             with self.lock:
                 self._write_engine(engine)
@@ -2176,6 +2178,9 @@ GEMINI_AGENT_SETTINGS = os.environ.get(
 KIRO_AGENT_SETTINGS = os.environ.get(
     "PCAPI_KIRO_AGENT_SETTINGS", os.path.join(HOME, ".config", "kiro-agent", "settings.json")
 )
+CODEX_AGENT_SETTINGS = os.environ.get(
+    "PCAPI_CODEX_AGENT_SETTINGS", os.path.join(HOME, ".config", "codex-agent", "settings.json")
+)
 GEMINI_FRESH_FLAG = os.environ.get(
     "PCAPI_GEMINI_FRESH_FLAG", os.path.join(HOME, "remote-pc", ".fresh-gemini")
 )
@@ -2187,6 +2192,15 @@ T3_PROVIDERS_DIR = os.environ.get(
 )
 T3_KIRO_PROVIDERS_DIR = os.environ.get(
     "PCAPI_T3_KIRO_PROVIDERS_DIR", os.path.join(HOME, ".t3", "userdata", "providers", "kiro")
+)
+T3_CODEX_PROVIDERS_DIR = os.environ.get(
+    "PCAPI_T3_CODEX_PROVIDERS_DIR", os.path.join(HOME, ".t3", "userdata", "providers", "codex")
+)
+T3_CACHES_DIR = os.environ.get(
+    "PCAPI_T3_CACHES_DIR", os.path.join(HOME, ".t3", "caches")
+)
+DEFAULT_CODEX_HOME = os.environ.get(
+    "PCAPI_CODEX_HOME", os.environ.get("CODEX_HOME", os.path.join(HOME, ".codex"))
 )
 CLAUDE_CONFIG_FILE = os.environ.get("PCAPI_CLAUDE_CONFIG", os.path.join(HOME, ".claude.json"))
 CLAUDE_CREDS_FILE = os.environ.get(
@@ -2246,6 +2260,23 @@ KIRO_MODELS = (
 )
 KIRO_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
 KIRO_MODES = ("vibe", "spec", "quick-spec", "bug-fix", "plan", "autonomous", "semantic_reviewer")
+
+_CODEX_DEFAULT_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
+_CODEX_ASTRA_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
+_CODEX_LUNA_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+CODEX_MODELS = (
+    {"id": "gpt-6.3-astra", "label": "GPT-6.3-Astra", "efforts": _CODEX_ASTRA_EFFORTS, "supports_fast_mode": True},
+    {"id": "gpt-6.2-sol", "label": "GPT-6.2-Sol", "efforts": _CODEX_DEFAULT_EFFORTS, "supports_fast_mode": True},
+    {"id": "gpt-6.2-astra", "label": "GPT-6.2-Astra", "efforts": _CODEX_DEFAULT_EFFORTS, "supports_fast_mode": True},
+    {"id": "gpt-6.1-terra", "label": "GPT-6.1 Terra", "efforts": _CODEX_DEFAULT_EFFORTS, "supports_fast_mode": True},
+    {"id": "gpt-6.1-sol", "label": "GPT-6.1-Sol", "efforts": _CODEX_DEFAULT_EFFORTS, "supports_fast_mode": True},
+    {"id": "gpt-6-astra", "label": "GPT-6-Astra", "efforts": _CODEX_DEFAULT_EFFORTS, "supports_fast_mode": True},
+    {"id": "gpt-6-sol", "label": "GPT-6-Sol", "efforts": _CODEX_DEFAULT_EFFORTS, "supports_fast_mode": True},
+    {"id": "gpt-6-luna", "label": "GPT-6-Luna", "efforts": _CODEX_LUNA_EFFORTS, "supports_fast_mode": True},
+    {"id": "gpt-5.6-luna", "label": "GPT-5.6-Luna", "efforts": _CODEX_LUNA_EFFORTS, "supports_fast_mode": True},
+)
+CODEX_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
+CODEX_SERVICE_TIERS = ("default", "priority", "fast", "flex")
 
 
 def _read_json_file(path, default=None):
@@ -2366,6 +2397,43 @@ def _list_t3_kiro_instances(t3_settings_path=None, t3_kiro_providers_dir=None, e
         ),
         email_map=email_map,
     )
+
+
+def _list_t3_codex_instances(
+    t3_settings_path=None,
+    t3_codex_providers_dir=None,
+    t3_caches_dir=None,
+    default_codex_home=None,
+    email_map=None,
+):
+    return t3client_mod.list_t3_codex_instances(
+        t3_settings_path=t3_settings_path if t3_settings_path is not None else T3_SETTINGS_FILE,
+        t3_codex_providers_dir=(
+            t3_codex_providers_dir if t3_codex_providers_dir is not None else T3_CODEX_PROVIDERS_DIR
+        ),
+        t3_caches_dir=t3_caches_dir if t3_caches_dir is not None else T3_CACHES_DIR,
+        default_codex_home=default_codex_home if default_codex_home is not None else DEFAULT_CODEX_HOME,
+        email_map=email_map,
+    )
+
+
+def _resolve_codex_models(instance_id="codex", t3_caches_dir=None):
+    caches_dir = t3_caches_dir if t3_caches_dir is not None else T3_CACHES_DIR
+    cache_data = t3client_mod.read_t3_codex_cache(instance_id, t3_caches_dir=caches_dir)
+    if cache_data is None and instance_id != "codex":
+        cache_data = t3client_mod.read_t3_codex_cache("codex", t3_caches_dir=caches_dir)
+    live = t3client_mod.extract_codex_models_from_cache(cache_data)
+    if live:
+        return live
+    return [
+        {
+            "id": m["id"],
+            "label": m["label"],
+            "efforts": list(m["efforts"]),
+            **({"supports_fast_mode": True} if m.get("supports_fast_mode") else {}),
+        }
+        for m in CODEX_MODELS
+    ]
 
 
 _DURATION_PART_RE = re.compile(r"(\d+)\s*([dhms])", re.IGNORECASE)
@@ -2692,6 +2760,75 @@ def _normalize_usage_report(raw, claude_config_path=None, claude_creds_path=None
                 entry["kiro"] = dict(kiro["credits"])
             accounts.append(entry)
 
+    codex_accounts = raw.get("codex_accounts")
+    if isinstance(codex_accounts, list) and codex_accounts:
+        for acc in codex_accounts:
+            if not isinstance(acc, dict):
+                continue
+            inst_id = str(acc.get("instance_id") or "codex")
+            label = str(acc.get("display_name") or inst_id)
+            email = acc.get("account")
+            if isinstance(email, str) and email.strip():
+                emails[inst_id] = email.strip()
+            entry = {
+                "id": inst_id,
+                "harness": "codex",
+                "label": label,
+                "email": email,
+                "signed_in": bool(acc.get("signed_in", True)),
+                "status": acc.get("status"),
+                "error": acc.get("error"),
+                "five_hour": _normalize_usage_window(acc.get("five_hour")),
+                "weekly": _normalize_usage_window(acc.get("weekly")),
+            }
+            plan = acc.get("plan")
+            credits_obj = acc.get("credits") if isinstance(acc.get("credits"), dict) else None
+            if plan or credits_obj:
+                codex_meta = {}
+                if isinstance(plan, str) and plan.strip():
+                    codex_meta["plan"] = plan.strip()
+                if credits_obj is not None:
+                    codex_meta["has_credits"] = bool(credits_obj.get("has_credits", False))
+                    codex_meta["unlimited"] = bool(credits_obj.get("unlimited", False))
+                    if credits_obj.get("balance") is not None:
+                        codex_meta["balance"] = credits_obj["balance"]
+                if codex_meta:
+                    entry["codex"] = codex_meta
+            accounts.append(entry)
+    else:
+        codex = raw.get("codex")
+        if isinstance(codex, dict):
+            inst_id = str(codex.get("instance_id") or "codex")
+            label = str(codex.get("display_name") or "Codex")
+            email = codex.get("account")
+            if isinstance(email, str) and email.strip():
+                emails[inst_id] = email.strip()
+            entry = {
+                "id": inst_id,
+                "harness": "codex",
+                "label": label,
+                "email": email,
+                "signed_in": bool(codex.get("signed_in", not bool(codex.get("error")))),
+                "status": codex.get("status"),
+                "error": codex.get("error"),
+                "five_hour": _normalize_usage_window(codex.get("five_hour")),
+                "weekly": _normalize_usage_window(codex.get("weekly")),
+            }
+            plan = codex.get("plan")
+            credits_obj = codex.get("credits") if isinstance(codex.get("credits"), dict) else None
+            if plan or credits_obj:
+                codex_meta = {}
+                if isinstance(plan, str) and plan.strip():
+                    codex_meta["plan"] = plan.strip()
+                if credits_obj is not None:
+                    codex_meta["has_credits"] = bool(credits_obj.get("has_credits", False))
+                    codex_meta["unlimited"] = bool(credits_obj.get("unlimited", False))
+                    if credits_obj.get("balance") is not None:
+                        codex_meta["balance"] = credits_obj["balance"]
+                if codex_meta:
+                    entry["codex"] = codex_meta
+            accounts.append(entry)
+
     return accounts, emails
 
 
@@ -2741,7 +2878,7 @@ class AgentUsageManager:
                 if isinstance(k, str) and isinstance(v, str) and v.strip():
                     emails[k] = v.strip()
         for acc in accounts:
-            if isinstance(acc, dict) and acc.get("harness") in ("gemini", "kiro"):
+            if isinstance(acc, dict) and acc.get("harness") in ("gemini", "kiro", "codex"):
                 em = acc.get("email")
                 aid = acc.get("id")
                 if isinstance(aid, str) and isinstance(em, str) and em.strip():
@@ -2960,26 +3097,33 @@ DEFAULT_USAGE_ALERTS = {"enabled": True, "five_hour_pct": 20, "weekly_pct": 10}
 class AgentSettingsManager:
     """Persist and validate Claude (~/.config/claude-agent/settings.json), Gemini
     (~/.config/gemini-agent/settings.json), Kiro (~/.config/kiro-agent/settings.json),
-    and usage alert thresholds."""
+    Codex (~/.config/codex-agent/settings.json), and usage alert thresholds."""
 
     def __init__(self, claude_path=None, gemini_path=None, gemini_fresh_flag=None,
                  t3_settings_path=None, t3_providers_dir=None, claude_config_path=None,
                  usage_mgr=None, usage_alerts_path=None,
                  claude_thread_file=None, gemini_thread_file=None, t3_client=None,
-                 kiro_path=None, t3_kiro_providers_dir=None, kiro_thread_file=None):
+                 kiro_path=None, t3_kiro_providers_dir=None, kiro_thread_file=None,
+                 codex_path=None, t3_codex_providers_dir=None, t3_caches_dir=None,
+                 default_codex_home=None, codex_thread_file=None):
         self.claude_path = claude_path
         self.gemini_path = gemini_path
         self.kiro_path = kiro_path
+        self.codex_path = codex_path
         self.gemini_fresh_flag = gemini_fresh_flag
         self.t3_settings_path = t3_settings_path
         self.t3_providers_dir = t3_providers_dir
         self.t3_kiro_providers_dir = t3_kiro_providers_dir
+        self.t3_codex_providers_dir = t3_codex_providers_dir
+        self.t3_caches_dir = t3_caches_dir
+        self.default_codex_home = default_codex_home
         self.claude_config_path = claude_config_path
         self.usage_mgr = usage_mgr
         self.usage_alerts_path = usage_alerts_path
         self.claude_thread_file = claude_thread_file
         self.gemini_thread_file = gemini_thread_file
         self.kiro_thread_file = kiro_thread_file
+        self.codex_thread_file = codex_thread_file
         self.t3_client = t3_client
         self.lock = threading.Lock()
 
@@ -2998,6 +3142,11 @@ class AgentSettingsManager:
             return os.path.expanduser(self.kiro_thread_file)
         return None
 
+    def _codex_thread_file(self):
+        if self.codex_thread_file is not None:
+            return os.path.expanduser(self.codex_thread_file)
+        return None
+
     def _configure_t3_thread(self, engine):
         """Best-effort: apply updated model/effort settings to an active T3 Code thread."""
         if engine == "claude":
@@ -3006,6 +3155,9 @@ class AgentSettingsManager:
         elif engine == "kiro":
             tf = self._kiro_thread_file()
             is_default_path = self.kiro_path is None
+        elif engine == "codex":
+            tf = self._codex_thread_file()
+            is_default_path = self.codex_path is None
         else:
             tf = self._gemini_thread_file()
             is_default_path = self.gemini_path is None
@@ -3023,6 +3175,8 @@ class AgentSettingsManager:
             model_sel = chat_mod.build_claude_model_selection(self._claude_file())
         elif engine == "kiro":
             model_sel = chat_mod.build_kiro_model_selection(self._kiro_file())
+        elif engine == "codex":
+            model_sel = chat_mod.build_codex_model_selection(self._codex_file())
         else:
             model_sel = chat_mod.build_gemini_model_selection(self._gemini_file())
         try:
@@ -3043,6 +3197,9 @@ class AgentSettingsManager:
 
     def _kiro_file(self):
         return os.path.expanduser(self.kiro_path if self.kiro_path is not None else KIRO_AGENT_SETTINGS)
+
+    def _codex_file(self):
+        return os.path.expanduser(self.codex_path if self.codex_path is not None else CODEX_AGENT_SETTINGS)
 
     def _fresh_flag(self):
         return os.path.expanduser(self.gemini_fresh_flag if self.gemini_fresh_flag is not None else GEMINI_FRESH_FLAG)
@@ -3066,6 +3223,7 @@ class AgentSettingsManager:
             c_raw = _read_json_file(self._claude_file())
             g_raw = _read_json_file(self._gemini_file())
             k_raw = _read_json_file(self._kiro_file())
+            x_raw = _read_json_file(self._codex_file())
 
         email_map = dict(self.usage_mgr.emails) if self.usage_mgr is not None else {}
         instances = _list_t3_antigravity_instances(self.t3_settings_path, self.t3_providers_dir, email_map)
@@ -3075,6 +3233,18 @@ class AgentSettingsManager:
         default_kiro_inst = next(
             (i["id"] for i in kiro_instances if i["signed_in"]),
             kiro_instances[0]["id"] if kiro_instances else "kiro",
+        )
+
+        codex_instances = _list_t3_codex_instances(
+            self.t3_settings_path,
+            self.t3_codex_providers_dir,
+            self.t3_caches_dir,
+            self.default_codex_home,
+            email_map,
+        )
+        default_codex_inst = next(
+            (i["id"] for i in codex_instances if i["signed_in"]),
+            codex_instances[0]["id"] if codex_instances else "codex",
         )
 
         c_model = c_raw.get("model") if c_raw.get("model") in CLAUDE_MODEL_IDS else "claude-opus-5-5"
@@ -3089,6 +3259,28 @@ class AgentSettingsManager:
         k_model = k_raw.get("model") if isinstance(k_raw.get("model"), str) and k_raw.get("model").strip() else "default"
         k_effort = k_raw.get("reasoning_effort") if k_raw.get("reasoning_effort") in KIRO_EFFORTS else "medium"
         k_mode = k_raw.get("mode") if k_raw.get("mode") in KIRO_MODES else "vibe"
+
+        x_inst = x_raw.get("instance_id") if isinstance(x_raw.get("instance_id"), str) and x_raw.get("instance_id").strip() else default_codex_inst
+        codex_models = _resolve_codex_models(x_inst, self.t3_caches_dir)
+        default_codex_model = next(
+            (m["id"] for m in codex_models if m.get("is_default")),
+            codex_models[0]["id"] if codex_models else "gpt-6.3-astra",
+        )
+        x_model = x_raw.get("model") if isinstance(x_raw.get("model"), str) and x_raw.get("model").strip() else default_codex_model
+        x_effort = x_raw.get("reasoning_effort") if x_raw.get("reasoning_effort") in CODEX_EFFORTS else "medium"
+        x_tier = x_raw.get("service_tier") if x_raw.get("service_tier") in CODEX_SERVICE_TIERS else None
+        if x_tier is None:
+            x_fast = bool(x_raw.get("fast_mode", False))
+            x_tier = "priority" if x_fast else "default"
+        else:
+            x_fast = bool(x_raw.get("fast_mode", x_tier in ("priority", "fast")))
+        codex_efforts = []
+        for m in codex_models:
+            for ef in m.get("efforts") or ():
+                if ef not in codex_efforts:
+                    codex_efforts.append(ef)
+        if not codex_efforts:
+            codex_efforts = list(_CODEX_DEFAULT_EFFORTS)
 
         return {
             "claude": {
@@ -3120,6 +3312,25 @@ class AgentSettingsManager:
                 "efforts": list(KIRO_EFFORTS),
                 "modes": list(KIRO_MODES),
             },
+            "codex": {
+                "instance_id": x_inst,
+                "model": x_model,
+                "reasoning_effort": x_effort,
+                "fast_mode": x_fast,
+                "service_tier": x_tier,
+                "instances": codex_instances,
+                "models": [
+                    {
+                        "id": m["id"],
+                        "label": m["label"],
+                        "efforts": list(m.get("efforts") or ()),
+                        **({"supports_fast_mode": True} if m.get("supports_fast_mode") else {}),
+                    }
+                    for m in codex_models
+                ],
+                "efforts": codex_efforts,
+                "service_tiers": list(CODEX_SERVICE_TIERS),
+            },
             "usage_alerts": self.get_usage_alerts(),
         }
 
@@ -3129,9 +3340,10 @@ class AgentSettingsManager:
         c_upd = body.get("claude")
         g_upd = body.get("gemini")
         k_upd = body.get("kiro")
+        x_upd = body.get("codex")
         u_upd = body.get("usage_alerts")
-        if c_upd is None and g_upd is None and k_upd is None and u_upd is None:
-            return 400, {"error": "provide 'claude', 'gemini', 'kiro', and/or 'usage_alerts' settings"}
+        if c_upd is None and g_upd is None and k_upd is None and x_upd is None and u_upd is None:
+            return 400, {"error": "provide 'claude', 'gemini', 'kiro', 'codex', and/or 'usage_alerts' settings"}
 
         if c_upd is not None:
             if not isinstance(c_upd, dict):
@@ -3180,6 +3392,33 @@ class AgentSettingsManager:
                 return 400, {"error": f"invalid kiro reasoning_effort: {k_upd['reasoning_effort']!r}"}
             if "mode" in k_upd and k_upd["mode"] not in KIRO_MODES:
                 return 400, {"error": f"invalid kiro mode: {k_upd['mode']!r}"}
+
+        if x_upd is not None:
+            if not isinstance(x_upd, dict):
+                return 400, {"error": "codex must be an object"}
+            if "instance_id" in x_upd:
+                iid = x_upd["instance_id"]
+                if not isinstance(iid, str) or not iid.strip():
+                    return 400, {"error": "invalid codex instance_id"}
+                x_instances = _list_t3_codex_instances(
+                    self.t3_settings_path,
+                    self.t3_codex_providers_dir,
+                    self.t3_caches_dir,
+                    self.default_codex_home,
+                )
+                known_x_ids = {i["id"] for i in x_instances}
+                if known_x_ids and iid not in known_x_ids:
+                    return 400, {"error": f"unknown codex instance_id: {iid!r}"}
+            if "model" in x_upd:
+                m = x_upd["model"]
+                if not isinstance(m, str) or not m.strip() or len(m) > 100:
+                    return 400, {"error": "invalid codex model"}
+            if "reasoning_effort" in x_upd and x_upd["reasoning_effort"] not in CODEX_EFFORTS:
+                return 400, {"error": f"invalid codex reasoning_effort: {x_upd['reasoning_effort']!r}"}
+            if "fast_mode" in x_upd and not isinstance(x_upd["fast_mode"], bool):
+                return 400, {"error": "codex fast_mode must be boolean"}
+            if "service_tier" in x_upd and x_upd["service_tier"] not in CODEX_SERVICE_TIERS:
+                return 400, {"error": f"invalid codex service_tier: {x_upd['service_tier']!r}"}
 
         if u_upd is not None:
             if not isinstance(u_upd, dict):
@@ -3237,6 +3476,25 @@ class AgentSettingsManager:
                     cur["mode"] = k_upd["mode"]
                 _write_json_atomic(k_path, cur)
 
+            if x_upd is not None:
+                x_path = self._codex_file()
+                cur = _read_json_file(x_path)
+                if "instance_id" in x_upd:
+                    cur["instance_id"] = x_upd["instance_id"].strip()
+                if "model" in x_upd:
+                    cur["model"] = x_upd["model"].strip()
+                if "reasoning_effort" in x_upd:
+                    cur["reasoning_effort"] = x_upd["reasoning_effort"]
+                if "service_tier" in x_upd:
+                    cur["service_tier"] = x_upd["service_tier"]
+                    if "fast_mode" not in x_upd:
+                        cur["fast_mode"] = x_upd["service_tier"] in ("priority", "fast")
+                if "fast_mode" in x_upd:
+                    cur["fast_mode"] = x_upd["fast_mode"]
+                    if "service_tier" not in x_upd:
+                        cur["service_tier"] = "priority" if x_upd["fast_mode"] else "default"
+                _write_json_atomic(x_path, cur)
+
             if u_upd is not None:
                 u_path = self._usage_alerts_file()
                 cur = _read_json_file(u_path)
@@ -3256,6 +3514,14 @@ class AgentSettingsManager:
             "model" in k_upd or "reasoning_effort" in k_upd or "mode" in k_upd or "instance_id" in k_upd
         ):
             self._configure_t3_thread("kiro")
+        if x_upd is not None and (
+            "model" in x_upd
+            or "reasoning_effort" in x_upd
+            or "fast_mode" in x_upd
+            or "service_tier" in x_upd
+            or "instance_id" in x_upd
+        ):
+            self._configure_t3_thread("codex")
 
         return 200, self.get()
 
@@ -3328,6 +3594,10 @@ def _default_activity_paths():
         (os.path.join(HOME, ".t3", "userdata", "providers", "antigravity", "*", "antigravity-acp", "log"), 1),
         (os.path.join(HOME, ".t3", "userdata", "providers", "kiro", "*", "kiro-cli", "data.sqlite3"), 0),
         (os.path.join(HOME, ".t3", "userdata", "providers", "kiro", "*", "kiro-cli", "data.sqlite3-wal"), 0),
+        (os.path.join(HOME, ".codex", "state_5.sqlite"), 0),
+        (os.path.join(HOME, ".codex", "state_5.sqlite-wal"), 0),
+        (os.path.join(HOME, ".codex", "log"), 1),
+        (os.path.join(HOME, ".t3", "caches", "codex*.json"), 0),
         (os.path.join(HOME, ".claude", "projects"), 2),
         (os.path.join(HOME, ".local", "state", "gemini-agent"), 1),
         (os.path.join(HOME, ".local", "share", "opencode", "opencode.db"), 0),

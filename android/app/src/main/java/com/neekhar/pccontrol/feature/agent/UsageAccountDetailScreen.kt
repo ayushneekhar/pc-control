@@ -317,6 +317,9 @@ fun UsageAccountDetailScreen(
                                 PcCard {
                                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                         AccountKvRow("Status", statusLabel, valueColor = statusFg)
+                                        if (summary.providerKey == UsageProviderKey.CODEX && !acc.codex?.plan.isNullOrBlank()) {
+                                            AccountKvRow("Plan", acc.codex!!.plan!!)
+                                        }
                                         AccountKvRow("Email", acc.email ?: "—")
                                         AccountKvRow("Instance ID", acc.id, mono = true)
                                         AccountKvRow("Last updated", UsageSummary.formatUpdatedAgo(state.usage?.ts, nowMs))

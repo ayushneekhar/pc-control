@@ -88,9 +88,13 @@ KIRO_SETTINGS_FILE = os.environ.get(
     "KIRO_AGENT_SETTINGS_FILE",
     os.path.join(HOME, ".config", "kiro-agent", "settings.json"),
 )
+CODEX_SETTINGS_FILE = os.environ.get(
+    "CODEX_AGENT_SETTINGS_FILE",
+    os.path.join(HOME, ".config", "codex-agent", "settings.json"),
+)
 AGENT_WORKDIR = os.environ.get("PCAPI_AGENT_WORKDIR", os.path.join(HOME, "agent"))
 
-VALID_ENGINES = ("claude", "gemini", "kiro")
+VALID_ENGINES = ("claude", "gemini", "kiro", "codex")
 VALID_ORIGINS = ("app", "telegram", "wake")
 VALID_CHANNELS = ("app", "telegram")
 MAX_TEXT_LEN = 32000
@@ -138,6 +142,9 @@ VALID_KIRO_MODES = frozenset(
 KIRO_EFFORT_UNSUPPORTED_MODELS = frozenset(
     ("default", "auto", "amazon-ergo", "claude-haiku-5.5", "claude-haiku-4.5")
 )
+DEFAULT_CODEX_MODEL = "gpt-6.3-astra"
+VALID_CODEX_EFFORTS = frozenset(("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"))
+VALID_CODEX_SERVICE_TIERS = frozenset(("default", "priority", "fast", "flex"))
 CLAUDE_T3_BOOTSTRAP = (
     "[System context: You are Ayush's PC Agent (workspace ~/agent). "
     "Read ~/agent/CLAUDE.md and ~/agent/NOTES.md for your rules and notes. "
@@ -145,6 +152,7 @@ CLAUDE_T3_BOOTSTRAP = (
     "routed to whichever channel Ayush messaged from (PC Control Chat or Telegram).]"
 )
 KIRO_T3_BOOTSTRAP = CLAUDE_T3_BOOTSTRAP
+CODEX_T3_BOOTSTRAP = CLAUDE_T3_BOOTSTRAP
 
 _T3_TERMINAL_STATUSES = {"completed", "failed", "cancelled", "interrupted", "rolled_back"}
 _T3_IN_PROGRESS_STATUSES = {"in_progress", "running", "pending", "queued", "starting", "preparing"}
@@ -1944,6 +1952,8 @@ def _engine_label(engine: str) -> str:
         return "Gemini"
     if engine == "kiro":
         return "Kiro"
+    if engine == "codex":
+        return "Codex"
     return "Claude"
 
 
@@ -2170,6 +2180,50 @@ def build_kiro_model_selection(settings_file: str = KIRO_SETTINGS_FILE) -> dict[
             options.append({"id": "reasoningEffort", "value": reasoning_effort})
     if mode:
         options.append({"id": "mode", "value": mode})
+    if options:
+        sel["options"] = options
+    return sel
+
+
+def build_codex_model_selection(settings_file: str = CODEX_SETTINGS_FILE) -> dict[str, Any]:
+    """Build T3 modelSelection dict for Codex from ~/.config/codex-agent/settings.json."""
+    instance_id = "codex"
+    model = DEFAULT_CODEX_MODEL
+    reasoning_effort: str | None = None
+    fast_mode = False
+    service_tier: str | None = None
+    try:
+        cfg = json.loads(Path(settings_file).read_text(encoding="utf-8"))
+        if isinstance(cfg, dict):
+            raw_inst = cfg.get("instance_id")
+            if isinstance(raw_inst, str) and raw_inst.strip():
+                instance_id = raw_inst.strip()
+            raw_model = cfg.get("model")
+            if isinstance(raw_model, str) and raw_model.strip():
+                model = raw_model.strip()
+            raw_effort = cfg.get("reasoning_effort") or cfg.get("effort")
+            if isinstance(raw_effort, str) and raw_effort.strip().lower() in VALID_CODEX_EFFORTS:
+                reasoning_effort = raw_effort.strip().lower()
+            raw_fast = cfg.get("fast_mode")
+            if isinstance(raw_fast, bool):
+                fast_mode = raw_fast
+            raw_tier = cfg.get("service_tier")
+            if isinstance(raw_tier, str) and raw_tier.strip().lower() in VALID_CODEX_SERVICE_TIERS:
+                service_tier = raw_tier.strip().lower()
+    except Exception:
+        pass
+
+    sel: dict[str, Any] = {
+        "instanceId": instance_id,
+        "model": model,
+    }
+    options: list[dict[str, str]] = []
+    if reasoning_effort:
+        options.append({"id": "reasoningEffort", "value": reasoning_effort})
+    if service_tier and service_tier != "default":
+        options.append({"id": "serviceTier", "value": service_tier})
+    elif fast_mode:
+        options.append({"id": "serviceTier", "value": "priority"})
     if options:
         sel["options"] = options
     return sel
@@ -5092,6 +5146,45 @@ class T3KiroAdapter(T3ThreadAdapter):
         return build_kiro_model_selection(self.settings_file)
 
 
+class T3CodexAdapter(T3ThreadAdapter):
+    """Dispatches chat turns to a persistent Codex T3 Code thread (codex / codex-*)."""
+
+    engine_key = "codex"
+    engine_label = "Codex"
+    thread_title = "PC Agent (Codex Chat)"
+    bootstrap_prompt = CODEX_T3_BOOTSTRAP
+
+    def __init__(
+        self,
+        *,
+        client: T3Client | None = None,
+        thread_file: str | None = None,
+        threads_file: str | None = None,
+        settings_file: str = CODEX_SETTINGS_FILE,
+        workdir: str = AGENT_WORKDIR,
+        timeout: float = DISPATCH_TIMEOUT,
+        poll_wait_ms: int = DEFAULT_T3_POLL_WAIT_MS,
+        activity_poll_interval_s: float = DEFAULT_ACTIVITY_POLL_INTERVAL_S,
+        retry_delay: float | None = None,
+        continuation_grace_s: float | None = None,
+    ) -> None:
+        super().__init__(
+            client=client,
+            thread_file=thread_file,
+            threads_file=threads_file,
+            settings_file=settings_file,
+            workdir=workdir,
+            timeout=timeout,
+            poll_wait_ms=poll_wait_ms,
+            activity_poll_interval_s=activity_poll_interval_s,
+            retry_delay=retry_delay,
+            continuation_grace_s=continuation_grace_s,
+        )
+
+    def _model_selection(self) -> dict[str, Any]:
+        return build_codex_model_selection(self.settings_file)
+
+
 # ---------------------------------------------------------------- Claude CLI progress helpers
 
 
@@ -5845,6 +5938,7 @@ class ChatManager:
         gemini_adapter: Any | None = None,
         claude_adapter: Any | None = None,
         kiro_adapter: Any | None = None,
+        codex_adapter: Any | None = None,
         notify: Any | None = None,
         clock: Callable[[], float] | None = None,
         uploads_dir: str | None = None,
@@ -5861,12 +5955,13 @@ class ChatManager:
         self.engine_fn = engine_fn or active_engine
         shared_client = (
             get_shared_client()
-            if (gemini_adapter is None or claude_adapter is None or kiro_adapter is None)
+            if (gemini_adapter is None or claude_adapter is None or kiro_adapter is None or codex_adapter is None)
             else None
         )
         self.gemini_adapter = gemini_adapter or T3GeminiAdapter(client=shared_client)
         self.claude_adapter = claude_adapter or T3ClaudeAdapter(client=shared_client)
         self.kiro_adapter = kiro_adapter or T3KiroAdapter(client=shared_client)
+        self.codex_adapter = codex_adapter or T3CodexAdapter(client=shared_client)
         self.notify = notify
         self.clock = clock or time.time
         self.uploads_dir = os.path.abspath(os.path.expanduser(uploads_dir or CHAT_UPLOADS_DIR))
@@ -5884,7 +5979,7 @@ class ChatManager:
         self._lock = threading.Lock()
         self._delivery_lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
-        self._fresh_next: dict[str, bool] = {"claude": False, "gemini": False, "kiro": False}
+        self._fresh_next: dict[str, bool] = {"claude": False, "gemini": False, "kiro": False, "codex": False}
         self._in_flight = 0
         self._active_job: dict[str, Any] | None = None
         self._steering_ids: set[str] = set()
@@ -5926,6 +6021,8 @@ class ChatManager:
             return self.gemini_adapter
         if engine == "kiro":
             return self.kiro_adapter
+        if engine == "codex":
+            return self.codex_adapter
         return self.claude_adapter
 
     def _watched_t3_threads(self) -> dict[str, tuple[str, Any]]:
@@ -5934,6 +6031,7 @@ class ChatManager:
             ("claude", self.claude_adapter),
             ("gemini", self.gemini_adapter),
             ("kiro", self.kiro_adapter),
+            ("codex", self.codex_adapter),
         ):
             if adapter is None or not hasattr(adapter, "active_thread_id"):
                 continue
@@ -5949,7 +6047,7 @@ class ChatManager:
         return out
 
     def _default_t3_client(self) -> Any:
-        for adapter in (self.gemini_adapter, self.claude_adapter, self.kiro_adapter):
+        for adapter in (self.gemini_adapter, self.claude_adapter, self.kiro_adapter, self.codex_adapter):
             client = getattr(adapter, "client", None)
             if client is not None and hasattr(client, "stream_events"):
                 return client
@@ -9870,7 +9968,7 @@ class ChatManager:
         primary = self._adapter_for(eng)
         client = getattr(primary, "client", None)
         if client is None:
-            for cand_adapter in (self.claude_adapter, self.gemini_adapter, self.kiro_adapter):
+            for cand_adapter in (self.claude_adapter, self.gemini_adapter, self.kiro_adapter, self.codex_adapter):
                 if cand_adapter is not primary:
                     c = getattr(cand_adapter, "client", None)
                     if c is not None:

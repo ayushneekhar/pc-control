@@ -1190,6 +1190,7 @@ class AgentTests(unittest.TestCase):
             {"id": "claude", "label": "Claude", "model": "Opus 5.5"},
             {"id": "gemini", "label": "Gemini", "model": "Gemini 4 Neon"},
             {"id": "kiro", "label": "Kiro", "model": "Auto"},
+            {"id": "codex", "label": "Codex", "model": "GPT-6.3-Astra"},
         ])
 
         code, res = mgr.switch("gemini")
@@ -1284,7 +1285,7 @@ class AgentHttpTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual((r["engine"], r["claude_active"], r["gemini_active"], r["available"], r["switching"]),
                          ("claude", True, False, True, False))
-        self.assertEqual([o["id"] for o in r["options"]], ["claude", "gemini", "kiro"])
+        self.assertEqual([o["id"] for o in r["options"]], ["claude", "gemini", "kiro", "codex"])
 
         # Unknown engine rejected with 400
         self.assertEqual(self.call("POST", "/pc/api/agent", {"engine": "unknown"})[0], 400)
@@ -2979,6 +2980,179 @@ class KiroSettingsAndAlertsTests(unittest.TestCase):
                 ]
             )
             self.assertEqual(alerts2, [])
+
+
+class CodexPcApiTests(unittest.TestCase):
+    def test_agent_manager_switches_to_codex(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            eng_file = os.path.join(tmp, "agent-engine")
+            mgr = pcapi.AgentManager(engine_file=eng_file)
+            st0 = mgr.status()
+            self.assertEqual(st0["engine"], "claude")
+            self.assertFalse(st0["codex_active"])
+            self.assertIn("codex", [o["id"] for o in st0["options"]])
+
+            code, st1 = mgr.switch("codex")
+            self.assertEqual(code, 200)
+            self.assertEqual(st1["engine"], "codex")
+            self.assertTrue(st1["codex_active"])
+            self.assertFalse(st1["claude_active"])
+            self.assertEqual(mgr.status()["engine"], "codex")
+
+    def test_agent_settings_manager_codex_dynamic_cache_and_configure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t3_settings = os.path.join(tmp, "settings.json")
+            caches_dir = os.path.join(tmp, "caches")
+            os.makedirs(caches_dir)
+            codex_home_1 = os.path.join(tmp, "codex-1")
+            codex_home_2 = os.path.join(tmp, "codex-2")
+            os.makedirs(codex_home_1)
+            os.makedirs(codex_home_2)
+            with open(os.path.join(codex_home_1, "auth.json"), "w", encoding="utf-8") as f:
+                json.dump({"auth_mode": "chatgpt", "tokens": {"access_token": "tok-1"}}, f)
+            with open(t3_settings, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "providerInstances": {
+                            "codex": {"driver": "codex", "usageAccess": "allowed"},
+                            "codex-2": {
+                                "driver": "codex",
+                                "displayName": "Codex 2",
+                                "environment": [{"name": "CODEX_HOME", "value": codex_home_2}],
+                            },
+                        }
+                    },
+                    f,
+                )
+            with open(os.path.join(caches_dir, "codex.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "displayName": "Codex",
+                        "auth": {"status": "authenticated", "email": "dev@example.com"},
+                        "models": [
+                            {
+                                "slug": "gpt-6.3-astra",
+                                "name": "GPT-6.3-Astra",
+                                "isDefault": True,
+                                "capabilities": {
+                                    "optionDescriptors": [
+                                        {
+                                            "id": "reasoningEffort",
+                                            "options": [{"id": "low"}, {"id": "high"}, {"id": "persistent"}],
+                                        },
+                                        {
+                                            "id": "serviceTier",
+                                            "options": [{"id": "default"}, {"id": "priority"}],
+                                        },
+                                    ]
+                                },
+                            }
+                        ],
+                    },
+                    f,
+                )
+
+            codex_settings_file = os.path.join(tmp, "codex-settings.json")
+            codex_thread_file = os.path.join(tmp, "codex-thread.json")
+            with open(codex_thread_file, "w", encoding="utf-8") as f:
+                json.dump({"thread_id": "mcp:codex-99"}, f)
+
+            t3_calls = []
+
+            class FakeT3:
+                def call_tool(self, name, args):
+                    t3_calls.append((name, args))
+                    return {"ok": True}
+
+            mgr = pcapi.AgentSettingsManager(
+                claude_path=os.path.join(tmp, "claude.json"),
+                gemini_path=os.path.join(tmp, "gemini.json"),
+                kiro_path=os.path.join(tmp, "kiro.json"),
+                codex_path=codex_settings_file,
+                t3_settings_path=t3_settings,
+                t3_caches_dir=caches_dir,
+                default_codex_home=codex_home_1,
+                codex_thread_file=codex_thread_file,
+                t3_client=FakeT3(),
+            )
+
+            data = mgr.get()
+            self.assertIn("codex", data)
+            self.assertEqual(data["codex"]["instance_id"], "codex")
+            self.assertEqual(data["codex"]["model"], "gpt-6.3-astra")
+            self.assertEqual(data["codex"]["models"][0]["id"], "gpt-6.3-astra")
+            self.assertTrue(data["codex"]["models"][0]["supports_fast_mode"])
+            self.assertEqual(data["codex"]["efforts"], ["low", "high", "persistent"])
+            self.assertEqual(
+                [(i["id"], i["signed_in"]) for i in data["codex"]["instances"]],
+                [("codex", True), ("codex-2", False)],
+            )
+
+            # Validation rejects unknown instance / effort / fast_mode / service_tier
+            self.assertEqual(mgr.update({"codex": {"instance_id": "codex-99"}})[0], 400)
+            self.assertEqual(mgr.update({"codex": {"reasoning_effort": "warp"}})[0], 400)
+            self.assertEqual(mgr.update({"codex": {"fast_mode": "yes"}})[0], 400)
+            self.assertEqual(mgr.update({"codex": {"service_tier": "vip"}})[0], 400)
+
+            # Valid update persists, syncs fast_mode -> service_tier=priority, and configures active thread
+            code, updated = mgr.update(
+                {
+                    "codex": {
+                        "instance_id": "codex-2",
+                        "model": "gpt-6.3-astra",
+                        "reasoning_effort": "persistent",
+                        "fast_mode": True,
+                    }
+                }
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(updated["codex"]["instance_id"], "codex-2")
+            self.assertEqual(updated["codex"]["reasoning_effort"], "persistent")
+            self.assertTrue(updated["codex"]["fast_mode"])
+            self.assertEqual(updated["codex"]["service_tier"], "priority")
+            self.assertEqual(len(t3_calls), 1)
+            self.assertEqual(t3_calls[0][0], "t3_thread_configure")
+            self.assertEqual(t3_calls[0][1]["threadId"], "mcp:codex-99")
+            self.assertEqual(t3_calls[0][1]["modelSelection"]["instanceId"], "codex-2")
+            self.assertEqual(
+                t3_calls[0][1]["modelSelection"]["options"],
+                [
+                    {"id": "reasoningEffort", "value": "persistent"},
+                    {"id": "serviceTier", "value": "priority"},
+                ],
+            )
+
+    def test_usage_alert_watcher_evaluates_codex_five_hour_and_weekly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sent = []
+
+            class FakeNotify:
+                def send_async(self, cat, title, body):
+                    sent.append((cat, title, body))
+
+            watcher = pcapi.UsageAlertWatcher(
+                notify=FakeNotify(),
+                usage_mgr=None,
+                settings_mgr=None,
+                state_file=os.path.join(tmp, "alert-state.json"),
+            )
+            alerts = watcher.evaluate(
+                [
+                    {
+                        "id": "codex",
+                        "harness": "codex",
+                        "label": "Codex",
+                        "email": "dev@example.com",
+                        "signed_in": True,
+                        "five_hour": {"remaining_pct": 12.0, "resets_at": "2026-12-12T17:51:36Z"},
+                        "weekly": {"remaining_pct": 5.0, "resets_at": "2026-12-19T12:51:36Z"},
+                    }
+                ]
+            )
+            self.assertEqual(len(alerts), 2)
+            self.assertEqual({a[1] for a in alerts}, {"five_hour_low", "weekly_low"})
+            self.assertEqual(len(sent), 2)
+
 
 
 

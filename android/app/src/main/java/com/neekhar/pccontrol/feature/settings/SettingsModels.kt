@@ -142,6 +142,7 @@ data class AgentSummaryState(
     @SerialName("claude_active") val claudeActive: Boolean = false,
     @SerialName("gemini_active") val geminiActive: Boolean = false,
     @SerialName("kiro_active") val kiroActive: Boolean = false,
+    @SerialName("codex_active") val codexActive: Boolean = false,
     val available: Boolean = false,
     val switching: Boolean = false,
 )

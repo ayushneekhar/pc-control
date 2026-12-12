@@ -89,7 +89,7 @@ fun pcTypeFor(colors: PcColors): PcType = PcType(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Medium,
         fontSize = 15.sp,
-        lineHeight = 20.sp,
+        lineHeight = 21.sp,
     ),
     body = TextStyle(
         fontFamily = FontFamily.SansSerif,
@@ -100,8 +100,8 @@ fun pcTypeFor(colors: PcColors): PcType = PcType(
     caption = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Normal,
-        fontSize = 12.5.sp,
-        lineHeight = 17.sp,
+        fontSize = 13.sp,
+        lineHeight = 18.sp,
         color = colors.textDim,
     ),
     label = TextStyle(
@@ -128,8 +128,8 @@ fun pcTypeFor(colors: PcColors): PcType = PcType(
     metricHero = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 44.sp,
-        lineHeight = 50.sp,
+        fontSize = 42.sp,
+        lineHeight = 46.sp,
         letterSpacing = (-1.0).sp,
         fontFeatureSettings = "tnum",
     ),

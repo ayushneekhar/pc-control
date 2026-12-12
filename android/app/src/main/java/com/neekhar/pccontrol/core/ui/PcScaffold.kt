@@ -345,7 +345,7 @@ private fun PcScaffoldTopBar(
     val topPad = lerpDp(12.dp, 4.dp, clampedFraction)
 
     val statusProgress = (clampedFraction * 1.5f).coerceIn(0f, 1f)
-    val statusHeight = lerpDp(18.dp, 0.dp, statusProgress)
+    val statusHeight = lerpDp(with(LocalDensity.current) { type.caption.lineHeight.toDp() }, 0.dp, statusProgress)
     val statusAlpha = (1f - statusProgress).coerceIn(0f, 1f)
 
     Column(modifier = modifier.fillMaxWidth()) {
@@ -422,7 +422,7 @@ private fun PcScaffoldTopBar(
                         text = title,
                         color = colors.text,
                         style = titleStyle,
-                        maxLines = 1,
+                        maxLines = if (clampedFraction == 0f) 2 else 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }

@@ -26,7 +26,7 @@ class VitalsViewModel(
     val uiState: StateFlow<VitalsUiState> = _uiState.asStateFlow()
 
     private var pollingJob: Job? = null
-    private var consecutiveFailures = 0
+    private var staleJob: Job? = null
     private var lastCachePersistMs = 0L
 
     init {
@@ -57,7 +57,6 @@ class VitalsViewModel(
 
                 when (val res = api.getJson<VitalsResponse>(path, timeoutMs = 10_000L)) {
                     is ApiResult.Success -> {
-                        consecutiveFailures = 0
                         val data = res.data
                         val nextHist = if (requestFull) {
                             requestFull = false
@@ -72,6 +71,16 @@ class VitalsViewModel(
                             }
                         }
                         val nowMs = System.currentTimeMillis()
+                        val sample = data.t.takeIf { it > 0 } ?: nextHist.lastOrNull()?.t ?: 0.0
+                        val ageMs = (nowMs - (sample * 1000).toLong()).coerceAtLeast(0L)
+                        val freshFor = (3 * POLL_INTERVAL_MS - ageMs).coerceAtLeast(0L)
+                        staleJob?.cancel()
+                        if (freshFor > 0) {
+                            staleJob = viewModelScope.launch {
+                                delay(freshFor)
+                                _uiState.update { it.copy(isLive = false) }
+                            }
+                        }
                         if (nowMs - lastCachePersistMs >= CACHE_PERSIST_INTERVAL_MS) {
                             lastCachePersistMs = nowMs
                             cache.putAsync(CACHE_KEY, data.copy(hist = nextHist, procs = null))
@@ -81,20 +90,13 @@ class VitalsViewModel(
                                 vitals = data,
                                 history = nextHist,
                                 error = null,
-                                isLive = true,
+                                isLive = freshFor > 0,
                             )
                         }
                     }
                     is ApiResult.Error -> {
-                        consecutiveFailures += 1
-                        if (consecutiveFailures > 2) {
-                            _uiState.update { cur ->
-                                cur.copy(
-                                    error = res.message,
-                                    isLive = false,
-                                )
-                            }
-                        }
+                        requestFull = true
+                        _uiState.update { it.copy(error = res.message, isLive = false) }
                     }
                 }
                 delay(POLL_INTERVAL_MS)
@@ -105,6 +107,8 @@ class VitalsViewModel(
     fun stopPolling() {
         pollingJob?.cancel()
         pollingJob = null
+        staleJob?.cancel()
+        _uiState.update { it.copy(isLive = false) }
         val cur = _uiState.value
         val latest = cur.vitals
         if (latest != null) {
@@ -122,7 +126,7 @@ class VitalsViewModel(
             viewModelScope.launch {
                 val res = api.getJson<VitalsResponse>("/pc/api/vitals?procs=1", timeoutMs = 10_000L)
                 if (res is ApiResult.Success) {
-                    _uiState.update { cur -> cur.copy(vitals = res.data, error = null, isLive = true) }
+                    _uiState.update { cur -> cur.copy(vitals = cur.vitals?.copy(procs = res.data.procs)) }
                 }
             }
         }

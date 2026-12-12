@@ -92,6 +92,7 @@ fun ServiceDetailScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     embeddedInPane: Boolean = false,
+    showLogs: Boolean = false,
     viewModel: ServiceDetailViewModel = viewModel(
         key = "service_detail_$unit",
         factory = ServiceDetailViewModel.factory(unit, api, cache),
@@ -111,6 +112,7 @@ fun ServiceDetailScreen(
         onRefreshLogs = viewModel::refreshLogs,
         onLogFilterChange = viewModel::setLogFilter,
         embeddedInPane = embeddedInPane,
+        showLogs = showLogs,
         modifier = modifier,
     )
 }
@@ -124,11 +126,13 @@ fun ServiceDetailScreenContent(
     onLogFilterChange: (String) -> Unit,
     modifier: Modifier = Modifier,
     embeddedInPane: Boolean = false,
+    showLogs: Boolean = false,
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
     val context = LocalContext.current
-    val listState = rememberLazyListState()
+    // The journal follows the two error slots, metadata, and controls.
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = if (showLogs) 4 else 0)
     var pendingConfirmAction by remember { mutableStateOf<ServiceAction?>(null) }
     var copiedFeedback by remember { mutableStateOf(false) }
     val sidePad = if (embeddedInPane) PcDimens.ScreenPad else rememberAdaptiveHorizontalPadding(maxWidth = 920.dp)
@@ -210,7 +214,7 @@ fun ServiceDetailScreenContent(
                     var lastLogsError by remember { mutableStateOf(state.logsError) }
                     if (state.logsError != null) lastLogsError = state.logsError
                     PcBannerVisibility(
-                        visible = state.logsError != null,
+                        visible = !showLogs && state.logsError != null,
                         label = "serviceLogsErrorBanner",
                     ) {
                         PcErrorBanner(
@@ -341,6 +345,9 @@ fun ServiceDetailScreenContent(
 
                 // Journalctl Logs Viewer
                 item(key = "logs") {
+                    if (showLogs && state.logsError != null) {
+                        PcErrorBanner(title = "Can't load logs", message = state.logsError, tone = PcTone.Warn)
+                    }
                     val filtered = state.filteredLogs
                     val totalLines = state.logs?.size ?: 0
 

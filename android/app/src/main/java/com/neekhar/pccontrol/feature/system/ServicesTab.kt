@@ -26,7 +26,6 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -116,6 +115,7 @@ fun ServicesTab(
     onRefresh: () -> Unit,
     onSelectFilter: (ServiceGroup) -> Unit,
     onOpenServiceDetail: (String) -> Unit,
+    onViewLogs: (String) -> Unit,
     onOpenDownloads: () -> Unit = {},
     modifier: Modifier = Modifier,
     listState: LazyListState = rememberLazyListState(),
@@ -143,8 +143,12 @@ fun ServicesTab(
     }
 
     val allUnits = h?.services?.units.orEmpty()
-    val shownUnits = remember(allUnits, effectiveFilter, state.catCamEnabled) {
-        ServiceHelpers.sortAndFilter(allUnits, effectiveFilter, state.catCamEnabled)
+    val reportedIssues = h?.problems.orEmpty().mapNotNull { it.unit }.toSet()
+    val (incidents, otherUnits) = allUnits.filter { it.active != "active" }.partition {
+        ServiceHelpers.needsAttention(it, reportedIssues)
+    }
+    val running = remember(allUnits, effectiveFilter, state.catCamEnabled) {
+        ServiceHelpers.sortAndFilter(allUnits.filter { it.active == "active" }, effectiveFilter, state.catCamEnabled)
     }
 
     val filterGroups = remember(state.catCamEnabled) {
@@ -226,241 +230,200 @@ fun ServicesTab(
                 ),
                 verticalArrangement = Arrangement.spacedBy(PcDimens.Space6),
             ) {
-                // 1. Summary Card with native Canvas status ring
                 item(key = "summary") {
-                    val problems = health.problems
-                    val effectiveCounts = health.services.counts ?: allUnits.takeIf { it.isNotEmpty() }?.let { units ->
-                        ServiceCounts(
-                            running = units.count { it.active == "active" },
-                            failed = units.count { it.active == "failed" },
-                            inactive = units.count { it.active == "inactive" },
-                            other = units.count { it.active !in setOf("active", "failed", "inactive") },
-                        )
+                    val otherProblems = health.problems.filterNot { problem ->
+                        problem.kind == "service" && health.services.available && incidents.any { it.unit == problem.unit }
                     }
-                    val runningCount = effectiveCounts?.running ?: allUnits.count { it.active == "active" }
-                    val totalCount = allUnits.size.coerceAtLeast(runningCount)
-                    val summaryCopy = remember(runningCount, effectiveCounts, problems.size) {
-                        ServiceHelpers.servicesSummaryCopy(
-                            runningCount = runningCount,
-                            counts = effectiveCounts,
-                            problemCount = problems.size,
-                        )
-                    }
-                    val ringColor = when (state.summaryTone) {
-                        PcTone.Bad -> colors.bad
-                        PcTone.Warn -> colors.warn
-                        else -> colors.ok
-                    }
-
-                    PcCard {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(14.dp),
-                        ) {
-                            ServicesStatusRing(
-                                runningCount = runningCount,
-                                totalCount = totalCount,
-                                problemCount = problems.size,
-                                ringColor = ringColor,
-                                trackColor = vitalsProgressTrackColor(),
-                                okColor = colors.ok,
-                            )
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(2.dp),
-                            ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (state.error != null) {
+                            PcErrorBanner(title = "Showing last check", message = state.error, tone = PcTone.Warn)
+                        }
+                        if (!health.services.available) {
+                            UnavailableCard(label = "Services", error = health.services.error)
+                        } else if (allUnits.isEmpty()) {
+                            Text("No services reported", style = type.body, color = colors.textDim)
+                        } else {
+                            PcCard {
                                 Text(
-                                    text = summaryCopy.headline,
+                                    "${allUnits.count { it.active == "active" }} of ${allUnits.size} running",
+                                    style = type.collapsedTitle.tabular(),
                                     color = colors.text,
-                                    style = type.cardTitle.tabular().copy(fontWeight = FontWeight.SemiBold),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
                                 )
-                                if (!summaryCopy.detail.isNullOrBlank()) {
-                                    Text(
-                                        text = summaryCopy.detail,
-                                        color = colors.textDim,
-                                        style = type.caption.tabular(),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    allUnits.forEach { service ->
+                                        val color = when {
+                                            service.active == "failed" -> colors.bad
+                                            service in incidents -> colors.warn
+                                            service.active == "active" -> colors.ok
+                                            else -> colors.meterTrack
+                                        }
+                                        Box(Modifier.weight(1f).height(6.dp).background(color, CircleShape))
+                                    }
                                 }
                             }
                         }
-
-                        if (problems.isNotEmpty()) {
-                            Spacer(modifier = Modifier.height(12.dp))
-                            HorizontalDivider(thickness = 0.5.dp, color = colors.hairline)
-                            Spacer(modifier = Modifier.height(10.dp))
-                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                problems.forEach { prob ->
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .let { m ->
-                                                val targetUnit = prob.unit
-                                                if (!targetUnit.isNullOrBlank()) {
-                                                    m
-                                                        .pcHoverHighlight()
-                                                        .clickable { onOpenServiceDetail(targetUnit) }
-                                                } else {
-                                                    m
-                                                }
-                                            }
-                                            .padding(horizontal = 4.dp, vertical = 2.dp),
-                                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                                    ) {
-                                        Text(
-                                            text = prob.title,
-                                            color = if (prob.severity == "bad") colors.bad else colors.warn,
-                                            style = type.body.copy(fontWeight = FontWeight.Medium),
-                                        )
-                                        if (!prob.detail.isNullOrBlank()) {
-                                            Text(
-                                                text = prob.detail,
-                                                color = colors.textDim,
-                                                style = type.caption,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                    }
+                        if (otherProblems.isNotEmpty()) {
+                            PcListCard {
+                                otherProblems.forEachIndexed { index, problem ->
+                                    val unit = problem.unit
+                                    PcListRow(
+                                        title = problem.title,
+                                        subtitle = problem.detail,
+                                        danger = problem.severity == "bad",
+                                        showDivider = index < otherProblems.lastIndex,
+                                        onClick = when {
+                                            !unit.isNullOrBlank() -> ({ onOpenServiceDetail(unit) })
+                                            problem.kind in setOf("downloads", "stalled", "arr") -> onOpenDownloads
+                                            else -> null
+                                        },
+                                    )
                                 }
                             }
                         }
                     }
                 }
 
-                // 2. Services Filter Chips + List
-                item(key = "services_section") {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        if (health.services.available && allUnits.isNotEmpty()) {
-                            ServiceFilterChipRow(
-                                groups = filterGroups,
-                                selected = effectiveFilter,
-                                onSelect = onSelectFilter,
-                            )
-                        }
-
-                        if (!health.services.available) {
-                            UnavailableCard(label = "Services", error = health.services.error)
-                        } else {
-                            PcListCard {
-                                if (shownUnits.isEmpty()) {
-                                    Text(
-                                        text = "No services in this group.",
-                                        color = colors.textFaint,
-                                        style = type.caption,
-                                        modifier = Modifier.padding(PcDimens.Space4),
+                if (health.services.available && allUnits.isNotEmpty()) {
+                    val groups = listOf("Needs attention" to incidents, "Running" to running, "Other units" to otherUnits)
+                    for ((heading, shownUnits) in groups) {
+                        val isRunningList = heading == "Running"
+                        if (!isRunningList && shownUnits.isEmpty()) continue
+                        item(key = "services_$heading") {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                PcSectionLabel(label = heading, prominent = true)
+                                if (isRunningList) {
+                                    ServiceFilterChipRow(
+                                        groups = filterGroups,
+                                        selected = effectiveFilter,
+                                        onSelect = onSelectFilter,
                                     )
-                                } else {
-                                    shownUnits.forEachIndexed { idx, svc ->
-                                        val isTransitioning = svc.unit in restartingUnits ||
-                                            ServiceHelpers.isTransitioning(svc.active, svc.sub)
-                                        val tone = when (ServiceHelpers.tone(svc)) {
-                                            ServiceTone.OK -> PcTone.Ok
-                                            ServiceTone.BAD -> PcTone.Bad
-                                            ServiceTone.WARN -> PcTone.Warn
-                                            ServiceTone.DIM -> PcTone.Faint
-                                        }
-                                        val dotColor = when {
-                                            isTransitioning -> colors.warn
-                                            tone == PcTone.Ok -> colors.ok
-                                            tone == PcTone.Bad -> colors.bad
-                                            tone == PcTone.Warn -> colors.warn
-                                            else -> colors.textFaint
-                                        }
-                                        val trailing = when {
-                                            svc.unit in restartingUnits -> "restarting…"
-                                            svc.active == "active" -> PcFormatters.formatServiceSince(svc.since)
-                                            else -> ServiceHelpers.statusLabel(svc)
-                                        }
-                                        val isActive = svc.active == "active"
-                                        val isProtected = ServiceHelpers.isProtectedUnit(svc.unit)
-                                        Box(modifier = Modifier.fillMaxWidth()) {
-                                            PcListRow(
-                                                title = ServiceHelpers.friendlyName(svc.unit),
-                                                subtitle = svc.description.takeIf { it.isNotBlank() },
-                                                leading = {
-                                                    BreathingDot(
-                                                        color = dotColor,
-                                                        size = 7.dp,
-                                                        breathing = isTransitioning,
-                                                    )
-                                                },
-                                                trailing = trailing.takeIf { it.isNotBlank() },
-                                                showChevron = selectedUnit == null,
-                                                selected = selectedUnit == svc.unit,
-                                                showDivider = idx < shownUnits.lastIndex,
-                                                onClick = { onOpenServiceDetail(svc.unit) },
-                                                onLongClick = {
-                                                    contextMenuAnchor = Offset(32f, 24f)
-                                                    contextMenuUnit = svc.unit
-                                                },
-                                                onSecondaryClick = { offset ->
-                                                    contextMenuAnchor = offset
-                                                    contextMenuUnit = svc.unit
-                                                },
-                                            )
+                                }
+                                PcListCard {
+                                    if (shownUnits.isEmpty()) {
+                                        Text(
+                                            text = "No running services in this group.",
+                                            color = colors.textFaint,
+                                            style = type.caption,
+                                            modifier = Modifier.padding(PcDimens.Space4),
+                                        )
+                                    } else {
+                                        shownUnits.forEachIndexed { idx, svc ->
+                                            val isTransitioning = svc.unit in restartingUnits ||
+                                                ServiceHelpers.isTransitioning(svc.active, svc.sub)
+                                            val tone = when (ServiceHelpers.tone(svc)) {
+                                                ServiceTone.OK -> PcTone.Ok
+                                                ServiceTone.BAD -> PcTone.Bad
+                                                ServiceTone.WARN -> PcTone.Warn
+                                                ServiceTone.DIM -> PcTone.Faint
+                                            }
+                                            val dotColor = when {
+                                                isTransitioning -> colors.warn
+                                                tone == PcTone.Ok -> colors.ok
+                                                tone == PcTone.Bad -> colors.bad
+                                                tone == PcTone.Warn -> colors.warn
+                                                else -> colors.textFaint
+                                            }
+                                            val trailing = when {
+                                                svc.unit in restartingUnits -> "restarting…"
+                                                svc.active == "active" -> PcFormatters.formatServiceSince(svc.since)
+                                                else -> ServiceHelpers.statusLabel(svc)
+                                            }
+                                            val isActive = svc.active == "active"
+                                            val viewLogs = svc in incidents || svc.active == "inactive"
+                                            val isProtected = ServiceHelpers.isProtectedUnit(svc.unit)
+                                            Box(modifier = Modifier.fillMaxWidth()) {
+                                                PcListRow(
+                                                    title = ServiceHelpers.friendlyName(svc.unit),
+                                                    subtitle = if (viewLogs) {
+                                                        val status = when (svc.active) {
+                                                            "failed" -> "Failed"
+                                                            "inactive" -> if (svc in incidents) "Stopped" else "Inactive"
+                                                            else -> ServiceHelpers.statusLabel(svc)
+                                                        }
+                                                        "$status · ${svc.unit}"
+                                                    } else svc.description.takeIf { it.isNotBlank() },
+                                                    leading = {
+                                                        BreathingDot(
+                                                            color = dotColor,
+                                                            size = 7.dp,
+                                                            breathing = isTransitioning,
+                                                        )
+                                                    },
+                                                    trailing = if (viewLogs) "View logs ›" else trailing.takeIf { it.isNotBlank() },
+                                                    showChevron = !viewLogs && selectedUnit == null,
+                                                    selected = selectedUnit == svc.unit,
+                                                    showDivider = idx < shownUnits.lastIndex,
+                                                    onClick = { if (viewLogs) onViewLogs(svc.unit) else onOpenServiceDetail(svc.unit) },
+                                                    onLongClick = {
+                                                        contextMenuAnchor = Offset(32f, 24f)
+                                                        contextMenuUnit = svc.unit
+                                                    },
+                                                    onSecondaryClick = { offset ->
+                                                        contextMenuAnchor = offset
+                                                        contextMenuUnit = svc.unit
+                                                    },
+                                                )
 
-                                            if (contextMenuUnit == svc.unit) {
-                                                PcContextDropdownMenu(
-                                                    expanded = true,
-                                                    onDismissRequest = { contextMenuUnit = null },
-                                                    anchorOffset = contextMenuAnchor,
-                                                    headerTitle = ServiceHelpers.friendlyName(svc.unit),
-                                                    headerSubtitle = svc.unit,
-                                                ) {
-                                                    PcContextMenuItem(
-                                                        label = "Open details & logs",
-                                                        icon = Icons.Rounded.OpenInNew,
-                                                        onClick = {
-                                                            contextMenuUnit = null
-                                                            onOpenServiceDetail(svc.unit)
-                                                        },
-                                                    )
-                                                    if (onQuickServiceAction != null) {
-                                                        if (!isActive) {
+                                                if (contextMenuUnit == svc.unit) {
+                                                    PcContextDropdownMenu(
+                                                        expanded = true,
+                                                        onDismissRequest = { contextMenuUnit = null },
+                                                        anchorOffset = contextMenuAnchor,
+                                                        headerTitle = ServiceHelpers.friendlyName(svc.unit),
+                                                        headerSubtitle = svc.unit,
+                                                    ) {
+                                                        PcContextMenuItem(
+                                                            label = "Open details & logs",
+                                                            icon = Icons.Rounded.OpenInNew,
+                                                            onClick = {
+                                                                contextMenuUnit = null
+                                                                onOpenServiceDetail(svc.unit)
+                                                            },
+                                                        )
+                                                        if (onQuickServiceAction != null) {
+                                                            if (!isActive) {
+                                                                PcContextMenuItem(
+                                                                    label = "Start service",
+                                                                    icon = Icons.Rounded.PlayArrow,
+                                                                    iconTint = colors.accent,
+                                                                    onClick = {
+                                                                        contextMenuUnit = null
+                                                                        onQuickServiceAction(svc.unit, ServiceAction.START)
+                                                                    },
+                                                                )
+                                                            } else if (!isProtected) {
+                                                                PcContextMenuItem(
+                                                                    label = "Stop service",
+                                                                    icon = Icons.Rounded.Stop,
+                                                                    danger = true,
+                                                                    onClick = {
+                                                                        contextMenuUnit = null
+                                                                        pendingConfirm = svc to ServiceAction.STOP
+                                                                    },
+                                                                )
+                                                            }
                                                             PcContextMenuItem(
-                                                                label = "Start service",
-                                                                icon = Icons.Rounded.PlayArrow,
-                                                                iconTint = colors.accent,
+                                                                label = "Restart service",
+                                                                icon = Icons.Rounded.RestartAlt,
                                                                 onClick = {
                                                                     contextMenuUnit = null
-                                                                    onQuickServiceAction(svc.unit, ServiceAction.START)
-                                                                },
-                                                            )
-                                                        } else if (!isProtected) {
-                                                            PcContextMenuItem(
-                                                                label = "Stop service",
-                                                                icon = Icons.Rounded.Stop,
-                                                                danger = true,
-                                                                onClick = {
-                                                                    contextMenuUnit = null
-                                                                    pendingConfirm = svc to ServiceAction.STOP
+                                                                    pendingConfirm = svc to ServiceAction.RESTART
                                                                 },
                                                             )
                                                         }
                                                         PcContextMenuItem(
-                                                            label = "Restart service",
-                                                            icon = Icons.Rounded.RestartAlt,
+                                                            label = "Copy unit name",
+                                                            icon = Icons.Rounded.ContentCopy,
                                                             onClick = {
                                                                 contextMenuUnit = null
-                                                                pendingConfirm = svc to ServiceAction.RESTART
+                                                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                                cm?.setPrimaryClip(ClipData.newPlainText("Unit", svc.unit))
                                                             },
                                                         )
                                                     }
-                                                    PcContextMenuItem(
-                                                        label = "Copy unit name",
-                                                        icon = Icons.Rounded.ContentCopy,
-                                                        onClick = {
-                                                            contextMenuUnit = null
-                                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                                            cm?.setPrimaryClip(ClipData.newPlainText("Unit", svc.unit))
-                                                        },
-                                                    )
                                                 }
                                             }
                                         }

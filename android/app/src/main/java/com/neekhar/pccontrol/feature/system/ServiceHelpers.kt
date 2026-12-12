@@ -42,6 +42,7 @@ object ServiceHelpers {
     private val AGENTS_REGEX = Regex("(agent|qwen|ollama)")
 
     private val FRIENDLY_NAMES: Map<String, String> = mapOf(
+        "agentview" to "Capture rules",
         "jellyfin" to "Jellyfin",
         "qbittorrent" to "qBittorrent",
         "radarr" to "Radarr",
@@ -110,6 +111,13 @@ object ServiceHelpers {
         "activating", "deactivating", "reloading" -> ServiceTone.WARN
         else -> ServiceTone.DIM
     }
+
+    // Match the server's watched_service policy. Scheduled jobs normally sit inactive.
+    fun needsAttention(service: ServiceUnit, reported: Set<String>): Boolean =
+        service.active != "active" && (
+            service.unit in reported || service.active == "failed" ||
+                (service.active == "inactive" && service.enabled == "enabled" && !service.timer && service.type != "oneshot")
+            )
 
     fun group(service: ServiceUnit): ServiceGroup {
         val base = service.unit.removeSuffix(".service")

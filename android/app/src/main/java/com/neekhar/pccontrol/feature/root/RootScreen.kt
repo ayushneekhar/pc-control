@@ -3,17 +3,10 @@ package com.neekhar.pccontrol.feature.root
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.SizeTransform
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -65,7 +58,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -92,7 +84,6 @@ import com.neekhar.pccontrol.core.ui.PcMotion
 import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcScaffold
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
-import com.neekhar.pccontrol.core.ui.RollingNumberText
 import com.neekhar.pccontrol.core.ui.pcPressScale
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 import com.neekhar.pccontrol.core.ui.rememberReducedMotion
@@ -108,7 +99,7 @@ import kotlin.math.roundToInt
 fun RootScreen(
     viewModel: RootViewModel,
     initialRequestId: String? = null,
-    onOpenSettings: () -> Unit = {},
+    onOpenRootApprovals: () -> Unit = {},
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val colors = LocalPcColors.current
@@ -236,7 +227,7 @@ fun RootScreen(
 
                 item(key = "banner_enroll") {
                     PcBannerVisibility(
-                        visible = state.rootdState == RootdState.OK && !state.enrolled,
+                        visible = state.rootdState == RootdState.OK && state.enrollment !in listOf(EnrollmentState.CHECKING, EnrollmentState.ENROLLED),
                         label = "rootBannerEnroll",
                     ) {
                         PcCard(
@@ -258,20 +249,20 @@ fun RootScreen(
                                         modifier = Modifier.size(20.dp),
                                     )
                                     Text(
-                                        text = "This phone can't approve yet",
+                                        text = "Check root approvals",
                                         color = colors.text,
                                         style = type.cardTitle.copy(fontWeight = FontWeight.SemiBold),
                                     )
                                 }
                                 Text(
-                                    text = "Set up root approvals in Settings to enroll this phone's hardware key.",
+                                    text = state.enrollment.label,
                                     color = colors.textDim,
                                     style = type.body,
                                 )
                                 PcButton(
-                                    label = "Open Settings",
+                                    label = "Root approvals",
                                     variant = PcButtonVariant.Subtle,
-                                    onClick = onOpenSettings,
+                                    onClick = onOpenRootApprovals,
                                 )
                             }
                         }
@@ -313,6 +304,7 @@ fun RootScreen(
                     ) { idx ->
                         val req = visiblePending[idx]
                         PendingRequestCard(
+                            host = state.host,
                             req = req,
                             busyKey = state.busyKey,
                             onDecide = { d -> viewModel.decide(req, d) },
@@ -393,6 +385,7 @@ fun RootScreen(
             contentPadding = PaddingValues(0.dp),
         ) {
             RootDetailSheetContent(
+                host = state.host,
                 req = state.detailRequest,
                 loading = state.detailLoading,
                 error = state.detailError,
@@ -408,11 +401,14 @@ fun RootScreen(
         PcConfirmDialog(
             title = alert.title,
             message = alert.message,
-            confirmLabel = if (alert.requiresReenroll) "Open Settings" else "OK",
+            confirmLabel = if (alert.requiresReenroll) "Root approvals" else "OK",
             dismissLabel = if (alert.requiresReenroll) "Close" else null,
             onConfirm = {
                 viewModel.dismissAlert()
-                if (alert.requiresReenroll) onOpenSettings()
+                if (alert.requiresReenroll) {
+                    viewModel.closeDetail()
+                    onOpenRootApprovals()
+                }
             },
             onDismiss = viewModel::dismissAlert,
         )
@@ -496,7 +492,20 @@ private fun CompactRootEmptyCard(modifier: Modifier = Modifier) {
 }
 
 @Composable
+private fun secondsRemaining(req: RootRequest): Int {
+    var now by remember(req.id) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(req.id, req.status, req.expires) {
+        while (req.status == "pending" && now < req.expires * 1000.0) {
+            delay(1_000L)
+            now = System.currentTimeMillis()
+        }
+    }
+    return kotlin.math.ceil(req.expires - now / 1000.0).toInt().coerceAtLeast(0)
+}
+
+@Composable
 private fun PendingRequestCard(
+    host: String,
     req: RootRequest,
     busyKey: String?,
     onDecide: (Decision) -> Unit,
@@ -507,154 +516,42 @@ private fun PendingRequestCard(
     val type = LocalPcType.current
     val reducedMotion = rememberReducedMotion()
     val isPending = req.status == "pending"
-    val isApprovedOutcome = req.status == "running" || (req.status == "done" && (req.exit == null || req.exit == 0))
     val isDeniedOutcome = req.status == "denied" || (req.status == "done" && req.exit != null && req.exit != 0)
-    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-
-    LaunchedEffect(req.id, isPending) {
-        while (isPending) {
-            nowMs = System.currentTimeMillis()
-            delay(1_000L)
-        }
-    }
-
-    val secsLeft = max(0, ((req.expires * 1000.0 - nowMs) / 1000.0).roundToInt())
+    val secsLeft = secondsRemaining(req)
     val cmd = remember(req.argv) { RootPayload.commandLine(req.argv) }
     val longCmd = remember(req.argv) { RootPayload.isLongCommand(req.argv) }
     var showArgs by remember(req.id, longCmd) { mutableStateOf(longCmd) }
-    var reviewedFull by remember(req.id) { mutableStateOf(false) }
+    var reviewedFull by remember(req.id, req.argv) { mutableStateOf(false) }
 
-    // Subtle breathing accent border while pending; morphs to crisp mint (Approved) or red (Denied)
-    val shouldBreatheBorder = isPending && !reducedMotion
-    val borderBreathAlpha = if (shouldBreatheBorder) {
-        val transition = rememberInfiniteTransition(label = "rootPendingBorder")
-        transition.animateFloat(
-            initialValue = 0.26f,
-            targetValue = 0.78f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = PcMotion.BorderBreathDuration, easing = PcMotion.EaseStandard),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "rootPendingBorderAlpha",
-        ).value
-    } else {
-        0.55f
-    }
-    val targetBorderColor = when {
-        isPending -> colors.accent.copy(alpha = borderBreathAlpha)
-        isApprovedOutcome -> colors.ok.copy(alpha = 0.72f)
-        isDeniedOutcome -> colors.bad.copy(alpha = 0.72f)
-        else -> Color.Transparent
-    }
-    val cardBorderColor by animateColorAsState(
-        targetValue = targetBorderColor,
-        animationSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, reducedMotion),
-        label = "rootCardBorderColor",
-    )
-    val cardShape = RoundedCornerShape(PcDimens.RadiusLg)
-
-    PcCard(
-        modifier = modifier
-            .fillMaxWidth()
-            .border(width = 1.dp, color = cardBorderColor, shape = cardShape)
-            .animateContentSize(animationSpec = PcMotion.gentleSpec(reducedMotion)),
-    ) {
+    PcCard(modifier = modifier.fillMaxWidth()) {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                val headerPhase = when {
-                    isPending -> 0
-                    isApprovedOutcome -> 1
-                    isDeniedOutcome -> 2
-                    else -> 3
-                }
-                AnimatedContent(
-                    targetState = headerPhase,
-                    transitionSpec = {
-                        if (reducedMotion) {
-                            ContentTransform(fadeIn(tween(0)), fadeOut(tween(0)))
-                        } else {
-                            ContentTransform(
-                                targetContentEnter = fadeIn(tween(PcMotion.FadeFast, easing = PcMotion.EaseOut)) +
-                                    scaleIn(initialScale = 0.86f, animationSpec = PcMotion.SpringSnappy),
-                                initialContentExit = fadeOut(tween(110, easing = PcMotion.EaseIn)) +
-                                    scaleOut(targetScale = 0.86f, animationSpec = PcMotion.SpringSnappy),
-                                sizeTransform = SizeTransform(clip = false),
-                            )
-                        }
-                    },
-                    label = "rootCardIconMorph",
-                ) { phase ->
-                    val (icon, tint) = when (phase) {
-                        0 -> Icons.Rounded.Security to colors.accent
-                        1 -> Icons.Rounded.CheckCircle to colors.ok
-                        2 -> Icons.Rounded.Cancel to colors.bad
-                        else -> Icons.Rounded.Security to colors.textDim
-                    }
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = null,
-                        tint = tint,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
+                Icon(Icons.Rounded.Security, contentDescription = null, tint = colors.textDim, modifier = Modifier.size(20.dp))
                 Text(
-                    text = req.reason.ifBlank { "Root command" },
+                    text = "Root command",
                     color = colors.text,
                     style = type.cardTitle.copy(fontWeight = FontWeight.SemiBold),
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                AnimatedContent(
-                    targetState = isPending,
-                    transitionSpec = {
-                        if (reducedMotion) {
-                            ContentTransform(fadeIn(tween(0)), fadeOut(tween(0)))
-                        } else {
-                            ContentTransform(
-                                targetContentEnter = fadeIn(tween(PcMotion.FadeFast, easing = PcMotion.EaseOut)) +
-                                    scaleIn(initialScale = 0.90f, animationSpec = PcMotion.SpringSnappy),
-                                initialContentExit = fadeOut(tween(110, easing = PcMotion.EaseIn)) +
-                                    scaleOut(targetScale = 0.90f, animationSpec = PcMotion.SpringSnappy),
-                                sizeTransform = SizeTransform(clip = false),
-                            )
-                        }
-                    },
-                    label = "rootCardBadgeMorph",
-                ) { pendingNow ->
-                    if (pendingNow) {
-                        val timerText = "${secsLeft / 60}:${(secsLeft % 60).toString().padStart(2, '0')}"
-                        val timerFg by animateColorAsState(
-                            targetValue = if (secsLeft < 30) colors.bad else colors.warn,
-                            animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
-                            label = "rootTimerFg",
-                        )
-                        val timerBg by animateColorAsState(
-                            targetValue = if (secsLeft < 30) colors.badSoft else colors.warnSoft,
-                            animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
-                            label = "rootTimerBg",
-                        )
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(timerBg)
-                                .padding(horizontal = 9.dp, vertical = 4.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            RollingNumberText(
-                                text = timerText,
-                                color = timerFg,
-                                style = type.label.tabular().copy(fontWeight = FontWeight.Medium),
-                                label = "rootTimerRoll",
-                            )
-                        }
-                    } else {
-                        RootStatusPill(req)
-                    }
+                if (isPending) {
+                    val minuteDigits = (kotlin.math.ceil(req.expires - req.created).toInt() / 60).toString().length.coerceAtLeast(2)
+                    val minutes = (secsLeft / 60).toString().padStart(minuteDigits, '0')
+                    Text(
+                        text = "$minutes:${(secsLeft % 60).toString().padStart(2, '0')}",
+                        style = type.cardTitle.tabular(),
+                        color = if (secsLeft < 30) colors.bad else colors.textDim,
+                        maxLines = 1,
+                    )
+                } else {
+                    RootStatusPill(req)
                 }
+            }
+            Text("$host · UID ${req.uid} · ${formatClock(req.created)}", style = type.caption.tabular())
+            if (req.reason.isNotBlank()) {
+                Text("Reason · ${req.reason}", style = type.body, color = colors.textDim)
             }
 
             if (longCmd) {
@@ -735,7 +632,7 @@ private fun PendingRequestCard(
             }
 
             Text(
-                text = "${formatClock(req.created)} · uid ${req.uid} · timeout ${formatDuration(req.timeout)} · id ${req.id.take(8)}",
+                text = "Timeout ${formatDuration(req.timeout)} · id ${req.id.take(8)}",
                 color = colors.textFaint,
                 style = type.caption.tabular(),
             )
@@ -768,15 +665,13 @@ private fun PendingRequestCard(
                     ) {
                         RootActionButton(
                             label = "Deny",
-                            variant = PcButtonVariant.Subtle,
-                            enabled = busyKey == null,
+                            enabled = busyKey == null && secsLeft > 0,
                             busy = busyKey == "${req.id}:deny",
                             onClick = { onDecide(Decision.DENY) },
                             modifier = Modifier.weight(1f),
                         )
                         RootActionButton(
-                            label = "Approve",
-                            variant = PcButtonVariant.Primary,
+                            label = "Review & approve",
                             enabled = busyKey == null && secsLeft > 0 && (!longCmd || reviewedFull),
                             busy = busyKey == "${req.id}:approve",
                             onClick = { onDecide(Decision.APPROVE) },
@@ -849,7 +744,6 @@ private fun PendingRequestCard(
 @Composable
 private fun RootActionButton(
     label: String,
-    variant: PcButtonVariant,
     enabled: Boolean,
     busy: Boolean,
     onClick: () -> Unit,
@@ -858,17 +752,13 @@ private fun RootActionButton(
     val colors = LocalPcColors.current
     val type = LocalPcType.current
     val interactive = enabled && !busy
-    val (bg, fg) = when {
-        !enabled && !busy -> colors.surfaceRaised to colors.textFaint
-        variant == PcButtonVariant.Primary -> colors.accent to colors.onAccent
-        variant == PcButtonVariant.Danger -> colors.badSoft to colors.bad
-        else -> colors.surfaceRaised to colors.text
-    }
+    val bg = colors.surfaceRaised
+    val fg = if (enabled || busy) colors.text else colors.textDim
     val interactionSource = remember { MutableInteractionSource() }
 
     Row(
         modifier = modifier
-            .height(44.dp)
+            .heightIn(min = 48.dp)
             .pcPressScale(
                 interactionSource = interactionSource,
                 pressedScale = 0.97f,
@@ -883,7 +773,7 @@ private fun RootActionButton(
                 indication = ripple(),
                 onClick = onClick,
             )
-            .padding(horizontal = PcDimens.Space4),
+            .padding(horizontal = 8.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
     ) {
@@ -898,7 +788,7 @@ private fun RootActionButton(
             text = label,
             color = fg,
             style = type.cardTitle.copy(fontWeight = FontWeight.SemiBold),
-            maxLines = 1,
+            textAlign = TextAlign.Center,
             overflow = TextOverflow.Ellipsis,
         )
     }
@@ -1019,6 +909,7 @@ private fun RootStatusPill(req: RootRequest) {
 
 @Composable
 private fun RootDetailSheetContent(
+    host: String,
     req: RootRequest?,
     loading: Boolean,
     error: String?,
@@ -1028,7 +919,7 @@ private fun RootDetailSheetContent(
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
-    var reviewedFull by remember(req?.id) { mutableStateOf(false) }
+    var reviewedFull by remember(req?.id, req?.argv) { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -1051,13 +942,14 @@ private fun RootDetailSheetContent(
                     val cmd = remember(req.argv) { RootPayload.commandLine(req.argv) }
                     val longCmd = remember(req.argv) { RootPayload.isLongCommand(req.argv) }
                     val cmdLen = cmd.length
+                    val secsLeft = secondsRemaining(req)
 
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Text(
-                            text = req.reason.ifBlank { "Root command" },
+                            text = "Root command",
                             color = colors.text,
                             style = type.collapsedTitle,
                             maxLines = 2,
@@ -1067,6 +959,9 @@ private fun RootDetailSheetContent(
                         RootStatusPill(req)
                     }
 
+                    if (req.reason.isNotBlank()) {
+                        Text("Reason · ${req.reason}", style = type.body, color = colors.textDim)
+                    }
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1085,6 +980,7 @@ private fun RootDetailSheetContent(
                         )
                     }
 
+                    Text("$host · UID ${req.uid} · ${formatClock(req.created)}", style = type.caption.tabular())
                     ArgvList(argv = req.argv)
 
                     if (req.status == "pending" && longCmd) {
@@ -1124,16 +1020,14 @@ private fun RootDetailSheetContent(
                         ) {
                             RootActionButton(
                                 label = "Deny",
-                                variant = PcButtonVariant.Subtle,
-                                enabled = busyKey == null,
+                                enabled = busyKey == null && secsLeft > 0,
                                 busy = busyKey == "${req.id}:deny",
                                 onClick = { onDecide(req, Decision.DENY) },
                                 modifier = Modifier.weight(1f),
                             )
                             RootActionButton(
-                                label = "Approve",
-                                variant = PcButtonVariant.Primary,
-                                enabled = busyKey == null && (!longCmd || reviewedFull),
+                                label = "Review & approve",
+                                enabled = busyKey == null && secsLeft > 0 && (!longCmd || reviewedFull),
                                 busy = busyKey == "${req.id}:approve",
                                 onClick = { onDecide(req, Decision.APPROVE) },
                                 modifier = Modifier.weight(1.4f),
@@ -1143,6 +1037,7 @@ private fun RootDetailSheetContent(
 
                     PcCard {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            DetailKvRow("Timeout", formatDuration(req.timeout))
                             DetailKvRow("Requested", formatClock(req.created))
                             if (req.decided != null) {
                                 val label = if (req.status == "denied") "Denied" else "Approved"

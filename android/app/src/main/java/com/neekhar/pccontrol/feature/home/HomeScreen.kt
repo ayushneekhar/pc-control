@@ -35,13 +35,15 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Movie
-import androidx.compose.material.icons.rounded.SmartToy
+import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Storage
-import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material.icons.rounded.VideocamOff
 import androidx.compose.material.icons.rounded.Warning
@@ -72,6 +74,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
@@ -93,15 +96,13 @@ import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.PcDimens
 import com.neekhar.pccontrol.core.theme.tabular
 import com.neekhar.pccontrol.core.ui.BreathingDot
-import com.neekhar.pccontrol.core.ui.PcBannerVisibility
+import com.neekhar.pccontrol.core.ui.PcBottomSheet
+import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcCard
 import com.neekhar.pccontrol.core.ui.PcContentCrossfade
-import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcListCard
 import com.neekhar.pccontrol.core.ui.PcListRow
 import com.neekhar.pccontrol.core.ui.PcMotion
-import com.neekhar.pccontrol.core.ui.PcPill
-import com.neekhar.pccontrol.core.ui.PcProgressBar
 import com.neekhar.pccontrol.core.ui.PcScaffold
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
 import com.neekhar.pccontrol.core.ui.PcStatItem
@@ -116,9 +117,9 @@ import com.neekhar.pccontrol.feature.cams.LinkKind
 import com.neekhar.pccontrol.feature.cams.WebRtcCamLink
 import com.neekhar.pccontrol.feature.cams.WebRtcLivePlayer
 import com.neekhar.pccontrol.feature.cams.WebRtcRuntime
+import com.neekhar.pccontrol.feature.seerr.WatchContinueItem
 import com.neekhar.pccontrol.feature.system.ServiceHelpers
 import com.neekhar.pccontrol.feature.tvremote.TvNowPlayingBar
-import com.neekhar.pccontrol.feature.tvremote.TvRemoteFormatters
 import com.neekhar.pccontrol.feature.tvremote.TvRemoteUiState
 import com.neekhar.pccontrol.feature.tvremote.TvRemoteViewModel
 import com.neekhar.pccontrol.feature.watch.player.WatchMediaSegment
@@ -144,6 +145,11 @@ fun HomeScreen(
     cache: LocalCache,
     onOpenVitals: () -> Unit,
     onOpenServices: () -> Unit,
+    onOpenConnection: () -> Unit,
+    onOpenControls: () -> Unit,
+    onOpenServiceDetail: (String) -> Unit,
+    continueWatching: WatchContinueItem?,
+    onResumeWatch: (WatchContinueItem) -> Unit,
     onOpenCams: (initialTab: String?) -> Unit,
     onOpenSeerr: () -> Unit,
     onOpenSpace: () -> Unit,
@@ -212,6 +218,11 @@ fun HomeScreen(
         },
         onOpenVitals = onOpenVitals,
         onOpenServices = onOpenServices,
+        onOpenConnection = onOpenConnection,
+        onOpenControls = onOpenControls,
+        onOpenServiceDetail = onOpenServiceDetail,
+        continueWatching = continueWatching,
+        onResumeWatch = onResumeWatch,
         onOpenCams = onOpenCams,
         onOpenSeerr = onOpenSeerr,
         onOpenSpace = onOpenSpace,
@@ -230,6 +241,11 @@ fun HomeScreenContent(
     onRefresh: () -> Unit,
     onOpenVitals: () -> Unit,
     onOpenServices: () -> Unit,
+    onOpenConnection: () -> Unit,
+    onOpenControls: () -> Unit,
+    onOpenServiceDetail: (String) -> Unit,
+    continueWatching: WatchContinueItem?,
+    onResumeWatch: (WatchContinueItem) -> Unit,
     onOpenCams: (initialTab: String?) -> Unit,
     onOpenSeerr: () -> Unit,
     onOpenSpace: () -> Unit,
@@ -252,13 +268,12 @@ fun HomeScreenContent(
     val colors = LocalPcColors.current
     val type = LocalPcType.current
     val context = LocalContext.current
-    val reducedMotion = rememberReducedMotion()
     val pullState = rememberPullToRefreshState()
     val listState = rememberLazyListState()
     val isCamerasVisible by remember(listState) {
         derivedStateOf {
             val visible = listState.layoutInfo.visibleItemsInfo
-            visible.isEmpty() || visible.any { it.key == "cameras" }
+            visible.any { it.key == "cameras" }
         }
     }
     val snapshotsEnabled = isTailscale &&
@@ -286,7 +301,6 @@ fun HomeScreenContent(
             problems = state.health?.problems.orEmpty(),
         )
     }
-    val transfers = state.transfersSummary
 
     val headerStatusText = if (state.isOffline) "Offline" else uptimeSubtitle
     val headerStatusTone = if (state.isOffline) PcTone.Bad else PcTone.Ok
@@ -330,28 +344,6 @@ fun HomeScreenContent(
                 ),
                 verticalArrangement = Arrangement.spacedBy(0.dp),
             ) {
-                // Offline banner (smooth slide + fade entrance/exit)
-                item(key = "offline_banner") {
-                    PcBannerVisibility(
-                        visible = state.isOffline,
-                        label = "homeOfflineBanner",
-                    ) {
-                        PcErrorBanner(
-                            title = "Can't reach the laptop",
-                            message = "Check the server address in Settings and make sure Tailscale is connected.",
-                            tone = PcTone.Bad,
-                            icon = Icons.Rounded.WifiOff,
-                            actionLabel = "Open Settings",
-                            onAction = onOpenSettings,
-                            modifier = Modifier.padding(
-                                start = PcDimens.ScreenPad,
-                                end = PcDimens.ScreenPad,
-                                bottom = PcDimens.Space4,
-                            ),
-                        )
-                    }
-                }
-
                 // Vitals Stat Strip (soft crossfade from loading placeholder to live metrics)
                 item(key = "vitals_strip") {
                     val v = state.vitals
@@ -400,6 +392,10 @@ fun HomeScreenContent(
                                         ),
                                     )
                                 }
+                                0 -> PcStatStrip(
+                                    items = listOf("CPU", "Memory", "Temp").map { PcStatItem(it, "–") },
+                                    onClick = onOpenVitals,
+                                )
                                 1 -> {
                                     PcCard {
                                         Text(
@@ -414,51 +410,86 @@ fun HomeScreenContent(
                     }
                 }
 
-                // Exception-only Needs Attention row (hidden when everything is healthy)
-                if (!state.isOffline && attention != null) {
+                if (state.isOffline) {
+                    item(key = "offline_banner") {
+                        PcListCard(Modifier.padding(horizontal = PcDimens.ScreenPad).padding(top = 12.dp)) {
+                            PcListRow(
+                                title = "Can't reach the laptop",
+                                subtitle = "Check connection",
+                                danger = true,
+                                icon = Icons.Rounded.WifiOff,
+                                onClick = onOpenConnection,
+                                showDivider = false,
+                            )
+                        }
+                    }
+                } else if (attention != null) {
                     item(key = "needs_attention") {
-                        NeedsAttentionRow(
-                            summary = attention,
-                            onClick = {
-                                when (attention.primaryAction) {
-                                    HomeAttentionAction.UNLOCK_KEYRING -> onUnlockKeyring()
-                                    HomeAttentionAction.OPEN_SERVICES -> onOpenServices()
-                                    HomeAttentionAction.OPEN_SETTINGS -> onOpenSettings()
-                                }
-                            },
-                            modifier = Modifier
-                                .animateItem(
-                                    fadeInSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, reducedMotion),
-                                    placementSpec = PcMotion.gentleSpec(reducedMotion),
-                                    fadeOutSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
-                                )
-                                .padding(
-                                    start = PcDimens.ScreenPad,
-                                    end = PcDimens.ScreenPad,
-                                    top = PcDimens.Space3,
-                                ),
-                        )
+                        HomeIncidents(attention.items) { issue ->
+                            when (issue.action) {
+                                HomeAttentionAction.UNLOCK_KEYRING -> onUnlockKeyring()
+                                HomeAttentionAction.OPEN_DOWNLOADS -> onOpenDownloads()
+                                HomeAttentionAction.OPEN_SPACE -> onOpenSpace()
+                                HomeAttentionAction.OPEN_SETTINGS -> onOpenControls()
+                                HomeAttentionAction.OPEN_SERVICES ->
+                                    issue.unit?.let(onOpenServiceDetail) ?: onOpenServices()
+                            }
+                        }
                     }
                 }
 
-                // Compact "Playing on TV" bar when Jellyfin playback is active on projector
-                if (!state.isOffline && tvState != null && tvState.isPlaying) {
-                    item(key = "tv_now_playing_bar") {
-                        TvNowPlayingBar(
-                            state = tvState,
-                            resolveImageUrl = resolveTvImageUrl,
-                            onTogglePlayPause = onToggleTvPlayPause,
-                            onOpenRemote = onOpenTvRemote,
-                            onSkipSegment = onSkipTvSegment,
-                            voiceState = voiceState,
-                            onToggleVoice = onToggleTvVoice,
-                            modifier = Modifier.padding(
-                                start = PcDimens.ScreenPad,
-                                end = PcDimens.ScreenPad,
-                                top = PcDimens.Space3,
-                            ),
-                        )
+                item(key = "activity") {
+                    Column(
+                        modifier = Modifier.padding(horizontal = PcDimens.ScreenPad).padding(top = 20.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        PcSectionLabel(label = "Watch", prominent = true) {
+                            if (!state.isOffline && (tvState?.isPlaying == true || continueWatching != null)) {
+                                HomeSectionActionButton("Browse", onClick = onOpenSeerr)
+                            }
+                        }
+                        if (!state.isOffline && tvState?.isPlaying == true) {
+                            TvNowPlayingBar(
+                                state = tvState,
+                                resolveImageUrl = resolveTvImageUrl,
+                                onTogglePlayPause = onToggleTvPlayPause,
+                                onOpenRemote = onOpenTvRemote,
+                                onSkipSegment = onSkipTvSegment,
+                                voiceState = voiceState,
+                                onToggleVoice = onToggleTvVoice,
+                            )
+                        } else {
+                            val resume = continueWatching?.takeUnless { state.isOffline }
+                            PcListCard {
+                                PcListRow(
+                                    title = resume?.title ?: "Browse Watch",
+                                    subtitle = if (resume == null) "Movies, TV & offline downloads" else listOfNotNull(
+                                        resume.episodeLabel,
+                                        resume.remainingMinutes?.let { "$it min left" },
+                                        if (resume.isNextUp) "Play next on phone" else "Resume on phone",
+                                    ).joinToString(" · "),
+                                    icon = if (resume == null) Icons.Rounded.Movie else Icons.Rounded.PlayArrow,
+                                    showDivider = false,
+                                    onClick = { if (resume == null) onOpenSeerr() else onResumeWatch(resume) },
+                                )
+                            }
+                        }
                     }
+                }
+                item(key = "routes") {
+                    HomeRoutes(
+                        state = state,
+                        tvState = tvState,
+                        onOpenSeerr = onOpenSeerr,
+                        onOpenTvRemote = onOpenTvRemote,
+                        onOpenSpace = onOpenSpace,
+                        onOpenDownloads = onOpenDownloads,
+                        onOpenAgentView = onOpenAgentView,
+                        onOpenCams = onOpenCams,
+                        onOpenServices = onOpenServices,
+                        onOpenVitals = onOpenVitals,
+                        onOpenSettings = onOpenSettings,
+                    )
                 }
 
                 // Cameras section: rendered only when Cat Cams are enabled in Settings
@@ -508,49 +539,6 @@ fun HomeScreenContent(
                         }
                     }
                 }
-
-                // Active Transfers Card (shown when qBittorrent or Google Drive transfers are active)
-                if (transfers.activeCount > 0) {
-                    item(key = "active_transfers") {
-                        ActiveTransfersCard(
-                            summary = transfers,
-                            onClick = {
-                                if (transfers.isDriveOnly) onOpenSpace() else onOpenDownloads()
-                            },
-                            modifier = Modifier
-                                .animateItem(
-                                    fadeInSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, reducedMotion),
-                                    placementSpec = PcMotion.gentleSpec(reducedMotion),
-                                    fadeOutSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
-                                )
-                                .padding(
-                                    start = PcDimens.ScreenPad,
-                                    end = PcDimens.ScreenPad,
-                                    top = PcDimens.Space6,
-                                ),
-                        )
-                    }
-                }
-
-                // Quick Actions / Open section
-                item(key = "open_section") {
-                    OpenRoutesSection(
-                        state = state,
-                        tvState = tvState,
-                        transfers = transfers,
-                        context = context,
-                        onOpenSeerr = onOpenSeerr,
-                        onOpenTvRemote = onOpenTvRemote,
-                        onOpenSpace = onOpenSpace,
-                        onOpenDownloads = onOpenDownloads,
-                        onOpenAgentView = onOpenAgentView,
-                        modifier = Modifier.padding(
-                            start = PcDimens.ScreenPad,
-                            end = PcDimens.ScreenPad,
-                            top = PcDimens.Space6,
-                        ),
-                    )
-                }
             }
         }
     }
@@ -597,67 +585,41 @@ private fun HomeSectionActionButton(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun NeedsAttentionRow(
-    summary: HomeAttentionSummary,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
+private fun HomeIncidents(issues: List<HomeAttentionItem>, onOpen: (HomeAttentionItem) -> Unit) {
     val colors = LocalPcColors.current
-    val type = LocalPcType.current
-    val isBad = summary.tone == HomeAttentionTone.BAD
-    val fg = if (isBad) colors.bad else colors.warn
-    val bg = if (isBad) colors.badSoft else colors.warnSoft
-
-    PcCard(
-        modifier = modifier,
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-        onClick = onClick,
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(32.dp)
-                    .clip(CircleShape)
-                    .background(bg),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Warning,
-                    contentDescription = null,
-                    tint = fg,
-                    modifier = Modifier.size(16.dp),
-                )
+    val first = issues.first()
+    var showAll by remember { mutableStateOf(false) }
+    PcListCard(Modifier.padding(horizontal = PcDimens.ScreenPad).padding(top = 12.dp)) {
+        PcListRow(
+            title = first.label,
+            subtitle = first.detail,
+            leading = {
+                Icon(Icons.Rounded.Warning, null, tint = if (first.tone == HomeAttentionTone.BAD) colors.bad else colors.warn)
+            },
+            showDivider = false,
+            onClick = { onOpen(first) },
+            trailingContent = if (issues.size > 1) {
+                { HomeSectionActionButton("+${issues.size - 1} more") { showAll = true } }
+            } else null,
+        )
+    }
+    if (showAll) {
+        PcBottomSheet(title = "Needs attention", onDismissRequest = { showAll = false }) {
+            LazyColumn {
+                items(issues.size) { index ->
+                    val issue = issues[index]
+                    PcListRow(
+                        title = issue.label,
+                        subtitle = issue.detail,
+                        onClick = {
+                            showAll = false
+                            onOpen(issue)
+                        },
+                    )
+                }
             }
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(1.dp),
-            ) {
-                Text(
-                    text = "Needs attention",
-                    color = colors.text,
-                    style = type.cardTitle,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = summary.summaryText,
-                    color = fg,
-                    style = type.caption,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Icon(
-                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                contentDescription = null,
-                tint = colors.textFaint,
-                modifier = Modifier.size(20.dp),
-            )
         }
     }
 }
@@ -1087,227 +1049,137 @@ private fun CameraTileShimmer(modifier: Modifier = Modifier) {
     Box(modifier = modifier.background(brush))
 }
 
-@Composable
-private fun ActiveTransfersCard(
-    summary: HomeTransfersSummary,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = LocalPcColors.current
-    val type = LocalPcType.current
-    val pillTone = when (summary.trailingTone) {
-        HomeTransfersTone.ACCENT -> PcTone.Accent
-        HomeTransfersTone.WARN -> PcTone.Warn
-        HomeTransfersTone.DIM, null -> PcTone.Dim
-    }
-    val icon = when {
-        summary.isDriveOnly && summary.uploadCount > 0 -> Icons.Rounded.CloudUpload
-        summary.torrentCount > 0 && summary.uploadCount == 0 -> Icons.Rounded.Download
-        else -> Icons.Rounded.SwapVert
-    }
-    val title = when {
-        summary.isDriveOnly && summary.uploadCount > 0 && summary.restoreCount == 0 -> "Drive offload"
-        summary.isDriveOnly && summary.restoreCount > 0 && summary.uploadCount == 0 -> "Drive restore"
-        summary.torrentCount > 0 && summary.uploadCount == 0 && summary.restoreCount == 0 -> "Downloads"
-        else -> "Active transfers"
-    }
-    val barColor = if (summary.trailingTone == HomeTransfersTone.ACCENT) colors.accent else colors.warn
+private data class HomeRoute(
+    val id: String,
+    val title: String,
+    val icon: ImageVector,
+    val subtitle: String?,
+    val open: () -> Unit,
+)
 
-    Column(
-        modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(PcDimens.Space2),
-    ) {
-        PcSectionLabel(label = "Transfers")
-        PcCard(onClick = onClick) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = barColor,
-                    modifier = Modifier.size(20.dp),
-                )
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    Text(
-                        text = title,
-                        color = colors.text,
-                        style = type.cardTitle,
-                    )
-                    if (!summary.subtitle.isNullOrBlank()) {
-                        Text(
-                            text = summary.subtitle,
-                            color = colors.textDim,
-                            style = type.caption.tabular(),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                if (!summary.trailing.isNullOrBlank()) {
-                    PcPill(label = summary.trailing, tone = pillTone)
-                }
-            }
-            if (summary.progressFraction != null) {
-                Spacer(modifier = Modifier.height(10.dp))
-                PcProgressBar(
-                    progress = summary.progressFraction,
-                    color = barColor,
-                    height = 4.dp,
-                )
-            }
-        }
-    }
-}
+private val defaultShortcuts = listOf("remote", "downloads", "space", "services")
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun OpenRoutesSection(
+private fun HomeRoutes(
     state: HomeUiState,
     tvState: TvRemoteUiState?,
-    transfers: HomeTransfersSummary,
-    context: Context,
     onOpenSeerr: () -> Unit,
     onOpenTvRemote: () -> Unit,
     onOpenSpace: () -> Unit,
     onOpenDownloads: () -> Unit,
     onOpenAgentView: () -> Unit,
-    modifier: Modifier = Modifier,
+    onOpenCams: (String?) -> Unit,
+    onOpenServices: () -> Unit,
+    onOpenVitals: () -> Unit,
+    onOpenSettings: () -> Unit,
 ) {
-    val colors = LocalPcColors.current
-    val type = LocalPcType.current
-    val remainingExternalRoutes = remember(state.routes) {
-        state.routes
-            .filter { r ->
-                !r.name.contains("jellyfin", ignoreCase = true) &&
-                    r.port != 8096 &&
-                    r.path != "/cams/" &&
-                    !r.name.equals("Cat cams", ignoreCase = true) &&
-                    r.path != "/agentview" &&
-                    !r.name.equals("Agent view", ignoreCase = true) &&
-                    !r.name.equals("Seerr", ignoreCase = true) &&
-                    !r.name.equals("Jellyseerr", ignoreCase = true) &&
-                    !r.name.equals("Downloads", ignoreCase = true) &&
-                    !r.name.equals("Space", ignoreCase = true) &&
-                    !r.name.equals("Space Manager", ignoreCase = true)
-            }
-            .sortedBy { it.name.lowercase() }
+    val context = LocalContext.current
+    val preferences = remember(context) { context.getSharedPreferences("home", Context.MODE_PRIVATE) }
+    var pinned by remember(preferences) {
+        mutableStateOf(preferences.getString("shortcuts", null)?.split('|') ?: defaultShortcuts)
     }
-
-    val transfersTrailingColor = when (transfers.trailingTone) {
-        HomeTransfersTone.ACCENT -> colors.accent
-        HomeTransfersTone.WARN -> colors.warn
-        HomeTransfersTone.DIM, null -> colors.textDim
-    }
-    val hddFree = state.hddFreeBytes
-    val hddWarn = hddFree != null && hddFree < 150L * 1024L * 1024L * 1024L
-
-    Column(
-        modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(PcDimens.Space2),
-    ) {
-        PcSectionLabel(label = "Open")
-        PcListCard {
-            // 1. Primary everyday media & storage apps (curated priority order)
-            PcListRow(
-                title = "Watch",
-                subtitle = "Movies & TV",
-                icon = Icons.Rounded.Movie,
-                showChevron = true,
-                showDivider = true,
-                onClick = onOpenSeerr,
-            )
-            val tvNowPlaying = tvState?.session?.nowPlaying
-            val tvSubtitle = when {
-                tvState != null && tvState.isPlaying && tvNowPlaying != null -> {
-                    val verb = if (tvState.isPaused) "Paused" else "Playing"
-                    "$verb · ${TvRemoteFormatters.miniBarTitle(tvNowPlaying)}"
-                }
-                tvState?.connected == true -> "${tvState.deviceName} · Connected"
-                else -> "${tvState?.deviceName ?: "Lumio Arc 7"} · Jellyfin remote"
-            }
-            PcListRow(
-                title = "TV Remote",
-                subtitle = tvSubtitle,
-                icon = Icons.Rounded.Tv,
-                trailingContent = if (tvState?.connected == true) {
-                    {
-                        PcStatusDot(
-                            tone = when {
-                                tvState.isPlaying && !tvState.isPaused -> PcTone.Ok
-                                tvState.isPlaying && tvState.isPaused -> PcTone.Warn
-                                else -> PcTone.Dim
-                            },
-                            size = 7.dp,
-                        )
-                    }
-                } else {
-                    null
-                },
-                showChevron = true,
-                showDivider = true,
-                onClick = onOpenTvRemote,
-            )
-            PcListRow(
-                title = "Downloads",
-                subtitle = transfers.subtitle ?: "qBittorrent & Drive transfers",
-                icon = Icons.Rounded.Download,
-                trailingContent = transfers.trailing?.let { badge ->
-                    {
-                        Text(
-                            text = badge,
-                            color = transfersTrailingColor,
-                            style = type.caption.tabular().copy(fontWeight = FontWeight.Medium),
-                        )
-                    }
-                },
-                showChevron = true,
-                showDivider = true,
-                onClick = onOpenDownloads,
-            )
-            PcListRow(
-                title = "Space",
-                subtitle = "Media storage & Google Drive offload",
-                icon = Icons.Rounded.Storage,
-                trailingContent = hddFree?.let { freeBytes ->
-                    {
-                        Text(
-                            text = "${PcFormatters.formatBytes(freeBytes, digits = 1)} free",
-                            color = if (hddWarn) colors.warn else colors.textDim,
-                            style = type.caption.tabular(),
-                        )
-                    }
-                },
-                showChevron = true,
-                showDivider = true,
-                onClick = onOpenSpace,
-            )
-
-            // 2. Agent tools (Agent settings lives cleanly in Settings & the Chat Model Picker)
-            PcListRow(
-                title = "Agent view",
-                subtitle = "Watcher rules & live activity",
-                icon = Icons.Rounded.SmartToy,
-                showChevron = true,
-                showDivider = remainingExternalRoutes.isNotEmpty(),
-                onClick = onOpenAgentView,
-            )
-
-            // 3. Remaining dynamic server routes sorted alphabetically
-            remainingExternalRoutes.forEachIndexed { idx, route ->
-                PcListRow(
+    var editing by remember { mutableStateOf(false) }
+    val transfers = state.transfersSummary
+    val routes = buildList<HomeRoute> {
+        add(HomeRoute("watch", "Watch", Icons.Rounded.Movie, "Movies & TV", onOpenSeerr))
+        val remoteStatus = if (tvState?.connected == true) "${tvState.deviceName} · Connected" else "Jellyfin remote"
+        add(HomeRoute("remote", "TV Remote", Icons.Rounded.Tv, remoteStatus, onOpenTvRemote))
+        val downloadStatus = transfers.subtitle ?: "qBittorrent & Drive transfers"
+        add(HomeRoute("downloads", "Downloads", Icons.Rounded.Download, downloadStatus, onOpenDownloads))
+        val diskStatus = state.hddFreeBytes?.let { "${PcFormatters.formatBytes(it, digits = 1)} free" }
+        add(HomeRoute("space", "Space", Icons.Rounded.Storage, diskStatus, onOpenSpace))
+        if (state.catCamEnabled) {
+            add(HomeRoute("cameras", "Cameras", Icons.Rounded.Videocam, "Live, replay & music") { onOpenCams(null) })
+        }
+        add(HomeRoute("capture", "Capture rules", Icons.Rounded.Visibility, "Proxy capture & website rewrites", onOpenAgentView))
+        add(HomeRoute("vitals", "Vitals", Icons.Rounded.Speed, "CPU, memory & temperatures", onOpenVitals))
+        add(HomeRoute("services", "Services", Icons.Rounded.Dns, "Status & logs", onOpenServices))
+        add(HomeRoute("settings", "Settings", Icons.Rounded.Settings, null, onOpenSettings))
+        state.routes.sortedBy { it.name.lowercase() }.forEach { route ->
+            val name = route.name.lowercase().replace(" ", "")
+            if (name in setOf("catcams", "agentview", "capturerules", "seerr", "jellyseerr", "downloads", "space", "spacemanager") ||
+                route.path.trimEnd('/') in setOf("/cams", "/agentview")
+            ) return@forEach
+            val key = route.id.ifBlank { route.url.ifBlank { route.name } }
+            add(
+                HomeRoute(
+                    id = "server:${Uri.encode(key)}",
                     title = route.name,
-                    subtitle = route.subtitle.takeIf { it.isNotBlank() },
                     icon = RouteIcons.forName(route.icon),
+                    subtitle = route.subtitle.takeIf { it.isNotBlank() },
+                    open = { launchExternalRoute(context, route) },
+                ),
+            )
+        }
+    }.distinctBy { it.id }
+    val shortcuts = pinned.mapNotNull { id -> routes.find { it.id == id } }
+    Column(modifier = Modifier.padding(horizontal = PcDimens.ScreenPad), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        PcSectionLabel(label = "Shortcuts", prominent = true) {
+            HomeSectionActionButton("Edit") { editing = true }
+        }
+        PcListCard {
+            shortcuts.forEachIndexed { index, route ->
+                PcListRow(
+                    title = route.title,
+                    icon = route.icon,
+                    trailing = when (route.id) {
+                        "downloads" -> transfers.activeCount.takeIf { it > 0 }?.let { "$it active" }
+                        "space" -> route.subtitle
+                        else -> null
+                    },
                     showChevron = true,
-                    showDivider = idx < remainingExternalRoutes.lastIndex,
-                    onClick = { launchExternalRoute(context, route) },
+                    showDivider = index < shortcuts.lastIndex,
+                    onClick = route.open,
                 )
             }
+            if (shortcuts.isEmpty()) {
+                PcListRow(title = "Choose shortcuts", onClick = { editing = true }, showDivider = false)
+            }
+        }
+        PcSectionLabel(label = "All routes", prominent = true, modifier = Modifier.padding(top = 18.dp))
+        PcListCard {
+            routes.forEachIndexed { index, route ->
+                PcListRow(
+                    title = route.title, icon = route.icon, subtitle = route.subtitle,
+                    showDivider = index < routes.lastIndex, onClick = route.open,
+                )
+            }
+        }
+    }
+    if (editing) {
+        var selected by remember { mutableStateOf(shortcuts.map { it.id }) }
+        PcBottomSheet(title = "Edit shortcuts", onDismissRequest = { editing = false }) {
+            Text("Choose up to four in the order you want them shown.", style = LocalPcType.current.caption)
+            LazyColumn(modifier = Modifier.weight(1f, fill = false)) {
+                items(routes.size, key = { routes[it].id }) { index ->
+                    val route = routes[index]
+                    val position = selected.indexOf(route.id)
+                    val canAdd = selected.size < 4
+                    PcListRow(
+                        title = route.title,
+                        icon = route.icon,
+                        selected = position >= 0,
+                        trailing = if (position >= 0) "${position + 1} · Remove" else if (canAdd) "Add" else null,
+                        showChevron = false,
+                        onClick = when {
+                            position >= 0 -> ({ selected = selected - route.id })
+                            canAdd -> ({ selected = selected + route.id })
+                            else -> null
+                        },
+                    )
+                }
+            }
+            PcButton(
+                label = "Save shortcuts",
+                enabled = selected.isNotEmpty(),
+                modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                onClick = {
+                    pinned = selected
+                    preferences.edit().putString("shortcuts", selected.joinToString("|")).apply()
+                    editing = false
+                },
+            )
         }
     }
 }

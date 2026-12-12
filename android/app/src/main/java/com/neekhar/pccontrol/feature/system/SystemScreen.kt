@@ -47,6 +47,7 @@ fun SystemScreen(
     api: PcApiClient,
     cache: LocalCache,
     onOpenServiceDetail: (String) -> Unit,
+    onViewLogs: (String) -> Unit,
     onOpenDownloads: () -> Unit,
     initialTab: String? = null,
     modifier: Modifier = Modifier,
@@ -121,7 +122,7 @@ fun SystemScreen(
     val headerStatusText = when (currentTab) {
         SystemTab.VITALS -> vitalsState.statusText
         SystemTab.SERVICES -> servicesState.statusText
-    }.takeIf { headerStatusTone == PcTone.Bad || headerStatusTone == PcTone.Warn }
+    }.takeIf { currentTab == SystemTab.VITALS || headerStatusTone == PcTone.Bad || headerStatusTone == PcTone.Warn }
 
     val segmentOptions = remember {
         listOf(
@@ -195,6 +196,7 @@ fun SystemScreen(
                                     state = servicesState,
                                     onRefresh = servicesViewModel::refresh,
                                     onSelectFilter = servicesViewModel::selectFilter,
+                                    onViewLogs = onViewLogs,
                                     onOpenServiceDetail = { unit -> selectedServiceUnit = unit },
                                     onOpenDownloads = onOpenDownloads,
                                     listState = servicesListState,
@@ -239,6 +241,7 @@ fun SystemScreen(
                             state = servicesState,
                             onRefresh = servicesViewModel::refresh,
                             onSelectFilter = servicesViewModel::selectFilter,
+                            onViewLogs = onViewLogs,
                             onOpenServiceDetail = onOpenServiceDetail,
                             onOpenDownloads = onOpenDownloads,
                             listState = servicesListState,
@@ -272,15 +275,11 @@ fun VitalsScreen(
         onPauseOrDispose { viewModel.stopPolling() }
     }
 
-    val vitalsWarnText = state.statusText.takeIf {
-        state.statusTone == PcTone.Bad || state.statusTone == PcTone.Warn
-    }
-
     PcScaffold(
         title = "Vitals",
-        statusText = vitalsWarnText,
+        statusText = state.statusText,
         statusTone = state.statusTone,
-        showStatusDot = vitalsWarnText != null,
+        showStatusDot = state.statusText != null,
         onBack = onBack,
         listState = listState,
         modifier = modifier,
@@ -306,6 +305,7 @@ fun ServicesScreen(
     cache: LocalCache,
     onBack: () -> Unit,
     onOpenServiceDetail: (String) -> Unit,
+    onViewLogs: (String) -> Unit,
     onOpenDownloads: () -> Unit,
     modifier: Modifier = Modifier,
     viewModel: ServicesViewModel = viewModel(factory = ServicesViewModel.factory(api, cache)),
@@ -378,6 +378,7 @@ fun ServicesScreen(
                         state = state,
                         onRefresh = viewModel::refresh,
                         onSelectFilter = viewModel::selectFilter,
+                        onViewLogs = onViewLogs,
                         onOpenServiceDetail = { unit -> selectedServiceUnit = unit },
                         onOpenDownloads = onOpenDownloads,
                         listState = listState,
@@ -422,6 +423,7 @@ fun ServicesScreen(
                 state = state,
                 onRefresh = viewModel::refresh,
                 onSelectFilter = viewModel::selectFilter,
+                onViewLogs = onViewLogs,
                 onOpenServiceDetail = onOpenServiceDetail,
                 onOpenDownloads = onOpenDownloads,
                 listState = listState,

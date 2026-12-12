@@ -50,6 +50,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -84,11 +85,16 @@ import com.neekhar.pccontrol.core.ui.PcSectionLabel
 import com.neekhar.pccontrol.core.ui.PcStatusDot
 import com.neekhar.pccontrol.core.ui.PcSwitch
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
+import com.neekhar.pccontrol.feature.root.RootViewModel
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
     viewModel: SettingsViewModel,
+    rootViewModel: RootViewModel,
+    focusPcControls: Boolean,
+    onControlsFocused: () -> Unit,
+    onOpenRootApprovals: () -> Unit,
     onOpenAgentSettings: () -> Unit = {},
     onOpenAgentView: () -> Unit = {},
     onOpenConnectionSettings: (() -> Unit)? = null,
@@ -101,6 +107,7 @@ fun SettingsScreen(
 
     LifecycleResumeEffect(viewModel) {
         viewModel.onScreenResume()
+        rootViewModel.refreshEnrollmentState()
         onPauseOrDispose {}
     }
 
@@ -122,6 +129,12 @@ fun SettingsScreen(
     }
 
     val listState = rememberLazyListState()
+    LaunchedEffect(focusPcControls) {
+        if (focusPcControls) {
+            listState.scrollToItem(2) // PC controls follows Connection and Agent.
+            onControlsFocused()
+        }
+    }
 
     PcScaffold(
         title = "Settings",
@@ -133,7 +146,10 @@ fun SettingsScreen(
         val pullState = rememberPullToRefreshState()
         PullToRefreshBox(
             isRefreshing = state.isRefreshing,
-            onRefresh = viewModel::refreshAll,
+            onRefresh = {
+                viewModel.refreshAll()
+                rootViewModel.refreshEnrollmentState()
+            },
             state = pullState,
             indicator = {
                 PullToRefreshDefaults.Indicator(
@@ -154,6 +170,29 @@ fun SettingsScreen(
                 contentPadding = PaddingValues(start = sidePad, end = sidePad, top = topPad, bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(24.dp),
             ) {
+                item(key = "section_connection") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        PcSectionLabel(label = "Connection")
+                        PcListCard {
+                            PcListRow(
+                                icon = Icons.Rounded.Dns,
+                                title = state.serverInfo?.host?.takeIf { it.isNotBlank() }
+                                    ?: connectionHostSummary(state.serverInfo, state.savedServerUrl),
+                                subtitle = if (state.connectionError.isNullOrBlank()) state.activeTransport.label
+                                    else "Offline · ${state.connectionError}",
+                                onClick = openConnection,
+                            )
+                            PcListRow(
+                                icon = Icons.Rounded.Visibility,
+                                title = "Capture rules",
+                                subtitle = "Proxy capture & website rewrites",
+                                showDivider = false,
+                                onClick = onOpenAgentView,
+                            )
+                        }
+                    }
+                }
+
                 // ---- Agent ----
                 item(key = "section_agent") {
                     val agentSub = state.agentSummary?.let { a ->
@@ -183,15 +222,8 @@ fun SettingsScreen(
                                 icon = Icons.Rounded.SmartToy,
                                 title = "Agent settings",
                                 subtitle = agentSub,
-                                showDivider = true,
-                                onClick = onOpenAgentSettings,
-                            )
-                            PcListRow(
-                                icon = Icons.Rounded.Visibility,
-                                title = "Agent view",
-                                subtitle = "Capture proxy & website rewrite rules",
                                 showDivider = false,
-                                onClick = onOpenAgentView,
+                                onClick = onOpenAgentSettings,
                             )
                         }
                     }
@@ -202,6 +234,26 @@ fun SettingsScreen(
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         PcSectionLabel(label = "PC controls")
                         PcListCard {
+                            val root by rootViewModel.uiState.collectAsState()
+                            PcListRow(
+                                icon = Icons.Rounded.Shield,
+                                title = "Root approvals",
+                                subtitle = root.enrollment.label,
+                                onClick = onOpenRootApprovals,
+                            )
+                            KeyringListRow(
+                                status = state.keyringStatus,
+                                vaultSupported = state.keyringVaultSupported,
+                                hasSaved = state.keyringHasSaved,
+                                busy = state.keyringBusy,
+                                error = state.keyringError,
+                                notice = state.keyringNotice,
+                                onUnlock = viewModel::unlockKeyringWithBiometricsOrPrompt,
+                                onSavePassword = viewModel::openKeyringSaveSheet,
+                                onForget = { showForgetConfirm = true },
+                                onDismissNotice = viewModel::clearKeyringFeedback,
+                            )
+                            HorizontalDivider(modifier = Modifier.padding(start = 52.dp), color = colors.hairline)
                             VpnListRow(
                                 state = state.vpnState,
                                 pending = state.vpnPending,
@@ -233,64 +285,14 @@ fun SettingsScreen(
                                 error = state.catCamError,
                                 onToggle = viewModel::toggleCatCam,
                             )
-                            HorizontalDivider(
-                                modifier = Modifier.padding(start = 52.dp),
-                                color = colors.hairline,
-                                thickness = 0.5.dp,
-                            )
-                            KeyringListRow(
-                                status = state.keyringStatus,
-                                vaultSupported = state.keyringVaultSupported,
-                                hasSaved = state.keyringHasSaved,
-                                busy = state.keyringBusy,
-                                error = state.keyringError,
-                                notice = state.keyringNotice,
-                                onUnlock = viewModel::unlockKeyringWithBiometricsOrPrompt,
-                                onSavePassword = viewModel::openKeyringSaveSheet,
-                                onForget = { showForgetConfirm = true },
-                                onDismissNotice = viewModel::clearKeyringFeedback,
-                            )
                         }
                     }
                 }
 
-                // ---- Notifications (compact 2-column check table) ----
-                item(key = "section_notifications") {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        PcSectionLabel(label = "Notifications")
-                        NotificationRoutingCard(
-                            settings = state.notifSettings,
-                            expanded = state.notifExpanded,
-                            error = state.notifError,
-                            onToggleExpand = viewModel::toggleNotifExpanded,
-                            onToggleMaster = viewModel::setNotifMaster,
-                            onToggleCategory = viewModel::setNotifCategory,
-                        )
-                    }
-                }
-
-                // ---- App (Connection, Theme, Updates) ----
                 item(key = "section_app") {
-                    val hostSummary = remember(state.serverInfo, state.savedServerUrl) {
-                        connectionHostSummary(state.serverInfo, state.savedServerUrl)
-                    }
-
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         PcSectionLabel(label = "App")
                         PcListCard {
-                            PcListRow(
-                                icon = Icons.Rounded.Dns,
-                                title = "Connection",
-                                subtitle = if (!state.connectionError.isNullOrBlank()) {
-                                    "Offline · ${state.activeTransport.label}"
-                                } else {
-                                    state.activeTransport.label
-                                },
-                                trailing = hostSummary,
-                                showChevron = true,
-                                showDivider = true,
-                                onClick = openConnection,
-                            )
                             PcListRow(
                                 icon = Icons.Rounded.DarkMode,
                                 title = "Theme",
@@ -314,10 +316,23 @@ fun SettingsScreen(
                     }
                 }
 
+                // ---- Notifications (compact 2-column check table) ----
+                item(key = "section_notifications") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        NotificationRoutingCard(
+                            settings = state.notifSettings,
+                            expanded = state.notifExpanded,
+                            error = state.notifError,
+                            onToggleExpand = viewModel::toggleNotifExpanded,
+                            onToggleMaster = viewModel::setNotifMaster,
+                            onToggleCategory = viewModel::setNotifCategory,
+                        )
+                    }
+                }
+
                 // ---- Diagnostics ----
                 item(key = "section_diagnostics") {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        PcSectionLabel(label = "Diagnostics")
                         DiagnosticsListCard(
                             fcm = state.fcmDiagnostics,
                             serverRegistered = state.fcmServerRegistered,
@@ -440,7 +455,7 @@ private fun VpnListRow(
                     text = "Torrent VPN",
                     color = colors.text,
                     style = type.cardTitle,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Row(
@@ -452,7 +467,7 @@ private fun VpnListRow(
                         text = statusText,
                         color = colors.textFaint,
                         style = type.caption.tabular(),
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -529,7 +544,7 @@ private fun KeyboardLockListRow(
                     text = "Keyboard lock",
                     color = colors.text,
                     style = type.cardTitle,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Row(
@@ -541,7 +556,7 @@ private fun KeyboardLockListRow(
                         text = statusText,
                         color = colors.textFaint,
                         style = type.caption,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -608,7 +623,7 @@ private fun CatCamsListRow(
                     text = "Cat cams",
                     color = colors.text,
                     style = type.cardTitle,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Row(
@@ -620,7 +635,7 @@ private fun CatCamsListRow(
                         text = statusText,
                         color = colors.textFaint,
                         style = type.caption,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -686,7 +701,7 @@ private fun KeyringListRow(
                     text = "Keyring",
                     color = colors.text,
                     style = type.cardTitle,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Row(
@@ -698,7 +713,7 @@ private fun KeyringListRow(
                         text = statusLine,
                         color = colors.textFaint,
                         style = type.caption,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -820,14 +835,14 @@ private fun NotificationRoutingCard(
                     text = "Where notifications go",
                     color = colors.text,
                     style = type.cardTitle,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     text = summary,
                     color = colors.textFaint,
                     style = type.caption.tabular(),
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -923,7 +938,7 @@ private fun NotificationRoutingCard(
                             text = cat.label,
                             color = if (isActive) colors.text else colors.textDim,
                             style = type.body,
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
@@ -1186,7 +1201,7 @@ private fun DiagnosticsListCard(
                         text = fcmStatus,
                         color = colors.textFaint,
                         style = type.caption,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }

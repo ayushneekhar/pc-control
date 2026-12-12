@@ -22,7 +22,7 @@ sealed interface PcRoute {
     data object Services : PcRoute
 
     @Serializable
-    data class ServiceDetail(val unit: String) : PcRoute
+    data class ServiceDetail(val unit: String, val showLogs: Boolean = false) : PcRoute
 
     @Serializable
     data object Chat : PcRoute
@@ -79,6 +79,9 @@ sealed interface PcRoute {
 
     @Serializable
     data object ConnectionSettings : PcRoute
+
+    @Serializable
+    data object RootApprovals : PcRoute
 
     @Serializable
     data object TvRemote : PcRoute

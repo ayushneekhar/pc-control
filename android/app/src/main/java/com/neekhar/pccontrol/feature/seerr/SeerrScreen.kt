@@ -139,8 +139,6 @@ import com.neekhar.pccontrol.core.ui.PcMotion
 import com.neekhar.pccontrol.core.ui.PcProgressBar
 import com.neekhar.pccontrol.core.ui.PcScaffold
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
-import com.neekhar.pccontrol.core.ui.PcSegmentOption
-import com.neekhar.pccontrol.core.ui.PcSegmentedControl
 import com.neekhar.pccontrol.core.ui.PcSwitch
 import com.neekhar.pccontrol.core.ui.PcTone
 import com.neekhar.pccontrol.core.ui.RollingNumberText
@@ -670,41 +668,32 @@ fun SeerrScreen(
                         }
                     }
                 } else {
+                    // Top filter pill strip: All · In Library · Downloads · Movies · TV · Requests
                     item(key = "watch_tabs") {
-                        val section = when (state.activeTab) {
-                            WatchTab.ALL, WatchTab.DOWNLOADS -> state.activeTab
-                            else -> WatchTab.LIBRARY
-                        }
-                        Column(
-                            modifier = Modifier.padding(horizontal = PcDimens.ScreenPad),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        LazyRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            contentPadding = PaddingValues(horizontal = PcDimens.ScreenPad),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            PcSegmentedControl(
-                                options = listOf(
-                                    PcSegmentOption(WatchTab.ALL, "For you"),
-                                    PcSegmentOption(WatchTab.LIBRARY, "Library"),
-                                    PcSegmentOption(WatchTab.DOWNLOADS, "Offline"),
-                                ),
-                                selected = section,
-                                onSelect = viewModel::selectTab,
-                            )
-                            if (section == WatchTab.LIBRARY) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    SeerrFilterChip(
-                                        label = "Titles",
-                                        selected = state.activeTab == WatchTab.LIBRARY,
-                                        onClick = { viewModel.selectTab(WatchTab.LIBRARY) },
-                                    )
-                                    SeerrFilterChip(
-                                        label = "Requests",
-                                        count = state.pendingRequestsBadge.takeIf { it > 0 },
-                                        selected = state.activeTab == WatchTab.REQUESTS,
-                                        onClick = { viewModel.selectTab(WatchTab.REQUESTS) },
-                                    )
+                            items(WatchTab.entries.filter { it != WatchTab.MY_LIST }, key = { it.id }) { tab ->
+                                val badgeCount = when (tab) {
+                                    WatchTab.DOWNLOADS -> offlineItems.size.takeIf { it > 0 }
+                                    WatchTab.REQUESTS -> state.pendingRequestsBadge.takeIf { it > 0 }
+                                    WatchTab.LIBRARY -> state.watchHome?.libraryCount?.takeIf { it > 0 }
+                                    else -> null
                                 }
+                                SeerrFilterChip(
+                                    label = tab.label,
+                                    count = badgeCount,
+                                    selected = state.activeTab == tab,
+                                    onClick = { viewModel.selectTab(tab) },
+                                )
+                            }
+                            item(key = "surprise_me_top_chip") {
+                                WatchSurpriseChip(
+                                    loading = state.loadingSurprise,
+                                    onClick = viewModel::pickSurpriseMovie,
+                                )
                             }
                         }
                     }

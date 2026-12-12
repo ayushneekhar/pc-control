@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -103,6 +104,7 @@ import com.neekhar.pccontrol.core.ui.PcContentCrossfade
 import com.neekhar.pccontrol.core.ui.PcListCard
 import com.neekhar.pccontrol.core.ui.PcListRow
 import com.neekhar.pccontrol.core.ui.PcMotion
+import com.neekhar.pccontrol.core.ui.PcProgressBar
 import com.neekhar.pccontrol.core.ui.PcScaffold
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
 import com.neekhar.pccontrol.core.ui.PcStatItem
@@ -196,6 +198,9 @@ fun HomeScreen(
         isTailscale = activeTransport == ApiTransport.TAILSCALE,
         tvState = tvState,
         resolveTvImageUrl = { path -> tvRemoteViewModel?.resolveImageUrl(path) },
+        resolveWatchImageUrl = { path ->
+            path?.trim()?.takeIf { it.isNotEmpty() }?.let { api.resolveUrl(it) }
+        },
         onToggleTvPlayPause = { tvRemoteViewModel?.togglePlayPause() },
         onSkipTvSegment = { seg -> tvRemoteViewModel?.seekToPositionMs(seg.endMs) },
         onOpenTvRemote = onOpenTvRemote,
@@ -259,6 +264,7 @@ fun HomeScreenContent(
     isTailscale: Boolean = true,
     tvState: TvRemoteUiState? = null,
     resolveTvImageUrl: (String?) -> String? = { null },
+    resolveWatchImageUrl: (String?) -> String? = { it },
     onToggleTvPlayPause: () -> Unit = {},
     onSkipTvSegment: ((WatchMediaSegment) -> Unit)? = null,
     onOpenTvRemote: () -> Unit = {},
@@ -460,18 +466,24 @@ fun HomeScreenContent(
                             )
                         } else {
                             val resume = continueWatching?.takeUnless { state.isOffline }
-                            PcListCard {
-                                PcListRow(
-                                    title = resume?.title ?: "Browse Watch",
-                                    subtitle = if (resume == null) "Movies, TV & offline downloads" else listOfNotNull(
-                                        resume.episodeLabel,
-                                        resume.remainingMinutes?.let { "$it min left" },
-                                        if (resume.isNextUp) "Play next on phone" else "Resume on phone",
-                                    ).joinToString(" · "),
-                                    icon = if (resume == null) Icons.Rounded.Movie else Icons.Rounded.PlayArrow,
-                                    showDivider = false,
-                                    onClick = { if (resume == null) onOpenSeerr() else onResumeWatch(resume) },
+                            if (resume != null) {
+                                HomeWatchResumeCard(
+                                    resume = resume,
+                                    artUrl = resolveWatchImageUrl(
+                                        resume.backdrop?.takeIf { it.isNotBlank() } ?: resume.poster,
+                                    ),
+                                    onClick = { onResumeWatch(resume) },
                                 )
+                            } else {
+                                PcListCard {
+                                    PcListRow(
+                                        title = "Browse Watch",
+                                        subtitle = "Movies, TV & offline downloads",
+                                        icon = Icons.Rounded.Movie,
+                                        showDivider = false,
+                                        onClick = onOpenSeerr,
+                                    )
+                                }
                             }
                         }
                     }
@@ -539,6 +551,102 @@ fun HomeScreenContent(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeWatchResumeCard(
+    resume: WatchContinueItem,
+    artUrl: String?,
+    onClick: () -> Unit,
+) {
+    val colors = LocalPcColors.current
+    val type = LocalPcType.current
+    val subtitle = listOfNotNull(
+        resume.episodeLabel?.takeIf { it.isNotBlank() },
+        resume.remainingMinutes?.takeIf { it > 0 }?.let { "$it min left" },
+        if (resume.isNextUp) "Play next on phone" else "Resume on phone",
+    ).joinToString(" · ")
+    val progress = (resume.progressPct / 100.0).toFloat().takeIf { it.isFinite() && it > 0f }?.coerceIn(0.03f, 1f)
+
+    PcCard(
+        contentPadding = PaddingValues(10.dp),
+        onClick = onClick,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(112.dp)
+                    .aspectRatio(16f / 9f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(colors.surfaceRaised),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (!artUrl.isNullOrBlank()) {
+                    AsyncImage(
+                        model = artUrl,
+                        contentDescription = resume.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    Icon(
+                        imageVector = if (resume.isTv) Icons.Rounded.Tv else Icons.Rounded.Movie,
+                        contentDescription = null,
+                        tint = colors.textFaint,
+                        modifier = Modifier.size(24.dp),
+                    )
+                }
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = resume.title,
+                    color = colors.text,
+                    style = type.cardTitle,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (subtitle.isNotEmpty()) {
+                    Text(
+                        text = subtitle,
+                        color = colors.textDim,
+                        style = type.micro,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (progress != null) {
+                    PcProgressBar(
+                        progress = progress,
+                        modifier = Modifier.fillMaxWidth(),
+                        color = colors.accent,
+                        height = 3.dp,
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(colors.accentSoft)
+                    .border(0.75.dp, colors.accent.copy(alpha = 0.45f), CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PlayArrow,
+                    contentDescription = "Resume",
+                    tint = colors.accent,
+                    modifier = Modifier.size(22.dp),
+                )
             }
         }
     }

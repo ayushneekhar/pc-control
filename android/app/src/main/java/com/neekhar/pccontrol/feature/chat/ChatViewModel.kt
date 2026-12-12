@@ -86,8 +86,6 @@ class ChatViewModel(
     private var lastServerSearchQuery: String = ""
     private var lastServerSearchMatches: List<ChatSearchMatchItem> = emptyList()
     private val sendMutex = Mutex()
-    private val modelApplyMutex = Mutex()
-    private var pendingModelApplies: Int = 0
     private var lastAgentSettingsFetchMs: Long = repository.getAgentSettingsCacheTimestamp() ?: 0L
     private var lastAgentUsageFetchMs: Long = repository.getAgentUsageCacheTimestamp() ?: 0L
     private var lastPrewarmMs: Long = 0L
@@ -1163,7 +1161,7 @@ class ChatViewModel(
         ) {
             return
         }
-        if (agentSettingsJob?.isActive == true) {
+        if (_uiState.value.applyingModel || agentSettingsJob?.isActive == true) {
             return
         }
         agentSettingsJob = viewModelScope.launch {
@@ -1189,94 +1187,38 @@ class ChatViewModel(
         _uiState.update { it.copy(applyModelError = null) }
     }
 
-    fun applyModelSelection(selection: AgentSelectionResult) {
-        val prevEngine = _uiState.value.engine
-        val prevSettings = _uiState.value.agentSettings
-        val engineChanged = selection.engine != prevEngine
-
-        _uiState.update { state ->
-            val optimisticSettings = state.agentSettings?.let { cur ->
-                cur.copy(
-                    claude = selection.patch.claude?.let { p ->
-                        cur.claude.copy(
-                            model = p.model ?: cur.claude.model,
-                            effort = p.effort ?: cur.claude.effort,
-                        )
-                    } ?: cur.claude,
-                    gemini = selection.patch.gemini?.let { p ->
-                        cur.gemini.copy(
-                            instanceId = p.instanceId ?: cur.gemini.instanceId,
-                            model = p.model ?: cur.gemini.model,
-                            thoughtLevel = p.thoughtLevel ?: cur.gemini.thoughtLevel,
-                        )
-                    } ?: cur.gemini,
-                    kiro = selection.patch.kiro?.let { p ->
-                        cur.kiro.copy(
-                            instanceId = p.instanceId ?: cur.kiro.instanceId,
-                            model = p.model ?: cur.kiro.model,
-                            reasoningEffort = p.reasoningEffort ?: cur.kiro.reasoningEffort,
-                            mode = p.mode ?: cur.kiro.mode,
-                        )
-                    } ?: cur.kiro,
-                    codex = selection.patch.codex?.let { p ->
-                        val nextTier = p.serviceTier ?: p.fastMode?.let { if (it) "priority" else "default" } ?: cur.codex.serviceTier
-                        val nextFast = p.fastMode ?: p.serviceTier?.let { it.equals("priority", ignoreCase = true) || it.equals("fast", ignoreCase = true) } ?: cur.codex.fastMode
-                        cur.codex.copy(
-                            instanceId = p.instanceId ?: cur.codex.instanceId,
-                            model = p.model ?: cur.codex.model,
-                            reasoningEffort = p.reasoningEffort ?: cur.codex.reasoningEffort,
-                            fastMode = nextFast,
-                            serviceTier = nextTier,
-                        )
-                    } ?: cur.codex,
-                )
-            }
-            state.copy(
-                engine = selection.engine,
-                agentSettings = optimisticSettings,
-                applyingModel = true,
-                applyModelError = null,
-            )
-        }
-
-        pendingModelApplies += 1
+    fun applyModelSelection(selection: AgentSelectionResult, onSuccess: () -> Unit = {}) {
+        if (_uiState.value.applyingModel) return
+        _uiState.update { it.copy(applyingModel = true, applyModelError = null) }
         viewModelScope.launch {
+            var settingsSaved = false
             try {
-                modelApplyMutex.withLock {
-                    if (!selection.patch.isEmpty) {
-                        val updated = repository.updateAgentSettings(selection.patch)
-                        if (pendingModelApplies <= 1) {
-                            _uiState.update { it.copy(agentSettings = updated) }
-                        }
-                    }
-                    if (engineChanged) {
-                        repository.switchAgent(selection.engine)
-                        val cur = _uiState.value
-                        schedulePersistChatState(cur.messages, cur.engine, cur.hasMore)
-                    }
+                // A stale picker refresh must never overwrite a confirmed change.
+                agentSettingsJob?.join()
+                if (!selection.patch.isEmpty) {
+                    val updated = repository.updateAgentSettings(selection.patch)
+                    lastAgentSettingsFetchMs = System.currentTimeMillis()
+                    _uiState.update { it.copy(agentSettings = updated) }
+                    settingsSaved = true
                 }
-                _uiState.update { it.copy(applyModelError = null) }
+                if (selection.engine != _uiState.value.engine) {
+                    val confirmed = repository.switchAgent(selection.engine)
+                    _uiState.update { it.copy(engine = confirmed.engine) }
+                    val cur = _uiState.value
+                    schedulePersistChatState(cur.messages, cur.engine, cur.hasMore)
+                }
+                onSuccess()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (pendingModelApplies <= 1) {
-                    _uiState.update {
-                        it.copy(
-                            engine = prevEngine,
-                            agentSettings = prevSettings,
-                            applyModelError = e.message ?: "Failed to update model settings",
-                        )
-                    }
+                val message = if (settingsSaved) {
+                    "Settings saved. Could not switch provider. Try again."
                 } else {
-                    _uiState.update {
-                        it.copy(applyModelError = e.message ?: "Failed to update model settings")
-                    }
+                    e.message ?: "Could not update model settings. Try again."
                 }
+                _uiState.update { it.copy(applyModelError = message) }
             } finally {
-                pendingModelApplies = (pendingModelApplies - 1).coerceAtLeast(0)
-                if (pendingModelApplies == 0) {
-                    _uiState.update { it.copy(applyingModel = false) }
-                }
+                _uiState.update { it.copy(applyingModel = false) }
             }
         }
     }

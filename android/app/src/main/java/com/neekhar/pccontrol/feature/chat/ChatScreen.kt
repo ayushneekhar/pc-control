@@ -1558,7 +1558,7 @@ fun ChatScreen(
             applying = state.applyingModel,
             applyError = state.applyModelError,
             onRetryLoad = { viewModel.refreshAgentSettings(force = true) },
-            onApply = viewModel::applyModelSelection,
+            onApply = { selection -> viewModel.applyModelSelection(selection) { showModelPicker = false } },
             onOpenAgentSettings = onOpenAgentSettings,
             onDismiss = { showModelPicker = false },
         )

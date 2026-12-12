@@ -831,7 +831,6 @@ class SettingsViewModel(
         val optimistic = current.copy(
             categories = current.categories.map { cat ->
                 if (cat.id != categoryId) cat
-                else if (channel == "telegram") cat.copy(telegram = enabled)
                 else cat.copy(app = enabled)
             },
         )

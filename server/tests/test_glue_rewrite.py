@@ -3,7 +3,7 @@
 - Unified chat-threads.json with seamless legacy migration
 - Native POST /pc/api/chat/wake + wake-pending.jsonl spool drain
 - Native POST /pc/api/chat/watch-thread (zero-TOCTOU SSE registration + run_settled & needs_input)
-- origin ('app'|'telegram'|'wake') & channel-aware delivery (FCM gating + SSE metadata)
+- origin ('app'|'wake') & channel-aware delivery (FCM push + SSE metadata)
 - T3OAuthExpiryWatcher (72h / 24h / 4h / expired deduped alerts)
 - Direct in-process server/usage.py (no tmux, no subprocess fork)
 """
@@ -210,32 +210,29 @@ class UnifiedThreadsOriginWakeWatchTests(unittest.TestCase):
                 wake_pending_file=spool,
             )
             try:
-                # 1. Telegram send -> records channel='telegram', suppresses FCM push
-                code, res = mgr.handle_send({"text": "hello from tg", "origin": "telegram"})
-                self.assertEqual(code, 202)
-                self.assertEqual(res["user_message"]["origin"], "telegram")
-                self.assertEqual(res["user_message"]["channel"], "telegram")
-                self.assertTrue(mgr.wait_idle(timeout=3.0))
-                self.assertEqual(len(notify.sent), 0)
-                self.assertEqual(mgr._read_last_channel(), "telegram")
+                # 1. Deprecated telegram origin is rejected cleanly
+                code, _ = mgr.handle_send({"text": "hello from tg", "origin": "telegram"})
+                self.assertEqual(code, 400)
 
-                # 2. Wake without explicit channel inherits last active channel ('telegram') and works on Claude too!
+                # 2. App send -> records channel='app', sends FCM push
+                code, ares = mgr.handle_send({"text": "hello from app", "origin": "app"})
+                self.assertEqual(code, 202)
+                self.assertEqual(ares["user_message"]["origin"], "app")
+                self.assertEqual(ares["user_message"]["channel"], "app")
+                self.assertTrue(mgr.wait_idle(timeout=3.0))
+                self.assertEqual(len(notify.sent), 1)
+                self.assertEqual(mgr._read_last_channel(), "app")
+
+                # 3. Wake without explicit channel defaults to 'app' and works on Claude too
                 eng_box[0] = "claude"
                 code, wres = mgr.handle_wake({"label": "ci-job", "exit_code": 0, "duration_s": 12.3, "output_tail": "all green"})
                 self.assertEqual(code, 202)
                 self.assertEqual(wres["engine"], "claude")
-                self.assertEqual(wres["channel"], "telegram")
+                self.assertEqual(wres["channel"], "app")
                 self.assertTrue(mgr.wait_idle(timeout=3.0))
                 self.assertEqual(len(cld.prompts), 1)
-                self.assertIn('<wake label="ci-job" exit_code="0" duration_s="12.3" channel="telegram">all green</wake>', cld.prompts[0])
-                self.assertEqual(len(notify.sent), 0)
-
-                # 3. App send -> records channel='app', sends FCM push
-                code, ares = mgr.handle_send({"text": "hello from app", "origin": "app"})
-                self.assertEqual(code, 202)
-                self.assertTrue(mgr.wait_idle(timeout=3.0))
-                self.assertEqual(len(notify.sent), 1)
-                self.assertEqual(mgr._read_last_channel(), "app")
+                self.assertIn('<wake label="ci-job" exit_code="0" duration_s="12.3" channel="app">all green</wake>', cld.prompts[0])
+                self.assertEqual(len(notify.sent), 2)
 
                 # 4. Spooled wake-pending.jsonl drains cleanly on demand
                 Path(spool).write_text(json.dumps({"label": "spooled-1", "note": "check logs"}) + "\n", encoding="utf-8")
@@ -243,7 +240,7 @@ class UnifiedThreadsOriginWakeWatchTests(unittest.TestCase):
                 self.assertEqual(drained, 1)
                 self.assertTrue(mgr.wait_idle(timeout=3.0))
                 self.assertEqual(Path(spool).read_text(encoding="utf-8"), "")
-                self.assertEqual(len(notify.sent), 2)
+                self.assertEqual(len(notify.sent), 3)
             finally:
                 mgr.stop()
 

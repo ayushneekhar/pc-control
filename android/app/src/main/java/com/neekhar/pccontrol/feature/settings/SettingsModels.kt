@@ -100,7 +100,6 @@ data class NotifCategory(
     val label: String,
     val description: String = "",
     val icon: String = "",
-    val telegram: Boolean = false,
     val app: Boolean = false,
     val channels: List<String>? = null,
 )
@@ -113,7 +112,6 @@ data class NotifChannelStatus(
 
 @Serializable
 data class NotifChannels(
-    val telegram: NotifChannelStatus = NotifChannelStatus(),
     val app: NotifChannelStatus = NotifChannelStatus(),
 )
 
@@ -255,21 +253,13 @@ fun keyringStatusSummary(status: KeyringStatus?, hasSaved: Boolean): String = wh
  */
 fun notifRoutingSummary(settings: NotifSettings?): String {
     if (settings == null) return "Loading…"
-    val tgOn = settings.masters["telegram"] == true
     val appOn = settings.masters["app"] == true
-    val activeChannels = buildList {
-        if (tgOn) add("Telegram")
-        if (appOn) add("App")
-    }
-    if (activeChannels.isEmpty()) return "Muted"
-    val enabledCategories = settings.categories.count { cat ->
-        (tgOn && cat.telegram && (cat.channels == null || "telegram" in cat.channels)) ||
-            (appOn && cat.app)
-    }
+    if (!appOn) return "Muted"
+    val enabledCategories = settings.categories.count { it.app }
     return if (settings.categories.isNotEmpty()) {
-        "${activeChannels.joinToString(" · ")} · $enabledCategories/${settings.categories.size} categories"
+        "App · $enabledCategories/${settings.categories.size} categories"
     } else {
-        activeChannels.joinToString(" · ")
+        "App"
     }
 }
 

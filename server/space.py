@@ -3,7 +3,7 @@
 Reuses ~/tools/localagent/watched.py's safety invariants (mount check, path containment,
 hardlink/inode verification, unmonitor-before-delete, torrent copy cleanup, Jellyfin refresh,
 and Seerr availability sync) so deleting from the phone app has the exact same guarantees as
-Telegram /watched.
+the CLI tool.
 """
 import concurrent.futures
 import os

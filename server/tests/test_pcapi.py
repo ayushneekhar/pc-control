@@ -207,107 +207,89 @@ class PushTests(unittest.TestCase):
         self.assertEqual(p.q.qsize(), 0)
 
 
-class FakeTelegram(BaseHTTPRequestHandler):
-    """Bot API sendMessage/sendPhoto. Records (method, fields, has_photo)."""
-    log, fail = [], [0]
-
-    def log_message(self, *a): pass
-
-    def do_POST(self):
-        body = self.rfile.read(int(self.headers["Content-Length"]))
-        method = self.path.rsplit("/", 1)[1]
-        fields, photo = {}, None
-        for part in body.split(b"--" + self.headers["Content-Type"].split("boundary=")[1].encode()):
-            head, _, val = part.partition(b"\r\n\r\n")
-            if b'name="' not in head: continue
-            name = head.split(b'name="')[1].split(b'"')[0].decode()
-            val = val[:-2]
-            if name == "photo": photo = val
-            else: fields[name] = val.decode()
-        self.log.append((method, fields, photo, self.path.split("/")[1]))
-        if self.fail[0]:
-            self.fail[0] -= 1
-            b = b'{"ok":false,"description":"Bad Gateway"}'
-            self.send_response(502)
-        else:
-            b = b'{"ok":true,"result":{}}'
-            self.send_response(200)
-        self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
-
-
 JPEG = b"\xff\xd8\xff\xe0" + b"0" * 100
 
 
 class RouterTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tg = ThreadingHTTPServer(("127.0.0.1", 0), FakeTelegram)
-        threading.Thread(target=cls.tg.serve_forever, daemon=True).start()
         cls.dir = tempfile.mkdtemp()
-        cls.tok = os.path.join(cls.dir, "tok")
-        with open(cls.tok, "w") as f: f.write("123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ_abc\n")
 
     def setUp(self):
-        FakeTelegram.log.clear(); FakeTelegram.fail[0] = 0
         self.data = tempfile.mkdtemp(dir=self.dir)
         self.push = FakePush()
-        self.n = pcapi.Notify(self.push, data_dir=self.data, tg_api=f"http://127.0.0.1:{self.tg.server_address[1]}",
-                              token_file=self.tok, chat="42")
+        self.n = pcapi.Notify(self.push, data_dir=self.data)
 
-    def test_defaults_match_previous_behaviour(self):
+    def test_defaults_match_app_only_behaviour(self):
         s = self.n.settings()
-        self.assertEqual(s["masters"], {"telegram": True, "app": True})
-        d = {c["id"]: (c["telegram"], c["app"]) for c in s["categories"]}
-        for cat in ("cats", "grabbed", "available", "problems", "qwen_done", "system"): self.assertTrue(d[cat][0], cat)
-        for cat in ("root", "results", "other"): self.assertEqual(d[cat], (False, True), cat)
-        self.assertTrue(s["channels"]["telegram"]["configured"])
+        self.assertEqual(s["masters"], {"app": True})
+        d = {c["id"]: c["app"] for c in s["categories"]}
+        for cat in ("cats", "grabbed", "available", "qwen_done"):
+            self.assertFalse(d[cat], cat)
+        for cat in ("problems", "system", "root", "results", "other"):
+            self.assertTrue(d[cat], cat)
+        self.assertNotIn("telegram", s["channels"])
+        self.assertTrue(s["channels"]["app"]["configured"])
+
+    def test_ignores_legacy_telegram_keys_in_persisted_json(self):
+        with open(os.path.join(self.data, "notify-settings.json"), "w") as f:
+            json.dump({
+                "masters": {"telegram": True, "app": True},
+                "categories": {
+                    "system": {"telegram": False, "app": False},
+                    "cats": {"telegram": True, "app": True},
+                },
+            }, f)
+        n = pcapi.Notify(self.push, data_dir=self.data)
+        s = n.settings()
+        self.assertEqual(s["masters"], {"app": True})
+        self.assertEqual(n.wants("system"), {"app": False})
+        self.assertEqual(n.wants("cats"), {"app": True})
 
     def test_routes_per_category_and_masters(self):
         code, r = self.n.send("system", "Backup failed", "disk full")
-        self.assertEqual((code, r["telegram"], r["app"]), (200, "sent", "queued"))
-        self.assertEqual(FakeTelegram.log[-1][:2], ("sendMessage", {"chat_id": "42", "text": "Backup failed\ndisk full"}))
+        self.assertEqual((code, r["app"]), (200, "queued"))
+        self.assertNotIn("telegram", r)
         self.assertEqual(self.push.sent[-1][1:3], ("Backup failed", "disk full"))
         self.assertEqual(self.push.sent[-1][3]["cat"], "system")
         # per-category toggle
-        self.assertEqual(self.n.update({"categories": {"system": {"telegram": False}}})[0], 200)
+        self.assertEqual(self.n.update({"categories": {"system": {"app": False}}})[0], 200)
         code, r = self.n.send("system", "x")
-        self.assertEqual((r["telegram"], r["app"]), ("off", "queued"))
+        self.assertEqual(r["app"], "off")
         # master off beats category on
         self.n.update({"masters": {"app": False}})
         self.assertEqual(self.n.send("problems", "x")[1]["app"], "off")
         # persisted
-        n2 = pcapi.Notify(self.push, data_dir=self.data, token_file=self.tok, chat="42")
-        self.assertEqual(n2.wants("system"), {"telegram": False, "app": False})
-        self.assertEqual(n2.wants("cats"), {"telegram": True, "app": False})
+        n2 = pcapi.Notify(self.push, data_dir=self.data)
+        self.assertEqual(n2.wants("system"), {"app": False})
+        self.assertEqual(n2.wants("cats"), {"app": False})
 
     def test_validation(self):
         self.assertEqual(self.n.update({"categories": {"nope": {"app": True}}})[0], 400)
         self.assertEqual(self.n.update({"categories": {"cats": {"app": "yes"}}})[0], 400)
         self.assertEqual(self.n.update({"masters": {"sms": True}})[0], 400)
+        self.assertEqual(self.n.update({"masters": {"telegram": True}})[0], 400)
         self.assertEqual(self.n.send("nope", "t")[0], 400)
         self.assertEqual(self.n.send("cats", "")[0], 400)
         self.assertEqual(self.n.send("cats", "t", image=b"not an image")[0], 400)
         self.assertEqual(self.n.send("cats", "t", link="javascript:alert(1)")[0], 400)
+        self.assertEqual(self.n.test("telegram")[0], 400)
 
-    def test_photo_goes_to_telegram_as_photo_and_app_gets_image_url(self):
+    def test_photo_app_gets_image_url(self):
         self.n.update({"categories": {"cats": {"app": True}}})
-        code, r = self.n.send("cats", "🐱 Cat at Hall", telegram_text="🐱 Cat at Hall (91%)", image=JPEG)
+        code, r = self.n.send("cats", "🐱 Cat at Hall", image=JPEG)
         self.assertEqual(code, 200)
-        method, fields, photo, _ = FakeTelegram.log[-1]
-        self.assertEqual((method, fields["caption"], photo), ("sendPhoto", "🐱 Cat at Hall (91%)", JPEG))
         extra = self.push.sent[-1][3]
         self.assertEqual(extra["image"], f"/pc/api/notify/image/{r['id']}")
         self.assertEqual(self.n.image(r["id"]), JPEG)
         self.assertIsNone(self.n.image("../../etc/passwd"))
 
-    def test_sighting_cam_and_ts_ride_in_the_app_push_only(self):
+    def test_sighting_cam_and_ts_ride_in_the_app_push(self):
         self.n.update({"categories": {"cats": {"app": True}}})
         code, r = self.n.send("cats", "🐱 Cat at Bowl", "Confidence 91%", image=JPEG, cam="cat3", ts=1700000000123)
         self.assertEqual(code, 200)
         extra = self.push.sent[-1][3]
         self.assertEqual((extra["cat"], extra["cam"], extra["ts"]), ("cats", "cat3", 1700000000123))
-        # Telegram is unchanged: the caption never carries the replay metadata
-        self.assertEqual(FakeTelegram.log[-1][1]["caption"], "🐱 Cat at Bowl\nConfidence 91%")
 
     def test_bad_sighting_extras_are_dropped_without_failing_the_alert(self):
         self.n.update({"categories": {"cats": {"app": True}}})
@@ -319,36 +301,15 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(self.n.send("cats", "Cat", ts=-5)[0], 200)
         self.assertNotIn("ts", self.push.sent[-1][3])
 
-    def test_telegram_failure_is_502_and_token_never_leaks(self):
-        FakeTelegram.fail[0] = 2
-        code, r = self.n.send("system", "Backup failed")
-        self.assertEqual(code, 502)
-        self.assertFalse(r["ok"])
-        self.assertNotIn("ABCDEFGHIJ", json.dumps(r))
-        self.assertEqual(r["app"], "queued")            # the app push still went out
-
-    def test_missing_token_is_502(self):
-        n = pcapi.Notify(self.push, data_dir=self.data, token_file=os.path.join(self.dir, "missing"), chat="42")
-        self.assertEqual(n.send("system", "x")[0], 502)
-        self.assertFalse(n.settings()["channels"]["telegram"]["configured"])
-
-    def test_root_events_respect_categories_and_never_carry_the_command(self):
+    def test_root_events_respect_categories(self):
         req = {"id": "ab" * 8, "argv": ["/usr/bin/apt", "SECRET-PKG"], "reason": "install ffmpeg",
                "status": "pending", "expires": int(time.time()) + 180}
         self.n.on_root_event("request", req)
         self.assertEqual(self.push.root[-1][0], "request")
-        time.sleep(0.2)
-        self.assertEqual(FakeTelegram.log, [])          # Telegram is off for root approvals by default
-        self.n.update({"categories": {"root": {"telegram": True, "app": False}}})
+        self.n.update({"categories": {"root": {"app": False}}})
         self.push.root.clear()
         self.n.on_root_event("request", req)
-        for _ in range(50):
-            if FakeTelegram.log: break
-            time.sleep(0.05)
         self.assertEqual(self.push.root, [])
-        text = FakeTelegram.log[-1][1]["text"]
-        self.assertIn("install ffmpeg", text)
-        self.assertNotIn("SECRET-PKG", text)
         self.n.on_root_event("update", {**req, "status": "denied"})     # dismissals still reach the app
         self.assertEqual(self.push.root[-1][0], "update")
 
@@ -545,12 +506,11 @@ class DownloadsTests(unittest.TestCase):
 class LiveCategoryTests(unittest.TestCase):
     def setUp(self):
         self.push = FakePush()
-        self.n = pcapi.Notify(self.push, data_dir=tempfile.mkdtemp(), token_file="/nonexistent", chat="")
+        self.n = pcapi.Notify(self.push, data_dir=tempfile.mkdtemp())
 
     def test_app_only_default_on(self):
         c = next(x for x in self.n.settings()["categories"] if x["id"] == "live")
-        self.assertEqual((c["telegram"], c["app"], c["channels"]), (False, True, ["app"]))
-        self.assertEqual(self.n.update({"categories": {"live": {"telegram": True}}})[0], 400)
+        self.assertEqual((c["app"], c["channels"]), (True, ["app"]))
         self.assertEqual(self.n.send("live", "x")[0], 400)               # not a message category
 
     def test_kick_sends_one_high_priority_data_push_without_names_and_respects_switches(self):
@@ -581,9 +541,8 @@ class DownloadsHttpTests(unittest.TestCase):
                      pcapi.LOWSPACE)
         pcapi.LOWSPACE = os.path.join(cls.dir, "none.py")   # setUp writes a stand-in per test
         pcapi.PUSH = FakePush()
-        pcapi.NOTIFY = pcapi.Notify(pcapi.PUSH, data_dir=cls.dir, token_file="/nonexistent", chat="")
+        pcapi.NOTIFY = pcapi.Notify(pcapi.PUSH, data_dir=cls.dir)
         pcapi.DOWNLOADS = pcapi.Downloads(f"http://127.0.0.1:{cls.qbt.server_address[1]}", "admin", pw, {}, cls.dir)
-        pcapi.NOTIFY.update({"categories": {"grabbed": {"telegram": False}}})   # no Telegram in these tests
         pcapi.HOOK_SECRET_FILE = os.path.join(cls.dir, "hook-secret")
         with open(pcapi.HOOK_SECRET_FILE, "w") as f: f.write("s" * 40)
         pcapi.ALLOWED_LOGINS = {"me@example.com"}
@@ -809,10 +768,9 @@ class HealthTests(unittest.TestCase):
         self.assertIn("Jellyfin unavailable", titles)
 
     def test_category_is_available_and_appears_in_settings(self):
-        n = pcapi.Notify(FakePush(), data_dir=tempfile.mkdtemp(), token_file="/nonexistent", chat="")
+        n = pcapi.Notify(FakePush(), data_dir=tempfile.mkdtemp())
         c = next(x for x in n.settings()["categories"] if x["id"] == "service_down")
-        self.assertEqual((c["telegram"], c["app"]), (True, True))
-        n.update({"categories": {"service_down": {"telegram": False}}})
+        self.assertTrue(c["app"])
         self.assertEqual(n.send("service_down", "x")[0], 200)
 
 
@@ -2629,8 +2587,7 @@ class LocalTokenTests(unittest.TestCase):
             with open(hook_file, "w") as f:
                 f.write("h" * 40 + "\n")
             fake_push = FakePush()
-            fake_notify = pcapi.Notify(fake_push, data_dir=d, token_file="/nonexistent", chat="")
-            fake_notify.update({"categories": {"grabbed": {"telegram": False}}})
+            fake_notify = pcapi.Notify(fake_push, data_dir=d)
             srv = pcapi.Server(("127.0.0.1", 0), pcapi.H)
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             base = f"http://127.0.0.1:{srv.server_address[1]}"

@@ -24,14 +24,14 @@ class FakeNotify:
     def __init__(self):
         self.sent = []
 
-    def send(self, cat, title, body="", telegram_text=None, image=None, link=None, cam=None, ts=None):
+    def send(self, cat, title, body="", image=None, link=None, cam=None, ts=None):
         self.sent.append({
             "category": cat,
             "title": title,
             "body": body,
             "link": link,
         })
-        return 200, {"ok": True, "category": cat, "id": "deadbeef12345678", "app": "queued", "telegram": "off"}
+        return 200, {"ok": True, "category": cat, "id": "deadbeef12345678", "app": "queued"}
 
 
 class FakeSeerr:

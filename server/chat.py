@@ -95,8 +95,8 @@ CODEX_SETTINGS_FILE = os.environ.get(
 AGENT_WORKDIR = os.environ.get("PCAPI_AGENT_WORKDIR", os.path.join(HOME, "agent"))
 
 VALID_ENGINES = ("claude", "gemini", "kiro", "codex")
-VALID_ORIGINS = ("app", "telegram", "wake")
-VALID_CHANNELS = ("app", "telegram")
+VALID_ORIGINS = ("app", "wake")
+VALID_CHANNELS = ("app",)
 MAX_TEXT_LEN = 32000
 MAX_CLIENT_ID_LEN = 128
 MAX_REPLY_SNIPPET_LEN = 240
@@ -149,7 +149,7 @@ CLAUDE_T3_BOOTSTRAP = (
     "[System context: You are Ayush's PC Agent (workspace ~/agent). "
     "Read ~/agent/CLAUDE.md and ~/agent/NOTES.md for your rules and notes. "
     "Keep replies concise and clean Markdown. Your final reply is automatically "
-    "routed to whichever channel Ayush messaged from (PC Control Chat or Telegram).]"
+    "routed to PC Control Chat.]"
 )
 KIRO_T3_BOOTSTRAP = CLAUDE_T3_BOOTSTRAP
 CODEX_T3_BOOTSTRAP = CLAUDE_T3_BOOTSTRAP
@@ -2319,8 +2319,6 @@ def format_t3_activity_item(
         if isinstance(parsed, dict):
             tname = str(parsed.get("toolName") or parsed.get("name") or "").strip()
             if tname:
-                if is_telegram_tool(tname):
-                    return None
                 tinput = parsed.get("input")
                 if not isinstance(tinput, dict):
                     tinput = parsed.get("arguments") if isinstance(parsed.get("arguments"), dict) else {}
@@ -2330,8 +2328,6 @@ def format_t3_activity_item(
                 )
 
     if title:
-        if is_telegram_tool(title):
-            return None
         op_match = _TITLE_FILE_OP_RE.match(title)
         if op_match:
             verb = op_match.group(1).lower()
@@ -5264,12 +5260,6 @@ def describe_claude_tool(
     return _truncate_inline(name, max_len) if name else "running tool"
 
 
-def is_telegram_tool(tool_name: str) -> bool:
-    """Return True for Telegram reply/edit/react/channel tools that must not appear as steps."""
-    return "telegram" in (tool_name or "").lower()
-
-
-
 # ---------------------------------------------------------------- T3 Run Event Watcher
 
 
@@ -6744,7 +6734,7 @@ class ChatManager:
         push_preview = clean_text or _attachment_summary(media_attachments)
         pushed = (
             self._push_reply(label, push_preview, is_error=False)
-            if (push and eff_channel != "telegram")
+            if push
             else False
         )
         return pub, pushed
@@ -7579,7 +7569,7 @@ class ChatManager:
         engine = job["engine"]
         user_id: str | None = job.get("user_id")
         origin = str(job.get("origin") or "app")
-        channel = str(job.get("channel") or ("telegram" if origin == "telegram" else "app"))
+        channel = str(job.get("channel") or "app")
         text = job["text"]
         fresh = bool(job.get("fresh", False))
         attachments = job.get("attachments") or []
@@ -8172,7 +8162,7 @@ class ChatManager:
                         "ts": int(now_ts),
                     },
                 )
-                if push_fcm and channel != "telegram":
+                if push_fcm:
                     push_preview = clean_txt or _attachment_summary(bubble_atts)
                     self._push_reply(label, push_preview, is_error=False)
                 return True
@@ -8274,7 +8264,7 @@ class ChatManager:
                         msg_rec["htmlRenders"] = final_html_renders
                     self.store.append_memory(msg_rec)
                     push_preview = reply or _attachment_summary(reply_attachments) or "(no response)"
-                    job["_post_persist"] = (msg_rec, label, push_preview, False, channel != "telegram")
+                    job["_post_persist"] = (msg_rec, label, push_preview, False, True)
         except Exception as exc:
             if job.get("stopped") or job.get("cancelled"):
                 msg_rec = None
@@ -8297,7 +8287,7 @@ class ChatManager:
                 if final_progress is not None:
                     msg_rec["progress"] = final_progress
                 self.store.append_memory(msg_rec)
-                job["_post_persist"] = (msg_rec, f"{label} · Error", err, True, channel != "telegram")
+                job["_post_persist"] = (msg_rec, f"{label} · Error", err, True, True)
         finally:
             job_finished.set()
             with progress_lock:
@@ -8744,11 +8734,11 @@ class ChatManager:
         raw_origin = body.get("origin")
         if raw_origin is None:
             origin = "app"
-        elif isinstance(raw_origin, str) and raw_origin.strip().lower() in ("app", "telegram"):
-            origin = raw_origin.strip().lower()
+        elif isinstance(raw_origin, str) and raw_origin.strip().lower() == "app":
+            origin = "app"
         else:
-            return 400, {"error": "origin must be 'app' or 'telegram'"}
-        channel = "telegram" if origin == "telegram" else "app"
+            return 400, {"error": "origin must be 'app'"}
+        channel = "app"
 
         raw_mode = body.get("mode")
         if raw_mode is None or (isinstance(raw_mode, str) and not raw_mode.strip()):
@@ -9536,7 +9526,7 @@ class ChatManager:
         elif isinstance(raw_channel, str) and raw_channel.strip().lower() in VALID_CHANNELS:
             channel = raw_channel.strip().lower()
         else:
-            return 400, {"error": "channel must be 'app' or 'telegram'"}
+            return 400, {"error": "channel must be 'app'"}
 
         if isinstance(raw_text, str) and raw_text.strip() and not label:
             prompt = raw_text.strip()
@@ -9671,7 +9661,7 @@ class ChatManager:
         channel: str | None = None
         if raw_channel is not None:
             if not isinstance(raw_channel, str) or raw_channel.strip().lower() not in VALID_CHANNELS:
-                return 400, {"error": "channel must be 'app' or 'telegram'"}
+                return 400, {"error": "channel must be 'app'"}
             channel = raw_channel.strip().lower()
         raw_engine = body.get("engine")
         engine: str | None = None

@@ -41,8 +41,8 @@ the app with a hardware-backed biometric signature over the tailnet.
   cleanup & Google Drive offload (`Space`), and live qBittorrent / Radarr / Sonarr transfer views.
 - **Root**: biometric root-approval inbox showing the exact resolved command, reason, timeout, and
   script snapshot hash, with **Approve (biometric)** and **Deny** actions plus execution history.
-- **Settings**: root-approval device enrollment, **Notifications** router (per-category Telegram /
-  App switches), push registration status & test buttons, **Agent Usage** & **AgentView** rules,
+- **Settings**: root-approval device enrollment, **Notifications** router (per-category App
+  switches), push registration status & test buttons, **Agent Usage** & **AgentView** rules,
   connection configuration, and **App updates** (GitHub Releases primary with automatic Tailnet
   mirror fallback, SHA-256 verification, and in-app APK installer).
 
@@ -50,22 +50,22 @@ the app with a hardware-backed biometric signature over the tailnet.
 
 ## Notification Router & FCM
 
-`pc-api` routes every unsolicited alert across **Telegram** and **App (FCM)** with per-category and
+`pc-api` routes every unsolicited alert to the **App (FCM)** with per-category and
 master switches stored in `~/.local/share/pc-control/notify-settings.json`.
 
-| Category | Sent by | Telegram | App |
-|---|---|---|---|
-| Cat alerts (photo in Telegram, big picture in app) | `catdetect` | on | off |
-| Download started | Radarr/Sonarr webhook (On Grab) | on | off |
-| Available to watch | Seerr webhook (media available) | on | off |
-| Download problems | Seerr / Radarr / Sonarr / import-watch | on | on |
-| Qwen downloads finished | qBittorrent hook `notify_done.py` | on | off |
-| Backups & system alerts | `config-backup`, `kernel-fix-watch`, `rec-digest` | on | on |
-| Service down | `pc-api` unit watcher | on | on |
-| Root approvals | `rootd` via `pc-api` | off | on |
-| Command results | `rootd` via `pc-api` | off | on |
-| Other messages | `/pc/api/notify` | off | on |
-| Live download progress | Radarr/Sonarr Grab webhook, Qwen downloads | — (app only) | on |
+| Category | Sent by | App |
+|---|---|---|
+| Cat alerts (big picture in app) | `catdetect` | off |
+| Download started | Radarr/Sonarr webhook (On Grab) | off |
+| Available to watch | Seerr webhook (media available) | off |
+| Download problems | Seerr / Radarr / Sonarr / import-watch | on |
+| Qwen downloads finished | qBittorrent hook `notify_done.py` | off |
+| Backups & system alerts | `config-backup`, `kernel-fix-watch`, `rec-digest` | on |
+| Service down | `pc-api` unit watcher | on |
+| Root approvals | `rootd` via `pc-api` | on |
+| Command results | `rootd` via `pc-api` | on |
+| Other messages | `/pc/api/notify` | on |
+| Live download progress | Radarr/Sonarr Grab webhook, Qwen downloads | on |
 
 - **FCM**: data-only, high-priority messages sent via FCM HTTP v1 using
   `~/.config/pc-control/fcm-service-account.json` (never committed). Images (cat alerts, posters)

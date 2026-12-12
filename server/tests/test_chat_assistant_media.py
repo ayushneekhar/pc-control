@@ -310,64 +310,6 @@ class ChatAssistantMediaTests(unittest.TestCase):
         finally:
             mgr.stop()
 
-    def test_tg_adapter_compatibility_with_chat_py_media_output(self):
-        tg_path = Path.home() / "tools" / "gemini-agent" / "tg_adapter.py"
-        if not tg_path.is_file():
-            self.skipTest("tg_adapter.py not present")
-
-        spec = importlib.util.spec_from_file_location("tg_adapter_compat", tg_path)
-        self.assertIsNotNone(spec)
-        tg_mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(tg_mod)
-
-        img = self.root / "boot.png"
-        img.write_bytes(PNG_BYTES)
-        pdf = self.root / "summary.pdf"
-        pdf.write_bytes(PDF_BYTES)
-
-        reply = (
-            "**Booted Android 14!**\n\n"
-            f"![Android 14]({img})\n\n"
-            f"SEND_FILE: {img}\n"
-            f"SEND_FILE: {pdf}"
-        )
-        mgr, asst, _ = self._run_reply(reply, origin="telegram")
-
-        class _FakeTg:
-            def __init__(self) -> None:
-                self.texts: list[str] = []
-                self.uploads: list[tuple[bytes, str, str]] = []
-
-            def send_formatted(self, _chat_id, text):
-                self.texts.append(text)
-
-            def send_bytes(self, _chat_id, data, filename, mime_type=""):
-                self.uploads.append((data, filename, mime_type))
-
-            def send_file(self, _chat_id, fp):
-                self.uploads.append((Path(fp).read_bytes(), Path(fp).name, ""))
-
-        class _LocalApiBridge:
-            def get_bytes(self, path: str, timeout: float = 60.0):
-                m = re.fullmatch(r"/pc/api/chat/file/([0-9a-f]{16})", path)
-                assert m is not None, f"unexpected path {path}"
-                served = mgr.handle_get_file(m.group(1))
-                assert served is not None
-                data, mime, name = served
-                return data, name, mime
-
-        fake_tg = _FakeTg()
-        adapter = tg_mod.TgAdapter(fake_tg, _LocalApiBridge(), ["855332008"])
-        adapter.deliver_sse_event("message", {"message": asst, "running": False})
-
-        # Telegram text has clean body, no raw Markdown image tag and no SEND_FILE
-        self.assertEqual(fake_tg.texts, ["**Booted Android 14!**"])
-        # Telegram received BOTH files (pdf from attachments + boot.png from inline chat file), zero duplicates
-        self.assertEqual(len(fake_tg.uploads), 2)
-        uploaded_by_name = {name: (data, mime) for data, name, mime in fake_tg.uploads}
-        self.assertEqual(uploaded_by_name["boot.png"], (PNG_BYTES, "image/png"))
-        self.assertEqual(uploaded_by_name["summary.pdf"], (PDF_BYTES, "application/pdf"))
-
 
 if __name__ == "__main__":
     unittest.main()

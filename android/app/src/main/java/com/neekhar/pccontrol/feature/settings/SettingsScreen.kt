@@ -846,7 +846,6 @@ private fun NotificationRoutingCard(
         }
 
         if (settings != null) {
-            val tgMaster = settings.masters["telegram"] == true
             val appMaster = settings.masters["app"] == true
 
             HorizontalDivider(
@@ -855,7 +854,7 @@ private fun NotificationRoutingCard(
                 thickness = 0.5.dp,
             )
 
-            // Column headers + master row aligned to the same 2-column grid
+            // Column header
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -863,26 +862,17 @@ private fun NotificationRoutingCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "Channel",
+                    text = "Category",
                     color = colors.textFaint,
                     style = type.micro,
                     modifier = Modifier.weight(1f),
                 )
                 Text(
-                    text = if (settings.channels.telegram.configured) "Telegram" else "Telegram · off",
+                    text = if (settings.channels.app.configured) "App" else "App · off",
                     color = colors.textFaint,
                     style = type.micro,
                     textAlign = TextAlign.Center,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.width(68.dp),
-                )
-                Text(
-                    text = "App",
-                    color = colors.textFaint,
-                    style = type.micro,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.width(52.dp),
+                    modifier = Modifier.width(56.dp),
                 )
             }
 
@@ -900,18 +890,7 @@ private fun NotificationRoutingCard(
                     modifier = Modifier.weight(1f),
                 )
                 Box(
-                    modifier = Modifier.width(68.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    CompactCheckToggle(
-                        checked = tgMaster,
-                        dimmed = !settings.channels.telegram.configured,
-                        contentDescription = "Telegram notifications",
-                        onToggle = { onToggleMaster("telegram", !tgMaster) },
-                    )
-                }
-                Box(
-                    modifier = Modifier.width(52.dp),
+                    modifier = Modifier.width(56.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     CompactCheckToggle(
@@ -923,7 +902,7 @@ private fun NotificationRoutingCard(
                 }
             }
 
-            // Per-category compact 2-column check table
+            // Per-category compact check table
             if (expanded && settings.categories.isNotEmpty()) {
                 settings.categories.forEach { cat ->
                     HorizontalDivider(
@@ -931,8 +910,7 @@ private fun NotificationRoutingCard(
                         color = colors.hairline,
                         thickness = 0.5.dp,
                     )
-                    val supportsTelegram = cat.channels == null || "telegram" in cat.channels
-                    val anyActive = (supportsTelegram && cat.telegram && tgMaster) || (cat.app && appMaster)
+                    val isActive = cat.app && appMaster
 
                     Row(
                         modifier = Modifier
@@ -943,33 +921,14 @@ private fun NotificationRoutingCard(
                     ) {
                         Text(
                             text = cat.label,
-                            color = if (anyActive) colors.text else colors.textDim,
+                            color = if (isActive) colors.text else colors.textDim,
                             style = type.body,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
                         Box(
-                            modifier = Modifier.width(68.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            if (supportsTelegram) {
-                                CompactCheckToggle(
-                                    checked = cat.telegram,
-                                    dimmed = !tgMaster,
-                                    contentDescription = "${cat.label} Telegram",
-                                    onToggle = { onToggleCategory(cat.id, "telegram", !cat.telegram) },
-                                )
-                            } else {
-                                Text(
-                                    text = "—",
-                                    color = colors.textFaint,
-                                    style = type.caption,
-                                )
-                            }
-                        }
-                        Box(
-                            modifier = Modifier.width(52.dp),
+                            modifier = Modifier.width(56.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             CompactCheckToggle(

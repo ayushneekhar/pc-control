@@ -122,8 +122,7 @@ class PublicApiAuthAndProxyTests(unittest.TestCase):
         up_base = f"http://127.0.0.1:{self.upstream.server_address[1]}"
 
         self.fake_push = _FakePush()
-        self.fake_notify = pcapi.Notify(self.fake_push, data_dir=self.tmp.name, token_file="/nonexistent", chat="")
-        self.fake_notify.update({"categories": {"grabbed": {"telegram": False}}})
+        self.fake_notify = pcapi.Notify(self.fake_push, data_dir=self.tmp.name)
 
         self.srv = pcapi.Server(("127.0.0.1", 0), pcapi.H)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()

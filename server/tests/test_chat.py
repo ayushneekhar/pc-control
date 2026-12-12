@@ -967,11 +967,12 @@ class ChatHttpAndScopeIsolationTests(unittest.TestCase):
     def test_chat_notification_category_defaults_and_pccontrol_link(self):
         s = pcapi.NOTIFY.settings()
         row = next(c for c in s["categories"] if c["id"] == "chat")
-        self.assertEqual((row["telegram"], row["app"]), (False, True))
+        self.assertTrue(row["app"])
+        self.assertNotIn("telegram", row)
         # Verify pccontrol://chat link is accepted by Notify.send
         code, res = pcapi.NOTIFY.send("chat", "Gemini", "Reply preview", link="pccontrol://chat")
         self.assertEqual(code, 200)
-        self.assertEqual(res["telegram"], "off")
+        self.assertNotIn("telegram", res)
 
     def test_chat_upload_download_size_limit_and_send_with_attachments(self):
         cf_headers = {
@@ -1140,8 +1141,6 @@ class ClaudeStreamProgressTests(unittest.TestCase):
         self.assertEqual(chat_mod.describe_claude_tool("Bash", {"command": "git status"}), "running `git status`")
         self.assertEqual(chat_mod.describe_claude_tool("Read", {"file_path": "/home/u/NOTES.md"}), "reading NOTES.md")
         self.assertNotIn("SECRET", chat_mod.describe_claude_tool("Edit", {"file_path": "/a/b.py", "new_string": "SECRET"}))
-        self.assertTrue(chat_mod.is_telegram_tool("mcp__plugin_telegram_telegram__reply"))
-        self.assertFalse(chat_mod.is_telegram_tool("Bash"))
 
         hook_path = Path.home() / "tools" / "gemini-agent" / "claude-progress-hook"
         if hook_path.exists():
@@ -1453,17 +1452,6 @@ class T3ClaudeAndActivityProgressTests(unittest.TestCase):
                 }
             ),
             ("tool", "reading CLAUDE.md"),
-        )
-
-        # Telegram tools skipped
-        self.assertIsNone(
-            chat_mod.format_t3_activity_item(
-                {
-                    "type": "dynamic_tool",
-                    "title": "telegram reply",
-                    "text": json.dumps({"toolName": "mcp__telegram__reply", "input": {}}),
-                }
-            )
         )
 
     def test_t3_activity_progress_live_and_persisted_for_gemini_and_claude(self):
@@ -3518,13 +3506,13 @@ class T3RunChainAndUnsolicitedDeliveryTests(unittest.TestCase):
                     "text": "Direct T3 web UI reply",
                 },
             ],
-            "run-prov-tg": [
+            "run-prov-legacy": [
                 {
                     "position": 52,
-                    "messageId": "msg-prov-tg",
-                    "runId": "run-prov-tg",
+                    "messageId": "msg-prov-legacy",
+                    "runId": "run-prov-legacy",
                     "type": "assistant_message",
-                    "text": "Provider run while Telegram active",
+                    "text": "Provider run with stale last-channel file",
                 },
             ],
             "run-prov-app": [
@@ -3573,15 +3561,15 @@ class T3RunChainAndUnsolicitedDeliveryTests(unittest.TestCase):
         self.assertTrue(mgr.wait_idle(timeout=2.0))
         self.assertEqual(len(notify.calls), 1)
 
-        # 2. last-channel = telegram, provider-initiated run -> delivered with channel='telegram' (NO FCM push!).
+        # 2. Stale legacy last-channel = telegram gracefully falls back to channel='app' + FCM push!
         with open(self.last_channel_file, "w", encoding="utf-8") as f:
             json.dump({"channel": "telegram", "ts": 101.0}, f)
-        client.push_run_settled(tid, "run-prov-tg", "completed")
+        client.push_run_settled(tid, "run-prov-legacy", "completed")
         self.assertTrue(self._wait_for(lambda: len(mgr.store.get_messages()[0]) == 2))
         self.assertTrue(mgr.wait_idle(timeout=2.0))
         msgs, _ = mgr.store.get_messages()
-        self.assertEqual(msgs[1]["channel"], "telegram")
-        self.assertEqual(len(notify.calls), 1)
+        self.assertEqual(msgs[1]["channel"], "app")
+        self.assertEqual(len(notify.calls), 2)
 
         # 3. last-channel = app, provider-initiated run -> delivered with channel='app' + FCM push!
         with open(self.last_channel_file, "w", encoding="utf-8") as f:
@@ -3594,7 +3582,7 @@ class T3RunChainAndUnsolicitedDeliveryTests(unittest.TestCase):
         self.assertEqual(msgs[2]["text"], "Provider run while App active")
         self.assertEqual(msgs[2]["channel"], "app")
         self.assertNotIn("reply_to", msgs[2])
-        self.assertEqual(len(notify.calls), 2)
+        self.assertEqual(len(notify.calls), 3)
 
     def test_t3_client_stream_events_parses_sse_and_refreshes_401(self):
         """T3Client.stream_events sends SEP-3415 headers, refreshes 401 token, and yields SSE notifications."""
@@ -4845,10 +4833,10 @@ class DroppedReplyRegressionTests(unittest.TestCase):
         self.assertTrue(any(ev.get("run_id") == run214 for ev in released_events), released_events)
 
     def test_pcapi_restart_mid_turn_recovers_orphaned_run_on_shared_gemini_thread(self):
-        """After a pc-api restart mid-turn, a pc-api-submitted Gemini run is still delivered while Telegram runs stay skipped."""
+        """After a pc-api restart mid-turn, both an orphaned pc-api Gemini run and a direct T3 UI run are recovered."""
         tid = "mcp:gemini-restart-recover"
         run_app = f"run:thread:{tid}:ordinal:50"
-        run_tg = f"run:thread:{tid}:ordinal:51"
+        run_ext = f"run:thread:{tid}:ordinal:51"
         self._write_thread_file(self.gemini_thread_file, tid)
 
         # Instance 1 submits run_app and restarts before it completes.
@@ -4868,7 +4856,7 @@ class DroppedReplyRegressionTests(unittest.TestCase):
         del1 = chat_mod.T3DeliveryStateStore(self.delivery_path)
         del1.record_submitted(tid, run_app, user_id=u1["id"])
 
-        # Instance 2 starts fresh from disk and receives run_settled for both run_app and an external Telegram run_tg.
+        # Instance 2 starts fresh from disk and receives run_settled for both run_app and an external run_ext.
         client2 = _FakeEventStreamT3Client()
 
         def handler2(name, args):
@@ -4877,11 +4865,11 @@ class DroppedReplyRegressionTests(unittest.TestCase):
                     "items": [
                         {"position": 500, "runId": run_app, "type": "user_message", "text": "switched to 2.4 check now"},
                         {"position": 501, "messageId": "m-app-50", "runId": run_app, "type": "assistant_message", "text": "2.4 GHz link looks solid!"},
-                        {"position": 502, "runId": run_tg, "type": "user_message", "text": "telegram msg"},
-                        {"position": 503, "messageId": "m-tg-51", "runId": run_tg, "type": "assistant_message", "text": "Telegram reply"},
+                        {"position": 502, "runId": run_ext, "type": "user_message", "text": "external msg"},
+                        {"position": 503, "messageId": "m-ext-51", "runId": run_ext, "type": "assistant_message", "text": "External reply"},
                     ],
                     "recentRuns": [
-                        {"runId": run_tg, "ordinal": 51, "status": "completed"},
+                        {"runId": run_ext, "ordinal": 51, "status": "completed"},
                         {"runId": run_app, "ordinal": 50, "status": "completed"},
                     ],
                     "hasMore": False,
@@ -4910,7 +4898,7 @@ class DroppedReplyRegressionTests(unittest.TestCase):
         self.assertTrue(client2.stream_connected.wait(timeout=2.0))
 
         client2.push_run_settled(tid, run_app, "completed", cursor="c-50")
-        client2.push_run_settled(tid, run_tg, "completed", cursor="c-51")
+        client2.push_run_settled(tid, run_ext, "completed", cursor="c-51")
 
         self.assertTrue(
             self._wait_for(lambda: len([m for m in mgr2.store.get_messages()[0] if m.get("role") == "assistant"]) == 2),
@@ -4924,7 +4912,7 @@ class DroppedReplyRegressionTests(unittest.TestCase):
         self.assertEqual(len(asst), 2)
         self.assertEqual(asst[0]["text"], "2.4 GHz link looks solid!")
         self.assertEqual(asst[0]["reply_to"], "u-before-restart")
-        self.assertEqual(asst[1]["text"], "Telegram reply")
+        self.assertEqual(asst[1]["text"], "External reply")
 
     def test_stale_cached_position_and_newest_first_fallback_never_drops_reply(self):
         """Stale high cached_pos falls back strictly by runId and sorts newest-first items chronologically."""

@@ -69,20 +69,20 @@ class SettingsFormattersTest {
         assertEquals("Loading…", notifRoutingSummary(null))
 
         val muted = NotifSettings(
-            masters = mapOf("telegram" to false, "app" to false),
-            categories = listOf(NotifCategory(id = "root", label = "Root", telegram = true, app = true)),
+            masters = mapOf("app" to false),
+            categories = listOf(NotifCategory(id = "root", label = "Root", app = true)),
         )
         assertEquals("Muted", notifRoutingSummary(muted))
 
-        val both = NotifSettings(
-            masters = mapOf("telegram" to true, "app" to true),
+        val active = NotifSettings(
+            masters = mapOf("app" to true),
             categories = listOf(
-                NotifCategory(id = "root", label = "Root", telegram = true, app = true),
-                NotifCategory(id = "cats", label = "Cats", telegram = false, app = false),
-                NotifCategory(id = "chat", label = "Chat", telegram = false, app = true, channels = listOf("app")),
+                NotifCategory(id = "root", label = "Root", app = true),
+                NotifCategory(id = "cats", label = "Cats", app = false),
+                NotifCategory(id = "chat", label = "Chat", app = true, channels = listOf("app")),
             ),
         )
-        assertEquals("Telegram · App · 2/3 categories", notifRoutingSummary(both))
+        assertEquals("App · 2/3 categories", notifRoutingSummary(active))
     }
 
     @Test

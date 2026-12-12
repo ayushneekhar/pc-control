@@ -20,14 +20,13 @@ POST /pc/api/push/register            {token, name}: store the phone's FCM token
 POST /pc/api/push/unregister          {token}
 GET  /pc/api/push/status?token=...    {configured, registered, devices}
 POST /pc/api/push/test                {token?}: send a test notification through FCM now, report per-token results
-POST /pc/api/notify                   {category, title, body, telegram_text?, image_b64?, link?, cam?, ts?}: the
-                                      notification router: sends to Telegram (Qwen bot) and/or the app (FCM) per
-                                      category settings. cam/ts (a sighting's camera key and epoch ms) only ride in
-                                      the app push, so a cat alert opens Replay at that moment.
-                                      502 if Telegram was wanted but failed (callers then send to Telegram directly)
-GET  /pc/api/notify/settings          {masters: {telegram, app}, categories: [...], channels: {...}}
-POST /pc/api/notify/settings          {masters?: {telegram?, app?}, categories?: {<id>: {telegram?, app?}}}
-POST /pc/api/notify/test              {channel: telegram|app}: a labelled test message on that channel
+POST /pc/api/notify                   {category, title, body, image_b64?, link?, cam?, ts?}: the
+                                      notification router: sends to the app (FCM) per category settings.
+                                      cam/ts (a sighting's camera key and epoch ms) ride in the app push,
+                                      so a cat alert opens Replay at that moment.
+GET  /pc/api/notify/settings          {masters: {app}, categories: [...], channels: {...}}
+POST /pc/api/notify/settings          {masters?: {app?}, categories?: {<id>: {app?}}}
+POST /pc/api/notify/test              {channel: app}: a labelled test message on the app channel
 GET  /pc/api/notify/image/<id>        a notification's picture (the app fetches it for a big-picture notification)
 GET  /pc/api/downloads                active qBittorrent downloads (all categories) for the app's live progress
                                       notification: {enabled, qbt, downloads: [...], total: {...}}. Read-only.
@@ -871,40 +870,35 @@ class Push:
         self.enqueue({"kind": "notify", "id": nid, "title": title, "body": body, **(extra or {})}, True, 3600)
 
 
-# ---------------------------------------------------------------- notification router (Telegram + FCM)
+# ---------------------------------------------------------------- notification router (FCM)
 
-# id, label, description, default Telegram, default app, icon. Telegram defaults = what went to Telegram before
-# the router existed; app defaults are on for things worth a phone buzz that you can't afford to miss.
+# id, label, description, default app, icon. App defaults are on for things worth a phone buzz.
 CATEGORIES = [
-    ("cats", "Cat alerts", "A cat on one of the cams. Telegram gets the photo.", True, False, "cat"),
-    ("grabbed", "Download started", "Radarr or Sonarr grabbed a release.", True, False, "download-outline"),
-    ("available", "Available to watch", "A Seerr request is ready in Jellyfin.", True, False, "play-circle-outline"),
-    ("problems", "Download problems", "Failed requests, stuck or manual imports.", True, True, "alert-outline"),
-    ("qwen_done", "Qwen downloads finished", "Downloads you started through the Qwen bot.", True, False,
+    ("cats", "Cat alerts", "A cat on one of the cams. App gets a big-picture alert.", False, "cat"),
+    ("grabbed", "Download started", "Radarr or Sonarr grabbed a release.", False, "download-outline"),
+    ("available", "Available to watch", "A Seerr request is ready in Jellyfin.", False, "play-circle-outline"),
+    ("problems", "Download problems", "Failed requests, stuck or manual imports.", True, "alert-outline"),
+    ("qwen_done", "Qwen downloads finished", "Downloads you started through the Qwen bot.", False,
      "check-circle-outline"),
-    ("system", "Backups & system alerts", "Config backup failures, kernel fixes, recording digests.", True, True,
+    ("system", "Backups & system alerts", "Config backup failures, kernel fixes, recording digests.", True,
      "server-outline"),
-    ("service_down", "Service down", "A long-running user service stopped or failed, and when it recovers.", True, True,
+    ("service_down", "Service down", "A long-running user service stopped or failed, and when it recovers.", True,
      "server-off"),
     ("vpn_down", "Torrent VPN down", "qBittorrent lost its Proton VPN route or its forwarded port, and when it recovers.",
-     True, True, "shield-off-outline"),
-    ("usage_limits", "Usage limits", "An AI account is running low on 5-hour or weekly quota.", False, True, "gauge"),
-    ("keyring", "Keyring locked", "GNOME keyring is locked after a reboot; tap to unlock RDP.", False, True,
+     True, "shield-off-outline"),
+    ("usage_limits", "Usage limits", "An AI account is running low on 5-hour or weekly quota.", True, "gauge"),
+    ("keyring", "Keyring locked", "GNOME keyring is locked after a reboot; tap to unlock RDP.", True,
      "key-outline"),
-    ("root", "Root approvals", "A root command is waiting for your fingerprint.", False, True, "shield-key-outline"),
-    ("results", "Command results", "An approved root command finished or failed.", False, True, "console"),
-    ("other", "Other messages", "Anything else sent to /pc/api/notify.", False, True, "message-outline"),
-    ("chat", "Agent chat", "Replies from the PC agent in the Chat tab.", False, True, "message-text-outline"),
-    ("live", "Live download progress", "Progress in the status bar and Now Bar while something downloads.", False,
+    ("root", "Root approvals", "A root command is waiting for your fingerprint.", True, "shield-key-outline"),
+    ("results", "Command results", "An approved root command finished or failed.", True, "console"),
+    ("other", "Other messages", "Anything else sent to /pc/api/notify.", True, "message-outline"),
+    ("chat", "Agent chat", "Replies from the PC agent in the Chat tab.", True, "message-text-outline"),
+    ("live", "Live download progress", "Progress in the status bar and Now Bar while something downloads.",
      True, "progress-download"),
 ]
 CAT_IDS = [c[0] for c in CATEGORIES]
-APP_ONLY = {"live"}         # categories with no Telegram side (live progress is a phone notification, not a message)
-CHANNELS = ("telegram", "app")
-TG_API = os.environ.get("PCAPI_TG_API", "https://api.telegram.org").rstrip("/")
-TG_TOKEN_FILE = os.environ.get("PCAPI_TG_TOKEN_FILE", CONFIG.get("telegram_token_file")
-                               or os.path.join(HOME, "tools", "localagent", ".tgbot-token"))
-TG_CHAT = str(CONFIG.get("telegram_chat") or os.environ.get("PCAPI_TG_CHAT") or "")   # in ~/.config/pc-control/pcapi.json
+NON_NOTIFY_CATS = {"live"}  # live progress is woken via live_kick(), not /pc/api/notify
+CHANNELS = ("app",)
 HOOK_SECRET_FILE = os.environ.get("PCAPI_HOOK_SECRET", os.path.join(CONF_DIR, "hook-secret"))
 IMG_RE = re.compile(r"^[0-9a-f]{16}$")
 MAX_IMAGES = 40
@@ -918,23 +912,12 @@ def image_type(b):
     return None
 
 
-def multipart(fields, file=None):
-    """-> (body, content type). file = (field, filename, content type, bytes)."""
-    b = secrets.token_hex(16)
-    parts = [f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode() for k, v in fields.items()]
-    if file:
-        name, fn, ct, data = file
-        parts.append(f'--{b}\r\nContent-Disposition: form-data; name="{name}"; filename="{fn}"\r\n'
-                     f'Content-Type: {ct}\r\n\r\n'.encode() + data + b"\r\n")
-    return b"".join(parts) + f"--{b}--\r\n".encode(), f"multipart/form-data; boundary={b}"
-
-
 class Notify:
-    """Routes a notification of a category to Telegram (Qwen bot) and/or the app (FCM), per the settings in
-    DATA_DIR/notify-settings.json. Only unsolicited notifications come here: the Qwen bot's chat replies don't."""
+    """Routes a notification of a category to the app (FCM), per the settings in
+    DATA_DIR/notify-settings.json. Gracefully ignores any legacy keys (e.g. telegram) in persisted JSON."""
 
-    def __init__(self, push, data_dir=DATA_DIR, tg_api=TG_API, token_file=TG_TOKEN_FILE, chat=TG_CHAT):
-        self.push, self.tg_api, self.token_file, self.chat = push, tg_api, token_file, chat
+    def __init__(self, push, data_dir=DATA_DIR):
+        self.push = push
         self.file = os.path.join(data_dir, "notify-settings.json")
         self.img_dir = os.path.join(data_dir, "notify-images")
         self.lock = threading.Lock()
@@ -946,28 +929,24 @@ class Notify:
         with self.lock:
             m, c = self.s.get("masters") or {}, self.s.get("categories") or {}
             cats = []
-            for cid, label, desc, d_tg, d_app, icon in CATEGORIES:
+            for cid, label, desc, d_app, icon in CATEGORIES:
                 cur = c.get(cid) or {}
-                tg_ok = cid not in APP_ONLY
                 cats.append({"id": cid, "label": label, "description": desc, "icon": icon,
-                             "telegram": tg_ok and bool(cur.get("telegram", d_tg)), "app": bool(cur.get("app", d_app)),
-                             "defaults": {"telegram": d_tg, "app": d_app},
-                             "channels": list(CHANNELS) if tg_ok else ["app"]})
+                             "app": bool(cur.get("app", d_app)),
+                             "defaults": {"app": d_app},
+                             "channels": list(CHANNELS)})
             masters = {ch: bool(m.get(ch, True)) for ch in CHANNELS}
         return {"masters": masters, "categories": cats,
-                "channels": {"telegram": {"configured": self.tg_token() is not None and bool(self.chat)},
-                             "app": self.push.status()}}
+                "channels": {"app": self.push.status()}}
 
     def update(self, b):
         m, c = b.get("masters"), b.get("categories")
         if m is not None and not (isinstance(m, dict) and all(k in CHANNELS and isinstance(v, bool) for k, v in m.items())):
-            return 400, {"error": "masters must be {telegram?: bool, app?: bool}"}
+            return 400, {"error": "masters must be {app?: bool}"}
         if c is not None and not (isinstance(c, dict) and all(
                 k in CAT_IDS and isinstance(v, dict) and all(ch in CHANNELS and isinstance(x, bool) for ch, x in v.items())
                 for k, v in c.items())):
-            return 400, {"error": "categories must be {<category>: {telegram?: bool, app?: bool}}"}
-        if c and any(k in APP_ONLY and "telegram" in v for k, v in c.items()):
-            return 400, {"error": f"{', '.join(sorted(APP_ONLY))}: app only, there is no Telegram switch"}
+            return 400, {"error": "categories must be {<category>: {app?: bool}}"}
         with self.lock:
             self.s.setdefault("masters", {}).update(m or {})
             for k, v in (c or {}).items(): self.s.setdefault("categories", {}).setdefault(k, {}).update(v)
@@ -978,45 +957,10 @@ class Notify:
         return 200, self.settings()
 
     def wants(self, cat):
-        """-> {"telegram": bool, "app": bool} after the master switches."""
+        """-> {"app": bool} after the master switch."""
         s = self.settings()
         row = next(x for x in s["categories"] if x["id"] == cat)
         return {ch: s["masters"][ch] and row[ch] for ch in CHANNELS}
-
-    # ---- Telegram
-    def tg_token(self):
-        try:
-            with open(self.token_file) as f: tok = f.read().split()[0]
-            return tok if re.fullmatch(r"\d+:[A-Za-z0-9_-]{20,}", tok) else None
-        except (OSError, IndexError):
-            return None
-
-    def tg_send(self, text, image=None):
-        """-> (ok, error). sendPhoto when there's an image (caption max 1024), else sendMessage (max 4096).
-        The token never appears in errors or logs."""
-        tok = self.tg_token()
-        if not tok: return False, "Telegram token missing"
-        if not self.chat: return False, "telegram_chat missing in ~/.config/pc-control/pcapi.json"
-        if image:
-            method, (body, ct) = "sendPhoto", multipart({"chat_id": self.chat, "caption": text[:1024]},
-                                                       ("photo", "image.jpg", image_type(image) or "image/jpeg", image))
-        else:
-            method, (body, ct) = "sendMessage", multipart({"chat_id": self.chat, "text": text[:4096] or "(empty)"})
-        err = None
-        for attempt in (0, 1):
-            req = urllib.request.Request(f"{self.tg_api}/bot{tok}/{method}", data=body, headers={"Content-Type": ct})
-            try:
-                with urllib.request.urlopen(req, timeout=30) as r: res = json.load(r)
-                if res.get("ok"): return True, None
-                err = clip(res.get("description") or "not ok", 200)
-            except urllib.error.HTTPError as e:
-                try: err = f"HTTP {e.code} {clip(json.load(e).get('description', ''), 200)}"
-                except ValueError: err = f"HTTP {e.code}"
-                if e.code < 500 and e.code != 429: break       # bad request: retrying won't help
-            except (OSError, ValueError) as e:
-                err = clip(f"{type(e).__name__}: {e}", 200)
-            if attempt == 0: time.sleep(2)
-        return False, (err or "failed").replace(tok, "<token>")
 
     # ---- images (kept so the phone can fetch a big picture over the tailnet)
     def store_image(self, nid, data):
@@ -1045,13 +989,11 @@ class Notify:
             return None
 
     # ---- send
-    def send(self, cat, title, body="", telegram_text=None, image=None, link=None, cam=None, ts=None):
-        """-> (http code, result). 502 when Telegram was wanted but failed, so callers can fall back to sending
-        straight to Telegram themselves (alerts are never lost because pc-api had a bad moment).
-        cam/ts are optional app-push extras (a sighting's camera key and epoch ms); invalid ones are dropped and
-        never change the Telegram path."""
-        if cat not in CAT_IDS or cat in APP_ONLY:
-            return 400, {"error": f"unknown category (one of: {', '.join(c for c in CAT_IDS if c not in APP_ONLY)})"}
+    def send(self, cat, title, body="", image=None, link=None, cam=None, ts=None):
+        """-> (http code, result).
+        cam/ts are optional app-push extras (a sighting's camera key and epoch ms); invalid ones are dropped."""
+        if cat not in CAT_IDS or cat in NON_NOTIFY_CATS:
+            return 400, {"error": f"unknown category (one of: {', '.join(c for c in CAT_IDS if c not in NON_NOTIFY_CATS)})"}
         title, body = clip(title, 120), str(body or "").strip()[:3000]
         if not title: return 400, {"error": "title required"}
         if image is not None and (len(image) > 10 * 1024 * 1024 or not image_type(image)):
@@ -1077,15 +1019,7 @@ class Notify:
                 self.push.notify(nid, title, clip(body, 500), extra)
                 res["app"] = "queued"
         else: res["app"] = "off"
-        code = 200
-        if w["telegram"]:
-            text = telegram_text or (f"{title}\n{body}" if body else title)
-            if link and link not in text: text += f"\n{link}"
-            ok, err = self.tg_send(text, image)
-            res["telegram"] = "sent" if ok else f"failed: {err}"
-            if not ok: code, res["ok"] = 502, False
-        else: res["telegram"] = "off"
-        return code, res
+        return 200, res
 
     def live_kick(self, why=""):
         """A download started: wake the phone's live progress notification with a high-priority data message
@@ -1112,29 +1046,19 @@ class Notify:
 
     def test(self, channel):
         host = socket.gethostname()
-        if channel == "telegram":
-            ok, err = self.tg_send(f"🧪 Test from pc-control: Telegram notifications from {host} work.")
-            return (200, {"ok": True}) if ok else (502, {"error": err})
         if channel == "app":
             if not self.push.configured(): return 503, {"error": "FCM is not configured on the laptop"}
             r = self.push.send_all({"kind": "notify", "id": "test-" + secrets.token_hex(6), "cat": "other",
                                     "title": "Test notification", "body": f"Push from {host} works."}, True, 300)
             return 200, {"ok": any(x["ok"] for x in r), "sent": sum(x["ok"] for x in r), "results": r}
-        return 400, {"error": "channel must be telegram or app"}
+        return 400, {"error": "channel must be app"}
 
-    # ---- rootd events: the app gets the usual push; Telegram (off by default) gets the same text, never the command
+    # ---- rootd events: the app gets the usual push
     def on_root_event(self, t, r):
         st = r.get("status")
         cat = "root" if t == "request" and st == "pending" else "results" if t == "update" and st == "done" else None
-        w = self.wants(cat) if cat else {"telegram": False, "app": True}      # dismissals always go to the app
+        w = self.wants(cat) if cat else {"app": True}      # dismissals always go to the app
         if w["app"] and self.push.configured(): self.push.on_root_event(t, r)
-        if cat and w["telegram"]:
-            reason = clip(r.get("reason"), 300)
-            if cat == "root": text = f"🔐 Root approval needed\n{reason}\nApprove it in the pc-control app."
-            else:
-                ex = r.get("exit", -1)
-                text = f"{'✅ Command finished' if ex == 0 else f'❌ Command failed (exit {ex})'}\n{reason}"
-            threading.Thread(target=self.tg_send, args=(text,), daemon=True).start()
 
 
 # ---------------------------------------------------------------- webhooks (Radarr, Sonarr, Seerr -> categories)
@@ -1524,8 +1448,8 @@ LOWSPACE = os.environ.get("PCAPI_LOWSPACE", os.path.join(HOME, "tools", "localag
 
 
 def space_check(source, p):
-    """A Radarr/Sonarr grab: start the Qwen bot's low-space check (will the downloads in progress take the HDD
-    below its line? It alerts on Telegram at most once a day). Background, fire and forget: never raises, so it
+    """A Radarr/Sonarr grab: start the low-space check (will the downloads in progress take the HDD
+    below its line? It alerts at most once a day). Background, fire and forget: never raises, so it
     can't get in the way of the grab notification. Hash and size go as separate argv items, never a shell.
     -> "started" | why not."""
     try:
@@ -10824,9 +10748,8 @@ class H(BaseHTTPRequestHandler):
                 if b.get("image_b64"):
                     try: img = base64.b64decode(str(b["image_b64"]), validate=True)
                     except ValueError: return self.send_json(400, {"error": "image_b64 is not base64"})
-                tt = b.get("telegram_text")
                 return self.send_json(*NOTIFY.send(str(b.get("category") or "other"), b.get("title"), b.get("body"),
-                                                   str(tt)[:4096] if tt else None, img, b.get("link") or None,
+                                                   img, b.get("link") or None,
                                                    b.get("cam"), b.get("ts")))
             if path == "/api/crash": return self.send_json(*CRASHES.store(b))
             if path == "/api/notify/settings": return self.send_json(*NOTIFY.update(b))
@@ -11045,7 +10968,7 @@ class H(BaseHTTPRequestHandler):
             return self.send_json(200, {"ok": True, "ignored": True})
         if not n: return self.send_json(200, {"ok": True, "ignored": True})
         img = NOTIFY.fetch_poster(n["image_url"]) if n.get("image_url") else None
-        return self.send_json(*NOTIFY.send(n["category"], n["title"], n["body"], None, img, n.get("link")))
+        return self.send_json(*NOTIFY.send(n["category"], n["title"], n["body"], img, n.get("link")))
 
     def send_ota_file(self, filename, refresh=False):
         ctype = ota_content_type(filename)

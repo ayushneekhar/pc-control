@@ -138,6 +138,8 @@ data class WatchSubtitleCuesResponse(
     val windowMs: Long = 20_000L,
     val isExternal: Boolean = false,
     val canWrite: Boolean = false,
+    val canAutoSync: Boolean? = null,
+    val canShiftFile: Boolean? = null,
     val hasBackup: Boolean = false,
     val cues: List<WatchSubtitleCue> = emptyList(),
     val error: String? = null,

@@ -44,35 +44,12 @@ IGNORED_SRT_SUFFIXES = (".offset.srt",)
 
 def load_state(state_file):
     """Load persisted state dict `{version, files: {path: {mtime, size, status, ...}}}`."""
-    try:
-        with open(state_file, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-        if isinstance(raw, dict) and isinstance(raw.get("files"), dict):
-            return raw
-    except (OSError, ValueError):
-        pass
-    return {"version": 1, "files": {}}
+    return subsync.load_auto_subsync_state(state_file)
 
 
 def save_state(state_file, state):
     """Atomically save state JSON to `state_file`."""
-    parent = os.path.dirname(os.path.abspath(state_file)) or "."
-    os.makedirs(parent, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".auto-subsync-state-", suffix=".tmp", dir=parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(state, f, indent=2, sort_keys=True)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, state_file)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    subsync.save_auto_subsync_state(state_file, state)
 
 
 def _stat_signature(path):
@@ -239,24 +216,27 @@ def run_sync(
     now_ts = int(clock())
 
     if bootstrap:
-        for srt_path in srt_files:
-            try:
-                mtime, size = _stat_signature(srt_path)
-            except OSError:
-                continue
-            existing = files_state.get(srt_path)
-            if _matches_state(existing, mtime, size):
-                summary["skipped"] += 1
-                continue
-            files_state[srt_path] = {
-                "mtime": mtime,
-                "size": size,
-                "status": "bootstrapped",
-                "updatedAt": now_ts,
-            }
-            summary["bootstrapped"] += 1
-        if not dry_run:
-            save_state(state_file, state)
+        with subsync.path_lock(state_file):
+            state = load_state(state_file)
+            files_state = state.setdefault("files", {})
+            for srt_path in srt_files:
+                try:
+                    mtime, size = _stat_signature(srt_path)
+                except OSError:
+                    continue
+                existing = files_state.get(srt_path)
+                if _matches_state(existing, mtime, size):
+                    summary["skipped"] += 1
+                    continue
+                files_state[srt_path] = {
+                    "mtime": mtime,
+                    "size": size,
+                    "status": "bootstrapped",
+                    "updatedAt": now_ts,
+                }
+                summary["bootstrapped"] += 1
+            if not dry_run:
+                save_state(state_file, state)
         return summary
 
     do_sync = sync_fn or (
@@ -265,6 +245,7 @@ def run_sync(
             sub_path=srt,
             media_roots=[real_media_root],
             readonly_roots=readonly_roots,
+            state_file=state_file,
         )
     )
 
@@ -298,36 +279,60 @@ def run_sync(
             processed += 1
             continue
 
-        try:
-            res = do_sync(video_path, srt_path)
-            new_mtime, new_size = _stat_signature(srt_path)
-            files_state[srt_path] = {
-                "mtime": new_mtime,
-                "size": new_size,
-                "status": "synced",
-                "offsetMs": res.get("offsetMs", 0) if isinstance(res, dict) else 0,
-                "framerateScale": res.get("framerateScale") if isinstance(res, dict) else None,
-                "updatedAt": int(clock()),
-            }
-            save_state(state_file, state)
-            summary["synced"] += 1
-            processed += 1
-            print(
-                f"[auto-subsync] synced {os.path.basename(srt_path)} "
-                f"(offset={files_state[srt_path]['offsetMs']}ms, scale={files_state[srt_path]['framerateScale']})"
-            )
-        except Exception as e:
-            files_state[srt_path] = {
-                "mtime": mtime,
-                "size": size,
-                "status": "failed",
-                "error": str(e)[:240],
-                "updatedAt": int(clock()),
-            }
-            save_state(state_file, state)
-            summary["failed"] += 1
-            processed += 1
-            print(f"[auto-subsync] failed {os.path.basename(srt_path)}: {e}", file=sys.stderr)
+        with subsync.path_lock(srt_path):
+            # Re-verify under cross-process lock so concurrent manual Save/Undo/Restore is never clobbered
+            try:
+                cur_mtime, cur_size = _stat_signature(srt_path)
+            except OSError:
+                continue
+            latest_state = load_state(state_file)
+            latest_files = latest_state.setdefault("files", {})
+            if _matches_state(latest_files.get(srt_path), cur_mtime, cur_size):
+                files_state[srt_path] = latest_files[srt_path]
+                summary["skipped"] += 1
+                continue
+            if min_age_seconds > 0 and (clock() - cur_mtime) < min_age_seconds:
+                summary["skipped"] += 1
+                continue
+
+            try:
+                res = do_sync(video_path, srt_path)
+                new_mtime, new_size = _stat_signature(srt_path)
+                entry = {
+                    "mtime": new_mtime,
+                    "size": new_size,
+                    "status": "synced",
+                    "offsetMs": res.get("offsetMs", 0) if isinstance(res, dict) else 0,
+                    "framerateScale": res.get("framerateScale") if isinstance(res, dict) else None,
+                    "updatedAt": int(clock()),
+                }
+                with subsync.path_lock(state_file):
+                    latest_state = load_state(state_file)
+                    latest_state.setdefault("files", {})[srt_path] = entry
+                    save_state(state_file, latest_state)
+                files_state[srt_path] = entry
+                summary["synced"] += 1
+                processed += 1
+                print(
+                    f"[auto-subsync] synced {os.path.basename(srt_path)} "
+                    f"(offset={entry['offsetMs']}ms, scale={entry['framerateScale']})"
+                )
+            except Exception as e:
+                entry = {
+                    "mtime": cur_mtime,
+                    "size": cur_size,
+                    "status": "failed",
+                    "error": str(e)[:240],
+                    "updatedAt": int(clock()),
+                }
+                with subsync.path_lock(state_file):
+                    latest_state = load_state(state_file)
+                    latest_state.setdefault("files", {})[srt_path] = entry
+                    save_state(state_file, latest_state)
+                files_state[srt_path] = entry
+                summary["failed"] += 1
+                processed += 1
+                print(f"[auto-subsync] failed {os.path.basename(srt_path)}: {e}", file=sys.stderr)
 
     if summary["synced"] > 0 and not dry_run:
         ref = refresh_fn or trigger_jellyfin_library_refresh

@@ -3,7 +3,9 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
+import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1887,9 +1889,12 @@ class WatchEndpointsTests(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(res["addedTrackIndex"], 5)
         self.assertEqual(res["pushedSessions"], ["Lumio Arc 7"])
-        self.assertEqual(pushed_cmds, [
-            ("sess-lumio", {"Name": "SetSubtitleStreamIndex", "Arguments": {"Index": "5"}}),
-        ])
+        self.assertEqual(len(pushed_cmds), 1)
+        self.assertEqual(pushed_cmds[0][0], "sess-lumio")
+        self.assertEqual(pushed_cmds[0][1]["Name"], "SetSubtitleStreamIndex")
+        self.assertEqual(pushed_cmds[0][1]["Arguments"]["Index"], "5")
+        self.assertEqual(pushed_cmds[0][1]["Arguments"]["Reload"], "true")
+        self.assertTrue(bool(pushed_cmds[0][1]["Arguments"].get("Version")))
 
     def test_subtitle_download_swallows_sessions_query_failure(self):
         self._setup_subtitle_download_with_new_track(sub_remote_id="opensub_push_2", new_index=6)
@@ -1938,7 +1943,152 @@ class WatchEndpointsTests(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(res["addedTrackIndex"], 7)
         self.assertEqual(res["pushedSessions"], ["Bedroom TV"])
-        self.assertEqual(ok_bodies, [{"Name": "SetSubtitleStreamIndex", "Arguments": {"Index": "7"}}])
+        self.assertEqual(len(ok_bodies), 1)
+        self.assertEqual(ok_bodies[0]["Name"], "SetSubtitleStreamIndex")
+        self.assertEqual(ok_bodies[0]["Arguments"]["Index"], "7")
+        self.assertEqual(ok_bodies[0]["Arguments"]["Reload"], "true")
+        self.assertTrue(bool(ok_bodies[0]["Arguments"].get("Version")))
+
+    def test_download_subtitle_overwrite_at_same_filename_removes_orig_and_pushes(self):
+        # PC-S2: Re-downloading subtitle that overwrites existing file at same index/path
+        sub_path = os.path.join(self.tmp.name, "Dune.2024.en.srt")
+        orig_path = f"{sub_path}.orig"
+        with open(sub_path, "w", encoding="utf-8") as f:
+            f.write("1\n00:00:01,000 --> 00:00:02,000\nOld subtitle\n")
+        with open(orig_path, "w", encoding="utf-8") as f:
+            f.write("1\n00:00:01,000 --> 00:00:02,000\nStale orig backup\n")
+
+        item_doc = {
+            "Id": MOVIE_JF_ID,
+            "Type": "Movie",
+            "Name": "Dune: Part Two",
+            "MediaSources": [{
+                "Id": MOVIE_JF_ID,
+                "MediaStreams": [
+                    {"Type": "Video", "Index": 0, "Codec": "h264"},
+                    {
+                        "Type": "Subtitle",
+                        "Index": 4,
+                        "Language": "eng",
+                        "DisplayTitle": "English External",
+                        "Codec": "srt",
+                        "IsExternal": True,
+                        "IsTextSubtitleStream": True,
+                        "Path": sub_path,
+                    },
+                ],
+            }],
+        }
+        self.jf_srv.routes[("GET", f"/Users/{USER_AYUSH_ID}/Items/{MOVIE_JF_ID}")] = (200, item_doc)
+
+        def _overwrite_sub(qs, hdrs, body):
+            # Overwrite same file with different size/content
+            with open(sub_path, "w", encoding="utf-8") as f:
+                f.write("1\n00:00:01,000 --> 00:00:03,500\nFreshly downloaded replacement subtitle!\n")
+            return (204, {})
+
+        self.jf_srv.routes[("POST", f"/Items/{MOVIE_JF_ID}/RemoteSearch/Subtitles/opensub_overwrite")] = _overwrite_sub
+        self.jf_srv.routes[("POST", f"/Items/{MOVIE_JF_ID}/Refresh")] = (204, {})
+        self.jf_srv.routes[("GET", "/Sessions")] = (200, [{
+            "Id": "sess-tv",
+            "DeviceId": "lumio-1",
+            "DeviceName": "Lumio Arc 7",
+            "SupportsRemoteControl": True,
+            "SupportedCommands": ["SetSubtitleStreamIndex"],
+            "NowPlayingItem": {"Id": MOVIE_JF_ID},
+        }])
+        pushed = []
+        self.jf_srv.routes[("POST", "/Sessions/sess-tv/Command")] = (
+            lambda qs, hdrs, body: (pushed.append(json.loads(body.decode("utf-8"))), (204, {}))[1]
+        )
+
+        t0 = time.monotonic()
+        code, res = self.service.download_subtitle({
+            "jellyfinItemId": MOVIE_JF_ID,
+            "subtitleId": "opensub_overwrite",
+        })
+        elapsed = time.monotonic() - t0
+        self.assertEqual(code, 200)
+        self.assertLess(elapsed, 2.0)  # Must NOT stall for full 6s refresh timeout
+        self.assertEqual(res["addedTrackIndex"], 4)
+        self.assertFalse(os.path.exists(orig_path))  # Stale .orig backup removed
+        self.assertEqual(len(pushed), 1)
+        self.assertEqual(pushed[0]["Arguments"]["Index"], "4")
+        self.assertEqual(pushed[0]["Arguments"]["Reload"], "true")
+
+    def test_download_info_includes_is_external_and_vtt_etag_304_no_cache(self):
+        # PC-S7 & X-2: download_info exposes isExternal; VTT proxy uses Cache-Control: no-cache + strong ETag + 304
+        self._install_phase2_mocks()
+        code_dl, info = self.service.download_info(jellyfin_item_id_raw=EP1_JF_ID)
+        self.assertEqual(code_dl, 200)
+        self.assertEqual(len(info["subtitles"]), 1)
+        self.assertIn("isExternal", info["subtitles"][0])
+        self.assertIsInstance(info["subtitles"][0]["isExternal"], bool)
+
+        # Start ephemeral pcapi HTTP server to test VTT ETag / 304 / Cache-Control / HEAD
+        vtt_body = b"WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHello VTT\n"
+        self.jf_srv.routes[("GET", f"/Videos/{EP1_JF_ID}/{EP1_JF_ID}/Subtitles/3/0/Stream.vtt")] = (
+            "raw", 200, vtt_body, "text/vtt; charset=utf-8", {}
+        )
+        self.jf_srv.routes[("HEAD", f"/Videos/{EP1_JF_ID}/{EP1_JF_ID}/Subtitles/3/0/Stream.vtt")] = (
+            "raw", 200, b"", "text/vtt; charset=utf-8", {}
+        )
+        old_watch = pcapi.WATCH
+        pcapi.WATCH = self.service
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), pcapi.H)
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            port = httpd.server_address[1]
+            url = f"http://127.0.0.1:{port}/pc/api/watch/subtitles/{EP1_JF_ID}/{EP1_JF_ID}/3.vtt"
+            req1 = urllib.request.Request(url, headers={"Tailscale-User-Login": "ayush@example.com"})
+            with mock.patch.object(pcapi, "get_allowed_logins", return_value={"ayush@example.com"}):
+                with urllib.request.urlopen(req1, timeout=5) as r1:
+                    self.assertEqual(r1.status, 200)
+                    self.assertEqual(r1.headers.get("Cache-Control"), "no-cache")
+                    etag = r1.headers.get("ETag")
+                    self.assertTrue(etag and etag.startswith('"') and etag.endswith('"'))
+                    self.assertIsNone(r1.headers.get("Accept-Ranges"))
+                    self.assertEqual(r1.read(), vtt_body)
+
+                # Conditional GET with If-None-Match -> 304 Not Modified
+                req2 = urllib.request.Request(
+                    url,
+                    headers={"Tailscale-User-Login": "ayush@example.com", "If-None-Match": etag},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx304:
+                    urllib.request.urlopen(req2, timeout=5)
+                self.assertEqual(ctx304.exception.code, 304)
+                self.assertEqual(ctx304.exception.headers.get("Cache-Control"), "no-cache")
+                self.assertEqual(ctx304.exception.headers.get("ETag"), etag)
+                ctx304.exception.close()
+
+                # HEAD with offsetMs != 0 returns 200 no-cache cleanly without shifting body
+                req_head = urllib.request.Request(
+                    f"{url}?offsetMs=1500",
+                    method="HEAD",
+                    headers={"Tailscale-User-Login": "ayush@example.com"},
+                )
+                with urllib.request.urlopen(req_head, timeout=5) as rh:
+                    self.assertEqual(rh.status, 200)
+                    self.assertEqual(rh.headers.get("Cache-Control"), "no-cache")
+                    self.assertEqual(rh.read(), b"")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            pcapi.WATCH = old_watch
+
+    def test_playback_info_never_injects_baked_offset_srt_seconds(self):
+        # X-3: playback-info must always return subtitleOffsetSeconds=0.0 even if offset store has an entry
+        self._install_phase2_mocks()
+        orig_fn = self.service._subtitle_offset_fn
+        self.service._subtitle_offset_fn = lambda _item_id: 2.5
+        try:
+            code, data = self.service.playback_info({"jellyfinItemId": EP1_JF_ID})
+            self.assertEqual(code, 200)
+            self.assertEqual(data["subtitleOffsetSeconds"], 0.0)
+        finally:
+            self.service._subtitle_offset_fn = orig_fn
 
 
 if __name__ == "__main__":

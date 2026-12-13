@@ -284,6 +284,75 @@ class SubsyncPureUnitTests(unittest.TestCase):
             with open(subsync.backup_path_for(srt_path), "r", encoding="utf-8") as f:
                 self.assertEqual(f.read(), SAMPLE_SRT)
 
+    def test_decode_utf16_and_whitespace_blocks_and_vtt_note_handling(self):
+        # PC-S6: UTF-16LE and UTF-16BE BOM detection
+        for enc in ("utf-16-le", "utf-16-be"):
+            bom = b"\xff\xfe" if enc == "utf-16-le" else b"\xfe\xff"
+            raw = bom + SAMPLE_SRT.lstrip("\ufeff").encode(enc)
+            decoded = subsync.decode_subtitle_bytes(raw)
+            self.assertIn("General Kenobi.", decoded)
+
+        # PC-S6: Whitespace-only blank lines between cues & lone CR
+        ws_srt = "1\r00:00:01,000 --> 00:00:03,000\rFirst\r   \t  \r2\r00:00:05,000 --> 00:00:07,000\rSecond\r"
+        cues = subsync.parse_subtitle_cues(ws_srt, fmt="srt")
+        self.assertEqual(len(cues), 2)
+        self.assertEqual([c["text"] for c in cues], ["First", "Second"])
+
+        # PC-S6: Cue ID starting with "Note" is NOT dropped; mid-file NOTE stays in place (not hoisted)
+        vtt_note = (
+            "WEBVTT\n\n"
+            "Note1\n"
+            "00:00:01.000 --> 00:00:03.000\n"
+            "Cue with Note1 ID\n\n"
+            "NOTE mid-file comment\n\n"
+            "00:00:05.000 --> 00:00:07.000\n"
+            "Second cue\n"
+        )
+        vtt_cues = subsync.parse_subtitle_cues(vtt_note, fmt="vtt")
+        self.assertEqual([c["text"] for c in vtt_cues], ["Cue with Note1 ID", "Second cue"])
+
+        shifted_vtt, count = subsync.shift_vtt_text_ms(vtt_note, 1000)
+        self.assertEqual(count, 2)
+        self.assertIn("Note1\n00:00:02.000 --> 00:00:04.000\nCue with Note1 ID", shifted_vtt)
+        # Mid-file NOTE must appear AFTER Note1 cue and BEFORE Second cue (never hoisted)
+        self.assertLess(shifted_vtt.index("Cue with Note1 ID"), shifted_vtt.index("NOTE mid-file comment"))
+        self.assertLess(shifted_vtt.index("NOTE mid-file comment"), shifted_vtt.index("Second cue"))
+
+    def test_failed_autosync_or_empty_shift_does_not_create_orig_backup(self):
+        # PC-S4: ensure_backup must only happen AFTER validation succeeds
+        with tempfile.TemporaryDirectory() as tmp:
+            media_root = os.path.join(tmp, "Media")
+            os.makedirs(media_root)
+            vid_path = os.path.join(media_root, "Movie.mkv")
+            srt_path = os.path.join(media_root, "Movie.en.srt")
+            with open(vid_path, "wb") as f:
+                f.write(b"mkv")
+            with open(srt_path, "w", encoding="utf-8") as f:
+                f.write("1\n00:00:01,000 --> 00:00:02,000\nOnly early cue\n")
+
+            # Failing shift (-10s drops all cues -> 422) must NOT leave `.orig` behind
+            with self.assertRaises(subsync.SubsyncError) as ctx:
+                subsync.shift_subtitle(srt_path, -10_000, media_roots=[media_root], readonly_roots=[])
+            self.assertEqual(ctx.exception.status, 422)
+            self.assertFalse(os.path.exists(subsync.backup_path_for(srt_path)))
+
+            # Failing ffsubsync (non-zero exit) must NOT leave `.orig` behind
+            fail_bin = os.path.join(tmp, "fail-ffsubsync")
+            with open(fail_bin, "w", encoding="utf-8") as f:
+                f.write("#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n")
+            os.chmod(fail_bin, os.stat(fail_bin).st_mode | stat.S_IEXEC)
+
+            with self.assertRaises(subsync.SubsyncError) as ctx2:
+                subsync.auto_sync_subtitle(
+                    video_path=vid_path,
+                    sub_path=srt_path,
+                    ffsubsync_bin=fail_bin,
+                    media_roots=[media_root],
+                    readonly_roots=[],
+                )
+            self.assertEqual(ctx2.exception.status, 502)
+            self.assertFalse(os.path.exists(subsync.backup_path_for(srt_path)))
+
 
 class FakeJellyfinSubsyncServer:
     def __init__(self):
@@ -447,6 +516,7 @@ class SubsyncApiEndpointTests(unittest.TestCase):
         }
         self.jf.extracted_srts[(MOVIE_ID, 2)] = SAMPLE_SRT
 
+        self.state_file = os.path.join(self.tmp.name, "auto-subsync-state.json")
         self.patches = [
             mock.patch.object(pcapi, "JELLYFIN_URL", self.jf.base_url),
             mock.patch.object(pcapi, "JELLYFIN_KEY_FILE", self.key_file),
@@ -457,6 +527,7 @@ class SubsyncApiEndpointTests(unittest.TestCase):
                 "PCAPI_SUBSYNC_MEDIA_ROOTS": self.media_root,
                 "PCAPI_GDRIVE_MOUNT": self.gdrive_root,
                 "PCAPI_FFSUBSYNC_BIN": self.fake_ffsubsync,
+                "PCAPI_AUTO_SUBSYNC_STATE_FILE": self.state_file,
             }),
         ]
         for p in self.patches:
@@ -653,14 +724,13 @@ class SubsyncApiEndpointTests(unittest.TestCase):
 
         self.assertEqual(len(self.jf.session_post_calls), 1)
         call = self.jf.session_post_calls[0]
-        self.assertEqual(call["path"], "/Sessions/sess-lumio-1/Playing")
-        self.assertEqual(call["query"]["itemIds"], [MOVIE_ID])
-        self.assertEqual(call["query"]["playCommand"], ["PlayNow"])
-        self.assertEqual(call["query"]["startPositionTicks"], ["425000000"])
-        self.assertEqual(call["query"]["subtitleStreamIndex"], ["3"])
-        self.assertEqual(call["query"]["audioStreamIndex"], ["1"])
+        self.assertEqual(call["path"], "/Sessions/sess-lumio-1/Command")
+        self.assertEqual(call["body"]["Name"], "SetSubtitleStreamIndex")
+        self.assertEqual(call["body"]["Arguments"]["Index"], "3")
+        self.assertEqual(call["body"]["Arguments"]["Reload"], "true")
+        self.assertTrue(bool(call["body"]["Arguments"].get("Version")))
 
-        # 3. Auto-sync with reloadTv=True reloads projector cleanly at current position
+        # 3. Auto-sync with reloadTv=True sends SetSubtitleStreamIndex(Reload=true, Version=...) (never PlayNow)
         self.jf.session_post_calls.clear()
         code_a, as_body = pcapi.route_round4_post("/api/watch/subtitles/auto-sync", {
             "itemId": MOVIE_ID,
@@ -672,9 +742,11 @@ class SubsyncApiEndpointTests(unittest.TestCase):
         self.assertTrue(as_body["tvReloaded"])
         self.assertEqual(as_body["subtitleIndex"], 3)
         self.assertEqual(len(self.jf.session_post_calls), 1)
-        self.assertEqual(self.jf.session_post_calls[0]["query"]["startPositionTicks"], ["425000000"])
+        self.assertEqual(self.jf.session_post_calls[0]["path"], "/Sessions/sess-lumio-1/Command")
+        self.assertEqual(self.jf.session_post_calls[0]["body"]["Name"], "SetSubtitleStreamIndex")
+        self.assertEqual(self.jf.session_post_calls[0]["body"]["Arguments"]["Reload"], "true")
 
-        # 4. Restore (.orig) with reloadTv=True reloads projector and removes backup
+        # 4. Restore (.orig) with reloadTv=True reloads projector via SetSubtitleStreamIndex and removes backup
         self.jf.session_post_calls.clear()
         code_r, r_body = pcapi.route_round4_post("/api/watch/subtitles/restore", {
             "itemId": MOVIE_ID,
@@ -687,6 +759,8 @@ class SubsyncApiEndpointTests(unittest.TestCase):
         self.assertTrue(r_body["tvReloaded"])
         self.assertFalse(r_body["hasBackup"])
         self.assertEqual(len(self.jf.session_post_calls), 1)
+        self.assertEqual(self.jf.session_post_calls[0]["path"], "/Sessions/sess-lumio-1/Command")
+        self.assertEqual(self.jf.session_post_calls[0]["body"]["Arguments"]["Reload"], "true")
         with open(self.srt_path, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), SAMPLE_SRT)
 
@@ -703,6 +777,34 @@ class SubsyncApiEndpointTests(unittest.TestCase):
         self.assertEqual(code_other, 200)
         self.assertFalse(other_body["tvReloaded"])
         self.assertEqual(self.jf.session_post_calls, [])
+
+    def test_ass_subtitle_reports_can_auto_sync_true_and_can_shift_file_false(self):
+        # PC-S4: .ass supports ffsubsync auto-sync but not direct .srt/.vtt shift
+        ass_path = os.path.join(self.media_root, "Movies", "Arrival.2016.en.ass")
+        with open(ass_path, "w", encoding="utf-8") as f:
+            f.write("[Script Info]\nTitle: Test\n")
+        ass_stream = {
+            "Type": "Subtitle",
+            "Index": 6,
+            "Codec": "ass",
+            "Language": "eng",
+            "DisplayTitle": "English External ASS",
+            "IsExternal": True,
+            "Path": ass_path,
+        }
+        self.jf.items[MOVIE_ID]["MediaSources"][0]["MediaStreams"].append(ass_stream)
+        self.jf.items[MOVIE_ID]["MediaStreams"].append(ass_stream)
+        self.jf.extracted_srts[(MOVIE_ID, 6)] = SAMPLE_SRT
+
+        code, cues_body = pcapi.route_round4_get("/api/watch/subtitles/cues", {
+            "itemId": [MOVIE_ID],
+            "subtitleIndex": ["6"],
+            "positionMs": ["10000"],
+        })
+        self.assertEqual(code, 200)
+        self.assertTrue(cues_body["canAutoSync"])
+        self.assertFalse(cues_body["canShiftFile"])
+        self.assertFalse(cues_body["canWrite"])
 
 
 class AutoSubsyncScannerTests(unittest.TestCase):
@@ -796,6 +898,59 @@ class AutoSubsyncScannerTests(unittest.TestCase):
             res = auto_subsync.run_sync(media_dir=missing, state_file=state_file, readonly_roots=[])
             self.assertTrue(res["unmounted"])
             self.assertEqual(res["synced"], 0)
+
+    def test_manual_shift_and_restore_update_state_so_timer_does_not_clobber(self):
+        # PC-S1: manual shift and restore must record (mtime, size) in state.json so auto_subsync skips them
+        with tempfile.TemporaryDirectory() as tmp:
+            media_dir = os.path.join(tmp, "Media")
+            movie_dir = os.path.join(media_dir, "Movies", "Interstellar (2014)")
+            os.makedirs(movie_dir)
+            state_file = os.path.join(tmp, "state", "state.json")
+
+            vid = os.path.join(movie_dir, "Interstellar.2014.mkv")
+            srt = os.path.join(movie_dir, "Interstellar.2014.en.srt")
+            with open(vid, "wb") as f:
+                f.write(b"mkv")
+            with open(srt, "w", encoding="utf-8") as f:
+                f.write(SAMPLE_SRT)
+
+            # Manual Save to .srt updates state.json
+            subsync.shift_subtitle(
+                srt,
+                800,
+                media_roots=[media_dir],
+                readonly_roots=[],
+                state_file=state_file,
+            )
+            synced_calls = []
+            run_after_shift = auto_subsync.run_sync(
+                media_dir=media_dir,
+                state_file=state_file,
+                min_age_seconds=0,
+                sync_fn=lambda v, s: synced_calls.append((v, s)),
+                readonly_roots=[],
+            )
+            self.assertEqual(run_after_shift["synced"], 0)
+            self.assertEqual(run_after_shift["skipped"], 1)
+            self.assertEqual(synced_calls, [])
+
+            # Manual Undo (.orig restore) also updates state.json so timer does not re-run ffsubsync
+            subsync.restore_subtitle(
+                srt,
+                media_roots=[media_dir],
+                readonly_roots=[],
+                state_file=state_file,
+            )
+            run_after_restore = auto_subsync.run_sync(
+                media_dir=media_dir,
+                state_file=state_file,
+                min_age_seconds=0,
+                sync_fn=lambda v, s: synced_calls.append((v, s)),
+                readonly_roots=[],
+            )
+            self.assertEqual(run_after_restore["synced"], 0)
+            self.assertEqual(run_after_restore["skipped"], 1)
+            self.assertEqual(synced_calls, [])
 
 
 if __name__ == "__main__":

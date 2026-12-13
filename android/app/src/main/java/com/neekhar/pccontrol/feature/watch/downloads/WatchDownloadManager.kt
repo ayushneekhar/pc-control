@@ -357,6 +357,7 @@ class WatchDownloadManager(
                     remotePosterUrl = info.posterUrl,
                     remoteStillUrl = info.stillUrl,
                     subtitles = already?.subtitles.orEmpty(),
+                    pendingSubtitles = info.subtitles,
                     runtimeTicks = info.runtimeTicks,
                     resumePositionTicks = already?.resumePositionTicks ?: 0L,
                     resumeDirty = already?.resumeDirty ?: false,
@@ -530,7 +531,8 @@ class WatchDownloadManager(
         )
 
         val base = api.tailscaleBaseUrl.trimEnd('/')
-        val usedNames = (plan.retained.map { it.localFileName } + existingFileNames).toMutableSet()
+        val staleSet = plan.staleFileNamesToDelete.toSet()
+        val usedNames = (plan.retained.map { it.localFileName } + (existingFileNames - staleSet)).toMutableSet()
         val added = mutableListOf<OfflineSubtitleTrack>()
 
         for (srv in plan.missingExternal) {
@@ -546,12 +548,12 @@ class WatchDownloadManager(
                 usedNames = usedNames,
             )
             val subUrl = resolveTailscaleUrl(base, srv.deliveryUrl)
-            val savedPath = downloadSidecarBestEffort(
+            val dl = downloadSidecarWithMeta(
                 url = subUrl,
                 target = File(itemDir, fileName),
                 client = subtitleSyncClient,
             )
-            if (savedPath != null) {
+            if (dl != null) {
                 usedNames.add(fileName)
                 added.add(
                     OfflineSubtitleTrack(
@@ -563,6 +565,8 @@ class WatchDownloadManager(
                         isDefault = srv.isDefault,
                         isForced = srv.isForced,
                         isExternal = true,
+                        etag = dl.etag,
+                        revision = srv.revision,
                     ),
                 )
             }
@@ -577,6 +581,12 @@ class WatchDownloadManager(
         }
 
         val merged = plan.retained + added
+        val activeFileNames = merged.map { it.localFileName }.toSet()
+        for (staleName in plan.staleFileNamesToDelete) {
+            if (staleName !in activeFileNames) {
+                runCatching { File(itemDir, staleName).delete() }
+            }
+        }
         val updated = store.update(id, persist = true) { cur ->
             if (!cur.isCompleted) cur else cur.copy(subtitles = merged)
         } ?: return null
@@ -756,7 +766,9 @@ class WatchDownloadManager(
             target = File(itemDir, "still.jpg"),
         )
 
-        val subsInfo = subtitleQueueInfo.remove(id).orEmpty()
+        val subsInfo = subtitleQueueInfo.remove(id)?.takeIf { it.isNotEmpty() }
+            ?: current.pendingSubtitles.takeIf { it.isNotEmpty() }
+            ?: fetchDownloadSubtitlesBlocking(base, id, current.mediaSourceId)
         val savedSubs = mutableListOf<OfflineSubtitleTrack>()
         for (sub in subsInfo) {
             val safeSubName = WatchOfflineHelpers.sanitizeFileName(
@@ -764,8 +776,8 @@ class WatchDownloadManager(
                 fallback = "sub_${sub.index}.vtt",
             )
             val subUrl = resolveTailscaleUrl(base, sub.downloadUrl)
-            val savedPath = downloadSidecarBestEffort(subUrl, File(itemDir, safeSubName))
-            if (savedPath != null) {
+            val dl = downloadSidecarWithMeta(subUrl, File(itemDir, safeSubName))
+            if (dl != null) {
                 savedSubs.add(
                     OfflineSubtitleTrack(
                         index = sub.index,
@@ -776,6 +788,8 @@ class WatchDownloadManager(
                         isDefault = sub.isDefault,
                         isForced = sub.isForced,
                         isExternal = sub.isExternal,
+                        etag = dl.etag,
+                        revision = sub.revision,
                     ),
                 )
             }
@@ -793,19 +807,63 @@ class WatchDownloadManager(
                 localPosterPath = posterPath ?: it.localPosterPath,
                 localStillPath = stillPath ?: it.localStillPath,
                 subtitles = if (savedSubs.isNotEmpty()) savedSubs else it.subtitles,
+                pendingSubtitles = emptyList(),
                 completedAtMs = System.currentTimeMillis(),
             )
         }
         if (done != null) {
+            if (done.subtitles.isEmpty()) {
+                syncScope.launch {
+                    syncSubtitlesBestEffort(id)
+                }
+            }
             onItemCompleted(done)
         }
+    }
+
+    private data class DownloadedSidecar(
+        val path: String,
+        val etag: String?,
+    )
+
+    private fun fetchDownloadSubtitlesBlocking(
+        base: String,
+        jellyfinItemId: String,
+        mediaSourceId: String,
+    ): List<WatchDownloadSubtitleInfo> {
+        return runCatching {
+            val encId = URLEncoder.encode(jellyfinItemId, "UTF-8")
+            val msPart = mediaSourceId.trim().takeIf { it.isNotEmpty() }?.let {
+                "&mediaSourceId=${URLEncoder.encode(it, "UTF-8")}"
+            }.orEmpty()
+            val url = resolveTailscaleUrl(base, "/pc/api/watch/download-info?jellyfinItemId=$encId$msPart")
+            if (url.isBlank()) return emptyList()
+            val req = Request.Builder()
+                .url(url)
+                .get()
+                .header("Accept", "application/json")
+                .header("User-Agent", PcApiClient.USER_AGENT)
+                .build()
+            subtitleSyncClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return emptyList()
+                val bodyStr = resp.body?.string().orEmpty()
+                if (bodyStr.isBlank()) return emptyList()
+                api.json.decodeFromString(WatchDownloadInfoResponse.serializer(), bodyStr).subtitles
+            }
+        }.getOrDefault(emptyList())
     }
 
     private fun downloadSidecarBestEffort(
         url: String,
         target: File,
         client: OkHttpClient = downloadClient,
-    ): String? {
+    ): String? = downloadSidecarWithMeta(url, target, client)?.path
+
+    private fun downloadSidecarWithMeta(
+        url: String,
+        target: File,
+        client: OkHttpClient = downloadClient,
+    ): DownloadedSidecar? {
         if (url.isBlank()) return null
         val tmp = File(target.parentFile, "${target.name}.tmp")
         return try {
@@ -813,10 +871,12 @@ class WatchDownloadManager(
                 .url(url)
                 .get()
                 .header("User-Agent", PcApiClient.USER_AGENT)
+                .header("Cache-Control", "no-cache")
                 .build()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 val body = resp.body ?: return null
+                val etag = resp.header("ETag")?.trim()?.takeIf { it.isNotEmpty() }
                 FileOutputStream(tmp).use { out ->
                     body.byteStream().copyTo(out)
                 }
@@ -828,7 +888,11 @@ class WatchDownloadManager(
                     tmp.copyTo(target, overwrite = true)
                     tmp.delete()
                 }
-                if (target.isFile && target.length() > 0L) target.absolutePath else null
+                if (target.isFile && target.length() > 0L) {
+                    DownloadedSidecar(path = target.absolutePath, etag = etag)
+                } else {
+                    null
+                }
             }
         } catch (_: Exception) {
             runCatching { tmp.delete() }

@@ -4,6 +4,7 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.neekhar.pccontrol.core.network.ApiResult
+import com.neekhar.pccontrol.core.network.PcApiClient
 import com.neekhar.pccontrol.feature.tvremote.PROJECTOR_WAKE_SESSION_ID
 import com.neekhar.pccontrol.core.network.ApiTransport
 import com.neekhar.pccontrol.core.network.ApiTransportManager
@@ -15,6 +16,7 @@ import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayClient
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayManager
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayPlayerCommand
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayUiState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -30,7 +32,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.Request
 import java.io.File
+import java.net.URI
 
 data class PlayerSubtitleEntry(
     val id: String,
@@ -130,11 +134,15 @@ data class WatchPlayerUiState(
     val subtitleRestoreBusy: Boolean = false,
     val subtitleHasBackup: Boolean = false,
     val subtitleCanWriteFile: Boolean = false,
+    val subtitleCanShiftFile: Boolean = false,
     val subtitleCuesLoading: Boolean = false,
     val subtitleCuesError: String? = null,
     val subtitleCues: List<WatchSubtitleCue> = emptyList(),
     val subtitleFontSize: String = "medium",
     val subtitleBgOpacity: Int = 170,
+    val overlaySubtitleActive: Boolean = false,
+    val overlaySubtitleLoading: Boolean = false,
+    val overlaySubtitleError: String? = null,
 ) {
     val isInOutroSegment: Boolean
         get() = activeSegment?.type?.equals("Outro", ignoreCase = true) == true
@@ -169,6 +177,9 @@ class WatchPlayerViewModel(
 
     private val _playbackTick = MutableStateFlow(PlaybackTick())
     val playbackTick: StateFlow<PlaybackTick> = _playbackTick.asStateFlow()
+
+    private val _overlayCues = MutableStateFlow<List<ParsedSubtitleCue>>(emptyList())
+    val overlayCues: StateFlow<List<ParsedSubtitleCue>> = _overlayCues.asStateFlow()
 
     @Volatile
     private var latestPositionMs: Long = 0L
@@ -208,6 +219,7 @@ class WatchPlayerViewModel(
     private var subtitleAutoSyncJob: Job? = null
     private var subtitleSaveJob: Job? = null
     private var subtitleRestoreJob: Job? = null
+    private var overlaySubtitleJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var offlineSubtitleSyncJob: Job? = null
     private var lastNonNullSubtitleId: String? = null
@@ -304,11 +316,9 @@ class WatchPlayerViewModel(
         seekDebounceJob?.cancel()
         nextEpCountdownJob?.cancel()
         offlineSubtitleSyncJob?.cancel()
-        subtitleOffsetJob?.cancel()
-        subtitleCuesJob?.cancel()
-        subtitleAutoSyncJob?.cancel()
-        subtitleSaveJob?.cancel()
-        subtitleRestoreJob?.cancel()
+        cancelTrackSyncJobs()
+        overlaySubtitleJob?.cancel()
+        _overlayCues.value = emptyList()
         offlineSidecarTracks = emptyList()
         offlineEmbeddedTracks = emptyList()
         attachedOfflineSidecarIds = emptySet()
@@ -487,14 +497,18 @@ class WatchPlayerViewModel(
                 subtitleTracks = subs,
                 selectedSubtitleId = defaultSub,
                 hlsAttachedSubtitleId = null,
+                overlaySubtitleActive = usesOverlaySubtitles(subs.firstOrNull { it.id == defaultSub }),
+                overlaySubtitleLoading = false,
+                overlaySubtitleError = null,
                 chapters = emptyList(),
                 segments = emptyList(),
                 dismissedSegmentKeys = emptySet(),
                 trickplay = null,
                 nextEpisode = null,
                 isBuffering = true,
-            )
+            ).withResetTrackSyncState()
         }
+        reloadOverlaySubtitles()
         syncOfflineSubtitles(item.jellyfinItemId)
     }
 
@@ -504,6 +518,7 @@ class WatchPlayerViewModel(
         if (tracks == offlineEmbeddedTracks) return
         offlineEmbeddedTracks = tracks
         val merged = WatchPlayerHelpers.mergeOfflineSubtitles(offlineSidecarTracks, offlineEmbeddedTracks)
+        var selectionChanged = false
         _uiState.update { st ->
             if (!st.isOffline) return@update st
             val stillValidSelected = st.selectedSubtitleId?.takeIf { selId ->
@@ -517,11 +532,17 @@ class WatchPlayerViewModel(
             if (merged == st.subtitleTracks && nextSelected == st.selectedSubtitleId) {
                 st
             } else {
+                selectionChanged = nextSelected != st.selectedSubtitleId
+                val nextEntry = merged.firstOrNull { it.id == nextSelected }
                 st.copy(
                     subtitleTracks = merged,
                     selectedSubtitleId = nextSelected,
+                    overlaySubtitleActive = usesOverlaySubtitles(nextEntry),
                 )
             }
+        }
+        if (selectionChanged) {
+            reloadOverlaySubtitles()
         }
     }
 
@@ -544,29 +565,24 @@ class WatchPlayerViewModel(
                 null
             }
 
-            if (newlyAddedDefault != null && newlyAddedDefault.id !in attachedOfflineSidecarIds) {
-                attachedOfflineSidecarIds = updatedSidecars.map { it.id }.toSet()
-                _uiState.update { cur ->
-                    if (!cur.isOffline || cur.jellyfinItemId != jellyfinItemId) return@update cur
-                    cur.copy(
-                        subtitleTracks = merged,
-                        selectedSubtitleId = newlyAddedDefault.id,
-                        startPositionMs = latestPositionMs.coerceAtLeast(0L),
-                        streamVersion = cur.streamVersion + 1,
-                        isBuffering = true,
-                    )
+            attachedOfflineSidecarIds = updatedSidecars.map { it.id }.toSet()
+            var shouldReloadOverlay = false
+            _uiState.update { cur ->
+                if (!cur.isOffline || cur.jellyfinItemId != jellyfinItemId) return@update cur
+                val nextSelected = newlyAddedDefault?.id
+                    ?: cur.selectedSubtitleId?.takeIf { selId -> merged.any { it.id == selId } }
+                val nextEntry = merged.firstOrNull { it.id == nextSelected }
+                if (nextSelected != cur.selectedSubtitleId || result.addedTracks.isNotEmpty()) {
+                    shouldReloadOverlay = true
                 }
-            } else {
-                _uiState.update { cur ->
-                    if (!cur.isOffline || cur.jellyfinItemId != jellyfinItemId) return@update cur
-                    val stillValidSelected = cur.selectedSubtitleId?.takeIf { selId ->
-                        merged.any { it.id == selId }
-                    }
-                    cur.copy(
-                        subtitleTracks = merged,
-                        selectedSubtitleId = stillValidSelected,
-                    )
-                }
+                cur.copy(
+                    subtitleTracks = merged,
+                    selectedSubtitleId = nextSelected,
+                    overlaySubtitleActive = usesOverlaySubtitles(nextEntry),
+                )
+            }
+            if (shouldReloadOverlay) {
+                reloadOverlaySubtitles(forceReload = true)
             }
         }
     }
@@ -683,8 +699,8 @@ class WatchPlayerViewModel(
                 selectedAudioIndex = defaultAudioIdx,
                 subtitleTracks = subEntries,
                 selectedSubtitleId = defaultSubId,
-                subtitleOffsetSeconds = info.subtitleOffsetSeconds,
-                subtitleOffsetMs = kotlin.math.round(info.subtitleOffsetSeconds * 1000.0).toLong(),
+                subtitleOffsetSeconds = 0.0,
+                subtitleOffsetMs = 0L,
                 subtitleCacheBust = 0L,
                 subtitleOffsetBusy = false,
                 subtitleSyncOpen = false,
@@ -694,9 +710,13 @@ class WatchPlayerViewModel(
                 subtitleRestoreBusy = false,
                 subtitleHasBackup = false,
                 subtitleCanWriteFile = false,
+                subtitleCanShiftFile = false,
                 subtitleCuesLoading = false,
                 subtitleCuesError = null,
                 subtitleCues = emptyList(),
+                overlaySubtitleActive = usesOverlaySubtitles(subEntries.firstOrNull { it.id == defaultSubId }),
+                overlaySubtitleLoading = false,
+                overlaySubtitleError = null,
                 hlsAttachedSubtitleId = null,
                 chapters = resolvedChapters,
                 segments = info.segments,
@@ -711,6 +731,7 @@ class WatchPlayerViewModel(
                 downloadingSubtitleId = null,
             )
         }
+        reloadOverlaySubtitles()
         startPeriodicProgressSync()
     }
 
@@ -892,7 +913,7 @@ class WatchPlayerViewModel(
             if (hlsFallback != null) {
                 fallbackAttempted = true
                 showToast("Switching to transcoded stream…")
-                selectQuality(hlsFallback.id)
+                selectQualityInternal(hlsFallback.id, preserveInitialAutoPlay = true)
                 return
             }
         }
@@ -910,10 +931,14 @@ class WatchPlayerViewModel(
         val hlsFallback = WatchPlayerHelpers.selectHlsFallbackQuality(st.qualityOptions) ?: return
         fallbackAttempted = true
         showToast("Switching to transcoded audio…")
-        selectQuality(hlsFallback.id)
+        selectQualityInternal(hlsFallback.id, preserveInitialAutoPlay = true)
     }
 
     fun selectQuality(qualityId: String) {
+        selectQualityInternal(qualityId, preserveInitialAutoPlay = false)
+    }
+
+    private fun selectQualityInternal(qualityId: String, preserveInitialAutoPlay: Boolean) {
         val st = _uiState.value
         val opt = st.qualityOptions.firstOrNull { it.id == qualityId } ?: return
         if (!opt.isHls) {
@@ -924,21 +949,27 @@ class WatchPlayerViewModel(
         if (opt.isHls && audioIdx != null) {
             url = WatchPlayerHelpers.withAudioStreamIndex(url, audioIdx)
         }
-        val nextSelectedSub = if (opt.isHls) {
-            val currentSub = st.subtitleTracks.firstOrNull { it.id == st.selectedSubtitleId }
-            if (currentSub != null && currentSub.isExternal) currentSub.id else null
+        val currentSub = st.subtitleTracks.firstOrNull { it.id == st.selectedSubtitleId }
+        val nextHlsAttached = if (opt.isHls && currentSub != null && !currentSub.isExternal) {
+            currentSub.id
         } else {
-            st.selectedSubtitleId
+            null
         }
         _uiState.update { cur ->
+            val nextAutoPlay = if (preserveInitialAutoPlay && !hasPlaybackStartedOrSeeked) {
+                cur.autoPlayOnLoad
+            } else {
+                cur.isPlaying
+            }
             cur.copy(
                 selectedQualityId = opt.id,
                 streamUri = url,
                 isHls = opt.isHls,
                 startPositionMs = latestPositionMs.coerceAtLeast(0L),
+                autoPlayOnLoad = nextAutoPlay,
                 streamVersion = cur.streamVersion + 1,
-                selectedSubtitleId = nextSelectedSub,
-                hlsAttachedSubtitleId = null,
+                selectedSubtitleId = cur.selectedSubtitleId,
+                hlsAttachedSubtitleId = nextHlsAttached,
                 activeSheet = WatchPlayerSheet.NONE,
                 isBuffering = true,
                 error = null,
@@ -960,6 +991,7 @@ class WatchPlayerViewModel(
                     selectedAudioIndex = audioIndex,
                     streamUri = updatedUrl,
                     startPositionMs = latestPositionMs.coerceAtLeast(0L),
+                    autoPlayOnLoad = cur.isPlaying,
                     streamVersion = cur.streamVersion + 1,
                     activeSheet = WatchPlayerSheet.NONE,
                     isBuffering = true,
@@ -976,61 +1008,160 @@ class WatchPlayerViewModel(
         }
     }
 
+    private fun usesOverlaySubtitles(entry: PlayerSubtitleEntry?): Boolean =
+        entry != null && entry.uri.isNotBlank()
+
+    private fun cancelTrackSyncJobs() {
+        subtitleOffsetJob?.cancel()
+        subtitleCuesJob?.cancel()
+        subtitleAutoSyncJob?.cancel()
+        subtitleSaveJob?.cancel()
+        subtitleRestoreJob?.cancel()
+    }
+
+    private fun WatchPlayerUiState.withResetTrackSyncState(): WatchPlayerUiState = copy(
+        subtitleOffsetMs = 0L,
+        subtitleOffsetSeconds = 0.0,
+        subtitleOffsetBusy = false,
+        subtitleAutoSyncBusy = false,
+        subtitleAutoSyncResultText = null,
+        subtitleSaveBusy = false,
+        subtitleRestoreBusy = false,
+        subtitleHasBackup = false,
+        subtitleCanWriteFile = false,
+        subtitleCanShiftFile = false,
+        subtitleCuesLoading = false,
+        subtitleCuesError = null,
+        subtitleCues = emptyList(),
+    )
+
+    private fun reloadOverlaySubtitles(forceReload: Boolean = false) {
+        overlaySubtitleJob?.cancel()
+        val st = _uiState.value
+        val reqItemId = st.jellyfinItemId
+        val reqSubId = st.selectedSubtitleId
+        val entry = st.subtitleTracks.firstOrNull { it.id == reqSubId }
+
+        _overlayCues.value = emptyList()
+        if (!usesOverlaySubtitles(entry) || entry == null) {
+            _uiState.update {
+                it.copy(
+                    overlaySubtitleActive = false,
+                    overlaySubtitleLoading = false,
+                    overlaySubtitleError = null,
+                )
+            }
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                overlaySubtitleActive = true,
+                overlaySubtitleLoading = true,
+                overlaySubtitleError = null,
+            )
+        }
+        val cacheBust = when {
+            st.subtitleCacheBust > 0L -> st.subtitleCacheBust
+            forceReload -> System.currentTimeMillis()
+            else -> 0L
+        }
+        overlaySubtitleJob = viewModelScope.launch {
+            try {
+                val rawText = withContext(Dispatchers.IO) {
+                    if (entry.uri.startsWith("file://", ignoreCase = true)) {
+                        val file = File(URI(entry.uri))
+                        file.readText(Charsets.UTF_8)
+                    } else {
+                        val fetchUrl = WatchPlayerHelpers.withSubtitleQueryParams(
+                            url = entry.uri,
+                            offsetMs = 0L,
+                            cacheBust = cacheBust,
+                        )
+                        val req = Request.Builder()
+                            .url(fetchUrl)
+                            .get()
+                            .header("User-Agent", PcApiClient.USER_AGENT)
+                            .header("Cache-Control", "no-cache")
+                            .build()
+                        playerRepo.okHttpClient().newCall(req).execute().use { resp ->
+                            if (!resp.isSuccessful) {
+                                throw java.io.IOException("HTTP ${resp.code}")
+                            }
+                            resp.body?.string().orEmpty()
+                        }
+                    }
+                }
+                val parsed = withContext(Dispatchers.Default) {
+                    WebVttCueEngine.parseVttOrSrt(rawText)
+                }
+                val latest = _uiState.value
+                if (latest.jellyfinItemId != reqItemId || latest.selectedSubtitleId != reqSubId) {
+                    return@launch
+                }
+                _overlayCues.value = parsed
+                _uiState.update { cur ->
+                    if (cur.jellyfinItemId != reqItemId || cur.selectedSubtitleId != reqSubId) {
+                        return@update cur
+                    }
+                    cur.copy(
+                        overlaySubtitleActive = true,
+                        overlaySubtitleLoading = false,
+                        overlaySubtitleError = null,
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                val latest = _uiState.value
+                if (latest.jellyfinItemId != reqItemId || latest.selectedSubtitleId != reqSubId) {
+                    return@launch
+                }
+                _overlayCues.value = emptyList()
+                val errMsg = t.message?.takeIf { it.isNotBlank() } ?: "Could not load subtitle track"
+                _uiState.update { cur ->
+                    if (cur.jellyfinItemId != reqItemId || cur.selectedSubtitleId != reqSubId) {
+                        return@update cur
+                    }
+                    cur.copy(
+                        overlaySubtitleActive = true,
+                        overlaySubtitleLoading = false,
+                        overlaySubtitleError = errMsg,
+                    )
+                }
+                showToast("Subtitle load failed: $errMsg")
+            }
+        }
+    }
+
     fun selectSubtitleTrack(subtitleId: String?) {
         userChangedSubtitle = true
         val st = _uiState.value
-        if (st.isOffline && subtitleId != null) {
-            val entry = st.subtitleTracks.firstOrNull { it.id == subtitleId }
-            val needsOfflineAttach = entry != null &&
-                entry.uri.startsWith("file://", ignoreCase = true) &&
-                entry.id !in attachedOfflineSidecarIds
-            if (needsOfflineAttach) {
-                attachedOfflineSidecarIds = st.subtitleTracks
-                    .filter { it.uri.startsWith("file://", ignoreCase = true) }
-                    .map { it.id }
-                    .toSet()
-                _uiState.update { cur ->
-                    cur.copy(
-                        selectedSubtitleId = subtitleId,
-                        startPositionMs = latestPositionMs.coerceAtLeast(0L),
-                        streamVersion = cur.streamVersion + 1,
-                        activeSheet = WatchPlayerSheet.NONE,
-                        isBuffering = true,
-                    )
-                }
-                return
-            }
+        val trackChanged = subtitleId != st.selectedSubtitleId
+        if (trackChanged) {
+            cancelTrackSyncJobs()
         }
-        if (st.isHls && subtitleId != null) {
-            val entry = st.subtitleTracks.firstOrNull { it.id == subtitleId }
-            val needsOnDemandAttach = entry != null &&
-                !entry.isExternal &&
-                !entry.uri.startsWith("file://", ignoreCase = true) &&
-                st.hlsAttachedSubtitleId != subtitleId
-            if (needsOnDemandAttach) {
-                _uiState.update { cur ->
-                    cur.copy(
-                        selectedSubtitleId = subtitleId,
-                        hlsAttachedSubtitleId = subtitleId,
-                        startPositionMs = latestPositionMs.coerceAtLeast(0L),
-                        streamVersion = cur.streamVersion + 1,
-                        activeSheet = WatchPlayerSheet.NONE,
-                        isBuffering = true,
-                    )
-                }
-                return
-            }
+        val entry = subtitleId?.let { id -> st.subtitleTracks.firstOrNull { it.id == id } }
+        val overlayActive = usesOverlaySubtitles(entry)
+        val nextHlsAttached = if (st.isHls && entry != null && !entry.isExternal && !overlayActive) {
+            entry.id
+        } else if (st.isHls && entry != null && !entry.isExternal) {
+            entry.id
+        } else {
+            null
         }
-        _uiState.update {
-            it.copy(
+        _uiState.update { cur ->
+            val base = if (trackChanged) cur.withResetTrackSyncState() else cur
+            base.copy(
                 selectedSubtitleId = subtitleId,
+                hlsAttachedSubtitleId = nextHlsAttached,
+                overlaySubtitleActive = overlayActive,
+                overlaySubtitleError = if (trackChanged) null else cur.overlaySubtitleError,
                 activeSheet = WatchPlayerSheet.NONE,
-                subtitleOffsetMs = if (subtitleId != it.selectedSubtitleId) 0L else it.subtitleOffsetMs,
-                subtitleOffsetSeconds = if (subtitleId != it.selectedSubtitleId) 0.0 else it.subtitleOffsetSeconds,
-                subtitleAutoSyncResultText = if (subtitleId != it.selectedSubtitleId) null else it.subtitleAutoSyncResultText,
-                subtitleCues = if (subtitleId != it.selectedSubtitleId) emptyList() else it.subtitleCues,
-                subtitleHasBackup = if (subtitleId != it.selectedSubtitleId) false else it.subtitleHasBackup,
             )
+        }
+        if (trackChanged) {
+            reloadOverlaySubtitles()
         }
     }
 
@@ -1157,7 +1288,7 @@ class WatchPlayerViewModel(
             preferOffline = false,
             forceRefresh = true,
             overrideStartPositionMs = resumeMs,
-            autoPlayOnLoad = st.isPlaying || st.autoPlayOnLoad,
+            autoPlayOnLoad = st.isPlaying,
             overrideMediaSourceId = mediaSourceId,
         )
     }
@@ -1188,25 +1319,25 @@ class WatchPlayerViewModel(
 
     fun nudgeSubtitleOffsetMs(deltaMs: Long) {
         val st = _uiState.value
-        if (st.isOffline) {
-            showToast("Subtitle sync requires online playback")
-            return
-        }
         if (st.selectedSubtitleId == null) {
             showToast("Select a subtitle track first")
+            return
+        }
+        if (!st.overlaySubtitleActive) {
+            showToast("Live offset requires a text/sidecar subtitle")
             return
         }
         val nextMs = (st.subtitleOffsetMs + deltaMs).coerceIn(
             WatchPlayerHelpers.SUBTITLE_OFFSET_MIN_MS,
             WatchPlayerHelpers.SUBTITLE_OFFSET_MAX_MS,
         )
-        scheduleLiveSubtitleOffsetMs(nextMs, debounceMs = 250L, showToastOnApply = true)
+        scheduleLiveSubtitleOffsetMs(nextMs, debounceMs = 0L, showToastOnApply = true)
     }
 
     fun resetSubtitleOffset() {
         val st = _uiState.value
-        if (st.isOffline) {
-            showToast("Subtitle sync requires online playback")
+        if (!st.overlaySubtitleActive) {
+            showToast("Live offset requires a text/sidecar subtitle")
             return
         }
         scheduleLiveSubtitleOffsetMs(0L, debounceMs = 0L, showToastOnApply = true)
@@ -1214,8 +1345,8 @@ class WatchPlayerViewModel(
 
     fun applyHeardItNowCue(cue: WatchSubtitleCue) {
         val st = _uiState.value
-        if (st.isOffline) {
-            showToast("Subtitle sync requires online playback")
+        if (!st.overlaySubtitleActive) {
+            showToast("Live offset requires a text/sidecar subtitle")
             return
         }
         val curPosMs = latestPositionMs.coerceAtLeast(0L)
@@ -1235,31 +1366,21 @@ class WatchPlayerViewModel(
             WatchPlayerHelpers.SUBTITLE_OFFSET_MIN_MS,
             WatchPlayerHelpers.SUBTITLE_OFFSET_MAX_MS,
         )
+        // Zero-reload in-memory WebVTT overlay: offset updates instantaneously without touching ExoPlayer or SyncPlay
+        subtitleOffsetJob?.cancel()
         _uiState.update { cur ->
             cur.copy(
                 subtitleOffsetMs = clamped,
                 subtitleOffsetSeconds = clamped / 1000.0,
             )
         }
-        subtitleOffsetJob?.cancel()
-        subtitleOffsetJob = viewModelScope.launch {
+        if (showToastOnApply) {
             if (debounceMs > 0L) {
-                delay(debounceMs)
-            }
-            val curPosMs = latestPositionMs.coerceAtLeast(0L)
-            val bust = System.currentTimeMillis()
-            _uiState.update { cur ->
-                cur.copy(
-                    subtitleOffsetMs = clamped,
-                    subtitleOffsetSeconds = clamped / 1000.0,
-                    subtitleCacheBust = bust,
-                    startPositionMs = curPosMs,
-                    autoPlayOnLoad = cur.isPlaying || cur.autoPlayOnLoad,
-                    streamVersion = cur.streamVersion + 1,
-                    isBuffering = true,
-                )
-            }
-            if (showToastOnApply) {
+                subtitleOffsetJob = viewModelScope.launch {
+                    delay(debounceMs)
+                    showToast("Subtitle sync: ${WatchPlayerHelpers.formatSubtitleOffsetShort(clamped)}")
+                }
+            } else {
                 showToast("Subtitle sync: ${WatchPlayerHelpers.formatSubtitleOffsetShort(clamped)}")
             }
         }
@@ -1275,6 +1396,7 @@ class WatchPlayerViewModel(
                 subtitleSearchOpen = false,
                 subtitleSyncOpen = true,
                 subtitleCanWriteFile = selectedEntry?.isExternal == true,
+                subtitleCanShiftFile = selectedEntry?.isExternal == true,
             )
         }
         refreshSubtitleCues()
@@ -1293,8 +1415,9 @@ class WatchPlayerViewModel(
     fun refreshSubtitleCues() {
         val st = _uiState.value
         val itemId = st.jellyfinItemId.trim()
+        val expectedSubId = st.selectedSubtitleId
         val subIdx = activeSubtitleIndexOrNull(st)
-        if (st.isOffline || itemId.isEmpty() || subIdx == null) return
+        if (st.isOffline || itemId.isEmpty() || subIdx == null || expectedSubId == null) return
 
         // Center the cue window around the file-time corresponding to current playback position
         val curPosMs = latestPositionMs.coerceAtLeast(0L)
@@ -1320,17 +1443,24 @@ class WatchPlayerViewModel(
                 is ApiResult.Success -> {
                     val data = res.data
                     _uiState.update { cur ->
+                        if (cur.jellyfinItemId.trim() != itemId || cur.selectedSubtitleId != expectedSubId) {
+                            return@update cur
+                        }
                         cur.copy(
                             subtitleCuesLoading = false,
                             subtitleCuesError = null,
                             subtitleCues = data.cues.take(7),
                             subtitleHasBackup = data.hasBackup,
-                            subtitleCanWriteFile = data.canWrite,
+                            subtitleCanWriteFile = data.canAutoSync ?: data.canWrite,
+                            subtitleCanShiftFile = data.canShiftFile ?: data.canWrite,
                         )
                     }
                 }
                 is ApiResult.Error -> {
                     _uiState.update { cur ->
+                        if (cur.jellyfinItemId.trim() != itemId || cur.selectedSubtitleId != expectedSubId) {
+                            return@update cur
+                        }
                         cur.copy(
                             subtitleCuesLoading = false,
                             subtitleCuesError = res.message,
@@ -1344,8 +1474,9 @@ class WatchPlayerViewModel(
     fun autoSyncCurrentSubtitle() {
         val st = _uiState.value
         val itemId = st.jellyfinItemId.trim()
+        val expectedSubId = st.selectedSubtitleId
         val subIdx = activeSubtitleIndexOrNull(st)
-        if (st.isOffline || itemId.isEmpty() || subIdx == null || st.subtitleAutoSyncBusy) return
+        if (st.isOffline || itemId.isEmpty() || subIdx == null || expectedSubId == null || st.subtitleAutoSyncBusy) return
 
         subtitleAutoSyncJob?.cancel()
         subtitleAutoSyncJob = viewModelScope.launch {
@@ -1364,8 +1495,14 @@ class WatchPlayerViewModel(
             ) {
                 is ApiResult.Success -> {
                     val data = res.data
+                    playerRepo.clearPlaybackCache()
+                    val latestCheck = _uiState.value
+                    if (latestCheck.jellyfinItemId.trim() != itemId || latestCheck.selectedSubtitleId != expectedSubId) {
+                        _uiState.update { it.copy(subtitleAutoSyncBusy = false) }
+                        return@launch
+                    }
                     val newEntries = mapServerSubtitleTracks(data.subtitleTracks)
-                    val curPosMs = latestPositionMs.coerceAtLeast(0L)
+                    val nextSelectedId = if (data.subtitleIndex >= 0) "sub:${data.subtitleIndex}" else expectedSubId
                     val bust = System.currentTimeMillis()
                     val summary = buildString {
                         append("Synced · ")
@@ -1377,27 +1514,36 @@ class WatchPlayerViewModel(
                         }
                     }
                     _uiState.update { cur ->
+                        if (cur.jellyfinItemId.trim() != itemId || cur.selectedSubtitleId != expectedSubId) {
+                            return@update cur.copy(subtitleAutoSyncBusy = false)
+                        }
+                        val effTracks = if (newEntries.isNotEmpty()) newEntries else cur.subtitleTracks
+                        val nextEntry = effTracks.firstOrNull { it.id == nextSelectedId }
                         cur.copy(
-                            subtitleTracks = if (newEntries.isNotEmpty()) newEntries else cur.subtitleTracks,
+                            subtitleTracks = effTracks,
+                            selectedSubtitleId = nextSelectedId,
+                            overlaySubtitleActive = usesOverlaySubtitles(nextEntry),
                             subtitleAutoSyncBusy = false,
                             subtitleAutoSyncResultText = summary,
                             subtitleOffsetMs = 0L,
                             subtitleOffsetSeconds = 0.0,
                             subtitleHasBackup = data.hasBackup,
                             subtitleCacheBust = bust,
-                            startPositionMs = curPosMs,
-                            autoPlayOnLoad = cur.isPlaying || cur.autoPlayOnLoad,
-                            streamVersion = cur.streamVersion + 1,
-                            isBuffering = true,
                         )
                     }
+                    reloadOverlaySubtitles(forceReload = true)
                     showToast(summary)
                     if (_uiState.value.subtitleSyncOpen) {
                         refreshSubtitleCues()
                     }
                 }
                 is ApiResult.Error -> {
-                    _uiState.update { it.copy(subtitleAutoSyncBusy = false) }
+                    _uiState.update { cur ->
+                        if (cur.jellyfinItemId.trim() != itemId || cur.selectedSubtitleId != expectedSubId) {
+                            return@update cur.copy(subtitleAutoSyncBusy = false)
+                        }
+                        cur.copy(subtitleAutoSyncBusy = false)
+                    }
                     showToast(res.message)
                 }
             }
@@ -1407,9 +1553,10 @@ class WatchPlayerViewModel(
     fun saveSubtitleOffsetToFile() {
         val st = _uiState.value
         val itemId = st.jellyfinItemId.trim()
+        val expectedSubId = st.selectedSubtitleId
         val subIdx = activeSubtitleIndexOrNull(st)
         val offsetMs = st.subtitleOffsetMs
-        if (st.isOffline || itemId.isEmpty() || subIdx == null || offsetMs == 0L || st.subtitleSaveBusy) return
+        if (st.isOffline || itemId.isEmpty() || subIdx == null || expectedSubId == null || offsetMs == 0L || st.subtitleSaveBusy) return
 
         subtitleSaveJob?.cancel()
         subtitleSaveJob = viewModelScope.launch {
@@ -1424,31 +1571,46 @@ class WatchPlayerViewModel(
             ) {
                 is ApiResult.Success -> {
                     val data = res.data
+                    playerRepo.clearPlaybackCache()
+                    val latestCheck = _uiState.value
+                    if (latestCheck.jellyfinItemId.trim() != itemId || latestCheck.selectedSubtitleId != expectedSubId) {
+                        _uiState.update { it.copy(subtitleSaveBusy = false) }
+                        return@launch
+                    }
                     val newEntries = mapServerSubtitleTracks(data.subtitleTracks)
-                    val curPosMs = latestPositionMs.coerceAtLeast(0L)
+                    val nextSelectedId = if (data.subtitleIndex >= 0) "sub:${data.subtitleIndex}" else expectedSubId
                     val bust = System.currentTimeMillis()
                     _uiState.update { cur ->
+                        if (cur.jellyfinItemId.trim() != itemId || cur.selectedSubtitleId != expectedSubId) {
+                            return@update cur.copy(subtitleSaveBusy = false)
+                        }
+                        val effTracks = if (newEntries.isNotEmpty()) newEntries else cur.subtitleTracks
+                        val nextEntry = effTracks.firstOrNull { it.id == nextSelectedId }
                         cur.copy(
-                            subtitleTracks = if (newEntries.isNotEmpty()) newEntries else cur.subtitleTracks,
+                            subtitleTracks = effTracks,
+                            selectedSubtitleId = nextSelectedId,
+                            overlaySubtitleActive = usesOverlaySubtitles(nextEntry),
                             subtitleSaveBusy = false,
                             subtitleOffsetMs = 0L,
                             subtitleOffsetSeconds = 0.0,
                             subtitleHasBackup = data.hasBackup,
                             subtitleAutoSyncResultText = "Saved ${WatchPlayerHelpers.formatSubtitleOffsetMs(data.offsetMs)} to file",
                             subtitleCacheBust = bust,
-                            startPositionMs = curPosMs,
-                            autoPlayOnLoad = cur.isPlaying || cur.autoPlayOnLoad,
-                            streamVersion = cur.streamVersion + 1,
-                            isBuffering = true,
                         )
                     }
+                    reloadOverlaySubtitles(forceReload = true)
                     showToast("Saved ${WatchPlayerHelpers.formatSubtitleOffsetShort(data.offsetMs)} to .srt")
                     if (_uiState.value.subtitleSyncOpen) {
                         refreshSubtitleCues()
                     }
                 }
                 is ApiResult.Error -> {
-                    _uiState.update { it.copy(subtitleSaveBusy = false) }
+                    _uiState.update { cur ->
+                        if (cur.jellyfinItemId.trim() != itemId || cur.selectedSubtitleId != expectedSubId) {
+                            return@update cur.copy(subtitleSaveBusy = false)
+                        }
+                        cur.copy(subtitleSaveBusy = false)
+                    }
                     showToast(res.message)
                 }
             }
@@ -1458,8 +1620,9 @@ class WatchPlayerViewModel(
     fun restoreSubtitleBackup() {
         val st = _uiState.value
         val itemId = st.jellyfinItemId.trim()
+        val expectedSubId = st.selectedSubtitleId
         val subIdx = activeSubtitleIndexOrNull(st)
-        if (st.isOffline || itemId.isEmpty() || subIdx == null || st.subtitleRestoreBusy) return
+        if (st.isOffline || itemId.isEmpty() || subIdx == null || expectedSubId == null || st.subtitleRestoreBusy) return
 
         subtitleRestoreJob?.cancel()
         subtitleRestoreJob = viewModelScope.launch {
@@ -1473,31 +1636,46 @@ class WatchPlayerViewModel(
             ) {
                 is ApiResult.Success -> {
                     val data = res.data
+                    playerRepo.clearPlaybackCache()
+                    val latestCheck = _uiState.value
+                    if (latestCheck.jellyfinItemId.trim() != itemId || latestCheck.selectedSubtitleId != expectedSubId) {
+                        _uiState.update { it.copy(subtitleRestoreBusy = false) }
+                        return@launch
+                    }
                     val newEntries = mapServerSubtitleTracks(data.subtitleTracks)
-                    val curPosMs = latestPositionMs.coerceAtLeast(0L)
+                    val nextSelectedId = if (data.subtitleIndex >= 0) "sub:${data.subtitleIndex}" else expectedSubId
                     val bust = System.currentTimeMillis()
                     _uiState.update { cur ->
+                        if (cur.jellyfinItemId.trim() != itemId || cur.selectedSubtitleId != expectedSubId) {
+                            return@update cur.copy(subtitleRestoreBusy = false)
+                        }
+                        val effTracks = if (newEntries.isNotEmpty()) newEntries else cur.subtitleTracks
+                        val nextEntry = effTracks.firstOrNull { it.id == nextSelectedId }
                         cur.copy(
-                            subtitleTracks = if (newEntries.isNotEmpty()) newEntries else cur.subtitleTracks,
+                            subtitleTracks = effTracks,
+                            selectedSubtitleId = nextSelectedId,
+                            overlaySubtitleActive = usesOverlaySubtitles(nextEntry),
                             subtitleRestoreBusy = false,
                             subtitleOffsetMs = 0L,
                             subtitleOffsetSeconds = 0.0,
                             subtitleHasBackup = data.hasBackup,
                             subtitleAutoSyncResultText = "Restored original (.orig)",
                             subtitleCacheBust = bust,
-                            startPositionMs = curPosMs,
-                            autoPlayOnLoad = cur.isPlaying || cur.autoPlayOnLoad,
-                            streamVersion = cur.streamVersion + 1,
-                            isBuffering = true,
                         )
                     }
+                    reloadOverlaySubtitles(forceReload = true)
                     showToast("Restored original subtitle (.orig)")
                     if (_uiState.value.subtitleSyncOpen) {
                         refreshSubtitleCues()
                     }
                 }
                 is ApiResult.Error -> {
-                    _uiState.update { it.copy(subtitleRestoreBusy = false) }
+                    _uiState.update { cur ->
+                        if (cur.jellyfinItemId.trim() != itemId || cur.selectedSubtitleId != expectedSubId) {
+                            return@update cur.copy(subtitleRestoreBusy = false)
+                        }
+                        cur.copy(subtitleRestoreBusy = false)
+                    }
                     showToast(res.message)
                 }
             }
@@ -1608,6 +1786,12 @@ class WatchPlayerViewModel(
             _uiState.update { it.copy(downloadingSubtitleId = sub.id, subtitleSearchError = null) }
             when (val res = playerRepo.downloadRemoteSubtitle(itemId, sub.id)) {
                 is ApiResult.Success -> {
+                    playerRepo.clearPlaybackCache()
+                    val latestCheck = _uiState.value
+                    if (latestCheck.jellyfinItemId.trim() != itemId) {
+                        _uiState.update { it.copy(downloadingSubtitleId = null) }
+                        return@launch
+                    }
                     val prevIds = st.subtitleTracks.map { it.id }.toSet()
                     val updatedEntries = res.data.subtitleTracks.map { tr ->
                         PlayerSubtitleEntry(
@@ -1621,29 +1805,43 @@ class WatchPlayerViewModel(
                             isForced = tr.isForced,
                         )
                     }
-                    val newlyAdded = updatedEntries.firstOrNull { it.id !in prevIds && it.isExternal }
+                    val addedByIdx = res.data.addedTrackIndex?.takeIf { it >= 0 }?.let { idx ->
+                        updatedEntries.firstOrNull { it.id == "sub:$idx" }
+                    }
+                    val newlyAdded = addedByIdx
+                        ?: updatedEntries.firstOrNull { it.id !in prevIds && it.isExternal }
                         ?: updatedEntries.firstOrNull { it.id !in prevIds }
                         ?: updatedEntries.lastOrNull { it.isExternal }
-                    playerRepo.clearPlaybackCache()
+                    cancelTrackSyncJobs()
+                    val bust = System.currentTimeMillis()
                     _uiState.update { cur ->
+                        if (cur.jellyfinItemId.trim() != itemId) {
+                            return@update cur.copy(downloadingSubtitleId = null)
+                        }
                         val nextTracks = if (updatedEntries.isNotEmpty()) updatedEntries else cur.subtitleTracks
-                        val nextSelected = newlyAdded?.id ?: cur.selectedSubtitleId
-                        cur.copy(
+                        val nextSelected = newlyAdded?.id
+                            ?: res.data.addedTrackIndex?.takeIf { it >= 0 }?.let { "sub:$it" }
+                            ?: cur.selectedSubtitleId
+                        val nextEntry = nextTracks.firstOrNull { it.id == nextSelected }
+                        cur.withResetTrackSyncState().copy(
                             subtitleTracks = nextTracks,
                             selectedSubtitleId = nextSelected,
-                            startPositionMs = latestPositionMs.coerceAtLeast(0L),
-                            streamVersion = if (updatedEntries.isNotEmpty()) cur.streamVersion + 1 else cur.streamVersion,
+                            overlaySubtitleActive = usesOverlaySubtitles(nextEntry),
+                            subtitleCacheBust = bust,
                             downloadingSubtitleId = null,
                             subtitleSearchOpen = false,
                             activeSheet = WatchPlayerSheet.NONE,
-                            isBuffering = if (updatedEntries.isNotEmpty()) true else cur.isBuffering,
                         )
                     }
+                    reloadOverlaySubtitles(forceReload = true)
                     showToast("Subtitle downloaded")
                 }
                 is ApiResult.Error -> {
-                    _uiState.update {
-                        it.copy(
+                    _uiState.update { cur ->
+                        if (cur.jellyfinItemId.trim() != itemId) {
+                            return@update cur.copy(downloadingSubtitleId = null)
+                        }
+                        cur.copy(
                             downloadingSubtitleId = null,
                             subtitleSearchError = res.message,
                         )
@@ -1935,11 +2133,8 @@ class WatchPlayerViewModel(
         seekDebounceJob?.cancel()
         nextEpCountdownJob?.cancel()
         offlineSubtitleSyncJob?.cancel()
-        subtitleOffsetJob?.cancel()
-        subtitleCuesJob?.cancel()
-        subtitleAutoSyncJob?.cancel()
-        subtitleSaveJob?.cancel()
-        subtitleRestoreJob?.cancel()
+        cancelTrackSyncJobs()
+        overlaySubtitleJob?.cancel()
         super.onCleared()
     }
 }

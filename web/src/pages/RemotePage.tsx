@@ -88,11 +88,40 @@ export const RemotePage: React.FC<RemotePageProps> = ({
   const [offsetApplying, setOffsetApplying] = useState(false);
   const offsetDebounceRef = useRef<number>(0);
 
-  // Sync local offset from server session when item or server offset changes
+  // Keep latest session values accessible inside debounced callbacks
   const nowPlayingItemId = session?.nowPlaying?.itemId || '';
+  const activeSubtitleStreamIndex = session?.subtitleStreamIndex ?? null;
+  const latestTvSubRef = useRef({
+    itemId: nowPlayingItemId,
+    subtitleStreamIndex: activeSubtitleStreamIndex,
+    setTvSubtitleOffset: projector.setTvSubtitleOffset,
+    onNotify,
+  });
+  latestTvSubRef.current = {
+    itemId: nowPlayingItemId,
+    subtitleStreamIndex: activeSubtitleStreamIndex,
+    setTvSubtitleOffset: projector.setTvSubtitleOffset,
+    onNotify,
+  };
+
+  // Clear pending debounced TV offset request on item/track change and on unmount
+  useEffect(() => {
+    if (offsetDebounceRef.current) {
+      window.clearTimeout(offsetDebounceRef.current);
+      offsetDebounceRef.current = 0;
+    }
+    return () => {
+      if (offsetDebounceRef.current) {
+        window.clearTimeout(offsetDebounceRef.current);
+        offsetDebounceRef.current = 0;
+      }
+    };
+  }, [nowPlayingItemId, activeSubtitleStreamIndex]);
+
+  // Sync local offset from server session when item, track, or server offset changes
   useEffect(() => {
     setLocalSubOffsetMs(Math.round((session?.subtitleOffsetSeconds || 0) * 1000));
-  }, [nowPlayingItemId, session?.subtitleOffsetSeconds]);
+  }, [nowPlayingItemId, activeSubtitleStreamIndex, session?.subtitleOffsetSeconds]);
 
   // Auto-expand TV keyboard when projector IME becomes active
   const prevImeRef = useRef(false);
@@ -200,19 +229,19 @@ export const RemotePage: React.FC<RemotePageProps> = ({
 
   const handleApplyTvSubtitleOffsetMs = (nextMs: number) => {
     setLocalSubOffsetMs(nextMs);
-    if (!nowPlayingItemId) return;
+    if (!latestTvSubRef.current.itemId) return;
     if (offsetDebounceRef.current) window.clearTimeout(offsetDebounceRef.current);
     offsetDebounceRef.current = window.setTimeout(async () => {
+      offsetDebounceRef.current = 0;
+      const { itemId, subtitleStreamIndex, setTvSubtitleOffset, onNotify: notify } =
+        latestTvSubRef.current;
+      if (!itemId) return;
       setOffsetApplying(true);
       try {
         const clampedSec = Math.max(-60, Math.min(60, Math.round(nextMs / 100) / 10));
-        await projector.setTvSubtitleOffset(
-          nowPlayingItemId,
-          session?.subtitleStreamIndex ?? null,
-          clampedSec,
-        );
+        await setTvSubtitleOffset(itemId, subtitleStreamIndex, clampedSec);
       } catch (err) {
-        onNotify(err instanceof Error ? err.message : 'Subtitle offset failed');
+        notify(err instanceof Error ? err.message : 'Subtitle offset failed');
       } finally {
         setOffsetApplying(false);
       }
@@ -765,14 +794,8 @@ export const RemotePage: React.FC<RemotePageProps> = ({
                     onNotify(message);
                     void projector.refreshNow();
                   }}
-                  onDownloadedSubtitle={({ addedTrackIndex }) => {
-                    if (addedTrackIndex != null && addedTrackIndex >= 0) {
-                      void projector.sendTvCommand({
-                        command: 'SetSubtitleStreamIndex',
-                        index: addedTrackIndex,
-                        reload: true,
-                      });
-                    }
+                  onDownloadedSubtitle={() => {
+                    // Server already pushes SetSubtitleStreamIndex(Reload=true, Version=...) to active TV sessions
                     onNotify('Downloaded subtitle & sent to projector');
                     void projector.refreshNow();
                   }}

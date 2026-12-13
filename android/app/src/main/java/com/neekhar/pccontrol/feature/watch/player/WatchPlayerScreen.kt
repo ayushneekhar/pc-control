@@ -9,7 +9,6 @@ import android.graphics.Color as AndroidColor
 import android.graphics.Rect as AndroidRect
 import android.media.AudioManager
 import android.media.audiofx.LoudnessEnhancer
-import android.net.Uri
 import android.util.Rational
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
@@ -128,6 +127,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
@@ -149,6 +149,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -622,49 +623,13 @@ fun WatchPlayerScreen(
     }
 
     // Load MediaItem whenever streamUri or streamVersion changes
+    // Text/VTT/SRT sidecars are rendered in-memory via WatchSubtitleOverlay (zero reload on track switch
+    // or offset nudge, immune to Media3 1.8.0 SubtitleExtractor rewind drops, zero SyncPlay buffering).
     LaunchedEffect(state.streamUri, state.streamVersion) {
         val uriStr = state.streamUri?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
-        val attachedSubs = WatchPlayerHelpers.subtitlesToAttach(
-            tracks = state.subtitleTracks,
-            isHls = state.isHls,
-            hlsAttachedSubtitleId = state.hlsAttachedSubtitleId,
-            forceAttachSubtitleId = if (!state.isOffline && state.subtitleOffsetMs != 0L) {
-                state.selectedSubtitleId
-            } else {
-                null
-            },
-        )
-        attachedSidecarIdsState.value = attachedSubs.map { it.id }.toSet()
-        val subConfigs = attachedSubs.map { sub ->
-            val mime = when (sub.format.trim().lowercase(java.util.Locale.US)) {
-                "srt", "subrip" -> MimeTypes.APPLICATION_SUBRIP
-                "ass", "ssa" -> MimeTypes.TEXT_SSA
-                else -> MimeTypes.TEXT_VTT
-            }
-            var flags = 0
-            if (sub.isDefault) flags = flags or C.SELECTION_FLAG_DEFAULT
-            if (sub.isForced) flags = flags or C.SELECTION_FLAG_FORCED
-            val effectiveSubUri = if (!state.isOffline) {
-                val subOffset = if (sub.id == state.selectedSubtitleId) state.subtitleOffsetMs else 0L
-                WatchPlayerHelpers.withSubtitleQueryParams(
-                    url = sub.uri,
-                    offsetMs = subOffset,
-                    cacheBust = state.subtitleCacheBust,
-                )
-            } else {
-                sub.uri
-            }
-            MediaItem.SubtitleConfiguration.Builder(Uri.parse(effectiveSubUri))
-                .setId(sub.id)
-                .setMimeType(mime)
-                .setLanguage(sub.language.ifBlank { null })
-                .setLabel(sub.label)
-                .setSelectionFlags(flags)
-                .build()
-        }
+        attachedSidecarIdsState.value = emptySet()
         val mediaItemBuilder = MediaItem.Builder()
             .setUri(uriStr)
-            .setSubtitleConfigurations(subConfigs)
         if (state.isHls) {
             mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
         }
@@ -681,11 +646,11 @@ fun WatchPlayerScreen(
         exoPlayer.playbackParameters = PlaybackParameters(targetSpeed, 1.0f)
     }
 
-    // Apply subtitle track selection to ExoPlayer
-    LaunchedEffect(state.selectedSubtitleId, state.subtitleTracks, exoTracksVersion) {
+    // Apply subtitle track selection to ExoPlayer (disabled when in-memory WebVTT overlay owns rendering)
+    LaunchedEffect(state.selectedSubtitleId, state.overlaySubtitleActive, state.subtitleTracks, exoTracksVersion) {
         applySubtitleSelection(
             player = exoPlayer,
-            selectedSubtitleId = state.selectedSubtitleId,
+            selectedSubtitleId = if (state.overlaySubtitleActive) null else state.selectedSubtitleId,
             subtitleTracks = state.subtitleTracks,
             attachedSidecarIds = attachedSidecarIdsState.value,
         )
@@ -1077,6 +1042,24 @@ fun WatchPlayerScreen(
                 view.player = null
             },
         )
+
+        // 1b. Zero-reload in-memory WebVTT/SRT subtitle overlay (instant offset & rewind lookup)
+        if (state.overlaySubtitleActive && state.selectedSubtitleId != null && state.error == null && !state.loading) {
+            WatchSubtitleOverlay(
+                exoPlayer = exoPlayer,
+                overlayCuesFlow = viewModel.overlayCues,
+                playbackTickFlow = viewModel.playbackTick,
+                isPlaying = state.isPlaying,
+                offsetMs = state.subtitleOffsetMs,
+                fontSizePreset = state.subtitleFontSize,
+                bgOpacity = subBgAlpha,
+                controlsVisible = state.controlsVisible && !isInPictureInPictureMode,
+                isInPip = isInPictureInPictureMode,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth(),
+            )
+        }
 
         // 2. Touch & Desktop Mouse Gesture Surface (disabled in PiP)
         // Mouse: single primary click toggles play/pause, double-click toggles fullscreen.
@@ -4175,13 +4158,13 @@ private fun SubtitleSyncSheetContent(
                     }
                 }
 
-                if (state.subtitleCanWriteFile || state.subtitleHasBackup) {
+                if (state.subtitleCanShiftFile || state.subtitleHasBackup) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        if (state.subtitleCanWriteFile) {
+                        if (state.subtitleCanShiftFile) {
                             val canSave = state.subtitleOffsetMs != 0L && !anyFileOpBusy
                             Row(
                                 modifier = Modifier
@@ -4796,5 +4779,108 @@ private fun PlayerMiniStepChip(
             ),
             maxLines = 1,
         )
+    }
+}
+
+@Composable
+private fun WatchSubtitleOverlay(
+    exoPlayer: ExoPlayer,
+    overlayCuesFlow: StateFlow<List<ParsedSubtitleCue>>,
+    playbackTickFlow: StateFlow<PlaybackTick>,
+    isPlaying: Boolean,
+    offsetMs: Long,
+    fontSizePreset: String,
+    bgOpacity: Int,
+    controlsVisible: Boolean,
+    isInPip: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val cues by overlayCuesFlow.collectAsStateWithLifecycle()
+    val tick by playbackTickFlow.collectAsStateWithLifecycle()
+    var livePosMs by remember { mutableLongStateOf(tick.positionMs) }
+
+    // Keep position synced immediately on pause/seek/scrub ticks
+    LaunchedEffect(tick.positionMs) {
+        livePosMs = tick.positionMs
+    }
+
+    // Smooth ~16fps clock while playing so cues appear & clear crisply without recomposing WatchPlayerScreen
+    LaunchedEffect(exoPlayer, isPlaying, cues.isNotEmpty()) {
+        if (cues.isEmpty()) return@LaunchedEffect
+        livePosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+        while (isPlaying) {
+            delay(60L)
+            livePosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+        }
+    }
+
+    val activeCues = remember(cues, livePosMs, offsetMs) {
+        WebVttCueEngine.findActiveCues(
+            cues = cues,
+            positionMs = livePosMs,
+            offsetMs = offsetMs,
+        )
+    }
+    if (activeCues.isEmpty()) return
+
+    val baseSp = when (fontSizePreset.trim().lowercase(java.util.Locale.US)) {
+        "small" -> 15f
+        "large" -> 24f
+        "xl" -> 30f
+        else -> 19f
+    }
+    val effectiveSp = if (isInPip) (baseSp * 0.58f).coerceAtLeast(9f) else baseSp
+    val bottomPadding by animateDpAsState(
+        targetValue = when {
+            isInPip -> 8.dp
+            controlsVisible -> 92.dp
+            else -> 28.dp
+        },
+        animationSpec = tween(durationMillis = 160),
+        label = "subtitle_overlay_bottom_pad",
+    )
+    val bgAlpha = (bgOpacity.coerceIn(0, 255) / 255f)
+    val bgColor = if (bgAlpha > 0.01f) Color.Black.copy(alpha = bgAlpha) else Color.Transparent
+
+    Column(
+        modifier = modifier
+            .padding(
+                start = if (isInPip) 8.dp else 24.dp,
+                end = if (isInPip) 8.dp else 24.dp,
+                bottom = bottomPadding,
+            ),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(if (isInPip) 2.dp else 4.dp),
+    ) {
+        activeCues.forEach { cue ->
+            cue.lines.forEach { line ->
+                Box(
+                    modifier = Modifier
+                        .widthIn(max = 780.dp)
+                        .clip(RoundedCornerShape(if (isInPip) 4.dp else 6.dp))
+                        .background(bgColor)
+                        .padding(
+                            horizontal = if (isInPip) 5.dp else 10.dp,
+                            vertical = if (isInPip) 1.dp else 3.dp,
+                        ),
+                ) {
+                    Text(
+                        text = line,
+                        color = Color.White,
+                        textAlign = TextAlign.Center,
+                        style = TextStyle(
+                            fontSize = effectiveSp.sp,
+                            lineHeight = (effectiveSp * 1.28f).sp,
+                            fontWeight = FontWeight.Medium,
+                            shadow = Shadow(
+                                color = Color.Black,
+                                offset = Offset(1.5f, 2f),
+                                blurRadius = 4f,
+                            ),
+                        ),
+                    )
+                }
+            }
+        }
     }
 }

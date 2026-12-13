@@ -80,6 +80,29 @@ class SubtitleOffsetPureTests(unittest.TestCase):
             s2.delete(MOVIE_ID)
             self.assertEqual(s2.get_offset(MOVIE_ID), 0.0)
 
+    def test_store_scopes_offsets_by_stream_index(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = subtitle_offset.SubtitleOffsetStore(tmp)
+            store.set(MOVIE_ID, {
+                "offsetSeconds": 1.5,
+                "shiftedPath": "/tmp/a.eng.offset.srt",
+                "sourceIndex": 3,
+                "shiftedIndex": 5,
+            })
+            # Matching sourceIndex or shiftedIndex returns 1.5
+            self.assertEqual(store.get_offset(MOVIE_ID, stream_index=3), 1.5)
+            self.assertEqual(store.get_offset(MOVIE_ID, stream_index=5), 1.5)
+            # Unrelated stream index or Off (-1) must NEVER inherit another track's offset
+            self.assertEqual(store.get_offset(MOVIE_ID, stream_index=2), 0.0)
+            self.assertEqual(store.get_offset(MOVIE_ID, stream_index=-1), 0.0)
+
+    def test_utf16_bom_and_whitespace_blank_lines_in_shift_srt_content(self):
+        bom_bytes = b"\xff\xfe" + "1\r\n00:00:01,000 --> 00:00:03,000\r\nHi\r\n   \t \r\n2\r\n00:00:05,000 --> 00:00:07,000\r\nBye\r\n".encode("utf-16-le")
+        text = subtitle_offset.decode_subtitle_bytes(bom_bytes)
+        shifted = subtitle_offset.shift_srt_content(text, 1.0)
+        self.assertIn("00:00:02,000 --> 00:00:04,000\nHi", shifted)
+        self.assertIn("00:00:06,000 --> 00:00:08,000\nBye", shifted)
+
 
 class FakeJellyfinOffsetServer:
     def __init__(self, media_dir):
@@ -194,12 +217,17 @@ class SubtitleOffsetEndpointTests(unittest.TestCase):
         self.jf = FakeJellyfinOffsetServer(self.media_dir)
         self.addCleanup(self.jf.close)
 
+        self.state_file = os.path.join(self.tmp.name, "auto-subsync-state.json")
         self.patches = [
             mock.patch.object(pcapi, "JELLYFIN_URL", self.jf.base_url),
             mock.patch.object(pcapi, "JELLYFIN_KEY_FILE", self.key_file),
             mock.patch.object(pcapi, "DATA_DIR", self.data_dir),
             mock.patch.object(pcapi, "SUBTITLE_OFFSETS", None),
             mock.patch.object(pcapi, "WATCH", None),
+            mock.patch.dict(os.environ, {
+                "PCAPI_SUBSYNC_MEDIA_ROOTS": self.media_dir,
+                "PCAPI_AUTO_SUBSYNC_STATE_FILE": self.state_file,
+            }),
         ]
         for p in self.patches:
             p.start()
@@ -320,11 +348,15 @@ class SubtitleOffsetEndpointTests(unittest.TestCase):
         with open(self.orig_srt_path, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), SAMPLE_SRT)
 
-        # TV must have been reloaded at current PositionTicks with subtitleStreamIndex=5
+        # TV must have been reloaded via GeneralCommand SetSubtitleStreamIndex(Reload=true, Version=...) (never PlayNow)
         play_reqs = [r for r in self.jf.requests if r["path"] == "/Sessions/sess-tv-1/Playing"]
-        self.assertEqual(len(play_reqs), 1)
-        self.assertEqual(play_reqs[-1]["query"]["subtitleStreamIndex"], ["5"])
-        self.assertEqual(play_reqs[-1]["query"]["startPositionTicks"], ["5000000000"])
+        self.assertEqual(play_reqs, [])
+        cmd_reqs = [r for r in self.jf.requests if r["path"] == "/Sessions/sess-tv-1/Command"]
+        self.assertEqual(len(cmd_reqs), 1)
+        self.assertEqual(cmd_reqs[-1]["body"]["Name"], "SetSubtitleStreamIndex")
+        self.assertEqual(cmd_reqs[-1]["body"]["Arguments"]["Index"], "5")
+        self.assertEqual(cmd_reqs[-1]["body"]["Arguments"]["Reload"], "true")
+        self.assertTrue(bool(cmd_reqs[-1]["body"]["Arguments"].get("Version")))
 
         # Session response exposes persisted offset AND merged offset subtitle track
         code_s, sess = pcapi.jellyfin_tv_session()
@@ -425,7 +457,7 @@ class SubtitleOffsetEndpointTests(unittest.TestCase):
         self.assertEqual(code_s, 200)
         self.assertIn(9, [t["index"] for t in sess["subtitleTracks"]])
 
-        # Selecting track 9 on TV (absent from stale NowPlayingItem.MediaStreams) automatically reloads at current position
+        # Selecting track 9 on TV (absent from stale NowPlayingItem.MediaStreams) sends SetSubtitleStreamIndex(Reload=true, Version=...)
         code_cmd, res_cmd = pcapi.jellyfin_tv_command({
             "command": "SetSubtitleStreamIndex",
             "index": 9,
@@ -433,7 +465,110 @@ class SubtitleOffsetEndpointTests(unittest.TestCase):
         self.assertEqual(code_cmd, 200)
         self.assertTrue(res_cmd["reloaded"])
         play_reqs = [r for r in self.jf.requests if r["path"] == "/Sessions/sess-tv-1/Playing"]
-        self.assertEqual(play_reqs[-1]["query"]["subtitleStreamIndex"], ["9"])
+        self.assertEqual(play_reqs, [])
+        cmd_reqs = [r for r in self.jf.requests if r["path"] == "/Sessions/sess-tv-1/Command"]
+        self.assertEqual(cmd_reqs[-1]["body"]["Name"], "SetSubtitleStreamIndex")
+        self.assertEqual(cmd_reqs[-1]["body"]["Arguments"]["Index"], "9")
+        self.assertEqual(cmd_reqs[-1]["body"]["Arguments"]["Reload"], "true")
+        self.assertTrue(bool(cmd_reqs[-1]["body"]["Arguments"].get("Version")))
+
+    def test_reset_cleans_orphan_offset_file_even_without_store_entry_and_validates_roots(self):
+        # PC-S5: Orphan `.offset.srt` file present in Jellyfin MediaStreams but absent from store
+        self._seed_movie_with_external_and_embedded()
+        orphan_path = os.path.join(self.media_dir, "Dune.2024.1080p.WEB-DL-FLUX.eng.offset.srt")
+        with open(orphan_path, "w", encoding="utf-8") as f:
+            f.write(SAMPLE_SRT)
+        orphan_stream = {
+            "Type": "Subtitle",
+            "Index": 8,
+            "Codec": "subrip",
+            "Language": "eng",
+            "DisplayTitle": "English - Orphan Offset",
+            "IsExternal": True,
+            "Path": orphan_path,
+        }
+        self.jf.items[MOVIE_ID]["MediaSources"][0]["MediaStreams"].append(orphan_stream)
+        self.jf.items[MOVIE_ID]["MediaStreams"].append(orphan_stream)
+        # Ensure store has NO entry for MOVIE_ID
+        self.assertIsNone(pcapi._subtitle_offset_store().get(MOVIE_ID))
+
+        code, body = pcapi.jellyfin_tv_subtitle_offset({
+            "itemId": MOVIE_ID,
+            "offsetSeconds": 0.0,
+        })
+        self.assertEqual(code, 200)
+        self.assertFalse(os.path.exists(orphan_path))
+        self.assertNotIn(8, [t["index"] for t in body["subtitleTracks"]])
+
+        # Path outside allowed media roots must be rejected with 403
+        outside_path = os.path.join(self.tmp.name, "outside.mkv")
+        with open(outside_path, "wb") as f:
+            f.write(b"mkv")
+        self.jf.items[MOVIE_ID]["Path"] = outside_path
+        self.jf.items[MOVIE_ID]["MediaSources"][0]["Path"] = outside_path
+        code_forbid, _ = pcapi.jellyfin_tv_subtitle_offset({
+            "itemId": MOVIE_ID,
+            "subtitleStreamIndex": 3,
+            "offsetSeconds": 1.0,
+        })
+        self.assertEqual(code_forbid, 403)
+
+    def test_watch_player_subtitle_offset_respects_selected_media_source(self):
+        # PC-S3: Multi-source item where target stream is on MediaSources[1] (NOT MediaSources[0] or item-level)
+        self._seed_movie_with_external_and_embedded()
+        ms2_video = os.path.join(self.media_dir, "Dune.2024.4K.mkv")
+        ms2_srt = os.path.join(self.media_dir, "Dune.2024.4K.eng.srt")
+        with open(ms2_video, "wb") as f:
+            f.write(b"4k-mkv")
+        with open(ms2_srt, "w", encoding="utf-8") as f:
+            f.write(SAMPLE_SRT)
+        ms2_id = "22222222222222222222222222222222"
+        self.jf.items[MOVIE_ID]["MediaSources"].append({
+            "Id": ms2_id,
+            "Path": ms2_video,
+            "MediaStreams": [
+                {"Type": "Video", "Index": 0, "Codec": "hevc"},
+                {
+                    "Type": "Subtitle",
+                    "Index": 12,
+                    "Codec": "subrip",
+                    "Language": "eng",
+                    "DisplayTitle": "English 4K External",
+                    "IsExternal": True,
+                    "Path": ms2_srt,
+                },
+            ],
+        })
+        # Deliberately omit item-level MediaStreams so only MediaSources[1].MediaStreams has index 12
+        self.jf.items[MOVIE_ID]["MediaStreams"] = []
+
+        def _on_refresh_ms2(iid):
+            ms2 = self.jf.items[iid]["MediaSources"][1]
+            off_path = os.path.join(self.media_dir, "Dune.2024.4K.eng.offset.srt")
+            streams = [s for s in ms2["MediaStreams"] if not subtitle_offset.is_offset_subtitle_path(s.get("Path"))]
+            if os.path.isfile(off_path):
+                streams.append({
+                    "Type": "Subtitle",
+                    "Index": 15,
+                    "Codec": "subrip",
+                    "Language": "eng",
+                    "DisplayTitle": "English 4K Offset",
+                    "IsExternal": True,
+                    "Path": off_path,
+                })
+            ms2["MediaStreams"] = streams
+            pcapi._watch_service().notify_item_updated(iid)
+
+        self.jf.on_refresh = _on_refresh_ms2
+        code, body = pcapi.watch_player_subtitle_offset({
+            "jellyfinItemId": MOVIE_ID,
+            "mediaSourceId": ms2_id,
+            "subtitleStreamIndex": 12,
+            "offsetSeconds": 1.0,
+        })
+        self.assertEqual(code, 200)
+        self.assertEqual(body["subtitleStreamIndex"], 15)
+        self.assertTrue(body["shiftedPath"].endswith("Dune.2024.4K.eng.offset.srt"))
 
 
 if __name__ == "__main__":

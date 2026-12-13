@@ -72,6 +72,8 @@ data class OfflineSubtitleTrack(
     val isDefault: Boolean = false,
     val isForced: Boolean = false,
     val isExternal: Boolean? = null,
+    val etag: String? = null,
+    val revision: String? = null,
 )
 
 @Serializable
@@ -99,6 +101,7 @@ data class OfflineWatchItem(
     val remotePosterUrl: String? = null,
     val remoteStillUrl: String? = null,
     val subtitles: List<OfflineSubtitleTrack> = emptyList(),
+    val pendingSubtitles: List<WatchDownloadSubtitleInfo> = emptyList(),
     val runtimeTicks: Long = 0L,
     val resumePositionTicks: Long = 0L,
     val resumeDirty: Boolean = false,
@@ -169,6 +172,7 @@ data class WatchDownloadSubtitleInfo(
     val format: String = "vtt",
     val fileName: String = "",
     val downloadUrl: String = "",
+    val revision: String? = null,
 )
 
 @Serializable
@@ -181,12 +185,14 @@ data class RemoteSubtitleStreamInfo(
     val isDefault: Boolean = false,
     val isForced: Boolean = false,
     val deliveryUrl: String = "",
+    val revision: String? = null,
 )
 
 data class OfflineSubtitleSyncPlan(
     val retained: List<OfflineSubtitleTrack>,
     val missingExternal: List<RemoteSubtitleStreamInfo>,
     val metadataChanged: Boolean,
+    val staleFileNamesToDelete: List<String> = emptyList(),
 )
 
 data class OfflineSubtitleSyncResult(
@@ -379,7 +385,9 @@ object WatchOfflineHelpers {
 
         val serverExternal = serverTracks.filter { it.isExternal && it.deliveryUrl.isNotBlank() }
         val consumedRetained = mutableSetOf<Int>()
+        val staleRetainedIndices = mutableSetOf<Int>()
         val unmatchedServer = mutableListOf<RemoteSubtitleStreamInfo>()
+        val missingExternal = mutableListOf<RemoteSubtitleStreamInfo>()
 
         // Pass 1: exact index + language + forced match
         for (srv in serverExternal) {
@@ -393,7 +401,12 @@ object WatchOfflineHelpers {
             if (matchIdx != null) {
                 consumedRetained.add(matchIdx)
                 val cur = retained[matchIdx]
-                if (cur.isExternal != true) {
+                val revisionStale = !srv.revision.isNullOrBlank() && cur.revision != srv.revision
+                if (revisionStale) {
+                    staleRetainedIndices.add(matchIdx)
+                    missingExternal.add(srv)
+                    metadataChanged = true
+                } else if (cur.isExternal != true) {
                     retained[matchIdx] = cur.copy(isExternal = true)
                     metadataChanged = true
                 }
@@ -403,7 +416,6 @@ object WatchOfflineHelpers {
         }
 
         // Pass 2: match shifted-index external tracks by (language, displayTitle, isForced)
-        val missingExternal = mutableListOf<RemoteSubtitleStreamInfo>()
         for (srv in unmatchedServer) {
             val matchIdx = retained.indices.firstOrNull { idx ->
                 if (idx in consumedRetained) return@firstOrNull false
@@ -419,7 +431,12 @@ object WatchOfflineHelpers {
             if (matchIdx != null) {
                 consumedRetained.add(matchIdx)
                 val cur = retained[matchIdx]
-                if (cur.isExternal != true) {
+                val revisionStale = !srv.revision.isNullOrBlank() && cur.revision != srv.revision
+                if (revisionStale) {
+                    staleRetainedIndices.add(matchIdx)
+                    missingExternal.add(srv)
+                    metadataChanged = true
+                } else if (cur.isExternal != true) {
                     retained[matchIdx] = cur.copy(isExternal = true)
                     metadataChanged = true
                 }
@@ -428,10 +445,19 @@ object WatchOfflineHelpers {
             }
         }
 
+        val staleFileNames = staleRetainedIndices
+            .mapNotNull { idx -> retained.getOrNull(idx)?.localFileName?.takeIf { it.isNotBlank() } }
+        val finalRetained = if (staleRetainedIndices.isEmpty()) {
+            retained
+        } else {
+            retained.filterIndexed { idx, _ -> idx !in staleRetainedIndices }
+        }
+
         return OfflineSubtitleSyncPlan(
-            retained = retained,
+            retained = finalRetained,
             missingExternal = missingExternal,
             metadataChanged = metadataChanged,
+            staleFileNamesToDelete = staleFileNames,
         )
     }
 

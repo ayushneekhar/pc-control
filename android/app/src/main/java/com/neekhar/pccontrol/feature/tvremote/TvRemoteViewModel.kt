@@ -209,8 +209,14 @@ class TvRemoteViewModel(
     private var syncPlayPollJob: Job? = null
     private var seekPositionLockUntilMs: Long = 0L
 
-    // Preserves newly downloaded subtitle tracks against any transient stale /Sessions snapshot
-    private var pinnedDownloadedTracks: Pair<String, List<TvSubtitleTrack>>? = null
+    private data class PinnedSubtitleTracks(
+        val itemId: String,
+        val tracks: List<TvSubtitleTrack>,
+        val pinnedAtElapsedMs: Long,
+    )
+
+    // Preserves newly downloaded subtitle tracks briefly against any transient stale /Sessions snapshot
+    private var pinnedDownloadedTracks: PinnedSubtitleTracks? = null
 
     fun resolveImageUrl(pathOrUrl: String?): String? = repository.resolveImageUrl(pathOrUrl)
 
@@ -850,17 +856,31 @@ class TvRemoteViewModel(
         val cur = _uiState.value.session ?: return
         val trackChanged = cur.subtitleStreamIndex != index
         if (trackChanged) {
+            subtitleOffsetDebounceJob?.cancel()
             subtitleCuesJob?.cancel()
+            subtitleAutoSyncJob?.cancel()
+            subtitleSaveJob?.cancel()
+            subtitleRestoreJob?.cancel()
         }
         _uiState.update {
             it.copy(
-                session = cur.copy(subtitleStreamIndex = index),
+                session = cur.copy(
+                    subtitleStreamIndex = index,
+                    subtitleOffsetSeconds = if (trackChanged) 0.0 else cur.subtitleOffsetSeconds,
+                ),
+                subtitleOffsetSeconds = if (trackChanged) 0.0 else it.subtitleOffsetSeconds,
+                subtitleOffsetApplying = if (trackChanged) false else it.subtitleOffsetApplying,
                 subtitleOffsetError = null,
                 subtitleSyncOpen = if (index < 0) false else it.subtitleSyncOpen,
+                subtitleAutoSyncBusy = if (trackChanged) false else it.subtitleAutoSyncBusy,
+                subtitleSaveBusy = if (trackChanged) false else it.subtitleSaveBusy,
+                subtitleRestoreBusy = if (trackChanged) false else it.subtitleRestoreBusy,
                 subtitleAutoSyncResultText = if (trackChanged) null else it.subtitleAutoSyncResultText,
+                subtitleCuesLoading = if (trackChanged) false else it.subtitleCuesLoading,
                 subtitleCues = if (trackChanged) emptyList() else it.subtitleCues,
                 subtitleCuesError = if (trackChanged) null else it.subtitleCuesError,
                 subtitleHasBackup = if (trackChanged) false else it.subtitleHasBackup,
+                subtitleCanWriteFile = if (trackChanged) false else it.subtitleCanWriteFile,
             )
         }
         sendCommand(
@@ -997,17 +1017,27 @@ class TvRemoteViewModel(
                 is ApiResult.Success -> {
                     val data = res.data
                     _uiState.update { cur ->
+                        if (cur.session?.nowPlaying?.itemId?.trim() != itemId ||
+                            cur.session?.subtitleStreamIndex != subIdx
+                        ) {
+                            return@update cur
+                        }
                         cur.copy(
                             subtitleCuesLoading = false,
                             subtitleCuesError = null,
                             subtitleCues = data.cues,
-                            subtitleCanWriteFile = data.canWrite,
+                            subtitleCanWriteFile = data.canShiftFile ?: data.canWrite,
                             subtitleHasBackup = data.hasBackup,
                         )
                     }
                 }
                 is ApiResult.Error -> {
                     _uiState.update { cur ->
+                        if (cur.session?.nowPlaying?.itemId?.trim() != itemId ||
+                            cur.session?.subtitleStreamIndex != subIdx
+                        ) {
+                            return@update cur
+                        }
                         cur.copy(
                             subtitleCuesLoading = false,
                             subtitleCuesError = res.message,
@@ -1065,6 +1095,13 @@ class TvRemoteViewModel(
                 is ApiResult.Success -> {
                     val data = res.data
                     repo.clearPlaybackCache()
+                    val latestCheck = _uiState.value.session
+                    if (latestCheck?.nowPlaying?.itemId?.trim() != itemId ||
+                        latestCheck.subtitleStreamIndex != subIdx
+                    ) {
+                        _uiState.update { cur -> cur.copy(subtitleAutoSyncBusy = false) }
+                        return@launch
+                    }
                     if (data.tvSubtitleTracks.isNotEmpty()) {
                         pinnedDownloadedTracks = null
                     }
@@ -1072,6 +1109,11 @@ class TvRemoteViewModel(
                     val reloadedNote = if (data.tvReloaded) "Projector reloaded" else "Backup saved"
                     val summary = "Synced $offsetLabel · $reloadedNote"
                     _uiState.update { cur ->
+                        if (cur.session?.nowPlaying?.itemId?.trim() != itemId ||
+                            cur.session?.subtitleStreamIndex != subIdx
+                        ) {
+                            return@update cur.copy(subtitleAutoSyncBusy = false)
+                        }
                         val updatedSession = cur.session?.let { s ->
                             s.copy(
                                 subtitleOffsetSeconds = 0.0,
@@ -1097,6 +1139,11 @@ class TvRemoteViewModel(
                 }
                 is ApiResult.Error -> {
                     _uiState.update { cur ->
+                        if (cur.session?.nowPlaying?.itemId?.trim() != itemId ||
+                            cur.session?.subtitleStreamIndex != subIdx
+                        ) {
+                            return@update cur.copy(subtitleAutoSyncBusy = false)
+                        }
                         cur.copy(
                             subtitleAutoSyncBusy = false,
                             subtitleOffsetError = res.message,
@@ -1139,12 +1186,24 @@ class TvRemoteViewModel(
                 is ApiResult.Success -> {
                     val data = res.data
                     repo.clearPlaybackCache()
+                    val latestCheck = _uiState.value.session
+                    if (latestCheck?.nowPlaying?.itemId?.trim() != itemId ||
+                        latestCheck.subtitleStreamIndex != subIdx
+                    ) {
+                        _uiState.update { cur -> cur.copy(subtitleSaveBusy = false) }
+                        return@launch
+                    }
                     if (data.tvSubtitleTracks.isNotEmpty()) {
                         pinnedDownloadedTracks = null
                     }
                     val offsetLabel = WatchPlayerHelpers.formatSubtitleOffsetShort(data.offsetMs)
                     val reloadedNote = if (data.tvReloaded) "Projector reloaded" else "Saved to .srt"
                     _uiState.update { cur ->
+                        if (cur.session?.nowPlaying?.itemId?.trim() != itemId ||
+                            cur.session?.subtitleStreamIndex != subIdx
+                        ) {
+                            return@update cur.copy(subtitleSaveBusy = false)
+                        }
                         val updatedSession = cur.session?.let { s ->
                             s.copy(
                                 subtitleOffsetSeconds = 0.0,
@@ -1170,6 +1229,11 @@ class TvRemoteViewModel(
                 }
                 is ApiResult.Error -> {
                     _uiState.update { cur ->
+                        if (cur.session?.nowPlaying?.itemId?.trim() != itemId ||
+                            cur.session?.subtitleStreamIndex != subIdx
+                        ) {
+                            return@update cur.copy(subtitleSaveBusy = false)
+                        }
                         cur.copy(
                             subtitleSaveBusy = false,
                             subtitleOffsetError = res.message,
@@ -1210,11 +1274,23 @@ class TvRemoteViewModel(
                 is ApiResult.Success -> {
                     val data = res.data
                     repo.clearPlaybackCache()
+                    val latestCheck = _uiState.value.session
+                    if (latestCheck?.nowPlaying?.itemId?.trim() != itemId ||
+                        latestCheck.subtitleStreamIndex != subIdx
+                    ) {
+                        _uiState.update { cur -> cur.copy(subtitleRestoreBusy = false) }
+                        return@launch
+                    }
                     if (data.tvSubtitleTracks.isNotEmpty()) {
                         pinnedDownloadedTracks = null
                     }
                     val reloadedNote = if (data.tvReloaded) "Projector reloaded" else "Original restored"
                     _uiState.update { cur ->
+                        if (cur.session?.nowPlaying?.itemId?.trim() != itemId ||
+                            cur.session?.subtitleStreamIndex != subIdx
+                        ) {
+                            return@update cur.copy(subtitleRestoreBusy = false)
+                        }
                         val updatedSession = cur.session?.let { s ->
                             s.copy(
                                 subtitleOffsetSeconds = 0.0,
@@ -1240,6 +1316,11 @@ class TvRemoteViewModel(
                 }
                 is ApiResult.Error -> {
                     _uiState.update { cur ->
+                        if (cur.session?.nowPlaying?.itemId?.trim() != itemId ||
+                            cur.session?.subtitleStreamIndex != subIdx
+                        ) {
+                            return@update cur.copy(subtitleRestoreBusy = false)
+                        }
                         cur.copy(
                             subtitleRestoreBusy = false,
                             subtitleOffsetError = res.message,
@@ -1268,22 +1349,35 @@ class TvRemoteViewModel(
             val latestSession = latestState.session ?: return@launch
             if (latestSession.nowPlaying?.itemId?.trim() != itemId) return@launch
 
+            val reqSubIdx = latestSession.subtitleStreamIndex
             _uiState.update { it.copy(subtitleOffsetApplying = true, subtitleOffsetError = null) }
             val req = TvSubtitleOffsetRequest(
                 itemId = itemId,
                 sessionId = latestSession.sessionId ?: latestState.selectedSessionId,
                 deviceName = latestState.selectedDeviceName,
-                subtitleStreamIndex = latestSession.subtitleStreamIndex,
+                subtitleStreamIndex = reqSubIdx,
                 offsetSeconds = targetOffsetSeconds,
             )
             when (val res = repository.setSubtitleOffset(req)) {
                 is ApiResult.Success -> {
                     val data = res.data
+                    val curCheck = _uiState.value.session
+                    if (curCheck?.nowPlaying?.itemId?.trim() != itemId ||
+                        curCheck.subtitleStreamIndex != reqSubIdx
+                    ) {
+                        _uiState.update { cur -> cur.copy(subtitleOffsetApplying = false) }
+                        return@launch
+                    }
                     // Server returned authoritative tracks (with `.offset.srt` added or removed on reset)
                     if (data.subtitleTracks.isNotEmpty()) {
                         pinnedDownloadedTracks = null
                     }
                     _uiState.update { cur ->
+                        if (cur.session?.nowPlaying?.itemId?.trim() != itemId ||
+                            cur.session?.subtitleStreamIndex != reqSubIdx
+                        ) {
+                            return@update cur.copy(subtitleOffsetApplying = false)
+                        }
                         val updatedSession = cur.session?.let { s ->
                             s.copy(
                                 subtitleOffsetSeconds = data.offsetSeconds,
@@ -1306,6 +1400,11 @@ class TvRemoteViewModel(
                 }
                 is ApiResult.Error -> {
                     _uiState.update { cur ->
+                        if (cur.session?.nowPlaying?.itemId?.trim() != itemId ||
+                            cur.session?.subtitleStreamIndex != reqSubIdx
+                        ) {
+                            return@update cur.copy(subtitleOffsetApplying = false)
+                        }
                         cur.copy(
                             subtitleOffsetApplying = false,
                             subtitleOffsetError = res.message,
@@ -1423,13 +1522,26 @@ class TvRemoteViewModel(
                             updatedTracks = mergedTracks,
                         )
                     if (mergedTracks.isNotEmpty()) {
-                        pinnedDownloadedTracks = itemId to mergedTracks
+                        pinnedDownloadedTracks = PinnedSubtitleTracks(
+                            itemId = itemId,
+                            tracks = mergedTracks,
+                            pinnedAtElapsedMs = SystemClock.elapsedRealtime(),
+                        )
                     }
+                    subtitleOffsetDebounceJob?.cancel()
+                    subtitleCuesJob?.cancel()
+                    subtitleAutoSyncJob?.cancel()
+                    subtitleSaveJob?.cancel()
+                    subtitleRestoreJob?.cancel()
                     _uiState.update { cur ->
+                        if (cur.session?.nowPlaying?.itemId?.trim() != itemId) {
+                            return@update cur.copy(downloadingSubtitleId = null)
+                        }
                         val nextSession = cur.session?.let { s ->
                             s.copy(
                                 subtitleTracks = mergedTracks,
                                 subtitleStreamIndex = pickedIdx ?: s.subtitleStreamIndex,
+                                subtitleOffsetSeconds = 0.0,
                             )
                         }
                         cur.copy(
@@ -1438,14 +1550,16 @@ class TvRemoteViewModel(
                             subtitleSearchOpen = false,
                             subtitleSearchError = null,
                             newlyDownloadedSubtitleIndex = pickedIdx,
+                            subtitleOffsetSeconds = 0.0,
+                            subtitleOffsetApplying = false,
+                            subtitleOffsetError = null,
+                            subtitleHasBackup = false,
+                            subtitleAutoSyncResultText = null,
+                            subtitleCues = emptyList(),
                         )
                     }
-                    if (pickedIdx != null && pickedIdx >= 0) {
-                        // Reload stream at current position on TV so the newly registered external subtitle is loaded
-                        setSubtitleStream(pickedIdx, reload = true)
-                    } else {
-                        fetchSessionInternal()
-                    }
+                    // Server already pushes SetSubtitleStreamIndex(Reload=true, Version=...) to active TV sessions
+                    scheduleResync(delayMs = 900L)
                     onCompleted()
                 }
                 is ApiResult.Error -> {
@@ -1672,14 +1786,18 @@ class TvRemoteViewModel(
             }
 
             val pinned = pinnedDownloadedTracks
-            val effectiveSession = if (!itemChanged && pinned != null && pinned.first == nextItemId) {
+            val pinnedFresh = pinned != null && (nowMs - pinned.pinnedAtElapsedMs) <= PINNED_TRACKS_TTL_MS
+            if (pinned != null && !pinnedFresh) {
+                pinnedDownloadedTracks = null
+            }
+            val effectiveSession = if (!itemChanged && pinnedFresh && pinned != null && pinned.itemId == nextItemId) {
                 val merged = TvRemoteFormatters.mergeSubtitleTracks(
-                    existingTracks = pinned.second,
+                    existingTracks = pinned.tracks,
                     refreshedTracks = data.subtitleTracks,
                 )
                 // Once server session already contains every pinned track, drop local pin
                 val serverIds = data.subtitleTracks.map { it.index }.toSet()
-                if (pinned.second.all { it.index in serverIds }) {
+                if (pinned.tracks.all { it.index in serverIds }) {
                     pinnedDownloadedTracks = null
                 }
                 data.copy(subtitleTracks = merged)
@@ -1793,6 +1911,7 @@ class TvRemoteViewModel(
         private const val LOCAL_TICK_MS = 1_000L
         private const val SEEK_LOCK_MS = 1_500L
         private const val SUBTITLE_OFFSET_DEBOUNCE_MS = 650L
+        private const val PINNED_TRACKS_TTL_MS = 15_000L
         private const val PROJECTOR_REMOTE_POLL_MS = 1_800L
         internal const val VOLUME_RESYNC_DELAY_MS = 250L
     }

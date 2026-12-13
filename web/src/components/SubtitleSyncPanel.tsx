@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Download,
   Ear,
@@ -76,8 +76,26 @@ export const SubtitleSyncPanel: React.FC<SubtitleSyncPanelProps> = ({
   const [cues, setCues] = useState<WatchSubtitleCue[]>([]);
   const [cuesLoading, setCuesLoading] = useState(false);
   const [cuesError, setCuesError] = useState<string | null>(null);
-  const [canWrite, setCanWrite] = useState(activeTrackIsExternal);
+  const [canAutoSync, setCanAutoSync] = useState(activeTrackIsExternal);
+  const [canShiftFile, setCanShiftFile] = useState(activeTrackIsExternal);
   const [hasBackup, setHasBackup] = useState(false);
+
+  const reloadCuesTimerRef = useRef<number>(0);
+  const cuesReqGenRef = useRef<number>(0);
+  const latestPropsRef = useRef({
+    itemId,
+    activeSubtitleIndex,
+    offsetMs,
+    mediaSourceId,
+    getCurrentPositionMs,
+  });
+  latestPropsRef.current = {
+    itemId,
+    activeSubtitleIndex,
+    offsetMs,
+    mediaSourceId,
+    getCurrentPositionMs,
+  };
 
   const [autoSyncBusy, setAutoSyncBusy] = useState(false);
   const [saveBusy, setSaveBusy] = useState(false);
@@ -95,39 +113,87 @@ export const SubtitleSyncPanel: React.FC<SubtitleSyncPanelProps> = ({
   const hasActiveSub = activeSubtitleIndex != null && activeSubtitleIndex >= 0;
 
   useEffect(() => {
-    setCanWrite(activeTrackIsExternal);
+    if (reloadCuesTimerRef.current) {
+      window.clearTimeout(reloadCuesTimerRef.current);
+      reloadCuesTimerRef.current = 0;
+    }
+    cuesReqGenRef.current += 1;
+    setCanAutoSync(activeTrackIsExternal);
+    setCanShiftFile(activeTrackIsExternal);
+    setHasBackup(false);
     setCues([]);
     setCuesError(null);
     setStatusMsg(null);
     setActionError(null);
   }, [itemId, activeSubtitleIndex, activeTrackIsExternal]);
 
-  const loadCues = useCallback(async () => {
-    if (!itemId || !hasActiveSub || activeSubtitleIndex == null) return;
-    setCuesLoading(true);
-    setCuesError(null);
-    try {
-      const posMs = Math.max(0, Math.round(getCurrentPositionMs() - offsetMs));
-      const res = await api.getSubtitleCues({
-        itemId,
-        subtitleIndex: activeSubtitleIndex,
-        positionMs: posMs,
-        windowMs: 25_000,
-        mediaSourceId,
-      });
-      if (!res.ok) {
-        setCuesError(res.error || 'Could not load cues');
-      } else {
-        setCues(res.cues || []);
-        setCanWrite(Boolean(res.canWrite));
-        setHasBackup(Boolean(res.hasBackup));
+  useEffect(() => {
+    return () => {
+      if (reloadCuesTimerRef.current) {
+        window.clearTimeout(reloadCuesTimerRef.current);
+        reloadCuesTimerRef.current = 0;
       }
-    } catch (err) {
-      setCuesError(err instanceof Error ? err.message : 'Failed to load cues');
-    } finally {
-      setCuesLoading(false);
-    }
-  }, [itemId, hasActiveSub, activeSubtitleIndex, getCurrentPositionMs, offsetMs, mediaSourceId]);
+      cuesReqGenRef.current += 1;
+    };
+  }, []);
+
+  const loadCues = useCallback(
+    async (override?: { subtitleIndex?: number | null; offsetMs?: number }) => {
+      const latest = latestPropsRef.current;
+      const effItemId = latest.itemId;
+      const effSubIdx =
+        override?.subtitleIndex !== undefined ? override.subtitleIndex : latest.activeSubtitleIndex;
+      const effOffsetMs = override?.offsetMs !== undefined ? override.offsetMs : latest.offsetMs;
+      if (!effItemId || effSubIdx == null || effSubIdx < 0) return;
+      const reqGen = ++cuesReqGenRef.current;
+      setCuesLoading(true);
+      setCuesError(null);
+      try {
+        const posMs = Math.max(0, Math.round(latest.getCurrentPositionMs() - effOffsetMs));
+        const res = await api.getSubtitleCues({
+          itemId: effItemId,
+          subtitleIndex: effSubIdx,
+          positionMs: posMs,
+          windowMs: 25_000,
+          mediaSourceId: latest.mediaSourceId,
+        });
+        if (reqGen !== cuesReqGenRef.current) return;
+        if (!res.ok) {
+          setCuesError(res.error || 'Could not load cues');
+        } else {
+          setCues(res.cues || []);
+          const shiftAllowed = res.canShiftFile !== undefined ? Boolean(res.canShiftFile) : Boolean(res.canWrite);
+          const autoAllowed = res.canAutoSync !== undefined ? Boolean(res.canAutoSync) : Boolean(res.canWrite);
+          setCanShiftFile(shiftAllowed);
+          setCanAutoSync(autoAllowed);
+          setHasBackup(Boolean(res.hasBackup));
+        }
+      } catch (err) {
+        if (reqGen !== cuesReqGenRef.current) return;
+        setCuesError(err instanceof Error ? err.message : 'Failed to load cues');
+      } finally {
+        if (reqGen === cuesReqGenRef.current) {
+          setCuesLoading(false);
+        }
+      }
+    },
+    [],
+  );
+
+  const schedulePostMutationCueReload = useCallback(
+    (nextSubIdx?: number | null) => {
+      if (reloadCuesTimerRef.current) {
+        window.clearTimeout(reloadCuesTimerRef.current);
+      }
+      const targetIdx =
+        nextSubIdx != null && nextSubIdx >= 0 ? nextSubIdx : latestPropsRef.current.activeSubtitleIndex;
+      reloadCuesTimerRef.current = window.setTimeout(() => {
+        reloadCuesTimerRef.current = 0;
+        void loadCues({ subtitleIndex: targetIdx, offsetMs: 0 });
+      }, 600);
+    },
+    [loadCues],
+  );
 
   useEffect(() => {
     if (hasActiveSub) {
@@ -187,7 +253,7 @@ export const SubtitleSyncPanel: React.FC<SubtitleSyncPanelProps> = ({
         tvTracks: res.tvSubtitleTracks,
         message: msg,
       });
-      window.setTimeout(() => void loadCues(), 600);
+      schedulePostMutationCueReload(res.subtitleIndex);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Auto-sync failed');
     } finally {
@@ -223,7 +289,7 @@ export const SubtitleSyncPanel: React.FC<SubtitleSyncPanelProps> = ({
         tvTracks: res.tvSubtitleTracks,
         message: msg,
       });
-      window.setTimeout(() => void loadCues(), 600);
+      schedulePostMutationCueReload(res.subtitleIndex);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Save failed');
     } finally {
@@ -258,7 +324,7 @@ export const SubtitleSyncPanel: React.FC<SubtitleSyncPanelProps> = ({
         tvTracks: res.tvSubtitleTracks,
         message: msg,
       });
-      window.setTimeout(() => void loadCues(), 600);
+      schedulePostMutationCueReload(res.subtitleIndex);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Restore failed');
     } finally {
@@ -424,12 +490,12 @@ export const SubtitleSyncPanel: React.FC<SubtitleSyncPanelProps> = ({
             <button
               type="button"
               className="btn btn-primary btn-sm"
-              disabled={anyBusy || !canWrite}
+              disabled={anyBusy || !canAutoSync}
               onClick={() => void handleAutoSync()}
               title={
-                canWrite
+                canAutoSync
                   ? 'Align external subtitle with audio track via ffsubsync'
-                  : 'Requires a local external .srt/.vtt file (download online subs first)'
+                  : 'Requires a local external .srt/.vtt/.ass file (download online subs first)'
               }
             >
               {autoSyncBusy ? (
@@ -443,9 +509,13 @@ export const SubtitleSyncPanel: React.FC<SubtitleSyncPanelProps> = ({
             <button
               type="button"
               className="btn btn-subtle btn-sm"
-              disabled={anyBusy || !canWrite || offsetMs === 0}
+              disabled={anyBusy || !canShiftFile || offsetMs === 0}
               onClick={() => void handleSaveToSrt()}
-              title="Permanently write current offset into the external .srt file (creates .orig backup)"
+              title={
+                canShiftFile
+                  ? 'Permanently write current offset into the external .srt/.vtt file (creates .orig backup)'
+                  : 'Save to file requires a local external .srt or .vtt subtitle'
+              }
             >
               {saveBusy ? <span className="spinner" /> : <Save size={15} />}
               <span>Save to .srt</span>
@@ -465,9 +535,14 @@ export const SubtitleSyncPanel: React.FC<SubtitleSyncPanelProps> = ({
             )}
           </div>
 
-          {!canWrite && (
+          {!canAutoSync && (
             <div className="fs-12 text-faint">
               Embedded or read-only subtitle: live timing nudges & 1-tap sync work right away. Download an external subtitle to run Auto-Sync or Save to .srt.
+            </div>
+          )}
+          {canAutoSync && !canShiftFile && (
+            <div className="fs-12 text-faint">
+              ASS/SSA subtitle: Auto-Sync works directly, while Save to .srt requires an .srt or .vtt file.
             </div>
           )}
 

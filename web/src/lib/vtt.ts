@@ -10,10 +10,13 @@ export interface ParsedCue {
   endMs: number;
   lines: string[];
   plainText: string;
+  /** Prefix maximum of `endMs` across cues `0..i` after sorting by `startMs` (exact backward-scan bound). */
+  maxEndMsUpTo?: number;
 }
 
 const TIMING_RE =
   /^(?:(\d{1,3}):)?(\d{2}):(\d{2})[.,](\d{1,3})\s*-->\s*(?:(\d{1,3}):)?(\d{2}):(\d{2})[.,](\d{1,3})/;
+const NON_CUE_HEADER_RE = /^(?:WEBVTT|NOTE|STYLE|REGION)(?:\s|$)/i;
 
 function toMs(h: string | undefined, m: string, s: string, ms: string): number {
   const hours = h ? parseInt(h, 10) : 0;
@@ -48,7 +51,7 @@ export function parseVttOrSrt(rawText: string): ParsedCue[] {
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n');
 
-  const blocks = normalized.split(/\n{2,}/);
+  const blocks = normalized.split(/\n[ \t]*\n+/);
   const cues: ParsedCue[] = [];
   let idx = 1;
 
@@ -56,13 +59,7 @@ export function parseVttOrSrt(rawText: string): ParsedCue[] {
     const block = rawBlock.trim();
     if (!block) continue;
     const lines = block.split('\n');
-    const firstUpper = lines[0].trim().toUpperCase();
-    if (
-      firstUpper.startsWith('WEBVTT') ||
-      firstUpper.startsWith('NOTE') ||
-      firstUpper.startsWith('STYLE') ||
-      firstUpper.startsWith('REGION')
-    ) {
+    if (NON_CUE_HEADER_RE.test(lines[0].trim())) {
       continue;
     }
 
@@ -80,6 +77,8 @@ export function parseVttOrSrt(rawText: string): ParsedCue[] {
 
     const startMs = toMs(match[1], match[2], match[3], match[4]);
     const endMs = toMs(match[5], match[6], match[7], match[8]);
+    if (endMs <= startMs) continue;
+
     const textLines = lines
       .slice(timingLineIdx + 1)
       .map(cleanCueLine)
@@ -89,13 +88,20 @@ export function parseVttOrSrt(rawText: string): ParsedCue[] {
     cues.push({
       index: idx++,
       startMs,
-      endMs: Math.max(endMs, startMs + 50),
+      endMs,
       lines: textLines,
       plainText: textLines.join(' '),
     });
   }
 
-  cues.sort((a, b) => a.startMs - b.startMs);
+  cues.sort((a, b) => a.startMs - b.startMs || a.index - b.index);
+  let runningMaxEnd = 0;
+  for (let i = 0; i < cues.length; i++) {
+    if (cues[i].endMs > runningMaxEnd) {
+      runningMaxEnd = cues[i].endMs;
+    }
+    cues[i].maxEndMsUpTo = runningMaxEnd;
+  }
   return cues;
 }
 
@@ -130,14 +136,17 @@ export function findActiveCues(
   }
   if (rightIdx < 0) return [];
 
-  // Scan backward a few cues to handle overlapping cues cleanly
-  const active: ParsedCue[] = [];
-  const startScan = Math.max(0, rightIdx - 8);
-  for (let i = startScan; i <= rightIdx; i++) {
+  // Exact backward scan using prefix maxEndMsUpTo so long/overlapping cues are never dropped
+  const activeReversed: ParsedCue[] = [];
+  for (let i = rightIdx; i >= 0; i--) {
     const c = cues[i];
-    if (lookupMs >= c.startMs && lookupMs <= c.endMs) {
-      active.push(c);
+    if (c.maxEndMsUpTo !== undefined && c.maxEndMsUpTo <= lookupMs) {
+      break;
+    }
+    if (lookupMs >= c.startMs && lookupMs < c.endMs) {
+      activeReversed.push(c);
     }
   }
-  return active;
+  activeReversed.reverse();
+  return activeReversed;
 }

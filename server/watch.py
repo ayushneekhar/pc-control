@@ -23,6 +23,10 @@ import urllib.parse
 import urllib.request
 
 import http_pool as _http_pool
+import subsync as _subsync_mod
+
+_select_media_source = _subsync_mod.select_media_source
+_get_media_streams = _subsync_mod.get_media_streams
 
 
 TICKS_PER_SEC = 10_000_000
@@ -895,7 +899,7 @@ class WatchService:
             self._segments_cache[cache_key] = (time.time(), segments)
         return list(segments)
 
-    def get_tv_item_metadata(self, item_id, series_id=None, uid=None, use_cache=True):
+    def get_tv_item_metadata(self, item_id, series_id=None, uid=None, use_cache=True, media_source_id=None):
         """Fetch cached chapters, trickplay metadata, file name, authoritative subtitle tracks, and TMDB ID."""
         empty = {
             "chapters": [],
@@ -908,8 +912,9 @@ class WatchService:
         if not norm_id:
             return empty
         norm_series = normalize_jf_id(series_id) if series_id else None
+        norm_ms = str(media_source_id or "").strip()
         base_key = self._jellyfin_url_fn().rstrip("/")
-        cache_key = (base_key, norm_id, norm_series or "")
+        cache_key = (base_key, norm_id, norm_series or "", norm_ms)
         now = time.time()
         if use_cache:
             with self._lock:
@@ -949,13 +954,12 @@ class WatchService:
         if not isinstance(item, dict):
             return empty
 
-        media_sources = item.get("MediaSources") if isinstance(item.get("MediaSources"), list) else []
-        ms0 = media_sources[0] if (media_sources and isinstance(media_sources[0], dict)) else {}
+        ms0 = _select_media_source(item, media_source_id=norm_ms or None)
         ms_id = str(ms0.get("Id") or "").strip() or None
-        raw_path = str(item.get("Path") or ms0.get("Path") or "").strip()
+        raw_path = str(ms0.get("Path") or item.get("Path") or "").strip()
         file_name = os.path.basename(raw_path) if raw_path else (str(ms0.get("Name") or "").strip() or None)
 
-        raw_streams = ms0.get("MediaStreams") if isinstance(ms0.get("MediaStreams"), list) else item.get("MediaStreams")
+        raw_streams = _get_media_streams(item, media_source_id=norm_ms or None)
         subtitle_tracks = []
         for stream in (raw_streams or []):
             if not isinstance(stream, dict) or str(stream.get("Type") or "") != "Subtitle":
@@ -2782,35 +2786,65 @@ class WatchService:
         sub_id = str(body.get("subtitleId") or "").strip()
         if not sub_id or len(sub_id) > 512:
             return 400, {"error": "Valid subtitleId is required"}
+        raw_req_ms_id = str(body.get("mediaSourceId") or "").strip()
+        req_ms_id = raw_req_ms_id if (raw_req_ms_id and JELLYFIN_MEDIA_SOURCE_ID_RE.match(raw_req_ms_id)) else None
 
         try:
             uid = self._jf_user_id(timeout=5)
         except (OSError, ValueError) as e:
             return 502, {"error": _clip(f"Jellyfin user lookup failed: {e}", 240)}
 
-        def _subtitle_indices(it):
+        def _stat_sub(path_str):
+            if not path_str:
+                return None, None
+            try:
+                st = os.stat(path_str)
+                return int(st.st_mtime_ns), int(st.st_size)
+            except OSError:
+                return None, None
+
+        def _subtitle_snapshot(it):
             if not isinstance(it, dict):
-                return set()
-            ms_list = it.get("MediaSources") if isinstance(it.get("MediaSources"), list) else []
-            ms0 = ms_list[0] if (ms_list and isinstance(ms_list[0], dict)) else {}
-            streams = ms0.get("MediaStreams") if isinstance(ms0.get("MediaStreams"), list) else it.get("MediaStreams")
-            out = set()
-            for st in (streams or []):
+                return set(), {}
+            streams = _get_media_streams(it, media_source_id=req_ms_id)
+            indices = set()
+            ext_sigs = {}
+            for st in streams:
                 if isinstance(st, dict) and str(st.get("Type") or "") == "Subtitle":
                     idx = _safe_int(st.get("Index"))
                     if idx is not None:
-                        out.add(idx)
-            return out
+                        indices.add(idx)
+                        if bool(st.get("IsExternal")):
+                            p = str(st.get("Path") or "").strip()
+                            mtime_ns, size = _stat_sub(p)
+                            ext_sigs[idx] = (p, mtime_ns, size)
+            return indices, ext_sigs
+
+        def _find_overwritten_externals(cur_ext_sigs, before_ext_sigs):
+            changed = []
+            for idx, (p, mtime_ns, size) in cur_ext_sigs.items():
+                prev = before_ext_sigs.get(idx)
+                if prev is None:
+                    continue
+                prev_p, prev_mtime, prev_size = prev
+                if p != prev_p:
+                    changed.append((mtime_ns or 0, idx, p))
+                elif (mtime_ns is not None or size is not None) and (mtime_ns != prev_mtime or size != prev_size):
+                    changed.append((mtime_ns or 0, idx, p))
+            changed.sort(key=lambda item: item[0], reverse=True)
+            return changed
 
         prev_indices = set()
+        prev_ext_sigs = {}
         try:
             before_item = self._jf_get(
-                f"/Users/{uid}/Items/{item_id}?{urllib.parse.urlencode({'Fields': 'MediaSources,MediaStreams'})}",
+                f"/Users/{uid}/Items/{item_id}?{urllib.parse.urlencode({'Fields': 'MediaSources,MediaStreams,Path'})}",
                 timeout=5,
             )
-            prev_indices = _subtitle_indices(before_item)
+            prev_indices, prev_ext_sigs = _subtitle_snapshot(before_item)
         except Exception:
             prev_indices = set()
+            prev_ext_sigs = {}
 
         quoted_sub = urllib.parse.quote(sub_id, safe="")
         try:
@@ -2828,33 +2862,75 @@ class WatchService:
         except (OSError, ValueError) as e:
             return 502, {"error": _clip(f"Jellyfin subtitle download failed: {e}", 240)}
 
-        # Refresh item metadata on Jellyfin and wait for the new external subtitle stream to register
+        def _download_detected(it):
+            cur_indices, cur_ext_sigs = _subtitle_snapshot(it)
+            if prev_indices:
+                if cur_indices - prev_indices:
+                    return True
+                if _find_overwritten_externals(cur_ext_sigs, prev_ext_sigs):
+                    return True
+                return False
+            return bool(cur_indices)
+
+        # Refresh item metadata on Jellyfin and wait for the new or overwritten external subtitle stream
         # (wakes immediately on ItemUpdated webhook / LibraryChanged WebSocket event).
         fields = "MediaSources,MediaStreams,Path,Overview,ProviderIds,ImageTags,ParentBackdropItemId,SeriesId"
         item = self.refresh_item_and_wait(
             item_id,
             uid=uid,
-            predicate=(lambda it: bool(_subtitle_indices(it) - prev_indices)) if prev_indices else (lambda it: bool(_subtitle_indices(it))),
+            predicate=_download_detected,
             timeout=6.0,
             fields=fields,
         )
 
         subtitle_tracks = []
         added_track_index = None
+        changed_sub_path = None
         if isinstance(item, dict) and item.get("Id"):
-            media_sources = item.get("MediaSources") if isinstance(item.get("MediaSources"), list) else []
-            ms = media_sources[0] if media_sources and isinstance(media_sources[0], dict) else {}
+            ms = _select_media_source(item, media_source_id=req_ms_id)
             ctx = self._extract_item_media_context(uid, item, ms)
             subtitle_tracks = ctx["subtitleTracks"]
+            _, cur_ext_sigs = _subtitle_snapshot(item)
             new_tracks = [t for t in subtitle_tracks if t.get("index") not in prev_indices]
             ext_new = [t for t in new_tracks if t.get("isExternal")]
             chosen = (ext_new[0] if ext_new else (new_tracks[0] if new_tracks else None))
             if chosen is not None:
                 added_track_index = chosen.get("index")
+                if added_track_index in cur_ext_sigs:
+                    changed_sub_path = cur_ext_sigs[added_track_index][0] or None
+            else:
+                overwritten = _find_overwritten_externals(cur_ext_sigs, prev_ext_sigs)
+                if overwritten:
+                    _, ov_idx, ov_path = overwritten[0]
+                    added_track_index = ov_idx
+                    changed_sub_path = ov_path or None
+
+        # Remove any stale `.orig` backup when a subtitle file is freshly downloaded/overwritten
+        version_token = None
+        if changed_sub_path:
+            orig_path = _subsync_mod.backup_path_for(changed_sub_path)
+            if os.path.isfile(orig_path):
+                try:
+                    with _subsync_mod.path_lock(changed_sub_path):
+                        if os.path.isfile(orig_path):
+                            os.unlink(orig_path)
+                except OSError:
+                    pass
+            mtime_ns, _ = _stat_sub(changed_sub_path)
+            if mtime_ns is not None:
+                version_token = str(mtime_ns)
+
+        if version_token is None:
+            version_token = str(int(time.time() * 1000))
 
         self.invalidate_tv_item_metadata(item_id)
 
-        pushed_sessions = self._push_subtitle_to_active_sessions(item_id, added_track_index)
+        pushed_sessions = self._push_subtitle_to_active_sessions(
+            item_id,
+            added_track_index,
+            reload=True,
+            version_token=version_token,
+        )
 
         return 200, {
             "ok": True,
@@ -2865,8 +2941,8 @@ class WatchService:
             "pushedSessions": pushed_sessions,
         }
 
-    def _push_subtitle_to_active_sessions(self, item_id, stream_index):
-        """Best-effort push SetSubtitleStreamIndex to active Jellyfin sessions playing item_id."""
+    def _push_subtitle_to_active_sessions(self, item_id, stream_index, reload=True, version_token=None):
+        """Best-effort push SetSubtitleStreamIndex (with Reload/Version) to active Jellyfin sessions playing item_id."""
         if stream_index is None or isinstance(stream_index, bool):
             return []
         try:
@@ -2886,6 +2962,11 @@ class WatchService:
             return []
         if not isinstance(sessions, list):
             return []
+
+        cmd_args = {"Index": str(idx)}
+        if reload:
+            cmd_args["Reload"] = "true"
+            cmd_args["Version"] = str(version_token if version_token is not None else int(time.time() * 1000))
 
         pushed = []
         for sess in sessions:
@@ -2918,7 +2999,7 @@ class WatchService:
                     f"/Sessions/{sid_quoted}/Command",
                     body={
                         "Name": "SetSubtitleStreamIndex",
-                        "Arguments": {"Index": str(idx)},
+                        "Arguments": dict(cmd_args),
                     },
                     timeout=4,
                 )
@@ -3247,16 +3328,29 @@ class WatchService:
                 disp = str(st.get("DisplayTitle") or st.get("Title") or "").strip()
                 if not disp:
                     disp = lang.upper() if lang else f"Subtitle {idx}"
-                subtitle_tracks.append({
+                is_ext = bool(st.get("IsExternal"))
+                sub_rev = None
+                if is_ext:
+                    sp = str(st.get("Path") or "").strip()
+                    if sp:
+                        try:
+                            stat_res = os.stat(sp)
+                            sub_rev = f"{int(stat_res.st_mtime_ns)}:{int(stat_res.st_size)}"
+                        except OSError:
+                            sub_rev = None
+                sub_entry = {
                     "index": idx,
                     "language": lang,
                     "displayTitle": _clip(disp, 120),
                     "codec": codec,
-                    "isExternal": bool(st.get("IsExternal")),
+                    "isExternal": is_ext,
                     "isDefault": bool(st.get("IsDefault")),
                     "isForced": bool(st.get("IsForced")),
                     "deliveryUrl": f"/pc/api/watch/subtitles/{item_id}/{ms_id}/{idx}.vtt",
-                })
+                }
+                if sub_rev is not None:
+                    sub_entry["revision"] = sub_rev
+                subtitle_tracks.append(sub_entry)
 
         return {
             "jellyfinItemId": item_id,
@@ -3355,17 +3449,9 @@ class WatchService:
             media_sources = item.get("MediaSources") if isinstance(item.get("MediaSources"), list) else []
         all_item_sources = item.get("MediaSources") if isinstance(item.get("MediaSources"), list) else media_sources
         summarized_sources = summarize_media_sources(all_item_sources or media_sources)
-        ms = {}
-        if req_ms_id:
-            ms = next(
-                (s for s in media_sources if isinstance(s, dict) and str(s.get("Id") or "").strip() == req_ms_id),
-                None,
-            ) or next(
-                (s for s in all_item_sources if isinstance(s, dict) and str(s.get("Id") or "").strip() == req_ms_id),
-                None,
-            ) or {}
-        if not ms and media_sources and isinstance(media_sources[0], dict):
-            ms = media_sources[0]
+        ms = _select_media_source({"MediaSources": media_sources}, media_source_id=req_ms_id)
+        if not ms and req_ms_id:
+            ms = _select_media_source({"MediaSources": all_item_sources}, media_source_id=req_ms_id)
 
         play_session_id = str((pb.get("PlaySessionId") if isinstance(pb, dict) else None) or secrets.token_hex(16))
         ctx = self._extract_item_media_context(uid, item, ms)
@@ -3470,10 +3556,10 @@ class WatchService:
             )
 
         trickplay = parse_trickplay_info(item, item_id, media_source_id=ctx["mediaSourceId"])
-        try:
-            sub_offset_sec = float(self._subtitle_offset_fn(item_id) or 0.0)
-        except Exception:
-            sub_offset_sec = 0.0
+        # Never inject TV `.offset.srt` store offsets into /playback-info (Web & Android render live
+        # in-memory VTT offsets, so injecting a baked `.offset.srt` offset would double-apply or affect
+        # unrelated tracks).
+        sub_offset_sec = 0.0
 
         return 200, {
             "jellyfinItemId": item_id,
@@ -3683,14 +3769,7 @@ class WatchService:
         req_ms_id = str(media_source_id_raw or "").strip()
         if req_ms_id and not JELLYFIN_MEDIA_SOURCE_ID_RE.match(req_ms_id):
             req_ms_id = ""
-        ms = {}
-        if req_ms_id:
-            ms = next(
-                (s for s in media_sources if isinstance(s, dict) and str(s.get("Id") or "").strip() == req_ms_id),
-                None,
-            ) or {}
-        if not ms and media_sources and isinstance(media_sources[0], dict):
-            ms = media_sources[0]
+        ms = _select_media_source(item, media_source_id=req_ms_id or None)
         ctx = self._extract_item_media_context(uid, item, ms)
 
         raw_path = str(ms.get("Path") or item.get("Path") or "").strip()
@@ -3720,17 +3799,21 @@ class WatchService:
         subtitles = []
         for sub in ctx["subtitleTracks"]:
             lang_slug = re.sub(r"[^a-zA-Z0-9_-]+", "", sub.get("language") or "und") or "und"
-            subtitles.append({
+            dl_sub = {
                 "index": sub["index"],
                 "language": sub["language"],
                 "displayTitle": sub["displayTitle"],
                 "codec": sub["codec"],
                 "isDefault": sub["isDefault"],
                 "isForced": sub["isForced"],
+                "isExternal": bool(sub.get("isExternal")),
                 "format": "vtt",
                 "fileName": f"sub_{sub['index']}_{lang_slug}.vtt",
                 "downloadUrl": sub["deliveryUrl"],
-            })
+            }
+            if sub.get("revision"):
+                dl_sub["revision"] = sub["revision"]
+            subtitles.append(dl_sub)
 
         runtime_ticks = max(0, _safe_int(ms.get("RunTimeTicks")) or _safe_int(item.get("RunTimeTicks")) or 0)
         transcode_avail = self.is_transcoder_available()

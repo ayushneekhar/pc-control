@@ -6,12 +6,17 @@ Designed for Jellyfin + PC Control Watch:
 - One-time `<sub_path>.orig` backup before any mutation, atomic same-directory replacement, and Jellyfin refresh.
 """
 
+import contextlib
+import fcntl
+import hashlib
+import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import urllib.parse
 
 HOME = os.path.expanduser("~")
@@ -41,12 +46,25 @@ _VTT_TIMING_RE = re.compile(
     r"^(?:(\d{1,3}):)?(\d{2}):(\d{2})[.,](\d{1,3})\s*-->\s*(?:(\d{1,3}):)?(\d{2}):(\d{2})[.,](\d{1,3})(.*)$"
 )
 _TAG_STRIP_RE = re.compile(r"<[^>]+>|\{\\[^}]*\}")
+_VTT_HEADER_RE = re.compile(r"^WEBVTT(?:\s|$)", re.IGNORECASE)
+_VTT_NON_CUE_RE = re.compile(r"^(?:WEBVTT|STYLE|REGION|NOTE)(?:\s|$)", re.IGNORECASE)
+_VTT_META_BLOCK_RE = re.compile(r"^(?:STYLE|REGION|NOTE)(?:\s|$)", re.IGNORECASE)
+_BLOCK_SPLIT_RE = re.compile(r"\n[ \t]*\n+")
 _OFFSET_RE = re.compile(r"offset\s+seconds\s*:\s*([+-]?\d+(?:\.\d+)?)", re.IGNORECASE)
 _FRAMERATE_RE = re.compile(r"framerate\s+scale\s+factor\s*:\s*([+-]?\d+(?:\.\d+)?)", re.IGNORECASE)
 _SCORE_RE = re.compile(r"(?:^|\b)score\s*:\s*([+-]?\d+(?:\.\d+)?)", re.IGNORECASE | re.MULTILINE)
 
 _LOCKS_GUARD = threading.Lock()
 _PATH_LOCKS = {}
+
+
+class _PathLockEntry:
+    __slots__ = ("rlock", "depth", "fd")
+
+    def __init__(self):
+        self.rlock = threading.RLock()
+        self.depth = 0
+        self.fd = None
 
 
 class SubsyncError(Exception):
@@ -58,14 +76,166 @@ class SubsyncError(Exception):
         self.message = str(message)
 
 
-def _path_lock(path):
+def get_auto_subsync_state_file():
+    """Return path to the shared auto-subsync state.json file."""
+    override = os.environ.get("PCAPI_AUTO_SUBSYNC_STATE_FILE", "").strip()
+    if override:
+        return os.path.abspath(override)
+    state_home = os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local", "state"))
+    return os.path.join(state_home, "auto-subsync", "state.json")
+
+
+def get_lock_dir():
+    """Return directory for cross-process flock lockfiles (never clutters media folders)."""
+    override = os.environ.get("PCAPI_SUBSYNC_LOCK_DIR", "").strip()
+    if override:
+        return os.path.abspath(override)
+    state_dir = os.path.dirname(os.path.abspath(get_auto_subsync_state_file()))
+    return os.path.join(state_dir, "locks")
+
+
+@contextlib.contextmanager
+def path_lock(path):
+    """Reentrant in-process + cross-process (`fcntl.flock`) exclusive lock keyed by canonical path."""
     key = os.path.realpath(path)
     with _LOCKS_GUARD:
-        lock = _PATH_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _PATH_LOCKS[key] = lock
-        return lock
+        entry = _PATH_LOCKS.get(key)
+        if entry is None:
+            entry = _PathLockEntry()
+            _PATH_LOCKS[key] = entry
+
+    entry.rlock.acquire()
+    try:
+        if entry.depth == 0:
+            lock_dir = get_lock_dir()
+            try:
+                os.makedirs(lock_dir, exist_ok=True)
+            except OSError:
+                lock_dir = os.path.join(tempfile.gettempdir(), "pc-subsync-locks")
+                os.makedirs(lock_dir, exist_ok=True)
+            digest = hashlib.sha256(key.encode("utf-8", errors="surrogatepass")).hexdigest()[:32]
+            lock_path = os.path.join(lock_dir, f"{digest}.lock")
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except Exception:
+                os.close(fd)
+                raise
+            entry.fd = fd
+        entry.depth += 1
+        try:
+            yield
+        finally:
+            entry.depth -= 1
+            if entry.depth == 0 and entry.fd is not None:
+                fd = entry.fd
+                entry.fd = None
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+    finally:
+        entry.rlock.release()
+
+
+_path_lock = path_lock
+
+
+def load_auto_subsync_state(state_file=None):
+    """Load persisted auto-subsync state dict `{version, files: {path: {...}}}`."""
+    sf = state_file or get_auto_subsync_state_file()
+    try:
+        with open(sf, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict) and isinstance(raw.get("files"), dict):
+            return raw
+    except (OSError, ValueError):
+        pass
+    return {"version": 1, "files": {}}
+
+
+def save_auto_subsync_state(state_file, state):
+    """Atomically persist auto-subsync state JSON to `state_file`."""
+    parent = os.path.dirname(os.path.abspath(state_file)) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".auto-subsync-state-", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2, sort_keys=True)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, state_file)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def record_auto_subsync_state(sub_path, status="manual", state_file=None, extra=None):
+    """Atomically record `(mtime, size)` and `status` in `auto-subsync/state.json`.
+
+    Prevents the 15-minute `auto-subsync.timer` from clobbering manual Save/Undo/Auto-Sync edits.
+    """
+    real_sub = os.path.realpath(sub_path)
+    sf = state_file or get_auto_subsync_state_file()
+    try:
+        st = os.stat(real_sub)
+    except OSError:
+        return False
+    mtime = round(float(st.st_mtime), 3)
+    size = int(st.st_size)
+    entry = {
+        "mtime": mtime,
+        "size": size,
+        "status": str(status or "manual"),
+        "updatedAt": int(time.time()),
+    }
+    if isinstance(extra, dict):
+        for k, v in extra.items():
+            if k not in ("mtime", "size", "status", "updatedAt"):
+                entry[k] = v
+    try:
+        with path_lock(sf):
+            state = load_auto_subsync_state(sf)
+            files_state = state.setdefault("files", {})
+            files_state[real_sub] = entry
+            save_auto_subsync_state(sf, state)
+        return True
+    except OSError:
+        return False
+
+
+def select_media_source(item, media_source_id=None):
+    """Return matching MediaSource dict from Jellyfin `item`, falling back to first valid source."""
+    if not isinstance(item, dict):
+        return {}
+    media_sources = item.get("MediaSources")
+    if not isinstance(media_sources, list) or not media_sources:
+        return {}
+    req = str(media_source_id or "").strip()
+    if req:
+        for ms in media_sources:
+            if isinstance(ms, dict) and str(ms.get("Id") or "").strip() == req:
+                return ms
+    for ms in media_sources:
+        if isinstance(ms, dict):
+            return ms
+    return {}
+
+
+def get_media_streams(item, media_source_id=None):
+    """Return MediaStreams list from the selected MediaSource, falling back to item-level MediaStreams."""
+    ms = select_media_source(item, media_source_id=media_source_id)
+    streams = ms.get("MediaStreams") if isinstance(ms.get("MediaStreams"), list) else None
+    if streams is not None:
+        return streams
+    if isinstance(item, dict) and isinstance(item.get("MediaStreams"), list):
+        return item["MediaStreams"]
+    return []
 
 
 def get_media_roots(media_roots=None):
@@ -179,9 +349,14 @@ def ensure_backup(sub_path):
 
 
 def decode_subtitle_bytes(raw_bytes):
-    """Decode subtitle bytes trying UTF-8-SIG, UTF-8, CP1252, and Latin-1."""
+    """Decode subtitle bytes detecting UTF-16LE/BE BOMs first, then UTF-8-SIG, UTF-8, CP1252, Latin-1."""
     if not raw_bytes:
         return ""
+    if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw_bytes.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
     for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
         try:
             return raw_bytes.decode(enc)
@@ -270,7 +445,7 @@ def parse_subtitle_cues(text, fmt=None):
         return []
     resolved_fmt = detect_subtitle_format(text, explicit_fmt=fmt)
     normalized = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
-    blocks = re.split(r"\n{2,}", normalized.strip())
+    blocks = _BLOCK_SPLIT_RE.split(normalized.strip())
     timing_re = _VTT_TIMING_RE if resolved_fmt == "vtt" else _SRT_TIMING_RE
 
     cues = []
@@ -279,8 +454,8 @@ def parse_subtitle_cues(text, fmt=None):
         lines = block.split("\n")
         if not lines:
             continue
-        first_up = lines[0].strip().upper()
-        if first_up.startswith("WEBVTT") or first_up.startswith("NOTE") or first_up.startswith("STYLE") or first_up.startswith("REGION"):
+        first_stripped = lines[0].strip()
+        if _VTT_NON_CUE_RE.match(first_stripped):
             continue
         timing_line_idx = None
         match = None
@@ -294,6 +469,8 @@ def parse_subtitle_cues(text, fmt=None):
             continue
         start_ms = _to_ms(match.group(1), match.group(2), match.group(3), match.group(4))
         end_ms = _to_ms(match.group(5), match.group(6), match.group(7), match.group(8))
+        if end_ms <= start_ms:
+            continue
         cue_text = _clean_cue_text(lines[timing_line_idx + 1:])
         if not cue_text:
             continue
@@ -321,7 +498,7 @@ def shift_srt_text_ms(srt_text, offset_ms):
         return "", 0
     delta = int(offset_ms)
     normalized = srt_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
-    blocks = re.split(r"\n{2,}", normalized.strip())
+    blocks = _BLOCK_SPLIT_RE.split(normalized.strip())
 
     out_blocks = []
     cue_num = 1
@@ -365,7 +542,7 @@ def shift_srt_text_ms(srt_text, offset_ms):
 
 
 def shift_vtt_text_ms(vtt_text, offset_ms):
-    """Shift every WebVTT cue by exact integer `offset_ms`, preserving header/STYLE/NOTE blocks.
+    """Shift every WebVTT cue by exact integer `offset_ms`, preserving header/STYLE/NOTE blocks in place.
 
     - Negative start timestamps are clamped to `00:00:00.000`; cues ending <= 0 ms are dropped.
     Returns `(shifted_text, cue_count)`.
@@ -374,23 +551,23 @@ def shift_vtt_text_ms(vtt_text, offset_ms):
         return "", 0
     delta = int(offset_ms)
     normalized = vtt_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
-    blocks = re.split(r"\n{2,}", normalized.strip())
+    blocks = _BLOCK_SPLIT_RE.split(normalized.strip())
 
-    header_blocks = []
-    cue_blocks = []
+    out_blocks = []
+    cue_count = 0
     has_webvtt_header = False
 
     for block in blocks:
         lines = block.split("\n")
         if not lines:
             continue
-        first_up = lines[0].strip().upper()
-        if first_up.startswith("WEBVTT"):
+        first_stripped = lines[0].strip()
+        if _VTT_HEADER_RE.match(first_stripped):
             has_webvtt_header = True
-            header_blocks.append(block)
+            out_blocks.append(block)
             continue
-        if first_up.startswith("STYLE") or first_up.startswith("REGION") or first_up.startswith("NOTE"):
-            header_blocks.append(block)
+        if _VTT_META_BLOCK_RE.match(first_stripped):
+            out_blocks.append(block)
             continue
 
         timing_idx = None
@@ -421,13 +598,14 @@ def shift_vtt_text_ms(vtt_text, offset_ms):
 
         prefix_lines = lines[:timing_idx]
         timing_line = f"{format_vtt_ms(start_ms)} --> {format_vtt_ms(end_ms)}{tail}"
-        cue_blocks.append("\n".join([*prefix_lines, timing_line, *payload_lines]))
+        out_blocks.append("\n".join([*prefix_lines, timing_line, *payload_lines]))
+        cue_count += 1
 
-    if not cue_blocks:
+    if cue_count == 0:
         return "", 0
     if not has_webvtt_header:
-        header_blocks.insert(0, "WEBVTT")
-    return "\n\n".join([*header_blocks, *cue_blocks]) + "\n", len(cue_blocks)
+        out_blocks.insert(0, "WEBVTT")
+    return "\n\n".join(out_blocks) + "\n", cue_count
 
 
 def shift_subtitle_text(text, offset_ms, fmt=None):
@@ -550,12 +728,14 @@ def auto_sync_subtitle(
     timeout=DEFAULT_FFSUBSYNC_TIMEOUT_SEC,
     media_roots=None,
     readonly_roots=None,
+    state_file=None,
 ):
     """Run `ffsubsync` under `nice -n 19` to sync `sub_path` to `video_path` audio.
 
     - Validates both paths are inside Jellyfin media roots and `sub_path` is not on read-only gdrive-media.
-    - Creates a one-time `<sub_path>.orig` backup if absent.
+    - Creates a one-time `<sub_path>.orig` backup right before replacing, only after ffsubsync succeeds.
     - Writes to a temporary file in the same directory and atomically replaces `sub_path`.
+    - Updates `auto-subsync/state.json` atomically so the background timer won't clobber this file.
     - Parses offset/framerate from `ffsubsync` output and triggers Jellyfin refresh if provided.
     """
     real_video = validate_media_path(
@@ -580,8 +760,7 @@ def auto_sync_subtitle(
         raise SubsyncError(500, f"ffsubsync binary not found or not executable: {ffs_bin}")
 
     parent = os.path.dirname(real_sub) or "."
-    with _path_lock(real_sub):
-        ensure_backup(real_sub)
+    with path_lock(real_sub):
         fd, tmp_out = tempfile.mkstemp(prefix=".subsync-out-", suffix=ext, dir=parent)
         os.close(fd)
         try:
@@ -625,6 +804,8 @@ def auto_sync_subtitle(
             if not os.path.isfile(tmp_out) or os.path.getsize(tmp_out) == 0:
                 raise SubsyncError(502, "ffsubsync produced an empty subtitle output")
 
+            # Create one-time backup only after output succeeded and validated non-empty
+            ensure_backup(real_sub)
             os.chmod(tmp_out, 0o644)
             os.replace(tmp_out, real_sub)
         except Exception:
@@ -635,7 +816,17 @@ def auto_sync_subtitle(
                 pass
             raise
 
-    parsed = parse_ffsubsync_output(combined_output)
+        parsed = parse_ffsubsync_output(combined_output)
+        record_auto_subsync_state(
+            real_sub,
+            status="synced",
+            state_file=state_file,
+            extra={
+                "offsetMs": parsed["offsetMs"],
+                "framerateScale": parsed["framerateScale"],
+            },
+        )
+
     if callable(trigger_refresh):
         try:
             trigger_refresh()
@@ -660,11 +851,12 @@ def shift_subtitle(
     trigger_refresh=None,
     media_roots=None,
     readonly_roots=None,
+    state_file=None,
 ):
     """Permanently shift an external `.srt` or `.vtt` file by exact `offset_ms`.
 
-    Creates `<sub_path>.orig` if absent, clamps negative timestamps to 00:00:00,000,
-    writes atomically, and triggers Jellyfin refresh if provided.
+    Creates `<sub_path>.orig` only after shift validates non-empty, clamps negative timestamps
+    to 00:00:00,000, writes atomically, updates auto-subsync state, and triggers refresh.
     """
     ms = parse_offset_ms(offset_ms)
     real_sub = validate_media_path(
@@ -677,15 +869,21 @@ def shift_subtitle(
     if ext not in SHIFT_SUPPORTED_EXTS:
         raise SubsyncError(422, f"Direct shifting supports .srt and .vtt files (got {ext or 'unknown'})")
 
-    with _path_lock(real_sub):
-        ensure_backup(real_sub)
+    with path_lock(real_sub):
         with open(real_sub, "rb") as f:
             raw_text = decode_subtitle_bytes(f.read(16 * 1024 * 1024))
         fmt = detect_subtitle_format(real_sub)
         shifted_text, cue_count = shift_subtitle_text(raw_text, ms, fmt=fmt)
         if cue_count == 0 or not shifted_text.strip():
             raise SubsyncError(422, "Shifting by this offset left no valid subtitle cues")
+        ensure_backup(real_sub)
         _atomic_write_text(real_sub, shifted_text)
+        record_auto_subsync_state(
+            real_sub,
+            status="manual_shift",
+            state_file=state_file,
+            extra={"offsetMs": ms},
+        )
 
     if callable(trigger_refresh):
         try:
@@ -707,6 +905,7 @@ def restore_subtitle(
     trigger_refresh=None,
     media_roots=None,
     readonly_roots=None,
+    state_file=None,
 ):
     """Restore `<sub_path>.orig` back over `sub_path` atomically and remove the `.orig` backup."""
     real_sub = validate_media_path(
@@ -716,11 +915,11 @@ def restore_subtitle(
         require_writable=True,
     )
     orig = backup_path_for(real_sub)
-    if not os.path.isfile(orig):
-        raise SubsyncError(404, "No original backup (.orig) exists for this subtitle")
 
     parent = os.path.dirname(real_sub) or "."
-    with _path_lock(real_sub):
+    with path_lock(real_sub):
+        if not os.path.isfile(orig):
+            raise SubsyncError(404, "No original backup (.orig) exists for this subtitle")
         fd, tmp = tempfile.mkstemp(prefix=".subsync-restore-", suffix=".tmp", dir=parent)
         try:
             with open(orig, "rb") as src, os.fdopen(fd, "wb") as dst:
@@ -739,6 +938,7 @@ def restore_subtitle(
             os.unlink(orig)
         except OSError:
             pass
+        record_auto_subsync_state(real_sub, status="restored", state_file=state_file)
 
     if callable(trigger_refresh):
         try:
@@ -790,23 +990,10 @@ def resolve_jellyfin_subtitle(
     if not isinstance(item, dict) or not item.get("Id"):
         raise SubsyncError(404, "Jellyfin item not found")
 
-    media_sources = item.get("MediaSources") if isinstance(item.get("MediaSources"), list) else []
-    ms = None
-    if media_source_id:
-        ms = next(
-            (m for m in media_sources if isinstance(m, dict) and str(m.get("Id") or "").strip() == str(media_source_id).strip()),
-            None,
-        )
-    if ms is None:
-        ms = media_sources[0] if (media_sources and isinstance(media_sources[0], dict)) else {}
-
+    ms = select_media_source(item, media_source_id=media_source_id)
     ms_id = str(ms.get("Id") or item_id).strip() or item_id
     video_path = str(ms.get("Path") or item.get("Path") or "").strip()
-    raw_streams = (
-        ms.get("MediaStreams")
-        if isinstance(ms.get("MediaStreams"), list)
-        else (item.get("MediaStreams") if isinstance(item.get("MediaStreams"), list) else [])
-    )
+    raw_streams = get_media_streams(item, media_source_id=media_source_id)
 
     stream = next(
         (
@@ -822,7 +1009,8 @@ def resolve_jellyfin_subtitle(
 
     is_external = bool(stream.get("IsExternal"))
     sub_path = str(stream.get("Path") or "").strip()
-    can_write = False
+    can_auto_sync = False
+    can_shift_file = False
     if is_external and sub_path:
         try:
             validate_media_path(
@@ -831,9 +1019,12 @@ def resolve_jellyfin_subtitle(
                 readonly_roots=readonly_roots,
                 require_writable=True,
             )
-            can_write = os.path.splitext(sub_path)[1].lower() in EXTERNAL_SYNC_EXTS
+            ext = os.path.splitext(sub_path)[1].lower()
+            can_auto_sync = ext in EXTERNAL_SYNC_EXTS
+            can_shift_file = ext in SHIFT_SUPPORTED_EXTS
         except SubsyncError:
-            can_write = False
+            can_auto_sync = False
+            can_shift_file = False
 
     return {
         "item": item,
@@ -842,7 +1033,9 @@ def resolve_jellyfin_subtitle(
         "videoPath": video_path,
         "subPath": sub_path,
         "isExternal": is_external,
-        "canWrite": can_write,
+        "canWrite": can_shift_file,
+        "canAutoSync": can_auto_sync,
+        "canShiftFile": can_shift_file,
         "hasBackup": has_backup(sub_path) if (is_external and sub_path) else False,
         "codec": str(stream.get("Codec") or "").strip().lower(),
         "language": str(stream.get("Language") or "").strip(),

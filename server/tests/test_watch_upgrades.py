@@ -375,7 +375,8 @@ class WatchUpgradesServerTests(unittest.TestCase):
         self.assertEqual(res["mediaSourceId"], "ms_1080")
         self.assertEqual(len(res["mediaSources"]), 2)
         self.assertEqual([s["id"] for s in res["mediaSources"]], ["ms_4k", "ms_1080"])
-        self.assertEqual(res["subtitleOffsetSeconds"], 1.5)
+        # X-3: playback-info must NOT inject baked `.offset.srt` offsets into live subtitleOffsetSeconds
+        self.assertEqual(res["subtitleOffsetSeconds"], 0.0)
 
     def test_watch_player_subtitle_offset_writes_and_resets(self):
         item_id = "d" * 32
@@ -434,7 +435,8 @@ class WatchUpgradesServerTests(unittest.TestCase):
 
             with mock.patch.object(pcapi, "_jellyfin_api_key", return_value="jf-key"), \
                  mock.patch.object(pcapi, "_watch_service", return_value=ws), \
-                 mock.patch.object(pcapi, "_subtitle_offset_store", return_value=store):
+                 mock.patch.object(pcapi, "_subtitle_offset_store", return_value=store), \
+                 mock.patch.dict(os.environ, {"PCAPI_SUBSYNC_MEDIA_ROOTS": tmp}):
                 code, res = pcapi.watch_player_subtitle_offset({
                     "jellyfinItemId": item_id,
                     "subtitleStreamIndex": 2,

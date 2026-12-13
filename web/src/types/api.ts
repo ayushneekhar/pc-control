@@ -430,6 +430,8 @@ export interface WatchSubtitleCuesResponse {
   windowMs: number;
   isExternal: boolean;
   canWrite: boolean;
+  canAutoSync?: boolean;
+  canShiftFile?: boolean;
   hasBackup: boolean;
   cues: WatchSubtitleCue[];
   error?: string | null;

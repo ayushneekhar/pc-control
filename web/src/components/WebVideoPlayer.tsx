@@ -118,6 +118,7 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
   const [subCacheRev, setSubCacheRev] = useState<number>(0);
   const [parsedCues, setParsedCues] = useState<ParsedCue[]>([]);
   const [subLoading, setSubLoading] = useState(false);
+  const [subError, setSubError] = useState<string | null>(null);
   const [subSize, setSubSize] = useState<'S' | 'M' | 'L' | 'XL'>('M');
   const [subBgId, setSubBgId] = useState<string>('med');
 
@@ -269,6 +270,9 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
         }
         resumeSeekRef.current = null;
       }
+      const effectiveTimeSec = Number.isFinite(video.currentTime) ? video.currentTime : (seekTarget || 0);
+      setCurrentTimeSec(effectiveTimeSec);
+      setPreciseTimeMs(Math.round(effectiveTimeSec * 1000));
       if (Number.isFinite(video.duration) && video.duration > 0) {
         setDurationSec(video.duration);
       }
@@ -326,8 +330,9 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
   );
 
   useEffect(() => {
+    setParsedCues([]);
+    setSubError(null);
     if (!activeSubTrack || !activeSubTrack.deliveryUrl) {
-      setParsedCues([]);
       setSubLoading(false);
       return;
     }
@@ -343,11 +348,15 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
       .then((text) => {
         if (!controller.signal.aborted) {
           setParsedCues(parseVttOrSrt(text));
+          setSubError(null);
         }
       })
-      .catch(() => {
+      .catch((err) => {
         if (!controller.signal.aborted) {
           setParsedCues([]);
+          const msg = err instanceof Error ? err.message : 'Failed to load subtitle track';
+          setSubError(msg);
+          flashBanner(`Subtitle load failed: ${msg}`);
         }
       })
       .finally(() => {
@@ -355,7 +364,7 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
       });
 
     return () => controller.abort();
-  }, [activeSubTrack?.deliveryUrl, subCacheRev]);
+  }, [activeSubTrack?.deliveryUrl, subCacheRev, flashBanner]);
 
   // High-precision frame loop for subtitle overlay timing
   const [preciseTimeMs, setPreciseTimeMs] = useState(0);
@@ -679,6 +688,11 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
               }}
               onWaiting={() => setBuffering(true)}
               onPlaying={() => setBuffering(false)}
+              onSeeked={(e) => {
+                const v = e.currentTarget;
+                setCurrentTimeSec(v.currentTime);
+                setPreciseTimeMs(Math.round(v.currentTime * 1000));
+              }}
               onTimeUpdate={(e) => {
                 const v = e.currentTarget;
                 setCurrentTimeSec(v.currentTime);
@@ -881,6 +895,11 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
                     <span className="section-label">Subtitle track (zero reload)</span>
                     {subLoading && <span className="spinner" style={{ width: 13, height: 13 }} />}
                   </div>
+                  {subError && (
+                    <div className="banner banner-bad" style={{ marginBottom: 0 }}>
+                      <span>Subtitle failed to load: {subError}</span>
+                    </div>
+                  )}
                   <div className="list-card">
                     <button
                       type="button"

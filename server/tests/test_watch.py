@@ -1773,6 +1773,173 @@ class WatchEndpointsTests(unittest.TestCase):
         self.assertFalse(pcapi._is_watch_tailscale_only_path("/pc/api/watch/subtitles/download"))
         self.assertTrue(pcapi._is_watch_tailscale_only_path(f"/pc/api/watch/subtitles/{MOVIE_JF_ID}/{MOVIE_JF_ID}/2.vtt"))
 
+    def _setup_subtitle_download_with_new_track(self, sub_remote_id="opensub_push_1", new_index=5):
+        state = {"downloaded": False}
+
+        def _get_item(qs, hdrs, body):
+            streams = [
+                {"Type": "Video", "Index": 0, "Codec": "hevc"},
+                {"Type": "Audio", "Index": 1, "Codec": "aac", "Language": "eng", "IsDefault": True},
+                {
+                    "Type": "Subtitle",
+                    "Index": 2,
+                    "Codec": "subrip",
+                    "Language": "eng",
+                    "DisplayTitle": "English (Embedded)",
+                    "IsTextSubtitleStream": True,
+                    "IsExternal": False,
+                    "IsDefault": False,
+                },
+            ]
+            if state["downloaded"]:
+                streams.append({
+                    "Type": "Subtitle",
+                    "Index": new_index,
+                    "Codec": "subrip",
+                    "Language": "eng",
+                    "DisplayTitle": "English (Downloaded)",
+                    "IsTextSubtitleStream": True,
+                    "IsExternal": True,
+                    "IsDefault": False,
+                })
+            return (200, {
+                "Id": MOVIE_JF_ID,
+                "Type": "Movie",
+                "Name": "Dune: Part Two",
+                "MediaSources": [{"Id": MOVIE_JF_ID, "MediaStreams": streams}],
+                "MediaStreams": streams,
+            })
+
+        def _on_download(qs, hdrs, body):
+            state["downloaded"] = True
+            return (204, {})
+
+        self.jf_srv.routes[("GET", f"/Users/{USER_AYUSH_ID}/Items/{MOVIE_JF_ID}")] = _get_item
+        self.jf_srv.routes[("POST", f"/Items/{MOVIE_JF_ID}/RemoteSearch/Subtitles/{sub_remote_id}")] = _on_download
+        self.jf_srv.routes[("POST", f"/Items/{MOVIE_JF_ID}/Refresh")] = (204, {})
+
+    def test_subtitle_download_pushes_to_matching_active_sessions(self):
+        self._setup_subtitle_download_with_new_track(sub_remote_id="opensub_push_1", new_index=5)
+        hyphenated_upper_id = (
+            f"{MOVIE_JF_ID[:8]}-{MOVIE_JF_ID[8:12]}-{MOVIE_JF_ID[12:16]}-"
+            f"{MOVIE_JF_ID[16:20]}-{MOVIE_JF_ID[20:]}"
+        ).upper()
+        other_movie_id = "ffffffffffffffffffffffffffffffff"
+
+        self.jf_srv.routes[("GET", "/Sessions")] = (200, [
+            {
+                "Id": "sess-lumio",
+                "DeviceId": "lumio-arc-7",
+                "DeviceName": "Lumio Arc 7",
+                "Client": "Android TV",
+                "SupportsRemoteControl": True,
+                "SupportedCommands": ["VolumeUp", "SetAudioStreamIndex", "SetSubtitleStreamIndex"],
+                "NowPlayingItem": {"Id": hyphenated_upper_id, "Name": "Dune: Part Two"},
+            },
+            {
+                "Id": "sess-other-movie",
+                "DeviceId": "living-room-tv",
+                "DeviceName": "Living Room TV",
+                "SupportsRemoteControl": True,
+                "SupportedCommands": ["SetSubtitleStreamIndex"],
+                "NowPlayingItem": {"Id": other_movie_id, "Name": "Other Movie"},
+            },
+            {
+                "Id": "sess-no-cmd",
+                "DeviceId": "phone-1",
+                "DeviceName": "Phone",
+                "SupportsRemoteControl": True,
+                "SupportedCommands": ["VolumeUp"],
+                "NowPlayingItem": {"Id": MOVIE_JF_ID, "Name": "Dune: Part Two"},
+            },
+            {
+                "Id": "sess-no-rc",
+                "DeviceId": "tablet-1",
+                "DeviceName": "Tablet",
+                "SupportsRemoteControl": False,
+                "SupportedCommands": ["SetSubtitleStreamIndex"],
+                "NowPlayingItem": {"Id": MOVIE_JF_ID, "Name": "Dune: Part Two"},
+            },
+            {
+                "Id": "sess-own-watch",
+                "DeviceId": watch_mod.PLAYER_DEVICE_ID,
+                "DeviceName": "PC Control",
+                "SupportsRemoteControl": True,
+                "SupportedCommands": ["SetSubtitleStreamIndex"],
+                "NowPlayingItem": {"Id": MOVIE_JF_ID, "Name": "Dune: Part Two"},
+            },
+        ])
+
+        pushed_cmds = []
+        for sid in ("sess-lumio", "sess-other-movie", "sess-no-cmd", "sess-no-rc", "sess-own-watch"):
+            def _make_handler(session_id):
+                def _handler(qs, hdrs, body):
+                    pushed_cmds.append((session_id, json.loads(body.decode("utf-8")) if body else None))
+                    return (204, {})
+                return _handler
+            self.jf_srv.routes[("POST", f"/Sessions/{sid}/Command")] = _make_handler(sid)
+
+        code, res = self.service.download_subtitle({
+            "jellyfinItemId": MOVIE_JF_ID,
+            "subtitleId": "opensub_push_1",
+        })
+        self.assertEqual(code, 200)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["addedTrackIndex"], 5)
+        self.assertEqual(res["pushedSessions"], ["Lumio Arc 7"])
+        self.assertEqual(pushed_cmds, [
+            ("sess-lumio", {"Name": "SetSubtitleStreamIndex", "Arguments": {"Index": "5"}}),
+        ])
+
+    def test_subtitle_download_swallows_sessions_query_failure(self):
+        self._setup_subtitle_download_with_new_track(sub_remote_id="opensub_push_2", new_index=6)
+        self.jf_srv.routes[("GET", "/Sessions")] = (500, {"error": "sessions unavailable"})
+
+        code, res = self.service.download_subtitle({
+            "jellyfinItemId": MOVIE_JF_ID,
+            "subtitleId": "opensub_push_2",
+        })
+        self.assertEqual(code, 200)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["addedTrackIndex"], 6)
+        self.assertEqual(res["pushedSessions"], [])
+
+    def test_subtitle_download_swallows_command_post_failure(self):
+        self._setup_subtitle_download_with_new_track(sub_remote_id="opensub_push_3", new_index=7)
+        self.jf_srv.routes[("GET", "/Sessions")] = (200, [
+            {
+                "Id": "sess-fail",
+                "DeviceId": "lumio-1",
+                "DeviceName": "Lumio Arc 7",
+                "SupportsRemoteControl": True,
+                "SupportedCommands": ["SetSubtitleStreamIndex"],
+                "NowPlayingItem": {"Id": MOVIE_JF_ID},
+            },
+            {
+                "Id": "sess-ok",
+                "DeviceId": "bedroom-tv",
+                "DeviceName": "Bedroom TV",
+                "SupportsRemoteControl": True,
+                "SupportedCommands": ["SetSubtitleStreamIndex"],
+                "NowPlayingItem": {"Id": MOVIE_JF_ID},
+            },
+        ])
+        self.jf_srv.routes[("POST", "/Sessions/sess-fail/Command")] = (502, {"error": "device unreachable"})
+        ok_bodies = []
+        self.jf_srv.routes[("POST", "/Sessions/sess-ok/Command")] = (
+            lambda qs, hdrs, body: (ok_bodies.append(json.loads(body.decode("utf-8"))), (204, {}))[1]
+        )
+
+        code, res = self.service.download_subtitle({
+            "jellyfinItemId": MOVIE_JF_ID,
+            "subtitleId": "opensub_push_3",
+        })
+        self.assertEqual(code, 200)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["addedTrackIndex"], 7)
+        self.assertEqual(res["pushedSessions"], ["Bedroom TV"])
+        self.assertEqual(ok_bodies, [{"Name": "SetSubtitleStreamIndex", "Arguments": {"Index": "7"}}])
+
 
 if __name__ == "__main__":
     unittest.main()

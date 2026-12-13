@@ -2854,13 +2854,79 @@ class WatchService:
 
         self.invalidate_tv_item_metadata(item_id)
 
+        pushed_sessions = self._push_subtitle_to_active_sessions(item_id, added_track_index)
+
         return 200, {
             "ok": True,
             "jellyfinItemId": item_id,
             "subtitleId": sub_id,
             "addedTrackIndex": added_track_index,
             "subtitleTracks": subtitle_tracks,
+            "pushedSessions": pushed_sessions,
         }
+
+    def _push_subtitle_to_active_sessions(self, item_id, stream_index):
+        """Best-effort push SetSubtitleStreamIndex to active Jellyfin sessions playing item_id."""
+        if stream_index is None or isinstance(stream_index, bool):
+            return []
+        try:
+            idx = int(stream_index)
+        except (TypeError, ValueError):
+            return []
+        if idx < 0:
+            return []
+        target_norm = normalize_jf_id(item_id)
+        if not target_norm:
+            return []
+        target_lower = target_norm.lower()
+
+        try:
+            sessions = self._jf_get("/Sessions", timeout=4)
+        except Exception:
+            return []
+        if not isinstance(sessions, list):
+            return []
+
+        pushed = []
+        for sess in sessions:
+            if not isinstance(sess, dict):
+                continue
+            sid = str(sess.get("Id") or "").strip()
+            if not sid:
+                continue
+            if str(sess.get("DeviceId") or "").strip() == PLAYER_DEVICE_ID:
+                continue
+            if sess.get("SupportsRemoteControl") is False:
+                continue
+            supported_cmds = sess.get("SupportedCommands")
+            if not isinstance(supported_cmds, list) or not any(
+                isinstance(c, str) and c == "SetSubtitleStreamIndex" for c in supported_cmds
+            ):
+                continue
+
+            now_item = sess.get("NowPlayingItem")
+            if not isinstance(now_item, dict):
+                continue
+            playing_norm = normalize_jf_id(now_item.get("Id"))
+            if not playing_norm or playing_norm.lower() != target_lower:
+                continue
+
+            sid_quoted = urllib.parse.quote(sid, safe="")
+            try:
+                self._jf_request(
+                    "POST",
+                    f"/Sessions/{sid_quoted}/Command",
+                    body={
+                        "Name": "SetSubtitleStreamIndex",
+                        "Arguments": {"Index": str(idx)},
+                    },
+                    timeout=4,
+                )
+                label = str(sess.get("DeviceName") or sess.get("Client") or sid).strip()
+                pushed.append(label)
+            except Exception:
+                continue
+        return pushed
 
     # ------------------------------------------------------------------ Phase 2: Native Playback & Offline Downloads
 

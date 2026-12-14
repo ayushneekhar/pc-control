@@ -77,6 +77,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -206,6 +207,14 @@ fun ChatScreen(
     var isDragTargetOver by remember { mutableStateOf(false) }
     var previewImage by remember { mutableStateOf<PreviewImageItem?>(null) }
     var annotatingAttachment by remember { mutableStateOf<ChatAttachment?>(null) }
+    val fileController = remember(context, viewModel) {
+        ChatFileController(
+            context = context,
+            scope = scope,
+            download = { url, dest -> viewModel.downloadAttachmentToFile(url, dest) },
+            showMessage = { msg -> viewModel.notifyCopied(msg) },
+        )
+    }
     var toastText by remember { mutableStateOf<String?>(null) }
     var lastToastText by remember { mutableStateOf("") }
     var toastNonce by remember { mutableIntStateOf(0) }
@@ -923,6 +932,7 @@ fun ChatScreen(
                                             contextMenuMsgId = item.id
                                         },
                                 ) {
+                                    CompositionLocalProvider(LocalChatFileController provides fileController) {
                                     ChatMessageItem(
                                         msg = item,
                                         canRetry = canRetry,
@@ -963,6 +973,7 @@ fun ChatScreen(
                                         animateEntrance = animateEntrance,
                                         highlightTrigger = itemHighlightTrigger,
                                     )
+                                    }
 
                                 if (contextMenuMsgId == item.id) {
                                     val copyText = remember(item) { (item.text.ifBlank { item.error.orEmpty() }).trim() }

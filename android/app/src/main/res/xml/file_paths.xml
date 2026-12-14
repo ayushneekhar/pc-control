@@ -3,6 +3,10 @@
     <cache-path
         name="apk_updates"
         path="apk-updates/" />
+    <!-- Chat file attachments opened/shared from PC Control Chat (ChatFileController) -->
+    <cache-path
+        name="chat_files"
+        path="chat-files/" />
     <cache-path
         name="cache_root"
         path="." />

@@ -50,7 +50,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.BrokenImage
+import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.FolderZip
+import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.KeyboardArrowRight
@@ -2509,37 +2513,118 @@ private fun MessageAttachmentGrid(
         }
 
         for (file in files) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ChatFileCard(
+                file = file,
+                surfaceBg = surfaceBg,
+                onLongPress = onLongPress,
+            )
+        }
+    }
+}
+
+/**
+ * Tappable non-image attachment: tap opens it in a native viewer, the trailing button saves it
+ * to Downloads. Long-press keeps the message action menu.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ChatFileCard(
+    file: ChatAttachment,
+    surfaceBg: Color,
+    onLongPress: (() -> Unit)?,
+) {
+    val colors = LocalPcColors.current
+    val controller = LocalChatFileController.current
+    val busy = controller?.isBusy(file) == true
+    val shape = RoundedCornerShape(12.dp)
+    val meta = remember(file.name, file.mimeType, file.sizeBytes) {
+        ChatFileFormat.metaLine(file.name, file.mimeType, file.sizeBytes)
+    }
+    val icon = when (ChatFileFormat.iconKind(file.name, file.mimeType)) {
+        ChatFileIconKind.PDF -> Icons.Rounded.PictureAsPdf
+        ChatFileIconKind.ARCHIVE -> Icons.Rounded.FolderZip
+        ChatFileIconKind.CODE -> Icons.Rounded.Code
+        ChatFileIconKind.DOCUMENT -> Icons.Rounded.Description
+    }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier
+            .widthIn(min = 220.dp, max = 320.dp)
+            .heightIn(min = 56.dp)
+            .clip(shape)
+            .background(surfaceBg)
+            .then(
+                if (controller != null) {
+                    Modifier
+                        .pcPointerHand()
+                        .combinedClickable(
+                            enabled = !busy,
+                            onClickLabel = "Open ${file.name}",
+                            onClick = { controller.open(file) },
+                            onLongClick = onLongPress,
+                        )
+                } else {
+                    Modifier
+                }
+            )
+            .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+    ) {
+        Box(contentAlignment = Alignment.Center, modifier = Modifier.size(24.dp)) {
+            if (busy) {
+                CircularProgressIndicator(
+                    color = colors.textDim,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(18.dp),
+                )
+            } else {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = colors.textDim,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+        }
+        Column(
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+            modifier = Modifier.weight(1f),
+        ) {
+            Text(
+                text = file.name,
+                color = colors.text,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = meta,
+                style = TabularNumStyle,
+                color = colors.textFaint,
+                fontSize = 12.sp,
+                maxLines = 1,
+            )
+        }
+        if (controller != null) {
+            Box(
+                contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(surfaceBg)
-                    .border(0.5.dp, colors.hairline, RoundedCornerShape(10.dp))
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .pcPointerHand()
+                    .clickable(
+                        enabled = !busy,
+                        onClickLabel = "Save to Downloads",
+                        onClick = { controller.saveToDownloads(file) },
+                    ),
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Description,
-                    contentDescription = null,
-                    tint = colors.accent,
-                    modifier = Modifier.size(17.dp),
+                    imageVector = Icons.Rounded.Download,
+                    contentDescription = "Save to Downloads",
+                    tint = if (busy) colors.textFaint else colors.textDim,
+                    modifier = Modifier.size(20.dp),
                 )
-                Column(modifier = Modifier.weight(1f, fill = false)) {
-                    Text(
-                        text = file.name,
-                        color = colors.text,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = ChatLogic.formatAttachmentSize(file.sizeBytes),
-                        style = TabularNumStyle,
-                        color = colors.textFaint,
-                        fontSize = 11.5.sp,
-                    )
-                }
             }
         }
     }

@@ -10815,13 +10815,15 @@ class H(BaseHTTPRequestHandler):
                 if res is None:
                     return self.send_json(404, {"error": "attachment not found"})
                 data, ctype, filename = res
+                want_download = (qs.get("download") or [""])[0].strip().lower() in ("1", "true", "yes")
+                disposition = "attachment" if want_download else "inline"
                 return self.send_bytes(
                     data,
                     ctype,
                     extra=[
                         ("ETag", etag),
                         ("X-Content-Type-Options", "nosniff"),
-                        ("Content-Disposition", f'inline; filename="{filename}"'),
+                        ("Content-Disposition", f'{disposition}; filename="{filename}"'),
                     ],
                     cache_control="private, max-age=604800, immutable",
                 )

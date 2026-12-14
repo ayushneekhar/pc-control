@@ -557,6 +557,42 @@ class ChatRepository(
         }
     }
 
+    /**
+     * Streams an attachment to [dest] using the authenticated client. Writes to a `.part` sibling
+     * first and renames on success so a cancelled or failed fetch never leaves a truncated file
+     * that a later tap would reuse.
+     */
+    suspend fun downloadAttachmentToFile(source: ChatAttachmentSource, dest: java.io.File): Unit = withContext(Dispatchers.IO) {
+        val reqBuilder = Request.Builder()
+            .url(source.uri)
+            .header("User-Agent", PcApiClient.USER_AGENT)
+        for ((k, v) in source.headers) {
+            reqBuilder.header(k, v)
+        }
+        val client = baseHttpClient.newBuilder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .build()
+        dest.parentFile?.mkdirs()
+        val tmp = java.io.File(dest.parentFile, dest.name + ".part")
+        try {
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw IOException("Download failed (HTTP ${resp.code})")
+                }
+                val body = resp.body ?: throw IOException("Empty file body")
+                body.byteStream().use { input ->
+                    tmp.outputStream().use { out -> input.copyTo(out) }
+                }
+            }
+            if (tmp.length() <= 0L) throw IOException("Empty file body")
+            if (dest.exists()) dest.delete()
+            if (!tmp.renameTo(dest)) throw IOException("Could not store file")
+        } finally {
+            if (tmp.exists()) tmp.delete()
+        }
+    }
+
     // ---------------------------------------------------------------- Live SSE Stream
 
     /**

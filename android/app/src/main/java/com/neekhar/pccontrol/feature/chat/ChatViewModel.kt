@@ -1715,6 +1715,11 @@ class ChatViewModel(
         return repository.downloadAttachmentBytes(src)
     }
 
+    suspend fun downloadAttachmentToFile(url: String, dest: java.io.File) {
+        val src = repository.resolveAttachmentSource(url)
+        repository.downloadAttachmentToFile(src, dest)
+    }
+
     fun replacePendingAttachment(oldAttachmentId: String, annotatedFile: PickedLocalFile) {
         _uiState.update { it.copy(uploadingCount = it.uploadingCount + 1, error = null) }
         viewModelScope.launch {

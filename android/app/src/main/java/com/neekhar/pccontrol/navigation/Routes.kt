@@ -69,6 +69,9 @@ sealed interface PcRoute {
     ) : PcRoute
 
     @Serializable
+    data object McpServers : PcRoute
+
+    @Serializable
     data object AgentView : PcRoute
 
     @Serializable
@@ -232,6 +235,7 @@ object DeepLinkParser {
                     PcRoute.AgentSettings
                 }
             }
+            "mcp", "mcp-servers" -> PcRoute.McpServers
             "agent-view" -> PcRoute.AgentView
             "agent-rule" -> PcRoute.AgentRule(
                 ruleId = segments.getOrNull(1) ?: query["ruleId"],

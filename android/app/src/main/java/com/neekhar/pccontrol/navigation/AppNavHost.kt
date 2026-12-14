@@ -130,6 +130,8 @@ import com.neekhar.pccontrol.core.ui.rememberPcWindowInfo
 import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 import com.neekhar.pccontrol.feature.agent.AgentRuleScreen
 import com.neekhar.pccontrol.feature.agent.AgentSettingsScreen
+import com.neekhar.pccontrol.feature.agent.McpServersScreen
+import com.neekhar.pccontrol.feature.agent.McpServersViewModel
 import com.neekhar.pccontrol.feature.agent.AgentSettingsViewModel
 import com.neekhar.pccontrol.feature.agent.AgentViewScreen
 import com.neekhar.pccontrol.feature.agent.AgentViewViewModel
@@ -209,6 +211,7 @@ class PcScreenRegistry(
     val space: @Composable (NavHostController) -> Unit,
     val downloads: @Composable (NavHostController) -> Unit,
     val agentSettings: @Composable (NavHostController) -> Unit,
+    val mcpServers: @Composable (NavHostController) -> Unit,
     val usageAccountDetail: @Composable (NavHostController, PcRoute.UsageAccountDetail) -> Unit,
     val agentView: @Composable (NavHostController) -> Unit,
     val agentRule: @Composable (NavHostController, PcRoute.AgentRule) -> Unit,
@@ -315,6 +318,10 @@ fun PcAppShell(
             )
         },
     )
+    val mcpServersViewModel: McpServersViewModel = viewModel(
+        key = "pc_mcp_servers_vm",
+        factory = simpleViewModelFactory { McpServersViewModel(container.apiClient) },
+    )
     val agentViewViewModel: AgentViewViewModel = viewModel(
         key = "pc_agent_view_vm",
         factory = simpleViewModelFactory { AgentViewViewModel(container.apiClient, autoLoad = false) },
@@ -372,6 +379,7 @@ fun PcAppShell(
         rootViewModel,
         settingsViewModel,
         agentSettingsViewModel,
+        mcpServersViewModel,
         agentViewViewModel,
         seerrViewModel,
         spaceViewModel,
@@ -471,6 +479,8 @@ fun PcAppShell(
                 )
             },
             settings = { nav ->
+                val mcpState by mcpServersViewModel.uiState.collectAsStateWithLifecycle()
+                LaunchedEffect(Unit) { mcpServersViewModel.load() }
                 SettingsScreen(
                     viewModel = settingsViewModel,
                     rootViewModel = rootViewModel,
@@ -480,6 +490,8 @@ fun PcAppShell(
                     onOpenAgentSettings = { nav.navigate(PcRoute.AgentSettings) { launchSingleTop = true } },
                     onOpenAgentView = { nav.navigate(PcRoute.AgentView) { launchSingleTop = true } },
                     onOpenConnectionSettings = { nav.navigate(PcRoute.ConnectionSettings) { launchSingleTop = true } },
+                    mcpSummary = mcpState.summary,
+                    onOpenMcpServers = { nav.navigate(PcRoute.McpServers) { launchSingleTop = true } },
                 )
             },
             cams = { nav, route ->
@@ -746,6 +758,12 @@ fun PcAppShell(
                             ),
                         )
                     },
+                )
+            },
+            mcpServers = { nav ->
+                McpServersScreen(
+                    viewModel = mcpServersViewModel,
+                    onBack = { nav.popBackStack() },
                 )
             },
             usageAccountDetail = { nav, route ->
@@ -1243,6 +1261,7 @@ fun AppNavHost(
         composable<PcRoute.Space> { screens.space(navController) }
         composable<PcRoute.Downloads> { screens.downloads(navController) }
         composable<PcRoute.AgentSettings> { screens.agentSettings(navController) }
+        composable<PcRoute.McpServers> { screens.mcpServers(navController) }
         composable<PcRoute.UsageAccountDetail> { entry -> screens.usageAccountDetail(navController, entry.toRoute()) }
         composable<PcRoute.AgentView> { screens.agentView(navController) }
         composable<PcRoute.AgentRule> { entry -> screens.agentRule(navController, entry.toRoute()) }

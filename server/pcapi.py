@@ -79,6 +79,7 @@ import apex_ops as apex_ops_mod  # noqa: E402
 import chat as chat_mod  # noqa: E402
 import http_pool as http_pool_mod  # noqa: E402
 import link_preview as link_preview_mod  # noqa: E402
+import mcp_servers as mcp_servers_mod  # noqa: E402
 import projector as projector_mod  # noqa: E402
 import projector_remote as projector_remote_mod  # noqa: E402
 import subsync as subsync_mod  # noqa: E402
@@ -3468,6 +3469,7 @@ def agent_reset(script=None, run_fn=None, timeout=10):
 
 AGENT_USAGE = AgentUsageManager()
 AGENT_SETTINGS = AgentSettingsManager(usage_mgr=AGENT_USAGE)
+MCP_SERVERS = mcp_servers_mod.McpServers()
 
 
 # ---------------------------------------------------------------- usage alerts (activity-triggered, no polling)
@@ -10733,6 +10735,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(*AGENT_USAGE.get(force_refresh=refresh, wait_budget=wait_budget))
             if path == "/api/agent/settings":
                 return self.send_json(200, AGENT_SETTINGS.get())
+            if path == "/api/mcp":
+                return self.send_json(200, MCP_SERVERS.list())
             if path == "/api/catcam":
                 return self.send_json(200, CATCAM.status())
             if path == "/api/catdetect/snaps":
@@ -10933,6 +10937,13 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(*AGENT_SETTINGS.update(b))
             if path == "/api/agent/reset":
                 return self.send_json(*agent_reset())
+            if path == "/api/mcp/refresh":
+                return self.send_json(200, MCP_SERVERS.refresh())
+            if path == "/api/mcp/toggle":
+                try:
+                    return self.send_json(200, MCP_SERVERS.toggle(b.get("name"), b.get("enabled")))
+                except mcp_servers_mod.McpError as e:
+                    return self.send_json(e.status, {"error": e.message})
             if path == "/api/catcam":
                 return self.send_json(*CATCAM.set_enabled(b.get("enabled")))
             if path == "/api/agentview/toggle":

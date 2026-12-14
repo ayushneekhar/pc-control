@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Lock
@@ -98,6 +99,8 @@ fun SettingsScreen(
     onOpenAgentSettings: () -> Unit = {},
     onOpenAgentView: () -> Unit = {},
     onOpenConnectionSettings: (() -> Unit)? = null,
+    mcpSummary: String? = null,
+    onOpenMcpServers: (() -> Unit)? = null,
 ) {
     val state by viewModel.uiState.collectAsState()
     val colors = LocalPcColors.current
@@ -222,9 +225,27 @@ fun SettingsScreen(
                                 icon = Icons.Rounded.SmartToy,
                                 title = "Agent settings",
                                 subtitle = agentSub,
-                                showDivider = false,
+                                showDivider = onOpenMcpServers != null,
                                 onClick = onOpenAgentSettings,
                             )
+                            if (onOpenMcpServers != null) {
+                                PcListRow(
+                                    icon = Icons.Rounded.Extension,
+                                    title = "MCP Servers",
+                                    subtitleContent = {
+                                        Text(
+                                            text = mcpSummary ?: "Tools agents can use",
+                                            color = colors.textFaint,
+                                            style = LocalPcType.current.caption.tabular(),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    },
+                                    showChevron = true,
+                                    showDivider = false,
+                                    onClick = onOpenMcpServers,
+                                )
+                            }
                         }
                     }
                 }

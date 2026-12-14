@@ -82,6 +82,7 @@ import link_preview as link_preview_mod  # noqa: E402
 import mcp_servers as mcp_servers_mod  # noqa: E402
 import projector as projector_mod  # noqa: E402
 import projector_remote as projector_remote_mod  # noqa: E402
+import scheduler as scheduler_mod  # noqa: E402
 import subsync as subsync_mod  # noqa: E402
 import subtitle_offset as subtitle_offset_mod  # noqa: E402
 import t3client as t3client_mod  # noqa: E402
@@ -94,6 +95,7 @@ SUBTITLE_OFFSETS = None
 PROJECTOR = None
 PROJECTOR_REMOTE = None
 T3_OAUTH_WATCHER = None
+SCHEDULER = None
 
 
 def _projector_controller():
@@ -127,6 +129,15 @@ def _chat_manager():
     if CHAT is None:
         CHAT = chat_mod.ChatManager(notify=NOTIFY, watch_t3_events=True)
     return CHAT
+
+
+def _scheduler():
+    global SCHEDULER
+    if SCHEDULER is None:
+        SCHEDULER = scheduler_mod.AgentScheduler(
+            wake_fn=lambda payload: _chat_manager().handle_wake(payload),
+        )
+    return SCHEDULER
 
 
 def _watch_service():
@@ -10737,6 +10748,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(200, AGENT_SETTINGS.get())
             if path == "/api/mcp":
                 return self.send_json(200, MCP_SERVERS.list())
+            if path == "/api/schedules":
+                return self.send_json(200, {"schedules": _scheduler().list_schedules()})
             if path == "/api/catcam":
                 return self.send_json(200, CATCAM.status())
             if path == "/api/catdetect/snaps":
@@ -10985,10 +10998,34 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(*_chat_manager().handle_respond_pending_request(b))
             if path == "/api/chat/queue/action":
                 return self.send_json(*_chat_manager().handle_queue_action(b))
+            if path == "/api/schedules":
+                try:
+                    sched = _scheduler().create_schedule(b)
+                    return self.send_json(201, {"ok": True, "schedule": sched})
+                except scheduler_mod.ScheduleError as e:
+                    return self.send_json(e.status, {"error": e.message})
             r4 = route_round4_post(path, b)
             if r4 is not None:
                 return self.send_json(*r4)
+        elif method == "PATCH":
+            try:
+                b = self.body(64 * 1024)
+            except ValueError as e:
+                return self.send_json(400, {"error": str(e)})
+            m = re.fullmatch(r"/api/schedules/([A-Za-z0-9_-]{1,64})", path)
+            if m:
+                try:
+                    sched = _scheduler().update_schedule(m.group(1), b)
+                    return self.send_json(200, {"ok": True, "schedule": sched})
+                except scheduler_mod.ScheduleError as e:
+                    return self.send_json(e.status, {"error": e.message})
         if method == "DELETE":
+            m = re.fullmatch(r"/api/schedules/([A-Za-z0-9_-]{1,64})", path)
+            if m:
+                try:
+                    return self.send_json(200, _scheduler().delete_schedule(m.group(1)))
+                except scheduler_mod.ScheduleError as e:
+                    return self.send_json(e.status, {"error": e.message})
             m = re.fullmatch(r"/api/watch/transcode/([A-Za-z0-9_-]{1,80})", path)
             if m:
                 return self.send_json(*_watch_service().transcoder_delete_job(m.group(1)))
@@ -11416,6 +11453,10 @@ class H(BaseHTTPRequestHandler):
         try: self.route("POST")
         except Exception as e: self.fail(e)
 
+    def do_PATCH(self):
+        try: self.route("PATCH")
+        except Exception as e: self.fail(e)
+
     def do_DELETE(self):
         try: self.route("DELETE")
         except Exception as e: self.fail(e)
@@ -11451,6 +11492,7 @@ def main():
     apex_sync_token()
     HUB = Hub()
     WATCHER = ServiceWatcher(NOTIFY).start()
+    _scheduler().start()
     KEYRING.notify_if_locked_on_startup()
     _projector_remote_controller()
     srv = Server(("127.0.0.1", PORT), H)
@@ -11477,6 +11519,8 @@ def main():
             hub.stop(timeout=2.0)
         if PROJECTOR_REMOTE is not None:
             PROJECTOR_REMOTE.stop(timeout=2.0)
+        if SCHEDULER is not None:
+            SCHEDULER.stop(timeout=2.0)
         srv.server_close()
 
 

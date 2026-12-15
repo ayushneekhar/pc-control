@@ -44,7 +44,6 @@ import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.tabular
 import com.neekhar.pccontrol.core.ui.PcCard
 import com.neekhar.pccontrol.core.ui.PcListCard
-import com.neekhar.pccontrol.core.ui.PcStatusDot
 import com.neekhar.pccontrol.core.ui.ProviderBrandIcon
 import kotlin.math.roundToInt
 
@@ -733,10 +732,6 @@ private fun OpenCodeUsageCard(acc: AgentUsageAccount) {
                                 .background(if (gap.connected) colors.accentSoft else colors.surfaceRaised)
                                 .padding(horizontal = 9.dp, vertical = 4.dp),
                         ) {
-                            PcStatusDot(
-                                color = if (gap.connected) colors.accent else colors.textFaint,
-                                size = 7.dp,
-                            )
                             Text(
                                 text = if (gap.connected) "Connected" else "Disconnected",
                                 color = if (gap.connected) colors.accent else colors.textFaint,

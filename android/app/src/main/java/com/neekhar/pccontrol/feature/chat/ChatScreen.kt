@@ -125,7 +125,7 @@ import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.tabular
 import com.neekhar.pccontrol.core.ui.AdaptiveLayoutMetrics
-import com.neekhar.pccontrol.core.ui.BreathingDot
+import com.neekhar.pccontrol.core.ui.PcStatusDot
 import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcAnimatedVisibility
 import com.neekhar.pccontrol.core.ui.PcBannerVisibility
@@ -173,6 +173,9 @@ fun ChatScreen(
 
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val listItems = state.listItems
+    val activeBackgroundThreadIds = remember(state.backgroundTasks) {
+        ChatLogic.activeBackgroundThreadIds(state.backgroundTasks)
+    }
     val entranceTracker = remember { ChatMessageEntranceTracker() }
     remember(listItems, state.loadingInitial) {
         entranceTracker.sync(listItems, loadingInitial = state.loadingInitial)
@@ -970,6 +973,7 @@ fun ChatScreen(
                                         precomputedPreviewUrl = itemPreviewUrl,
                                         hasPrecomputedPreviewUrl = true,
                                         precomputedT3Links = itemT3Links,
+                                        activeBackgroundThreadIds = activeBackgroundThreadIds,
                                         animateEntrance = animateEntrance,
                                         highlightTrigger = itemHighlightTrigger,
                                     )
@@ -1177,11 +1181,7 @@ fun ChatScreen(
                                     .border(0.5.dp, colors.hairline, RoundedCornerShape(999.dp))
                                     .padding(horizontal = 12.dp, vertical = 6.dp),
                             ) {
-                                BreathingDot(
-                                    color = colors.warn,
-                                    size = 6.dp,
-                                    breathing = true,
-                                )
+                                PcStatusDot(color = colors.warn, size = 6.dp)
                                 Text(
                                     text = "Reconnecting…",
                                     color = colors.textDim,
@@ -1314,7 +1314,7 @@ fun ChatScreen(
                 )
             }
 
-            // Floating jump-to-bottom FAB with spring-in/out & BreathingDot unread/streaming indicator
+            // Floating jump-to-bottom FAB with spring-in/out & static unread/streaming dot
             val showJumpPill = !isNearBottom && listItems.isNotEmpty()
             val hasUnreadBadge = state.unreadCount > 0
             val showUnreadBreathing = hasUnreadBadge || hasUnreadStreamActivity
@@ -1397,12 +1397,10 @@ fun ChatScreen(
                             vertical = 9.dp,
                         ),
                 ) {
-                    if (showUnreadBreathing) {
-                        BreathingDot(
-                            color = if (hasUnreadBadge) colors.onAccent else colors.accent,
-                            size = 7.dp,
-                            breathing = true,
-                        )
+                    // The count badge already signals unread; only show a small static dot for
+                    // unseen streaming activity with no count.
+                    if (showUnreadBreathing && !hasUnreadBadge) {
+                        PcStatusDot(color = colors.accent, size = 6.dp)
                     }
                     if (hasUnreadBadge) {
                         RollingNumberText(

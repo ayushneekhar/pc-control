@@ -64,7 +64,7 @@ import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.MonoTextStyle
 import com.neekhar.pccontrol.core.theme.PcDimens
 import com.neekhar.pccontrol.core.theme.tabular
-import com.neekhar.pccontrol.core.ui.BreathingDot
+import com.neekhar.pccontrol.core.ui.PcStatusDot
 import com.neekhar.pccontrol.core.ui.PcBannerVisibility
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
@@ -248,11 +248,7 @@ fun ServiceDetailScreenContent(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            BreathingDot(
-                                color = dotColor,
-                                size = 8.dp,
-                                breathing = isTransitioning,
-                            )
+                            PcStatusDot(color = dotColor, size = 8.dp)
                             Column(
                                 modifier = Modifier.weight(1f),
                                 verticalArrangement = Arrangement.spacedBy(2.dp),

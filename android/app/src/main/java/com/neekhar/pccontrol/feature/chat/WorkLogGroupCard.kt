@@ -89,7 +89,7 @@ import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.MonoTextStyle
 import com.neekhar.pccontrol.core.theme.tabular
-import com.neekhar.pccontrol.core.ui.BreathingDot
+import com.neekhar.pccontrol.core.ui.PcStatusDot
 import com.neekhar.pccontrol.core.ui.PcMotion
 import com.neekhar.pccontrol.core.ui.pcHorizontalWheelScroll
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
@@ -224,12 +224,8 @@ fun LiveStreamingActivityCard(
                 )
                 .padding(vertical = 4.dp),
         ) {
-            // Subtle breathing status dot (automatically static under reduced motion)
-            BreathingDot(
-                color = colors.accent,
-                size = 7.dp,
-                breathing = true,
-            )
+            // Single calm live indicator: small, static, no glow (docs/DESIGN.md).
+            PcStatusDot(color = colors.accent, size = 6.dp)
 
             AnimatedContent(
                 targetState = activeStepState,
@@ -398,11 +394,6 @@ fun LiveStreamingActivityCard(
                             .padding(horizontal = 12.dp, vertical = 8.dp),
                     ) {
                         val needsInput = task.status == "needs_input"
-                        BreathingDot(
-                            color = if (needsInput) colors.warn else colors.accent,
-                            size = 7.dp,
-                            breathing = !needsInput,
-                        )
                         Column(
                             verticalArrangement = Arrangement.spacedBy(1.dp),
                             modifier = Modifier.weight(1f),

@@ -96,7 +96,6 @@ import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.PcDimens
 import com.neekhar.pccontrol.core.theme.tabular
-import com.neekhar.pccontrol.core.ui.BreathingDot
 import com.neekhar.pccontrol.core.ui.PcBottomSheet
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcCard
@@ -820,10 +819,6 @@ private fun CamerasMosaicCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                PcStatusDot(
-                    tone = if (liveCount > 0) PcTone.Ok else PcTone.Faint,
-                    size = 7.dp,
-                )
                 Text(
                     text = if (liveCount > 0) "$liveCount live" else "${HOME_CAMS.size} cams",
                     color = colors.text,
@@ -1014,7 +1009,7 @@ private fun CameraHeroLiveTile(
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             if (videoLive) {
-                BreathingDot(color = colors.bad, size = 5.dp, breathing = true)
+                PcStatusDot(color = colors.bad, size = 5.dp)
             }
             Text(
                 text = cam.name,

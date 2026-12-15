@@ -94,12 +94,6 @@ fun PendingQuestionPanel(
                 .fillMaxWidth()
                 .padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 2.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(colors.accent),
-            )
             Text(
                 text = if (total > 1) {
                     "Question ${index + 1} of $total"
@@ -284,12 +278,6 @@ fun PendingQuestionReopenPill(
             .clickable { onReopen(request.key) }
             .padding(horizontal = 10.dp, vertical = 6.dp),
     ) {
-        Box(
-            modifier = Modifier
-                .size(6.dp)
-                .clip(CircleShape)
-                .background(colors.accent),
-        )
         Text(
             text = "Pending: $label",
             color = colors.textDim,

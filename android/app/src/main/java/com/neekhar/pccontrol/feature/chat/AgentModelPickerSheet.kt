@@ -825,14 +825,6 @@ private fun ProviderAccordionSection(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (group.isActiveProvider) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(colors.accent),
-                    )
-                }
             }
 
             if (!group.signedIn) {

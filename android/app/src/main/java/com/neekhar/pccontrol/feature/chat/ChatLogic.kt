@@ -843,6 +843,35 @@ object ChatLogic {
         return decoded.takeIf { it.isNotEmpty() }
     }
 
+    /**
+     * Thread ids of background delegates that are currently live (from `backgroundTasks`).
+     * Uses both the raw `thread_id` and the id parsed from the task's `link`, so either form matches.
+     */
+    fun activeBackgroundThreadIds(tasks: List<ChatBackgroundTask>): Set<String> {
+        if (tasks.isEmpty()) return emptySet()
+        val ids = LinkedHashSet<String>()
+        for (task in tasks) {
+            task.threadId?.trim()?.takeIf { it.isNotEmpty() }?.let { ids += it }
+            task.link?.let { extractT3ThreadId(it) }?.let { ids += it }
+        }
+        return ids
+    }
+
+    /**
+     * Drops inline T3 link preview cards whose thread is already shown as a live background agent
+     * card, so each running delegate renders exactly one card. The Markdown link text is untouched.
+     */
+    fun t3LinksWithoutActiveBackground(
+        links: List<Pair<String, String>>,
+        activeThreadIds: Set<String>,
+    ): List<Pair<String, String>> {
+        if (links.isEmpty() || activeThreadIds.isEmpty()) return links
+        return links.filter { (_, url) ->
+            val tid = extractT3ThreadId(url)
+            tid == null || tid !in activeThreadIds
+        }
+    }
+
     /** Resolve a tapped Markdown/chat link URL (`http(s)` or `t3-thread://v2/...`) into an openable URL. */
     fun resolveChatLinkUrl(url: String): String? {
         val trimmed = url.trim()

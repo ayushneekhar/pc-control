@@ -47,7 +47,7 @@ import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.PcDimens
-import com.neekhar.pccontrol.core.ui.BreathingDot
+import com.neekhar.pccontrol.core.ui.PcStatusDot
 import com.neekhar.pccontrol.core.ui.PcBottomSheet
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
@@ -403,11 +403,7 @@ fun TvDevicePickerSheet(
                                             .background(colors.textFaint),
                                     )
                                 } else {
-                                    BreathingDot(
-                                        color = colors.accent,
-                                        size = 6.dp,
-                                        breathing = device.isPlaying,
-                                    )
+                                    PcStatusDot(color = colors.accent, size = 6.dp)
                                 }
                             }
                             if (subtitle.isNotEmpty()) {

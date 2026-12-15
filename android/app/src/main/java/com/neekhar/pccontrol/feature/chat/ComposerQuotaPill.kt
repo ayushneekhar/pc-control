@@ -381,12 +381,6 @@ fun ComposerQuotaPill(
                 .clickable(onClick = onClickQuota)
                 .padding(horizontal = 9.dp, vertical = 4.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .size(6.dp)
-                    .clip(CircleShape)
-                    .background(toneColor),
-            )
             // Mini meter track (4px height per docs/DESIGN.md)
             Box(
                 modifier = Modifier

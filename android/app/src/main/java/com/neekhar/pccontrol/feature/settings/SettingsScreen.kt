@@ -83,7 +83,6 @@ import com.neekhar.pccontrol.core.ui.PcListCard
 import com.neekhar.pccontrol.core.ui.PcListRow
 import com.neekhar.pccontrol.core.ui.PcScaffold
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
-import com.neekhar.pccontrol.core.ui.PcStatusDot
 import com.neekhar.pccontrol.core.ui.PcSwitch
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 import com.neekhar.pccontrol.feature.root.RootViewModel
@@ -483,10 +482,9 @@ private fun VpnListRow(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    PcStatusDot(color = dotColor, size = 6.dp)
                     Text(
                         text = statusText,
-                        color = colors.textFaint,
+                        color = if (dotColor == colors.warn) colors.warn else colors.textFaint,
                         style = type.caption.tabular(),
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
@@ -572,10 +570,9 @@ private fun KeyboardLockListRow(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    PcStatusDot(color = dotColor, size = 6.dp)
                     Text(
                         text = statusText,
-                        color = colors.textFaint,
+                        color = if (dotColor == colors.warn) colors.warn else colors.textFaint,
                         style = type.caption,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
@@ -651,10 +648,9 @@ private fun CatCamsListRow(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    PcStatusDot(color = dotColor, size = 6.dp)
                     Text(
                         text = statusText,
-                        color = colors.textFaint,
+                        color = if (dotColor == colors.warn) colors.warn else colors.textFaint,
                         style = type.caption,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
@@ -729,10 +725,9 @@ private fun KeyringListRow(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    PcStatusDot(color = dotColor, size = 6.dp)
                     Text(
                         text = statusLine,
-                        color = colors.textFaint,
+                        color = if (dotColor == colors.warn) colors.warn else colors.textFaint,
                         style = type.caption,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
@@ -1217,10 +1212,9 @@ private fun DiagnosticsListCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    PcStatusDot(color = fcmDotColor, size = 6.dp)
                     Text(
                         text = fcmStatus,
-                        color = colors.textFaint,
+                        color = if (fcmDotColor == colors.warn) colors.warn else colors.textFaint,
                         style = type.caption,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,

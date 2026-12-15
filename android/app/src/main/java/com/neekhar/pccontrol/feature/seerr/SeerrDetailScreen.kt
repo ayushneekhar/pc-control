@@ -122,7 +122,7 @@ import com.neekhar.pccontrol.R
 import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.TabularNumStyle
-import com.neekhar.pccontrol.core.ui.BreathingDot
+import com.neekhar.pccontrol.core.ui.PcStatusDot
 import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcBottomSheet
 import com.neekhar.pccontrol.core.ui.PcButton
@@ -2291,11 +2291,7 @@ private fun WatchActiveDownloadCard(
                             modifier = Modifier.weight(1f, fill = false),
                         )
                         if (isLiveDownloading) {
-                            BreathingDot(
-                                color = barColor,
-                                size = 6.dp,
-                                breathing = true,
-                            )
+                            PcStatusDot(color = barColor, size = 6.dp)
                         }
                     }
                     Row(
@@ -2839,11 +2835,7 @@ private fun WatchTogetherJoinRow(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                BreathingDot(
-                    color = dotColor,
-                    size = 7.dp,
-                    breathing = group.parsedState == SyncPlayGroupState.PLAYING,
-                )
+                PcStatusDot(color = dotColor, size = 7.dp)
                 Text(
                     text = "Watch together",
                     color = colors.text,

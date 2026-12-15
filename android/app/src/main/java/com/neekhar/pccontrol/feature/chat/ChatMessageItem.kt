@@ -193,6 +193,7 @@ fun ChatMessageItem(
     precomputedPreviewUrl: String? = null,
     hasPrecomputedPreviewUrl: Boolean = false,
     precomputedT3Links: List<Pair<String, String>>? = null,
+    activeBackgroundThreadIds: Set<String> = emptySet(),
     animateEntrance: Boolean = false,
     highlightTrigger: Int = 0,
     modifier: Modifier = Modifier,
@@ -254,14 +255,15 @@ fun ChatMessageItem(
             null
         }
     }
-    val t3Links = remember(msg.role, msg.status, msg.text, precomputedT3Links) {
-        if (precomputedT3Links != null) {
+    val t3Links = remember(msg.role, msg.status, msg.text, precomputedT3Links, activeBackgroundThreadIds) {
+        val links = if (precomputedT3Links != null) {
             precomputedT3Links
         } else if (!msg.isSystem && !msg.isPending && !msg.isStreaming && !msg.isError) {
             ChatMarkdownCache.t3ThreadLinks(msg.text)
         } else {
             emptyList()
         }
+        ChatLogic.t3LinksWithoutActiveBackground(links, activeBackgroundThreadIds)
     }
 
     LaunchedEffect(previewUrl) {
@@ -931,18 +933,11 @@ private fun StreamingCursorIndicator(
             .padding(top = 2.dp)
             .size(width = 16.dp, height = 10.dp)
             .drawBehind {
-                val alpha = pulseState.value
-                val normalized = ((alpha - 0.28f) / 0.60f).coerceIn(0f, 1f)
-                val center = Offset(5.dp.toPx(), size.height / 2f)
+                // Plain fading cursor dot; no halo ring (docs/DESIGN.md: no glow).
                 drawCircle(
-                    color = accent.copy(alpha = alpha * 0.16f),
-                    radius = (5.0f + normalized * 1.2f).dp.toPx(),
-                    center = center,
-                )
-                drawCircle(
-                    color = accent.copy(alpha = alpha),
-                    radius = (2.8f + normalized * 0.5f).dp.toPx(),
-                    center = center,
+                    color = accent.copy(alpha = pulseState.value),
+                    radius = 3.dp.toPx(),
+                    center = Offset(5.dp.toPx(), size.height / 2f),
                 )
             },
     )

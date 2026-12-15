@@ -88,12 +88,6 @@ fun QueuedRunsBar(
                 .clickable { expanded = !expanded }
                 .padding(horizontal = 14.dp, vertical = 9.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(colors.warn),
-            )
             Text(
                 text = if (items.size == 1) "1 queued follow-up" else "${items.size} queued follow-ups",
                 color = colors.text,

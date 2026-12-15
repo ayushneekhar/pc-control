@@ -78,7 +78,7 @@ import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.MonoTextStyle
 import com.neekhar.pccontrol.core.theme.PcDimens
-import com.neekhar.pccontrol.core.ui.BreathingDot
+import com.neekhar.pccontrol.core.ui.PcStatusDot
 import com.neekhar.pccontrol.core.ui.PcAnimatedVisibility
 import com.neekhar.pccontrol.core.ui.PcCard
 import com.neekhar.pccontrol.core.ui.PcMotion
@@ -450,12 +450,7 @@ private fun LiveCamCard(
                 state.phase == LinkPhase.ERROR -> colors.bad
                 else -> colors.warn
             }
-            val dotBreathing = videoLive || state.phase != LinkPhase.ERROR
-            BreathingDot(
-                color = dotColor,
-                size = 6.dp,
-                breathing = dotBreathing,
-            )
+            PcStatusDot(color = dotColor, size = 6.dp)
             if (videoLive && !compact) {
                 Text(
                     text = "LIVE",

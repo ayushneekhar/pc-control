@@ -64,7 +64,7 @@ import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.PcDimens
 import com.neekhar.pccontrol.core.theme.tabular
-import com.neekhar.pccontrol.core.ui.BreathingDot
+import com.neekhar.pccontrol.core.ui.PcStatusDot
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcCard
 import com.neekhar.pccontrol.core.ui.PcConfirmDialog
@@ -346,11 +346,7 @@ fun ServicesTab(
                                                         "$status · ${svc.unit}"
                                                     } else svc.description.takeIf { it.isNotBlank() },
                                                     leading = {
-                                                        BreathingDot(
-                                                            color = dotColor,
-                                                            size = 7.dp,
-                                                            breathing = isTransitioning,
-                                                        )
+                                                        PcStatusDot(color = dotColor, size = 7.dp)
                                                     },
                                                     trailing = if (viewLogs) "View logs ›" else trailing.takeIf { it.isNotBlank() },
                                                     showChevron = !viewLogs && selectedUnit == null,

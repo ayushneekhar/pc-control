@@ -45,7 +45,6 @@ import com.neekhar.pccontrol.R
 import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.tabular
-import com.neekhar.pccontrol.core.ui.BreathingDot
 import com.neekhar.pccontrol.core.ui.PcBottomSheet
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import java.util.Locale
@@ -175,11 +174,6 @@ private fun T3ThreadStatusBadge(status: String?) {
                     .background(colors.accentSoft)
                     .padding(horizontal = 7.dp, vertical = 2.dp),
             ) {
-                BreathingDot(
-                    color = colors.accent,
-                    size = 6.dp,
-                    breathing = true,
-                )
                 Text(
                     text = "Working",
                     color = colors.accent,

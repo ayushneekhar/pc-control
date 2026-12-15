@@ -4420,12 +4420,6 @@ private fun SyncPlaySheetContent(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(dotColor),
-                            )
                             Text(
                                 text = chip.label,
                                 color = dotColor,
@@ -4640,12 +4634,6 @@ private fun SyncPlaySheetContent(
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f, fill = false),
-                                        )
-                                        Box(
-                                            modifier = Modifier
-                                                .size(6.dp)
-                                                .clip(CircleShape)
-                                                .background(stateToneColor),
                                         )
                                         Text(
                                             text = grp.state,

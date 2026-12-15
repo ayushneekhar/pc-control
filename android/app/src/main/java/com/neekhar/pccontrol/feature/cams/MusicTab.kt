@@ -67,7 +67,6 @@ import com.neekhar.pccontrol.core.ui.PcListCard
 import com.neekhar.pccontrol.core.ui.PcListRow
 import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
-import com.neekhar.pccontrol.core.ui.PcStatusDot
 import com.neekhar.pccontrol.core.ui.PcTone
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -394,7 +393,6 @@ fun MusicTab(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                PcStatusDot(tone = stateTone, size = 8.dp)
                 Text(
                     text = stateLabel,
                     color = when (stateTone) {
@@ -415,7 +413,7 @@ fun MusicTab(
                 }
                 Box(modifier = Modifier.weight(1f))
                 if (posText == "LIVE") {
-                    PcPill(label = "LIVE", tone = PcTone.Ok, showDot = true)
+                    PcPill(label = "LIVE", tone = PcTone.Ok)
                 } else if (posText.isNotEmpty()) {
                     Text(
                         text = posText,

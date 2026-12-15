@@ -305,7 +305,14 @@ fun WatchPlayerScreen(
     // Build ExoPlayer once for this player route
     val exoPlayer = remember(context, mediaStreamingClient) {
         val httpFactory: DataSource.Factory = if (mediaStreamingClient != null) {
-            OkHttpDataSource.Factory(mediaStreamingClient)
+            OkHttpDataSource.Factory(object : okhttp3.Call.Factory {
+                override fun newCall(request: okhttp3.Request): okhttp3.Call {
+                    val route = viewModel.directRoute
+                    return if (route != null && request.url.toString() == route.first) {
+                        route.second.stream(context, mediaStreamingClient, request)
+                    } else mediaStreamingClient.newCall(request)
+                }
+            })
                 .setUserAgent(PcApiClient.USER_AGENT)
         } else {
             DefaultHttpDataSource.Factory()

@@ -1,5 +1,6 @@
 package com.neekhar.pccontrol.feature.watch.downloads
 
+import com.neekhar.pccontrol.feature.watch.WatchLan
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
@@ -57,7 +58,7 @@ private data class SyncSubtitlesPlaybackResponse(
 )
 
 /**
- * Coordinates offline video + subtitle downloads over Tailscale with HTTP Range pause/resume,
+ * Coordinates LAN video downloads with Tailscale fallback and subtitle downloads with HTTP Range pause/resume,
  * local atomic JSON indexing, and offline-to-Jellyfin resume position sync.
  */
 class WatchDownloadManager(
@@ -112,6 +113,7 @@ class WatchDownloadManager(
     private val activeCalls = ConcurrentHashMap<String, Call>()
     private val pausedFlags = ConcurrentHashMap<String, AtomicBoolean>()
     private val cancelledFlags = ConcurrentHashMap<String, AtomicBoolean>()
+    private val lanQueue = ConcurrentHashMap<String, WatchDownloadInfoResponse>()
     private val subtitleQueueInfo = ConcurrentHashMap<String, List<WatchDownloadSubtitleInfo>>()
 
     private val initJob = syncScope.launch {
@@ -329,6 +331,7 @@ class WatchDownloadManager(
                     info.sizeBytes.coerceAtLeast(existingBytes)
                 }
 
+                if (transcodeJob == null) lanQueue[id] = info else lanQueue.remove(id)
                 subtitleQueueInfo[id] = info.subtitles
                 pausedFlags.remove(id)
                 cancelledFlags.remove(id)
@@ -406,6 +409,7 @@ class WatchDownloadManager(
         cancelledFlags.computeIfAbsent(jellyfinItemId) { AtomicBoolean(false) }.set(true)
         pausedFlags.remove(jellyfinItemId)
         activeCalls.remove(jellyfinItemId)?.cancel()
+        lanQueue.remove(jellyfinItemId)
         subtitleQueueInfo.remove(jellyfinItemId)
         store.remove(jellyfinItemId)
     }
@@ -421,6 +425,7 @@ class WatchDownloadManager(
             activeCalls.remove(id)?.cancel()
         }
         pausedFlags.clear()
+        lanQueue.clear()
         subtitleQueueInfo.clear()
         store.removeAll()
     }
@@ -680,7 +685,14 @@ class WatchDownloadManager(
             return
         }
 
+        // Credentials stay in memory. Re-fetch metadata after a process restart or pause.
+        val lan = if (currentItem.transcodeJobId.isNullOrBlank()) {
+            (lanQueue.remove(id) ?: fetchDownloadInfoBlocking(base, id, currentItem.mediaSourceId))
+                ?.takeIf { it.mediaSourceId == currentItem.mediaSourceId }
+                ?.run { WatchLan(lanBaseUrl, lanDirectUrl, lanServerId, lanToken).select(context) }
+        } else null
         val result = WatchDownloadTransfer.downloadWithResume(
+            lan = lan,
             client = downloadClient,
             url = fullUrl,
             userAgent = PcApiClient.USER_AGENT,
@@ -768,7 +780,7 @@ class WatchDownloadManager(
 
         val subsInfo = subtitleQueueInfo.remove(id)?.takeIf { it.isNotEmpty() }
             ?: current.pendingSubtitles.takeIf { it.isNotEmpty() }
-            ?: fetchDownloadSubtitlesBlocking(base, id, current.mediaSourceId)
+            ?: fetchDownloadInfoBlocking(base, id, current.mediaSourceId)?.subtitles.orEmpty()
         val savedSubs = mutableListOf<OfflineSubtitleTrack>()
         for (sub in subsInfo) {
             val safeSubName = WatchOfflineHelpers.sanitizeFileName(
@@ -826,18 +838,18 @@ class WatchDownloadManager(
         val etag: String?,
     )
 
-    private fun fetchDownloadSubtitlesBlocking(
+    private fun fetchDownloadInfoBlocking(
         base: String,
         jellyfinItemId: String,
         mediaSourceId: String,
-    ): List<WatchDownloadSubtitleInfo> {
+    ): WatchDownloadInfoResponse? {
         return runCatching {
             val encId = URLEncoder.encode(jellyfinItemId, "UTF-8")
             val msPart = mediaSourceId.trim().takeIf { it.isNotEmpty() }?.let {
                 "&mediaSourceId=${URLEncoder.encode(it, "UTF-8")}"
             }.orEmpty()
             val url = resolveTailscaleUrl(base, "/pc/api/watch/download-info?jellyfinItemId=$encId$msPart")
-            if (url.isBlank()) return emptyList()
+            if (url.isBlank()) return null
             val req = Request.Builder()
                 .url(url)
                 .get()
@@ -845,12 +857,12 @@ class WatchDownloadManager(
                 .header("User-Agent", PcApiClient.USER_AGENT)
                 .build()
             subtitleSyncClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return emptyList()
+                if (!resp.isSuccessful) return null
                 val bodyStr = resp.body?.string().orEmpty()
-                if (bodyStr.isBlank()) return emptyList()
-                api.json.decodeFromString(WatchDownloadInfoResponse.serializer(), bodyStr).subtitles
+                if (bodyStr.isBlank()) return null
+                api.json.decodeFromString(WatchDownloadInfoResponse.serializer(), bodyStr)
             }
-        }.getOrDefault(emptyList())
+        }.getOrNull()
     }
 
     private fun downloadSidecarBestEffort(

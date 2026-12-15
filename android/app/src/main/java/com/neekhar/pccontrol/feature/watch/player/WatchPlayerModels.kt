@@ -316,6 +316,10 @@ data class WatchPlaybackInfoResponse(
     val nextEpisode: WatchNextEpisode? = null,
     val segments: List<WatchMediaSegment> = emptyList(),
     val trickplay: WatchTrickplayInfo? = null,
+    val lanBaseUrl: String = "",
+    val lanDirectUrl: String = "",
+    val lanServerId: String = "",
+    val lanToken: String = "",
 )
 
 @Serializable

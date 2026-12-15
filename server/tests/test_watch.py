@@ -883,6 +883,29 @@ class WatchEndpointsTests(unittest.TestCase):
         self.assertIn(("POST", f"/Users/{USER_AYUSH_ID}/PlayedItems/{EP1_JF_ID}"), paths)
         self.assertIn(("DELETE", "/Videos/ActiveEncodings"), paths)
 
+    def test_lan_detection(self):
+        with mock.patch.object(watch_mod, "_lan_cache", (0, None)), mock.patch.object(watch_mod.socket, "socket") as factory:
+            sock = factory.return_value.__enter__.return_value
+            for address in ("192.168.1.2", "10.1.2.3", "172.31.4.5", "100.64.0.1", "127.0.0.1", "8.8.8.8"):
+                watch_mod._lan_cache = (0, None)
+                sock.getsockname.return_value = (address, 1234)
+                self.assertEqual(watch_mod.lan_ipv4(), address if address.startswith(("192.", "10.", "172.")) else None)
+            sock.getsockname.return_value = ("10.1.1.1", 1)
+            self.assertIsNone(watch_mod.lan_ipv4())
+
+    def test_lan_metadata(self):
+        self._install_phase2_mocks()
+        self.jf_srv.routes[("GET", "/System/Info/Public")] = (200, {"Id": "home"})
+        with mock.patch.object(watch_mod, "lan_ipv4", return_value="192.168.1.2"), mock.patch.object(
+            self.service, "get_user_access_token", return_value="user-token"):
+            for status, info in (self.service.download_info(jellyfin_item_id_raw=EP1_JF_ID),
+                                 self.service.playback_info({"jellyfinItemId": EP1_JF_ID})):
+                self.assertEqual(status, 200)
+                base = self.jf_srv.base_url.replace("127.0.0.1", "192.168.1.2")
+                self.assertEqual(info["lanBaseUrl"], base)
+                self.assertEqual(info["lanDirectUrl"], f"{base}/Videos/{EP1_JF_ID}/stream?mediaSourceId={EP1_JF_ID}&static=true")
+                self.assertEqual(info["lanToken"], "user-token")
+
     def test_download_info_returns_metadata_url_and_subtitles(self):
         self._install_phase2_mocks()
         code, info = self.service.download_info(jellyfin_item_id_raw=EP1_JF_ID)

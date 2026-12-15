@@ -2,6 +2,7 @@ package com.neekhar.pccontrol.feature.watch
 
 import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadTransfer
 import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadTransferResult
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
@@ -70,6 +71,55 @@ class WatchDownloadTransferTest {
             .protocols(listOf(Protocol.HTTP_1_1))
             .addInterceptor(interceptor)
             .build()
+
+    @Test
+    fun `LAN selection requires both a Jellyfin ping and matching server identity`() {
+        assertTrue(matchesServer("\"Jellyfin Server\"", "home") { "home" })
+        assertEquals(false, matchesServer("Jellyfin Server", "home") { "other" })
+        assertEquals(false, matchesServer("captive portal", "home") { error("unexpected request") })
+    }
+
+    @Test
+    fun `probe caches positive and negative results until expiry or network change`() {
+        val cache = ProbeCache()
+        assertTrue(cache.check("home", 0) { true })
+        assertTrue(cache.check("home", 59_999) { error("cached") })
+        assertEquals(false, cache.check("home", 60_000) { false })
+        assertEquals(false, cache.check("home", 60_001) { error("cached") })
+        assertTrue(cache.check("new wifi", 60_002) { true })
+    }
+
+    @Test
+    fun `LAN disconnect resumes over Tailscale at flushed offset without leaking token`() {
+        val data = ByteArray(10_000) { it.toByte() }
+        val file = File(tempFolder.root, "lan.mkv")
+        file.writeBytes(data.copyOf(100))
+        val lan = clientWithInterceptor { chain ->
+            val req = chain.request()
+            assertEquals("MediaBrowser Token=\"user-token\"", req.header("Authorization"))
+            assertEquals("bytes=100-", req.header("Range"))
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(206).message("Partial")
+                .header("Content-Range", "bytes 100-9999/10000")
+                .body(streamingBody(9900L, failingAfterBytesStream(data.copyOfRange(100, 10000), 4000)))
+                .build()
+        }
+        val proxy = clientWithInterceptor { chain ->
+            val req = chain.request()
+            assertEquals("tail.example", req.url.host)
+            assertEquals(null, req.header("Authorization"))
+            assertEquals("bytes=4100-", req.header("Range"))
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(206).message("Partial")
+                .header("Content-Range", "bytes 4100-9999/10000")
+                .body(data.copyOfRange(4100, 10000).toResponseBody()).build()
+        }
+        val result = WatchDownloadTransfer.downloadWithResume(
+            proxy, "https://tail.example/video", "test", file, 10000L, { false }, { false },
+            lan = LanRoute(lan, "http://jellyfin.watch.invalid/video".toHttpUrl(), "user-token"),
+            sleepStepMs = { error("unexpected backoff") },
+        )
+        assertTrue(result is WatchDownloadTransferResult.Completed)
+        assertArrayEquals(data, file.readBytes())
+    }
 
     @Test
     fun `transient stream reset mid-transfer automatically resumes with Range and completes intact`() {

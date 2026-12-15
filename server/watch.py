@@ -9,6 +9,8 @@ slow or offline upstream never breaks the Watch experience.
 """
 
 import concurrent.futures
+import ipaddress
+import socket
 import json
 import mimetypes
 import os
@@ -683,6 +685,28 @@ class WatchlistStore:
 
             ids = sorted({_watchlist_key(x.get("mediaType"), x["id"]) for x in items})
             return new_state, len(items), ids
+
+
+_LAN_NETWORKS = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
+_lan_cache = (0.0, None)
+
+
+def lan_ipv4():
+    global _lan_cache
+    now = time.monotonic()
+    expires, address = _lan_cache
+    if now >= expires:
+        address = None
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.connect(("1.1.1.1", 80))  # Route lookup only, no packets sent.
+                ip = ipaddress.IPv4Address(sock.getsockname()[0])
+                if any(ip in net for net in _LAN_NETWORKS):
+                    address = str(ip)
+        except (OSError, ValueError):
+            pass
+        _lan_cache = (now + 30, address)
+    return address
 
 
 class WatchService:
@@ -3371,6 +3395,27 @@ class WatchService:
             "defaultAudioCodec": default_audio_codec,
         }
 
+    def _lan_media(self, item_id, source_id):
+        try:
+            address = lan_ipv4()
+            origin = urllib.parse.urlsplit(self._jellyfin_url_fn())
+            if not address or origin.hostname not in ("localhost", "127.0.0.1", "::1") or origin.scheme != "http":
+                return {}
+            server_id = self._jf_get("/System/Info/Public", timeout=2).get("Id")
+            if not server_id:
+                return {}
+            base = f"http://{address}:{origin.port or 80}{origin.path.rstrip('/')}"
+            query = urllib.parse.urlencode({"mediaSourceId": source_id, "static": "true"})
+            return {
+                "lanBaseUrl": base,
+                "lanDirectUrl": f"{base}/Videos/{item_id}/stream?{query}",
+                "lanServerId": server_id,
+                "lanToken": self.get_user_access_token(),
+            }
+        except Exception:
+            # Optional LAN discovery or user authentication must never block proxy playback.
+            return {}
+
     def playback_info(self, body):
         """POST /pc/api/watch/playback-info (Tailscale-only)"""
         if not isinstance(body, dict):
@@ -3579,6 +3624,7 @@ class WatchService:
             "resumePositionTicks": resume_ticks,
             "hlsUrl": hls_url,
             "directStreamUrl": direct_url,
+            **self._lan_media(item_id, ctx["mediaSourceId"]),
             "recommendedQualityId": recommended_quality,
             "qualityOptions": quality_options,
             "audioTracks": audio_tracks,
@@ -3856,6 +3902,7 @@ class WatchService:
             "sizeBytes": size_bytes,
             "mimeType": mime_type,
             "downloadUrl": download_url,
+            **self._lan_media(item_id, ctx["mediaSourceId"]),
             "posterUrl": ctx["posterUrl"],
             "stillUrl": ctx["stillUrl"],
             "subtitles": subtitles,

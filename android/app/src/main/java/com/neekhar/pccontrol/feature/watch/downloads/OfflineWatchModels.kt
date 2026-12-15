@@ -222,6 +222,10 @@ data class WatchDownloadInfoResponse(
     val subtitles: List<WatchDownloadSubtitleInfo> = emptyList(),
     val transcodeAvailable: Boolean = false,
     val downloadProfiles: List<WatchDownloadProfileOption> = emptyList(),
+    val lanBaseUrl: String = "",
+    val lanDirectUrl: String = "",
+    val lanServerId: String = "",
+    val lanToken: String = "",
 )
 
 sealed interface WatchDownloadEnqueueResult {

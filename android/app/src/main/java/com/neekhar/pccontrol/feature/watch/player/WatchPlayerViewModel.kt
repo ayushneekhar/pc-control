@@ -1,5 +1,6 @@
 package com.neekhar.pccontrol.feature.watch.player
 
+import com.neekhar.pccontrol.feature.watch.WatchLan
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -171,6 +172,9 @@ class WatchPlayerViewModel(
     private val initialSyncPlayGroupId: String? = null,
     private val initialMediaSourceId: String? = null,
 ) : ViewModel() {
+
+    @Volatile internal var directRoute: Pair<String, WatchLan>? = null
+        private set
 
     private val _uiState = MutableStateFlow(WatchPlayerUiState())
     val uiState: StateFlow<WatchPlayerUiState> = _uiState.asStateFlow()
@@ -592,6 +596,10 @@ class WatchPlayerViewModel(
         overrideStartPositionMs: Long? = null,
         autoPlayOnLoad: Boolean = true,
     ) {
+        directRoute = if (info.lanDirectUrl.isNotBlank() && info.directStreamUrl.isNotBlank()) {
+            playerRepo.resolveTailscaleUrl(info.directStreamUrl) to
+                WatchLan(info.lanBaseUrl, info.lanDirectUrl, info.lanServerId, info.lanToken)
+        } else null
         val options = info.qualityOptions.map { opt ->
             opt.copy(streamUrl = playerRepo.resolveTailscaleUrl(opt.streamUrl))
         }

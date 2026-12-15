@@ -1,5 +1,6 @@
 package com.neekhar.pccontrol.feature.watch.downloads
 
+import com.neekhar.pccontrol.feature.watch.LanRoute
 import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -48,6 +49,7 @@ internal object WatchDownloadTransfer {
         initialTotalBytes: Long,
         isCancelled: () -> Boolean,
         isPaused: () -> Boolean,
+        lan: LanRoute? = null,
         onCallCreated: (Call) -> Unit = {},
         onCallFinished: () -> Unit = {},
         onProgress: (downloadedBytes: Long, totalBytes: Long, speedBytesPerSec: Long, persist: Boolean) -> Unit = { _, _, _, _ -> },
@@ -56,6 +58,7 @@ internal object WatchDownloadTransfer {
     ): WatchDownloadTransferResult {
         var knownTotalBytes = initialTotalBytes.coerceAtLeast(0L)
         var consecutiveFailures = 0
+        var route = lan
 
         while (true) {
             if (isCancelled()) return WatchDownloadTransferResult.Cancelled
@@ -72,12 +75,19 @@ internal object WatchDownloadTransfer {
                 reqBuilder.header("Range", "bytes=$startOffset-")
             }
 
-            val call = client.newCall(reqBuilder.build())
+            val original = reqBuilder.build()
+            val call = route?.let { it.client.newCall(it.request(original)) } ?: client.newCall(original)
             onCallCreated(call)
 
             try {
                 call.execute().use { resp ->
                     val code = resp.code
+                    if (route != null && (code !in listOf(200, 206) || (startOffset > 0 && code != 206))) {
+                        throw IOException("LAN range unavailable")
+                    }
+                    if (code == 206 && !resp.header("Content-Range").orEmpty().startsWith("bytes $startOffset-")) {
+                        throw IOException("Unexpected range offset")
+                    }
                     if (code == 416 && knownTotalBytes > 0L && startOffset >= knownTotalBytes) {
                         return WatchDownloadTransferResult.Completed(startOffset)
                     }
@@ -187,6 +197,10 @@ internal object WatchDownloadTransfer {
                         downloadedBytes = diskBytes,
                         totalBytes = maxOf(knownTotalBytes, diskBytes),
                     )
+                }
+                if (route != null) {
+                    route = null
+                    continue // Reopen the proxy at the flushed file length without a retry delay.
                 }
                 val madeProgress = diskBytes > startOffset
                 if (madeProgress) {

@@ -1,0 +1,7 @@
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <!-- Only resolved by Watch's Wi-Fi-bound client, to one private address. -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain>jellyfin.watch.invalid</domain>
+    </domain-config>
+</network-security-config>

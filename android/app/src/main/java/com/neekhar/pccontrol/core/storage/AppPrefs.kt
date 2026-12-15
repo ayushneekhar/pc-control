@@ -80,6 +80,7 @@ data class AppPrefsSnapshot(
     val smartDownloadsAutoDeleteDays: Int = 3,
     val chatStashedDraftsJson: String = "",
     val chatBusySendMode: ChatBusySendMode = ChatBusySendMode.QUEUE,
+    val watchSearchHistoryJson: String = "",
 ) {
     /** True when the unified off-Tailscale Cloudflare Public API has both URL and Bearer token set. */
     val isPublicApiConfigured: Boolean
@@ -127,6 +128,7 @@ class AppPrefs internal constructor(
         val SMART_DOWNLOADS_AUTO_DELETE_DAYS = intPreferencesKey("smart_downloads_auto_delete_days")
         val CHAT_STASHED_DRAFTS = stringPreferencesKey("chat_stashed_drafts")
         val CHAT_BUSY_SEND_MODE = stringPreferencesKey("chat_busy_send_mode")
+        val WATCH_SEARCH_HISTORY = stringPreferencesKey("watch_search_history")
     }
 
     private val _current = MutableStateFlow(AppPrefsSnapshot())
@@ -162,6 +164,7 @@ class AppPrefs internal constructor(
     val liveDismissedIds: Flow<Set<String>> = snapshots.map { it.liveDismissedIds }.distinctUntilChanged()
     val chatStashedDraftsJson: Flow<String> = snapshots.map { it.chatStashedDraftsJson }.distinctUntilChanged()
     val chatBusySendMode: Flow<ChatBusySendMode> = snapshots.map { it.chatBusySendMode }.distinctUntilChanged()
+    val watchSearchHistoryJson: Flow<String> = snapshots.map { it.watchSearchHistoryJson }.distinctUntilChanged()
 
     init {
         scope.launch {
@@ -396,6 +399,14 @@ class AppPrefs internal constructor(
         }
     }
 
+    suspend fun setWatchSearchHistoryJson(rawJson: String) {
+        val clean = rawJson.trim()
+        _current.value = _current.value.copy(watchSearchHistoryJson = clean)
+        dataStore.edit { prefs ->
+            if (clean.isEmpty()) prefs.remove(Keys.WATCH_SEARCH_HISTORY) else prefs[Keys.WATCH_SEARCH_HISTORY] = clean
+        }
+    }
+
     private fun Preferences.toSnapshot(): AppPrefsSnapshot = AppPrefsSnapshot(
         serverUrl = normalizeServerUrl(this[Keys.SERVER_URL] ?: DEFAULT_SERVER_URL),
         apiUrl = normalizeApiUrl(this[Keys.API_URL] ?: DEFAULT_API_URL),
@@ -427,6 +438,7 @@ class AppPrefs internal constructor(
         smartDownloadsAutoDeleteDays = (this[Keys.SMART_DOWNLOADS_AUTO_DELETE_DAYS] ?: 3).coerceIn(0, 30),
         chatStashedDraftsJson = this[Keys.CHAT_STASHED_DRAFTS] ?: "",
         chatBusySendMode = ChatBusySendMode.fromStorage(this[Keys.CHAT_BUSY_SEND_MODE]),
+        watchSearchHistoryJson = this[Keys.WATCH_SEARCH_HISTORY] ?: "",
     )
 
     companion object {

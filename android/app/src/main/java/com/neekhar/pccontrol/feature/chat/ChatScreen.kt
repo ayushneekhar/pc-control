@@ -823,7 +823,7 @@ fun ChatScreen(
                             top = statusBarTop + 56.dp,
                             bottom = (composerHeightDp - 4.dp).coerceAtLeast(0.dp) + if (hasFloatingAttachments) 76.dp else 0.dp,
                         ),
-                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                        verticalArrangement = Arrangement.Top,
                         modifier = Modifier.fillMaxSize(),
                     ) {
                         if (state.hasMore) {
@@ -832,7 +832,7 @@ fun ChatScreen(
                                     contentAlignment = Alignment.Center,
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(bottom = 6.dp),
+                                        .padding(bottom = 14.dp),
                                 ) {
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
@@ -924,8 +924,17 @@ fun ChatScreen(
                                 item.isUser && !reducedMotion && entranceTracker.claimEntrance(itemKey)
                             }
                             val itemHighlightTrigger = if (highlightedMessageId == item.id) highlightNonce else 0
+                            val groupInfo = ChatMessageGrouping.groupInfoAt(
+                                messages = listItems,
+                                index = index,
+                                newDividerAfterMessageId = state.newDividerAfterMessageId,
+                            )
 
-                            Column(modifier = Modifier.fillMaxWidth()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = groupInfo.topSpacingDp.dp),
+                            ) {
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -976,6 +985,8 @@ fun ChatScreen(
                                         activeBackgroundThreadIds = activeBackgroundThreadIds,
                                         animateEntrance = animateEntrance,
                                         highlightTrigger = itemHighlightTrigger,
+                                        groupedWithPrevious = groupInfo.groupedWithPrevious,
+                                        groupedWithNext = groupInfo.groupedWithNext,
                                     )
                                     }
 
@@ -1078,7 +1089,7 @@ fun ChatScreen(
                         }
 
                         item(key = "bottom_anchor", contentType = "bottom_anchor") {
-                            Spacer(modifier = Modifier.height(1.dp))
+                            Spacer(modifier = Modifier.height(14.dp))
                         }
                     }
                 }

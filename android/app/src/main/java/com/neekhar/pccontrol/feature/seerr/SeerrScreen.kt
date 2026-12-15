@@ -56,6 +56,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.OfflinePin
@@ -67,6 +68,7 @@ import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -574,11 +576,27 @@ fun SeerrScreen(
                                     viewModel.submitSearch()
                                 },
                                 onClear = {
-                                    focusManager.clearFocus()
-                                    keyboard?.hide()
-                                    viewModel.clearSearch()
+                                    viewModel.onQueryChange("")
+                                    runCatching { searchFocusRequester.requestFocus() }
                                 },
                             )
+                        }
+                    }
+
+                    if (state.query.isBlank() && state.searchResults == null && state.recentSearches.isNotEmpty()) {
+                        item(key = "recent_searches") {
+                            Box(modifier = Modifier.padding(horizontal = PcDimens.ScreenPad)) {
+                                SeerrRecentSearchesSection(
+                                    entries = state.recentSearches,
+                                    onSelect = { entry ->
+                                        focusManager.clearFocus()
+                                        keyboard?.hide()
+                                        viewModel.selectRecentSearch(entry)
+                                    },
+                                    onRemove = viewModel::removeRecentSearch,
+                                    onClearAll = viewModel::clearRecentSearches,
+                                )
+                            }
                         }
                     }
                 }
@@ -652,6 +670,7 @@ fun SeerrScreen(
                                     SeerrPosterGridCard(
                                         item = item,
                                         onClick = {
+                                            viewModel.recordSearchQuery()
                                             if (item.isCollection) {
                                                 viewModel.openCollection(item.id, item.title, item.poster)
                                             } else {
@@ -3145,6 +3164,98 @@ private fun SeerrSearchBar(
                         contentDescription = "Clear search",
                         tint = colors.textFaint,
                         modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SeerrRecentSearchesSection(
+    entries: List<String>,
+    onSelect: (String) -> Unit,
+    onRemove: (String) -> Unit,
+    onClearAll: () -> Unit,
+) {
+    val colors = LocalPcColors.current
+    val type = LocalPcType.current
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "Recent searches",
+                color = colors.textDim,
+                style = type.sectionLabel,
+            )
+            Text(
+                text = "Clear",
+                color = colors.textDim,
+                style = type.label,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .pcHoverHighlight()
+                    .pcPointerHand()
+                    .clickable(onClick = onClearAll)
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+        }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(PcDimens.RadiusLg))
+                .background(colors.surface),
+        ) {
+            entries.forEachIndexed { index, entry ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .pcHoverHighlight()
+                        .pcPointerHand()
+                        .clickable { onSelect(entry) }
+                        .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.History,
+                        contentDescription = null,
+                        tint = colors.textFaint,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = entry,
+                        color = colors.text,
+                        style = type.body,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    IconButton(
+                        onClick = { onRemove(entry) },
+                        modifier = Modifier
+                            .size(32.dp)
+                            .pcPointerHand(),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Remove $entry",
+                            tint = colors.textFaint,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+                if (index < entries.lastIndex) {
+                    HorizontalDivider(
+                        thickness = 0.5.dp,
+                        color = colors.hairline,
+                        modifier = Modifier.padding(start = 44.dp),
                     )
                 }
             }

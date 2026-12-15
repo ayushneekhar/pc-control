@@ -142,12 +142,43 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-private val UserBubbleShape = RoundedCornerShape(
-    topStart = 18.dp,
-    topEnd = 18.dp,
-    bottomStart = 18.dp,
-    bottomEnd = 5.dp,
+private val UserBubbleStandaloneShape = RoundedCornerShape(
+    topStart = ChatMessageGrouping.OUTER_CORNER_DP.dp,
+    topEnd = ChatMessageGrouping.OUTER_CORNER_DP.dp,
+    bottomStart = ChatMessageGrouping.OUTER_CORNER_DP.dp,
+    bottomEnd = ChatMessageGrouping.TAIL_CORNER_DP.dp,
 )
+
+private val UserBubbleFirstShape = RoundedCornerShape(
+    topStart = ChatMessageGrouping.OUTER_CORNER_DP.dp,
+    topEnd = ChatMessageGrouping.OUTER_CORNER_DP.dp,
+    bottomStart = ChatMessageGrouping.OUTER_CORNER_DP.dp,
+    bottomEnd = ChatMessageGrouping.GROUPED_INNER_CORNER_DP.dp,
+)
+
+private val UserBubbleMiddleShape = RoundedCornerShape(
+    topStart = ChatMessageGrouping.OUTER_CORNER_DP.dp,
+    topEnd = ChatMessageGrouping.GROUPED_INNER_CORNER_DP.dp,
+    bottomStart = ChatMessageGrouping.OUTER_CORNER_DP.dp,
+    bottomEnd = ChatMessageGrouping.GROUPED_INNER_CORNER_DP.dp,
+)
+
+private val UserBubbleLastShape = RoundedCornerShape(
+    topStart = ChatMessageGrouping.OUTER_CORNER_DP.dp,
+    topEnd = ChatMessageGrouping.GROUPED_INNER_CORNER_DP.dp,
+    bottomStart = ChatMessageGrouping.OUTER_CORNER_DP.dp,
+    bottomEnd = ChatMessageGrouping.TAIL_CORNER_DP.dp,
+)
+
+private fun userBubbleShapeFor(
+    groupedWithPrevious: Boolean,
+    groupedWithNext: Boolean,
+): RoundedCornerShape = when {
+    groupedWithPrevious && groupedWithNext -> UserBubbleMiddleShape
+    groupedWithPrevious -> UserBubbleLastShape
+    groupedWithNext -> UserBubbleFirstShape
+    else -> UserBubbleStandaloneShape
+}
 
 private val BlockquoteShape = RoundedCornerShape(
     topStart = 3.dp,
@@ -196,6 +227,8 @@ fun ChatMessageItem(
     activeBackgroundThreadIds: Set<String> = emptySet(),
     animateEntrance: Boolean = false,
     highlightTrigger: Int = 0,
+    groupedWithPrevious: Boolean = false,
+    groupedWithNext: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalPcColors.current
@@ -330,16 +363,20 @@ fun ChatMessageItem(
                 ) {
                     val bubbleMaxWidth = maxWidth * 0.82f
                     val hasImageAttachments = attachments.any { it.isImage }
+                    val bubbleShape = userBubbleShapeFor(
+                        groupedWithPrevious = groupedWithPrevious,
+                        groupedWithNext = groupedWithNext,
+                    )
                     Column(
                         verticalArrangement = Arrangement.spacedBy(if (hasImageAttachments) 8.dp else 6.dp),
                         modifier = Modifier
                             .widthIn(min = 44.dp, max = bubbleMaxWidth)
-                            .clip(UserBubbleShape)
+                            .clip(bubbleShape)
                             .background(if (isQueued) queuedBg else colors.surfaceRaised)
                             .drawBehind {
                                 val flash = highlightFlashAlpha.value
                                 if (flash > 0.005f) {
-                                    val outline = UserBubbleShape.createOutline(size, layoutDirection, this)
+                                    val outline = bubbleShape.createOutline(size, layoutDirection, this)
                                     drawOutline(
                                         outline = outline,
                                         color = accentFlashColor.copy(alpha = 0.20f * flash),
@@ -350,7 +387,7 @@ fun ChatMessageItem(
                                 drawContent()
                                 val flash = highlightFlashAlpha.value
                                 if (flash > 0.005f) {
-                                    val outline = UserBubbleShape.createOutline(size, layoutDirection, this)
+                                    val outline = bubbleShape.createOutline(size, layoutDirection, this)
                                     drawOutline(
                                         outline = outline,
                                         color = accentFlashColor.copy(alpha = 0.85f * flash),
@@ -363,9 +400,10 @@ fun ChatMessageItem(
                                     Modifier.drawBehind {
                                         val strokeWidth = 1.dp.toPx()
                                         val dash = 4.dp.toPx()
-                                        drawRoundRect(
+                                        val outline = bubbleShape.createOutline(size, layoutDirection, this)
+                                        drawOutline(
+                                            outline = outline,
                                             color = queuedBorder,
-                                            cornerRadius = CornerRadius(18.dp.toPx(), 18.dp.toPx()),
                                             style = Stroke(
                                                 width = strokeWidth,
                                                 pathEffect = PathEffect.dashPathEffect(floatArrayOf(dash, dash), 0f),
@@ -373,7 +411,7 @@ fun ChatMessageItem(
                                         )
                                     }
                                 } else if (isActiveSearchMatch) {
-                                    Modifier.border(1.dp, colors.accent.copy(alpha = 0.7f), UserBubbleShape)
+                                    Modifier.border(1.dp, colors.accent.copy(alpha = 0.7f), bubbleShape)
                                 } else {
                                     Modifier
                                 }

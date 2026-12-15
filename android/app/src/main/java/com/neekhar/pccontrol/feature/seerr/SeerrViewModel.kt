@@ -48,6 +48,7 @@ data class SeerrUiState(
     val searchResults: List<SeerrItem>? = null,
     val searchMediaFilter: SeerrSearchMediaFilter = SeerrSearchMediaFilter.ALL,
     val searching: Boolean = false,
+    val recentSearches: List<String> = emptyList(),
     // Watch Home
     val watchHome: WatchHomeResponse? = null,
     val loadingHome: Boolean = false,
@@ -249,6 +250,7 @@ class SeerrViewModel(
     private val _uiState = MutableStateFlow(
         SeerrUiState(
             loadingHome = true,
+            recentSearches = WatchSearchHistory.decode(prefs?.current?.value?.watchSearchHistoryJson),
         ),
     )
     val uiState: StateFlow<SeerrUiState> = _uiState.asStateFlow()
@@ -287,6 +289,16 @@ class SeerrViewModel(
                     requests = cur.requests ?: cachedReqs,
                     counts = cur.counts ?: cachedCounts,
                 )
+            }
+        }
+        prefs?.let { p ->
+            viewModelScope.launch {
+                p.watchSearchHistoryJson.collect { rawJson ->
+                    val decoded = WatchSearchHistory.decode(rawJson)
+                    _uiState.update { cur ->
+                        if (cur.recentSearches == decoded) cur else cur.copy(recentSearches = decoded)
+                    }
+                }
             }
         }
         viewModelScope.launch {
@@ -552,7 +564,52 @@ class SeerrViewModel(
             clearSearch()
             return
         }
+        recordSearchQuery(trimmed)
         executeSearch(trimmed)
+    }
+
+    fun recordSearchQuery(rawQuery: String = _uiState.value.query) {
+        val current = _uiState.value.recentSearches
+        val updated = WatchSearchHistory.record(current, rawQuery)
+        if (updated == current) return
+        _uiState.update { it.copy(recentSearches = updated) }
+        persistSearchHistory(updated)
+    }
+
+    fun selectRecentSearch(query: String) {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return
+        _uiState.update {
+            it.copy(
+                searchExpanded = true,
+                query = trimmed,
+                searchMediaFilter = SeerrSearchMediaFilter.ALL,
+            )
+        }
+        recordSearchQuery(trimmed)
+        executeSearch(trimmed)
+    }
+
+    fun removeRecentSearch(query: String) {
+        val current = _uiState.value.recentSearches
+        val updated = WatchSearchHistory.remove(current, query)
+        if (updated == current) return
+        _uiState.update { it.copy(recentSearches = updated) }
+        persistSearchHistory(updated)
+    }
+
+    fun clearRecentSearches() {
+        if (_uiState.value.recentSearches.isEmpty()) return
+        _uiState.update { it.copy(recentSearches = WatchSearchHistory.clear()) }
+        persistSearchHistory(emptyList())
+    }
+
+    private fun persistSearchHistory(entries: List<String>) {
+        val p = prefs ?: return
+        val encoded = WatchSearchHistory.encode(entries)
+        viewModelScope.launch {
+            p.setWatchSearchHistoryJson(encoded)
+        }
     }
 
     fun clearSearch() {

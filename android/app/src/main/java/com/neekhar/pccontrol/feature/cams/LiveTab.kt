@@ -78,12 +78,15 @@ import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.MonoTextStyle
 import com.neekhar.pccontrol.core.theme.PcDimens
+import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcStatusDot
 import com.neekhar.pccontrol.core.ui.PcAnimatedVisibility
 import com.neekhar.pccontrol.core.ui.PcCard
+import com.neekhar.pccontrol.core.ui.PcDesktopTwoColumnRow
 import com.neekhar.pccontrol.core.ui.PcMotion
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
 import com.neekhar.pccontrol.core.ui.pcPressScale
+import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 import org.webrtc.VideoTrack
 
@@ -121,96 +124,102 @@ fun LiveTab(
     modifier: Modifier = Modifier,
 ) {
     val view = LocalView.current
+    val windowInfo = LocalPcWindowInfo.current
+    val useDesktopConsole = windowInfo.isDesktopLayout
+    val sidePad = if (useDesktopConsole) {
+        rememberAdaptiveHorizontalPadding(maxWidth = 1360.dp, wideContent = true)
+    } else {
+        PcDimens.ScreenPad
+    }
 
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(PcDimens.Space3),
     ) {
         if (!stackedLayout) {
-            // Default Hero + Thumbnail strip layout: 1 large 16:9 hero feed + compact horizontal strip below
             val mainFeed = feeds[heroCam] ?: LiveCamFeed(heroCam, LinkState(), null)
-            LiveCamCard(
-                feed = mainFeed,
-                snapshotBaseUrl = snapshotBaseUrl,
-                focused = true,
-                fullscreen = false,
-                compact = false,
-                camMicOn = camMicOn,
-                cat3Hd = cat3Hd,
-                ptzOpen = ptzOpen,
-                onTapCard = {},
-                onFullscreen = { onEnterFullscreen(heroCam) },
-                onToggleCamMic = onToggleCamMic,
-                onToggleCat3Hd = onToggleCat3Hd,
-                onTogglePtz = onTogglePtzOpen,
-                onPtzStart = onPtzStart,
-                onPtzStop = onPtzStop,
-                modifier = Modifier.padding(horizontal = PcDimens.ScreenPad),
-            )
-
             val others = CamsConfig.CAMS.filter { it != heroCam }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = PcDimens.ScreenPad),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                others.forEach { cam ->
-                    val feed = feeds[cam] ?: LiveCamFeed(cam, LinkState(), null)
-                    LiveCamCard(
-                        feed = feed,
-                        snapshotBaseUrl = snapshotBaseUrl,
-                        focused = false,
-                        fullscreen = false,
-                        compact = true,
-                        camMicOn = false,
-                        cat3Hd = cat3Hd,
-                        ptzOpen = false,
-                        onTapCard = {
-                            view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                            onSelectHero(cam)
+            if (useDesktopConsole) {
+                // Desktop security console: Large Hero (68%) + stacked secondary feeds & PTZ sidebar (32%)
+                Box(modifier = Modifier.padding(horizontal = sidePad)) {
+                    PcDesktopTwoColumnRow(
+                        useTwoColumns = true,
+                        leftWeight = 2.15f,
+                        rightWeight = 1f,
+                        horizontalGap = 14.dp,
+                        verticalGap = 12.dp,
+                        left = {
+                            LiveCamCard(
+                                feed = mainFeed,
+                                snapshotBaseUrl = snapshotBaseUrl,
+                                focused = true,
+                                fullscreen = false,
+                                compact = false,
+                                camMicOn = camMicOn,
+                                cat3Hd = cat3Hd,
+                                ptzOpen = ptzOpen,
+                                onTapCard = {},
+                                onFullscreen = { onEnterFullscreen(heroCam) },
+                                onToggleCamMic = onToggleCamMic,
+                                onToggleCat3Hd = onToggleCat3Hd,
+                                onTogglePtz = onTogglePtzOpen,
+                                onPtzStart = onPtzStart,
+                                onPtzStop = onPtzStop,
+                            )
+                            StreamTelemetryLine(
+                                state = mainFeed.state,
+                                hdDecoder = if (heroCam == CamId.CAT3 && cat3Hd) hardwareCaps.h265?.name else null,
+                            )
                         },
-                        onFullscreen = {},
-                        onToggleCamMic = {},
-                        onToggleCat3Hd = {},
-                        onTogglePtz = {},
-                        onPtzStart = {},
-                        onPtzStop = {},
-                        modifier = Modifier.weight(1f),
+                        right = {
+                            others.forEach { cam ->
+                                val feed = feeds[cam] ?: LiveCamFeed(cam, LinkState(), null)
+                                LiveCamCard(
+                                    feed = feed,
+                                    snapshotBaseUrl = snapshotBaseUrl,
+                                    focused = false,
+                                    fullscreen = false,
+                                    compact = true,
+                                    camMicOn = false,
+                                    cat3Hd = cat3Hd,
+                                    ptzOpen = false,
+                                    onTapCard = {
+                                        view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                                        onSelectHero(cam)
+                                    },
+                                    onFullscreen = { onEnterFullscreen(cam) },
+                                    onToggleCamMic = {},
+                                    onToggleCat3Hd = {},
+                                    onTogglePtz = {},
+                                    onPtzStart = {},
+                                    onPtzStop = {},
+                                )
+                            }
+                            if (heroCam == CamId.CAT3) {
+                                PtzPresetsSection(
+                                    presets = ptzPresets,
+                                    activePresetId = activePresetId,
+                                    onRunPreset = onRunPtzPreset,
+                                    onPtzStart = onPtzStart,
+                                    onPtzStop = onPtzStop,
+                                )
+                            }
+                        },
                     )
                 }
-            }
-
-            StreamTelemetryLine(
-                state = mainFeed.state,
-                hdDecoder = if (heroCam == CamId.CAT3 && cat3Hd) hardwareCaps.h265?.name else null,
-                modifier = Modifier.padding(horizontal = PcDimens.ScreenPad),
-            )
-
-            if (heroCam == CamId.CAT3) {
-                PtzPresetsSection(
-                    presets = ptzPresets,
-                    activePresetId = activePresetId,
-                    onRunPreset = onRunPtzPreset,
-                    onPtzStart = onPtzStart,
-                    onPtzStop = onPtzStop,
-                )
-            }
-        } else {
-            // Optional stacked full-width grid view
-            CamsConfig.CAMS.forEach { cam ->
-                val feed = feeds[cam] ?: LiveCamFeed(cam, LinkState(), null)
+            } else {
+                // Default Hero + Thumbnail strip layout: 1 large 16:9 hero feed + compact horizontal strip below
                 LiveCamCard(
-                    feed = feed,
+                    feed = mainFeed,
                     snapshotBaseUrl = snapshotBaseUrl,
-                    focused = false,
+                    focused = true,
                     fullscreen = false,
                     compact = false,
                     camMicOn = camMicOn,
                     cat3Hd = cat3Hd,
                     ptzOpen = ptzOpen,
-                    onTapCard = { onSelectHero(cam) },
-                    onFullscreen = { onEnterFullscreen(cam) },
+                    onTapCard = {},
+                    onFullscreen = { onEnterFullscreen(heroCam) },
                     onToggleCamMic = onToggleCamMic,
                     onToggleCat3Hd = onToggleCat3Hd,
                     onTogglePtz = onTogglePtzOpen,
@@ -218,16 +227,132 @@ fun LiveTab(
                     onPtzStop = onPtzStop,
                     modifier = Modifier.padding(horizontal = PcDimens.ScreenPad),
                 )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = PcDimens.ScreenPad),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    others.forEach { cam ->
+                        val feed = feeds[cam] ?: LiveCamFeed(cam, LinkState(), null)
+                        LiveCamCard(
+                            feed = feed,
+                            snapshotBaseUrl = snapshotBaseUrl,
+                            focused = false,
+                            fullscreen = false,
+                            compact = true,
+                            camMicOn = false,
+                            cat3Hd = cat3Hd,
+                            ptzOpen = false,
+                            onTapCard = {
+                                view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                                onSelectHero(cam)
+                            },
+                            onFullscreen = {},
+                            onToggleCamMic = {},
+                            onToggleCat3Hd = {},
+                            onTogglePtz = {},
+                            onPtzStart = {},
+                            onPtzStop = {},
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+
+                StreamTelemetryLine(
+                    state = mainFeed.state,
+                    hdDecoder = if (heroCam == CamId.CAT3 && cat3Hd) hardwareCaps.h265?.name else null,
+                    modifier = Modifier.padding(horizontal = PcDimens.ScreenPad),
+                )
+
+                if (heroCam == CamId.CAT3) {
+                    PtzPresetsSection(
+                        presets = ptzPresets,
+                        activePresetId = activePresetId,
+                        onRunPreset = onRunPtzPreset,
+                        onPtzStart = onPtzStart,
+                        onPtzStop = onPtzStop,
+                    )
+                }
+            }
+        } else {
+            if (useDesktopConsole) {
+                // Multi-cam desktop wall: 3-column side-by-side on wide monitors, 2-column on narrower desktop windows
+                val wallCols = if (windowInfo.contentWidthDp >= 1060) 3 else 2
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = sidePad),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    CamsConfig.CAMS.chunked(wallCols).forEach { rowCams ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            rowCams.forEach { cam ->
+                                val feed = feeds[cam] ?: LiveCamFeed(cam, LinkState(), null)
+                                LiveCamCard(
+                                    feed = feed,
+                                    snapshotBaseUrl = snapshotBaseUrl,
+                                    focused = cam == heroCam,
+                                    fullscreen = false,
+                                    compact = false,
+                                    camMicOn = camMicOn,
+                                    cat3Hd = cat3Hd,
+                                    ptzOpen = ptzOpen,
+                                    onTapCard = { onSelectHero(cam) },
+                                    onFullscreen = { onEnterFullscreen(cam) },
+                                    onToggleCamMic = onToggleCamMic,
+                                    onToggleCat3Hd = onToggleCat3Hd,
+                                    onTogglePtz = onTogglePtzOpen,
+                                    onPtzStart = onPtzStart,
+                                    onPtzStop = onPtzStop,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            repeat(wallCols - rowCams.size) {
+                                Spacer(modifier = Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Optional stacked full-width grid view
+                CamsConfig.CAMS.forEach { cam ->
+                    val feed = feeds[cam] ?: LiveCamFeed(cam, LinkState(), null)
+                    LiveCamCard(
+                        feed = feed,
+                        snapshotBaseUrl = snapshotBaseUrl,
+                        focused = false,
+                        fullscreen = false,
+                        compact = false,
+                        camMicOn = camMicOn,
+                        cat3Hd = cat3Hd,
+                        ptzOpen = ptzOpen,
+                        onTapCard = { onSelectHero(cam) },
+                        onFullscreen = { onEnterFullscreen(cam) },
+                        onToggleCamMic = onToggleCamMic,
+                        onToggleCat3Hd = onToggleCat3Hd,
+                        onTogglePtz = onTogglePtzOpen,
+                        onPtzStart = onPtzStart,
+                        onPtzStop = onPtzStop,
+                        modifier = Modifier.padding(horizontal = PcDimens.ScreenPad),
+                    )
+                }
             }
 
             if (ptzOpen) {
-                PtzPresetsSection(
-                    presets = ptzPresets,
-                    activePresetId = activePresetId,
-                    onRunPreset = onRunPtzPreset,
-                    onPtzStart = onPtzStart,
-                    onPtzStop = onPtzStop,
-                )
+                Box(modifier = Modifier.padding(horizontal = if (useDesktopConsole) sidePad - PcDimens.ScreenPad else 0.dp)) {
+                    PtzPresetsSection(
+                        presets = ptzPresets,
+                        activePresetId = activePresetId,
+                        onRunPreset = onRunPtzPreset,
+                        onPtzStart = onPtzStart,
+                        onPtzStop = onPtzStop,
+                    )
+                }
             }
         }
     }

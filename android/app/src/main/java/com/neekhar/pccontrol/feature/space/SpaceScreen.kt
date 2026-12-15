@@ -38,6 +38,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -98,6 +99,12 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -114,6 +121,7 @@ import coil3.compose.AsyncImage
 import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.tabular
+import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcBannerVisibility
 import com.neekhar.pccontrol.core.ui.PcBottomSheet
 import com.neekhar.pccontrol.core.ui.PcButton
@@ -135,6 +143,8 @@ import com.neekhar.pccontrol.core.ui.PcSegmentedControl
 import com.neekhar.pccontrol.core.ui.PcTone
 import com.neekhar.pccontrol.core.ui.RollingNumberText
 import com.neekhar.pccontrol.core.ui.onSecondaryClick
+import com.neekhar.pccontrol.core.ui.pcDesktopSegmentedWidth
+import com.neekhar.pccontrol.core.ui.pcHorizontalWheelScroll
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import com.neekhar.pccontrol.core.ui.pcPressScale
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
@@ -193,6 +203,8 @@ fun SpaceScreen(
     }
 
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val windowInfo = LocalPcWindowInfo.current
+    val isDesktopSpace = windowInfo.isDesktopLayout
     val showSearchField = searchOpen || state.query.isNotEmpty()
     val selectionMode = state.hasSelection
     val listState = rememberLazyListState()
@@ -200,7 +212,10 @@ fun SpaceScreen(
     val keyboard = LocalSoftwareKeyboardController.current
     val searchFocusRequester = remember { FocusRequester() }
     var wasSearchFieldShown by remember { mutableStateOf(showSearchField) }
-    val sidePad = rememberAdaptiveHorizontalPadding(maxWidth = 960.dp)
+    val sidePad = rememberAdaptiveHorizontalPadding(
+        maxWidth = if (isDesktopSpace) 1160.dp else 960.dp,
+        wideContent = isDesktopSpace,
+    )
     val reducedMotion = rememberReducedMotion()
     val hPad = Modifier.padding(horizontal = sidePad)
     val sectionPad = Modifier.padding(start = sidePad, end = sidePad, bottom = 12.dp)
@@ -224,7 +239,11 @@ fun SpaceScreen(
     // Indices 0..7 are stable banner/summary wrappers above search_bar (index 8)
     val searchBarIndex = 8
 
-    LaunchedEffect(showSearchField) {
+    LaunchedEffect(showSearchField, isDesktopSpace) {
+        if (isDesktopSpace) {
+            wasSearchFieldShown = showSearchField
+            return@LaunchedEffect
+        }
         if (showSearchField && !wasSearchFieldShown) {
             wasSearchFieldShown = true
             withFrameNanos { }
@@ -243,6 +262,36 @@ fun SpaceScreen(
     }
 
     PcScaffold(
+        modifier = if (!windowInfo.isCompact) {
+            Modifier.onPreviewKeyEvent { event ->
+                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when {
+                    event.key == Key.Escape -> {
+                        when {
+                            state.hasSelection -> {
+                                viewModel.clearSelection()
+                                true
+                            }
+                            state.query.isNotEmpty() || searchOpen -> {
+                                focusManager.clearFocus()
+                                viewModel.updateQuery("")
+                                searchOpen = false
+                                true
+                            }
+                            else -> false
+                        }
+                    }
+                    event.isCtrlPressed && event.key == Key.K -> {
+                        searchOpen = true
+                        runCatching { searchFocusRequester.requestFocus() }
+                        true
+                    }
+                    else -> false
+                }
+            }
+        } else {
+            Modifier
+        },
         title = "Space",
         statusText = statusText,
         statusTone = statusTone,
@@ -251,21 +300,23 @@ fun SpaceScreen(
         listState = listState,
         applyNavigationBarPadding = false,
         actions = {
-            PcIconButton(
-                icon = if (showSearchField) Icons.Rounded.Close else Icons.Rounded.Search,
-                contentDescription = if (showSearchField) "Close search" else "Search media",
-                tint = if (showSearchField) colors.text else colors.textDim,
-                onClick = {
-                    if (showSearchField) {
-                        focusManager.clearFocus()
-                        keyboard?.hide()
-                        viewModel.updateQuery("")
-                        searchOpen = false
-                    } else {
-                        searchOpen = true
-                    }
-                },
-            )
+            if (!isDesktopSpace) {
+                PcIconButton(
+                    icon = if (showSearchField) Icons.Rounded.Close else Icons.Rounded.Search,
+                    contentDescription = if (showSearchField) "Close search" else "Search media",
+                    tint = if (showSearchField) colors.text else colors.textDim,
+                    onClick = {
+                        if (showSearchField) {
+                            focusManager.clearFocus()
+                            keyboard?.hide()
+                            viewModel.updateQuery("")
+                            searchOpen = false
+                        } else {
+                            searchOpen = true
+                        }
+                    },
+                )
+            }
         },
     ) { innerPadding ->
         val topPad = innerPadding.calculateTopPadding()
@@ -428,10 +479,10 @@ fun SpaceScreen(
                         }
                     }
 
-                    // Collapsible search field (hidden by default so media starts higher)
+                    // Collapsible search field on mobile/medium (desktop shows inline search beside tabs)
                     item(key = "search_bar") {
                         androidx.compose.animation.AnimatedVisibility(
-                            visible = showSearchField,
+                            visible = !isDesktopSpace && showSearchField,
                             enter = expandVertically() + fadeIn(),
                             exit = shrinkVertically() + fadeOut(),
                         ) {
@@ -454,18 +505,52 @@ fun SpaceScreen(
                         }
                     }
 
-                    // Compact tabs + edge-to-edge filter chips + labeled count & sort bar
+                    // Compact tabs + filter chips + labeled count & sort bar (flush aligned via sidePad)
                     item(key = "controls") {
                         Column(
                             modifier = Modifier.padding(bottom = 12.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            PcSegmentedControl(
-                                options = tabOptions,
-                                selected = state.tab,
-                                onSelect = viewModel::selectTab,
-                                modifier = hPad,
-                            )
+                            if (isDesktopSpace) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = sidePad),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    PcSegmentedControl(
+                                        options = tabOptions,
+                                        selected = state.tab,
+                                        onSelect = viewModel::selectTab,
+                                        modifier = Modifier.pcDesktopSegmentedWidth(380.dp),
+                                    )
+                                    Spacer(modifier = Modifier.weight(1f))
+                                    Box(modifier = Modifier.widthIn(min = 220.dp, max = 340.dp)) {
+                                        SpaceSearchField(
+                                            query = state.query,
+                                            placeholder = when (state.tab) {
+                                                SpaceTab.MOVIES -> "Filter movies (Ctrl+K)"
+                                                SpaceTab.TV_SHOWS -> "Filter TV seasons (Ctrl+K)"
+                                                SpaceTab.OFFLOADED -> "Filter offloaded (Ctrl+K)"
+                                            },
+                                            focusRequester = searchFocusRequester,
+                                            onQueryChange = viewModel::updateQuery,
+                                            onSearchSubmit = {
+                                                focusManager.clearFocus()
+                                                keyboard?.hide()
+                                            },
+                                        )
+                                    }
+                                }
+                            } else {
+                                PcSegmentedControl(
+                                    options = tabOptions,
+                                    selected = state.tab,
+                                    onSelect = viewModel::selectTab,
+                                    modifier = hPad,
+                                )
+                            }
                             FilterAndSortBar(
                                 tab = state.tab,
                                 localStatusChip = state.localStatusChip,
@@ -476,6 +561,7 @@ fun SpaceScreen(
                                 } else {
                                     state.visibleLocal.size
                                 },
+                                horizontalPadding = sidePad,
                                 onSelectLocalChip = viewModel::selectLocalStatusChip,
                                 onSelectDriveFilter = viewModel::selectDriveKindFilter,
                                 onSelectSort = viewModel::selectSort,
@@ -592,6 +678,8 @@ fun SpaceScreen(
                                                 view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                                                 viewModel.toggleDriveItem(item.relPath)
                                             },
+                                            onQuickRestore = { viewModel.restoreDriveItemImmediately(item) },
+                                            onQuickDelete = { viewModel.selectOnlyDriveAndConfirm(item.relPath, SpaceConfirmAction.DELETE_DRIVE) },
                                         )
                                     }
                                 }
@@ -679,6 +767,7 @@ fun SpaceScreen(
                                             selected = item.id in selectedIds,
                                             activeJob = activeMap[item.id],
                                             showDivider = index < items.lastIndex,
+                                            offloadDisabled = state.driveExplicitlyUnconfigured,
                                             onClick = {
                                                 if (selectionMode) {
                                                     viewModel.toggleLocalItem(item.id)
@@ -690,6 +779,8 @@ fun SpaceScreen(
                                                 view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                                                 viewModel.toggleLocalItem(item.id)
                                             },
+                                            onQuickOffload = { viewModel.offloadLocalItemImmediately(item) },
+                                            onQuickDelete = { viewModel.selectOnlyLocalAndConfirm(item.id, SpaceConfirmAction.DELETE_LOCAL) },
                                         )
                                     }
                                 }
@@ -1259,6 +1350,7 @@ private fun FilterAndSortBar(
     driveKindFilter: SpaceFilter,
     sort: SpaceSort,
     visibleCount: Int,
+    horizontalPadding: Dp = 18.dp,
     onSelectLocalChip: (LocalStatusChip) -> Unit,
     onSelectDriveFilter: (SpaceFilter) -> Unit,
     onSelectSort: (SpaceSort) -> Unit,
@@ -1268,10 +1360,14 @@ private fun FilterAndSortBar(
     var sortMenuExpanded by remember { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxWidth()) {
-        // Edge-to-edge filter chip rail (36.dp visible pill inside 48.dp touch target)
+        // Filter chip rail aligned with list below
+        val chipListState = rememberLazyListState()
         LazyRow(
-            modifier = Modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 18.dp),
+            state = chipListState,
+            modifier = Modifier
+                .fillMaxWidth()
+                .pcHorizontalWheelScroll(chipListState),
+            contentPadding = PaddingValues(horizontal = horizontalPadding),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -1298,7 +1394,7 @@ private fun FilterAndSortBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 18.dp),
+                .padding(horizontal = horizontalPadding),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -1541,11 +1637,15 @@ private fun CandidateRow(
     selected: Boolean,
     activeJob: TransferJob?,
     showDivider: Boolean,
+    offloadDisabled: Boolean = false,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
+    onQuickOffload: (() -> Unit)? = null,
+    onQuickDelete: (() -> Unit)? = null,
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val windowInfo = LocalPcWindowInfo.current
     val locked = activeJob != null
     val subParts = buildList {
         if (!item.subtitle.isNullOrBlank()) add(item.subtitle)
@@ -1639,6 +1739,50 @@ private fun CandidateRow(
                 style = type.body.tabular().copy(fontWeight = FontWeight.Medium),
                 maxLines = 1,
             )
+
+            if (!windowInfo.isCompact && !locked && !selectionMode) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (onQuickOffload != null && !offloadDisabled) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(colors.surfaceRaised)
+                                .pcHoverHighlight()
+                                .clickable(onClick = onQuickOffload),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CloudUpload,
+                                contentDescription = "Offload to Google Drive",
+                                tint = colors.accent,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                    if (onQuickDelete != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(colors.badSoft)
+                                .pcHoverHighlight()
+                                .clickable(onClick = onQuickDelete),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Delete,
+                                contentDescription = "Delete local copy",
+                                tint = colors.bad,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                }
+            }
         }
 
             if (showDivider) {
@@ -1657,13 +1801,17 @@ private fun CandidateRow(
             headerTitle = item.title,
             headerSubtitle = formatBytes(item.sizeBytes),
         ) {
-            PcContextMenuItem(
-                label = "Inspect & actions",
-                onClick = {
-                    menuExpanded = false
-                    onClick()
-                },
-            )
+            if (onQuickOffload != null && !offloadDisabled) {
+                PcContextMenuItem(
+                    label = "Offload to Drive",
+                    icon = Icons.Rounded.CloudUpload,
+                    iconTint = colors.accent,
+                    onClick = {
+                        menuExpanded = false
+                        onQuickOffload()
+                    },
+                )
+            }
             PcContextMenuItem(
                 label = if (selected) "Deselect" else "Select for batch action",
                 icon = Icons.Rounded.Check,
@@ -1673,6 +1821,17 @@ private fun CandidateRow(
                     onLongClick()
                 },
             )
+            if (onQuickDelete != null) {
+                PcContextMenuItem(
+                    label = "Delete local files…",
+                    icon = Icons.Rounded.Delete,
+                    danger = true,
+                    onClick = {
+                        menuExpanded = false
+                        onQuickDelete()
+                    },
+                )
+            }
         }
     }
 }
@@ -1688,9 +1847,12 @@ private fun DriveItemRow(
     showDivider: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
+    onQuickRestore: (() -> Unit)? = null,
+    onQuickDelete: (() -> Unit)? = null,
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val windowInfo = LocalPcWindowInfo.current
     val locked = activeJob != null
     val subParts = buildList {
         if (!item.subtitle.isNullOrBlank()) add(item.subtitle)
@@ -1770,6 +1932,50 @@ private fun DriveItemRow(
                 style = type.body.tabular().copy(fontWeight = FontWeight.Medium),
                 maxLines = 1,
             )
+
+            if (!windowInfo.isCompact && !locked && !selectionMode) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (onQuickRestore != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(colors.surfaceRaised)
+                                .pcHoverHighlight()
+                                .clickable(onClick = onQuickRestore),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CloudDownload,
+                                contentDescription = "Restore to HDD",
+                                tint = colors.accent,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                    if (onQuickDelete != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(colors.badSoft)
+                                .pcHoverHighlight()
+                                .clickable(onClick = onQuickDelete),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Delete,
+                                contentDescription = "Delete from Drive",
+                                tint = colors.bad,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                }
+            }
         }
 
             if (showDivider) {
@@ -1788,13 +1994,17 @@ private fun DriveItemRow(
             headerTitle = item.title,
             headerSubtitle = formatBytes(item.sizeBytes),
         ) {
-            PcContextMenuItem(
-                label = "Inspect & actions",
-                onClick = {
-                    menuExpanded = false
-                    onClick()
-                },
-            )
+            if (onQuickRestore != null) {
+                PcContextMenuItem(
+                    label = "Restore to HDD",
+                    icon = Icons.Rounded.CloudDownload,
+                    iconTint = colors.accent,
+                    onClick = {
+                        menuExpanded = false
+                        onQuickRestore()
+                    },
+                )
+            }
             PcContextMenuItem(
                 label = if (selected) "Deselect" else "Select for batch action",
                 icon = Icons.Rounded.Check,
@@ -1804,6 +2014,17 @@ private fun DriveItemRow(
                     onLongClick()
                 },
             )
+            if (onQuickDelete != null) {
+                PcContextMenuItem(
+                    label = "Delete from Drive…",
+                    icon = Icons.Rounded.Delete,
+                    danger = true,
+                    onClick = {
+                        menuExpanded = false
+                        onQuickDelete()
+                    },
+                )
+            }
         }
     }
 }
@@ -1835,6 +2056,7 @@ private fun SelectionActionBar(
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val windowInfo = LocalPcWindowInfo.current
     val shape = RoundedCornerShape(18.dp)
     val barBg = if (colors.isDark) colors.surfaceRaised else colors.surface
 
@@ -1843,28 +2065,29 @@ private fun SelectionActionBar(
             .fillMaxWidth()
             .navigationBarsPadding()
             .padding(horizontal = 14.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(shape)
-                .background(barBg)
-                .border(0.5.dp, colors.hairline, shape)
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
+        if (!windowInfo.isCompact) {
+            // Sleek centered horizontal desktop batch toolbar
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .widthIn(max = 700.dp)
+                    .fillMaxWidth()
+                    .clip(shape)
+                    .background(barBg)
+                    .border(0.5.dp, colors.hairline, shape)
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Close,
                     contentDescription = "Clear selection",
                     tint = colors.textDim,
                     modifier = Modifier
-                        .size(20.dp)
+                        .size(22.dp)
                         .clip(CircleShape)
+                        .pcHoverHighlight()
                         .clickable(onClick = onClear),
                 )
                 RollingNumberText(
@@ -1882,15 +2105,10 @@ private fun SelectionActionBar(
                     style = type.caption.copy(fontWeight = FontWeight.Medium),
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
+                        .pcHoverHighlight()
                         .clickable(onClick = onToggleSelectAll)
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
                 )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
                 PcButton(
                     label = if (isDriveMode) "Restore" else "Offload",
                     icon = if (isDriveMode) Icons.Rounded.CloudDownload else Icons.Rounded.CloudUpload,
@@ -1898,7 +2116,6 @@ private fun SelectionActionBar(
                     compact = true,
                     enabled = isDriveMode || !offloadDisabled,
                     onClick = onPrimaryAction,
-                    modifier = Modifier.weight(1f),
                 )
                 PcButton(
                     label = "Delete",
@@ -1906,8 +2123,74 @@ private fun SelectionActionBar(
                     variant = PcButtonVariant.Danger,
                     compact = true,
                     onClick = onDeleteAction,
-                    modifier = Modifier.weight(0.85f),
                 )
+            }
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(shape)
+                    .background(barBg)
+                    .border(0.5.dp, colors.hairline, shape)
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Clear selection",
+                        tint = colors.textDim,
+                        modifier = Modifier
+                            .size(20.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onClear),
+                    )
+                    RollingNumberText(
+                        text = "$count selected · ${formatBytes(totalBytes)}",
+                        color = colors.text,
+                        style = type.body.tabular().copy(fontWeight = FontWeight.SemiBold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                        label = "spaceSelectionTotalRoll",
+                    )
+                    Text(
+                        text = if (allVisibleSelected) "Deselect all" else "Select all",
+                        color = colors.accent,
+                        style = type.caption.copy(fontWeight = FontWeight.Medium),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(onClick = onToggleSelectAll)
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    PcButton(
+                        label = if (isDriveMode) "Restore" else "Offload",
+                        icon = if (isDriveMode) Icons.Rounded.CloudDownload else Icons.Rounded.CloudUpload,
+                        variant = PcButtonVariant.Primary,
+                        compact = true,
+                        enabled = isDriveMode || !offloadDisabled,
+                        onClick = onPrimaryAction,
+                        modifier = Modifier.weight(1f),
+                    )
+                    PcButton(
+                        label = "Delete",
+                        icon = Icons.Rounded.Delete,
+                        variant = PcButtonVariant.Danger,
+                        compact = true,
+                        onClick = onDeleteAction,
+                        modifier = Modifier.weight(0.85f),
+                    )
+                }
             }
         }
     }

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -64,10 +65,12 @@ import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.MonoTextStyle
 import com.neekhar.pccontrol.core.theme.tabular
+import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcCard
 import com.neekhar.pccontrol.core.ui.PcConfirmDialog
+import com.neekhar.pccontrol.core.ui.PcDesktopTwoColumnRow
 import com.neekhar.pccontrol.core.ui.PcEmptyState
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcListCard
@@ -77,6 +80,8 @@ import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 import com.neekhar.pccontrol.core.ui.PcSegmentedControl
 import com.neekhar.pccontrol.core.ui.PcStatusDot
 import com.neekhar.pccontrol.core.ui.PcSwitch
+import com.neekhar.pccontrol.core.ui.pcDesktopSegmentedWidth
+import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 
 private fun actionIcon(action: String): ImageVector = when (action) {
     "replace_page" -> Icons.Rounded.Description
@@ -165,7 +170,12 @@ fun AgentViewScreen(
                 },
                 modifier = Modifier.fillMaxSize(),
             ) {
-                val sidePad = rememberAdaptiveHorizontalPadding(maxWidth = 920.dp)
+                val windowInfo = LocalPcWindowInfo.current
+                val isDesktop = windowInfo.isDesktopLayout
+                val sidePad = rememberAdaptiveHorizontalPadding(
+                    maxWidth = if (isDesktop) 1140.dp else 920.dp,
+                    wideContent = isDesktop,
+                )
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
@@ -257,43 +267,93 @@ fun AgentViewScreen(
                     }
 
                     if (isActive) {
-                        item(key = "tabs") {
-                            PcSegmentedControl(
-                                options = AgentViewTab.entries.map { it.label },
-                                selectedIndex = AgentViewTab.entries.indexOf(state.tab),
-                                onSelect = { idx -> viewModel.selectTab(AgentViewTab.entries[idx]) },
-                            )
+                        if (isDesktop) {
+                            item(key = "desktop_toolbar") {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                ) {
+                                    PcSegmentedControl(
+                                        options = AgentViewTab.entries.map { it.label },
+                                        selectedIndex = AgentViewTab.entries.indexOf(state.tab),
+                                        onSelect = { idx -> viewModel.selectTab(AgentViewTab.entries[idx]) },
+                                        modifier = Modifier.pcDesktopSegmentedWidth(320.dp),
+                                    )
+                                    Spacer(modifier = Modifier.weight(1f))
+                                    if (state.tab == AgentViewTab.URLS) {
+                                        OutlinedTextField(
+                                            value = state.searchQuery,
+                                            onValueChange = viewModel::onSearchQueryChange,
+                                            singleLine = true,
+                                            placeholder = { Text("Search URLs", color = colors.textFaint, style = type.body) },
+                                            leadingIcon = {
+                                                Icon(Icons.Rounded.Search, contentDescription = null, tint = colors.textFaint)
+                                            },
+                                            trailingIcon = if (state.searchQuery.isNotEmpty()) {
+                                                {
+                                                    IconButton(onClick = { viewModel.onSearchQueryChange("") }) {
+                                                        Icon(Icons.Rounded.Close, contentDescription = "Clear", tint = colors.textFaint)
+                                                    }
+                                                }
+                                            } else null,
+                                            shape = RoundedCornerShape(14.dp),
+                                            colors = OutlinedTextFieldDefaults.colors(
+                                                focusedTextColor = colors.text,
+                                                unfocusedTextColor = colors.text,
+                                                focusedContainerColor = colors.surface,
+                                                unfocusedContainerColor = colors.surface,
+                                                focusedBorderColor = colors.accent,
+                                                unfocusedBorderColor = colors.hairline,
+                                                cursorColor = colors.accent,
+                                            ),
+                                            modifier = Modifier.widthIn(min = 260.dp, max = 380.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            item(key = "tabs") {
+                                PcSegmentedControl(
+                                    options = AgentViewTab.entries.map { it.label },
+                                    selectedIndex = AgentViewTab.entries.indexOf(state.tab),
+                                    onSelect = { idx -> viewModel.selectTab(AgentViewTab.entries[idx]) },
+                                    modifier = Modifier.pcDesktopSegmentedWidth(340.dp),
+                                )
+                            }
                         }
 
                         if (state.tab == AgentViewTab.URLS) {
-                            item(key = "search") {
-                                OutlinedTextField(
-                                    value = state.searchQuery,
-                                    onValueChange = viewModel::onSearchQueryChange,
-                                    singleLine = true,
-                                    placeholder = { Text("Search URLs", color = colors.textFaint, style = type.body) },
-                                    leadingIcon = {
-                                        Icon(Icons.Rounded.Search, contentDescription = null, tint = colors.textFaint)
-                                    },
-                                    trailingIcon = if (state.searchQuery.isNotEmpty()) {
-                                        {
-                                            IconButton(onClick = { viewModel.onSearchQueryChange("") }) {
-                                                Icon(Icons.Rounded.Close, contentDescription = "Clear", tint = colors.textFaint)
+                            if (!isDesktop) {
+                                item(key = "search") {
+                                    OutlinedTextField(
+                                        value = state.searchQuery,
+                                        onValueChange = viewModel::onSearchQueryChange,
+                                        singleLine = true,
+                                        placeholder = { Text("Search URLs", color = colors.textFaint, style = type.body) },
+                                        leadingIcon = {
+                                            Icon(Icons.Rounded.Search, contentDescription = null, tint = colors.textFaint)
+                                        },
+                                        trailingIcon = if (state.searchQuery.isNotEmpty()) {
+                                            {
+                                                IconButton(onClick = { viewModel.onSearchQueryChange("") }) {
+                                                    Icon(Icons.Rounded.Close, contentDescription = "Clear", tint = colors.textFaint)
+                                                }
                                             }
-                                        }
-                                    } else null,
-                                    shape = RoundedCornerShape(14.dp),
-                                    colors = OutlinedTextFieldDefaults.colors(
-                                        focusedTextColor = colors.text,
-                                        unfocusedTextColor = colors.text,
-                                        focusedContainerColor = colors.surface,
-                                        unfocusedContainerColor = colors.surface,
-                                        focusedBorderColor = colors.accent,
-                                        unfocusedBorderColor = colors.hairline,
-                                        cursorColor = colors.accent,
-                                    ),
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
+                                        } else null,
+                                        shape = RoundedCornerShape(14.dp),
+                                        colors = OutlinedTextFieldDefaults.colors(
+                                            focusedTextColor = colors.text,
+                                            unfocusedTextColor = colors.text,
+                                            focusedContainerColor = colors.surface,
+                                            unfocusedContainerColor = colors.surface,
+                                            focusedBorderColor = colors.accent,
+                                            unfocusedBorderColor = colors.hairline,
+                                            cursorColor = colors.accent,
+                                        ),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
                             }
 
                             val urls = state.urls
@@ -324,6 +384,7 @@ fun AgentViewScreen(
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
+                                                    .pcHoverHighlight()
                                                     .clickable { onOpenRule(u.url, u.ruleId) }
                                                     .padding(horizontal = 16.dp, vertical = 12.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
@@ -387,105 +448,220 @@ fun AgentViewScreen(
                                         )
                                     }
                                 }
-                                else -> item(key = "rules_list") {
-                                    PcListCard {
-                                        rules.forEachIndexed { idx, rule ->
-                                            if (idx > 0) {
-                                                HorizontalDivider(
-                                                    modifier = Modifier.padding(start = 52.dp),
-                                                    color = colors.hairline,
-                                                    thickness = 0.5.dp,
-                                                )
-                                            }
-                                            Column(modifier = Modifier.fillMaxWidth()) {
-                                                Row(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .padding(start = 16.dp, end = 12.dp, top = 12.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                                ) {
+                                else -> if (isDesktop && rules.size > 1) {
+                                    val pairs = rules.withIndex().toList().chunked(2)
+                                    items(count = pairs.size, key = { "rule_row_${pairs[it].first().value.id}" }) { rowIdx ->
+                                        val pair = pairs[rowIdx]
+                                        val renderRuleCard: @Composable (IndexedValue<AgentRule>) -> Unit = { (idx, rule) ->
+                                            PcListCard {
+                                                Column(modifier = Modifier.fillMaxWidth()) {
                                                     Row(
                                                         modifier = Modifier
-                                                            .weight(1f)
-                                                            .clip(RoundedCornerShape(8.dp))
-                                                            .clickable { onOpenRule(null, rule.id) }
-                                                            .padding(vertical = 2.dp),
+                                                            .fillMaxWidth()
+                                                            .padding(start = 16.dp, end = 12.dp, top = 12.dp),
                                                         verticalAlignment = Alignment.CenterVertically,
                                                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                                                     ) {
-                                                        Icon(
-                                                            imageVector = actionIcon(rule.action),
-                                                            contentDescription = null,
-                                                            tint = colors.textDim,
-                                                            modifier = Modifier.size(20.dp),
-                                                        )
-                                                        Column(
-                                                            modifier = Modifier.weight(1f),
-                                                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                                                        Row(
+                                                            modifier = Modifier
+                                                                .weight(1f)
+                                                                .clip(RoundedCornerShape(8.dp))
+                                                                .pcHoverHighlight()
+                                                                .clickable { onOpenRule(null, rule.id) }
+                                                                .padding(vertical = 2.dp),
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
                                                         ) {
-                                                            Text(
-                                                                text = rule.name.ifBlank { rule.match },
-                                                                color = colors.text,
-                                                                style = type.cardTitle,
-                                                                maxLines = 1,
-                                                                overflow = TextOverflow.Ellipsis,
+                                                            Icon(
+                                                                imageVector = actionIcon(rule.action),
+                                                                contentDescription = null,
+                                                                tint = colors.textDim,
+                                                                modifier = Modifier.size(20.dp),
                                                             )
-                                                            Text(
-                                                                text = rule.match,
-                                                                color = colors.textFaint,
-                                                                style = MonoTextStyle,
-                                                                maxLines = 1,
-                                                                overflow = TextOverflow.Ellipsis,
+                                                            Column(
+                                                                modifier = Modifier.weight(1f),
+                                                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                                                            ) {
+                                                                Text(
+                                                                    text = rule.name.ifBlank { rule.match },
+                                                                    color = colors.text,
+                                                                    style = type.cardTitle,
+                                                                    maxLines = 1,
+                                                                    overflow = TextOverflow.Ellipsis,
+                                                                )
+                                                                Text(
+                                                                    text = rule.match,
+                                                                    color = colors.textFaint,
+                                                                    style = MonoTextStyle,
+                                                                    maxLines = 1,
+                                                                    overflow = TextOverflow.Ellipsis,
+                                                                )
+                                                                Text(
+                                                                    text = AgentViewRules.actionLabel(rule.action),
+                                                                    color = colors.textDim,
+                                                                    style = type.caption,
+                                                                )
+                                                            }
+                                                        }
+                                                        PcSwitch(
+                                                            checked = rule.enabled,
+                                                            onCheckedChange = { v -> viewModel.toggleRuleEnabled(rule, v) },
+                                                        )
+                                                    }
+                                                    Row(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                    ) {
+                                                        IconButton(
+                                                            onClick = { viewModel.moveRule(idx, -1) },
+                                                            enabled = idx > 0 && !state.busy,
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = Icons.Rounded.ArrowUpward,
+                                                                contentDescription = "Move up",
+                                                                tint = if (idx > 0) colors.textDim else colors.textFaint.copy(alpha = 0.35f),
+                                                                modifier = Modifier.size(19.dp),
                                                             )
-                                                            Text(
-                                                                text = AgentViewRules.actionLabel(rule.action),
-                                                                color = colors.textDim,
-                                                                style = type.caption,
+                                                        }
+                                                        IconButton(
+                                                            onClick = { viewModel.moveRule(idx, 1) },
+                                                            enabled = idx < rules.lastIndex && !state.busy,
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = Icons.Rounded.ArrowDownward,
+                                                                contentDescription = "Move down",
+                                                                tint = if (idx < rules.lastIndex) colors.textDim else colors.textFaint.copy(alpha = 0.35f),
+                                                                modifier = Modifier.size(19.dp),
+                                                            )
+                                                        }
+                                                        Spacer(modifier = Modifier.weight(1f))
+                                                        IconButton(onClick = { pendingDelete = rule }) {
+                                                            Icon(
+                                                                imageVector = Icons.Rounded.Delete,
+                                                                contentDescription = "Delete rule",
+                                                                tint = colors.bad,
+                                                                modifier = Modifier.size(19.dp),
                                                             )
                                                         }
                                                     }
-                                                    PcSwitch(
-                                                        checked = rule.enabled,
-                                                        onCheckedChange = { v -> viewModel.toggleRuleEnabled(rule, v) },
+                                                }
+                                            }
+                                        }
+                                        PcDesktopTwoColumnRow(
+                                            horizontalGap = 14.dp,
+                                            verticalGap = 12.dp,
+                                            left = { renderRuleCard(pair[0]) },
+                                            right = {
+                                                if (pair.size > 1) {
+                                                    renderRuleCard(pair[1])
+                                                }
+                                            },
+                                        )
+                                    }
+                                } else {
+                                    item(key = "rules_list") {
+                                        PcListCard {
+                                            rules.forEachIndexed { idx, rule ->
+                                                if (idx > 0) {
+                                                    HorizontalDivider(
+                                                        modifier = Modifier.padding(start = 52.dp),
+                                                        color = colors.hairline,
+                                                        thickness = 0.5.dp,
                                                     )
                                                 }
-                                                Row(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .padding(horizontal = 8.dp, vertical = 2.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                ) {
-                                                    IconButton(
-                                                        onClick = { viewModel.moveRule(idx, -1) },
-                                                        enabled = idx > 0 && !state.busy,
+                                                Column(modifier = Modifier.fillMaxWidth()) {
+                                                    Row(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .padding(start = 16.dp, end = 12.dp, top = 12.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                                                     ) {
-                                                        Icon(
-                                                            imageVector = Icons.Rounded.ArrowUpward,
-                                                            contentDescription = "Move up",
-                                                            tint = if (idx > 0) colors.textDim else colors.textFaint.copy(alpha = 0.35f),
-                                                            modifier = Modifier.size(19.dp),
+                                                        Row(
+                                                            modifier = Modifier
+                                                                .weight(1f)
+                                                                .clip(RoundedCornerShape(8.dp))
+                                                                .pcHoverHighlight()
+                                                                .clickable { onOpenRule(null, rule.id) }
+                                                                .padding(vertical = 2.dp),
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = actionIcon(rule.action),
+                                                                contentDescription = null,
+                                                                tint = colors.textDim,
+                                                                modifier = Modifier.size(20.dp),
+                                                            )
+                                                            Column(
+                                                                modifier = Modifier.weight(1f),
+                                                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                                                            ) {
+                                                                Text(
+                                                                    text = rule.name.ifBlank { rule.match },
+                                                                    color = colors.text,
+                                                                    style = type.cardTitle,
+                                                                    maxLines = 1,
+                                                                    overflow = TextOverflow.Ellipsis,
+                                                                )
+                                                                Text(
+                                                                    text = rule.match,
+                                                                    color = colors.textFaint,
+                                                                    style = MonoTextStyle,
+                                                                    maxLines = 1,
+                                                                    overflow = TextOverflow.Ellipsis,
+                                                                )
+                                                                Text(
+                                                                    text = AgentViewRules.actionLabel(rule.action),
+                                                                    color = colors.textDim,
+                                                                    style = type.caption,
+                                                                )
+                                                            }
+                                                        }
+                                                        PcSwitch(
+                                                            checked = rule.enabled,
+                                                            onCheckedChange = { v -> viewModel.toggleRuleEnabled(rule, v) },
                                                         )
                                                     }
-                                                    IconButton(
-                                                        onClick = { viewModel.moveRule(idx, 1) },
-                                                        enabled = idx < rules.lastIndex && !state.busy,
+                                                    Row(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
                                                     ) {
-                                                        Icon(
-                                                            imageVector = Icons.Rounded.ArrowDownward,
-                                                            contentDescription = "Move down",
-                                                            tint = if (idx < rules.lastIndex) colors.textDim else colors.textFaint.copy(alpha = 0.35f),
-                                                            modifier = Modifier.size(19.dp),
-                                                        )
-                                                    }
-                                                    Spacer(modifier = Modifier.weight(1f))
-                                                    IconButton(onClick = { pendingDelete = rule }) {
-                                                        Icon(
-                                                            imageVector = Icons.Rounded.Delete,
-                                                            contentDescription = "Delete rule",
-                                                            tint = colors.bad,
-                                                            modifier = Modifier.size(19.dp),
-                                                        )
+                                                        IconButton(
+                                                            onClick = { viewModel.moveRule(idx, -1) },
+                                                            enabled = idx > 0 && !state.busy,
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = Icons.Rounded.ArrowUpward,
+                                                                contentDescription = "Move up",
+                                                                tint = if (idx > 0) colors.textDim else colors.textFaint.copy(alpha = 0.35f),
+                                                                modifier = Modifier.size(19.dp),
+                                                            )
+                                                        }
+                                                        IconButton(
+                                                            onClick = { viewModel.moveRule(idx, 1) },
+                                                            enabled = idx < rules.lastIndex && !state.busy,
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = Icons.Rounded.ArrowDownward,
+                                                                contentDescription = "Move down",
+                                                                tint = if (idx < rules.lastIndex) colors.textDim else colors.textFaint.copy(alpha = 0.35f),
+                                                                modifier = Modifier.size(19.dp),
+                                                            )
+                                                        }
+                                                        Spacer(modifier = Modifier.weight(1f))
+                                                        IconButton(onClick = { pendingDelete = rule }) {
+                                                            Icon(
+                                                                imageVector = Icons.Rounded.Delete,
+                                                                contentDescription = "Delete rule",
+                                                                tint = colors.bad,
+                                                                modifier = Modifier.size(19.dp),
+                                                            )
+                                                        }
                                                     }
                                                 }
                                             }

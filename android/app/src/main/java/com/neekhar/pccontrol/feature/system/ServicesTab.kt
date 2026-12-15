@@ -26,17 +26,22 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
@@ -52,6 +57,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
@@ -64,6 +70,7 @@ import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.PcDimens
 import com.neekhar.pccontrol.core.theme.tabular
+import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcStatusDot
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcCard
@@ -80,7 +87,9 @@ import com.neekhar.pccontrol.core.ui.PcSectionLabel
 import com.neekhar.pccontrol.core.ui.PcTone
 import com.neekhar.pccontrol.core.ui.pcHorizontalWheelScroll
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
+import com.neekhar.pccontrol.core.ui.pcPointerHand
 import com.neekhar.pccontrol.core.ui.pcPressScale
+import com.neekhar.pccontrol.core.ui.pcTextCursor
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 import com.neekhar.pccontrol.feature.home.PcFormatters
@@ -128,6 +137,7 @@ fun ServicesTab(
     val colors = LocalPcColors.current
     val type = LocalPcType.current
     val context = LocalContext.current
+    val windowInfo = LocalPcWindowInfo.current
     val h = state.health
     val pullState = rememberPullToRefreshState()
     val sidePad = horizontalPaddingOverride ?: rememberAdaptiveHorizontalPadding(maxWidth = 920.dp)
@@ -135,6 +145,7 @@ fun ServicesTab(
     var contextMenuUnit by remember { mutableStateOf<String?>(null) }
     var contextMenuAnchor by remember { mutableStateOf(Offset.Zero) }
     var pendingConfirm by remember { mutableStateOf<Pair<ServiceUnit, ServiceAction>?>(null) }
+    var serviceSearchQuery by remember { mutableStateOf("") }
 
     val effectiveFilter = if (!state.catCamEnabled && state.filter == ServiceGroup.CAMS) {
         ServiceGroup.ALL
@@ -142,13 +153,23 @@ fun ServicesTab(
         state.filter
     }
 
+    val trimmedQuery = serviceSearchQuery.trim().lowercase()
     val allUnits = h?.services?.units.orEmpty()
+    val matchesSearch: (ServiceUnit) -> Boolean = { svc ->
+        trimmedQuery.isEmpty() ||
+            svc.unit.lowercase().contains(trimmedQuery) ||
+            ServiceHelpers.friendlyName(svc.unit).lowercase().contains(trimmedQuery) ||
+            svc.description.lowercase().contains(trimmedQuery)
+    }
     val reportedIssues = h?.problems.orEmpty().mapNotNull { it.unit }.toSet()
-    val (incidents, otherUnits) = allUnits.filter { it.active != "active" }.partition {
+    val (rawIncidents, rawOtherUnits) = allUnits.filter { it.active != "active" }.partition {
         ServiceHelpers.needsAttention(it, reportedIssues)
     }
-    val running = remember(allUnits, effectiveFilter, state.catCamEnabled) {
+    val incidents = remember(rawIncidents, trimmedQuery) { rawIncidents.filter(matchesSearch) }
+    val otherUnits = remember(rawOtherUnits, trimmedQuery) { rawOtherUnits.filter(matchesSearch) }
+    val running = remember(allUnits, effectiveFilter, state.catCamEnabled, trimmedQuery) {
         ServiceHelpers.sortAndFilter(allUnits.filter { it.active == "active" }, effectiveFilter, state.catCamEnabled)
+            .filter(matchesSearch)
     }
 
     val filterGroups = remember(state.catCamEnabled) {
@@ -287,6 +308,64 @@ fun ServicesTab(
                 }
 
                 if (health.services.available && allUnits.isNotEmpty()) {
+                    if (!windowInfo.isCompact) {
+                        item(key = "desktop_service_search") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(38.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(colors.surface)
+                                    .border(0.5.dp, colors.hairline, RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Search,
+                                    contentDescription = null,
+                                    tint = colors.textFaint,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                                    if (serviceSearchQuery.isEmpty()) {
+                                        Text(
+                                            text = "Filter services…",
+                                            color = colors.textFaint,
+                                            style = type.caption,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    BasicTextField(
+                                        value = serviceSearchQuery,
+                                        onValueChange = { serviceSearchQuery = it },
+                                        singleLine = true,
+                                        textStyle = type.caption.copy(color = colors.text),
+                                        cursorBrush = SolidColor(colors.accent),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .pcTextCursor(),
+                                    )
+                                }
+                                if (serviceSearchQuery.isNotEmpty()) {
+                                    IconButton(
+                                        onClick = { serviceSearchQuery = "" },
+                                        modifier = Modifier
+                                            .size(22.dp)
+                                            .pcPointerHand(),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "Clear filter",
+                                            tint = colors.textDim,
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                     val groups = listOf("Needs attention" to incidents, "Running" to running, "Other units" to otherUnits)
                     for ((heading, shownUnits) in groups) {
                         val isRunningList = heading == "Running"

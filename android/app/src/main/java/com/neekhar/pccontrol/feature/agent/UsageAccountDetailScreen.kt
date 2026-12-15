@@ -57,12 +57,15 @@ import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.MonoTextStyle
 import com.neekhar.pccontrol.core.theme.tabular
+import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcCard
+import com.neekhar.pccontrol.core.ui.PcDesktopTwoColumnRow
 import com.neekhar.pccontrol.core.ui.PcEmptyState
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcScaffold
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
+import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 import kotlinx.coroutines.delay
 import java.time.Instant
 import kotlin.math.roundToInt
@@ -137,6 +140,12 @@ fun UsageAccountDetailScreen(
         applyNavigationBarPadding = false,
     ) { innerPadding ->
         val topPad = innerPadding.calculateTopPadding()
+        val windowInfo = LocalPcWindowInfo.current
+        val isDesktop = windowInfo.isDesktopLayout
+        val sidePad = rememberAdaptiveHorizontalPadding(
+            maxWidth = if (isDesktop) 1140.dp else 840.dp,
+            wideContent = isDesktop,
+        )
         Box(modifier = Modifier.fillMaxSize()) {
             PullToRefreshBox(
                 isRefreshing = state.isRefreshing,
@@ -158,7 +167,7 @@ fun UsageAccountDetailScreen(
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = topPad, bottom = 32.dp + navBottom),
+                    contentPadding = PaddingValues(start = sidePad, end = sidePad, top = topPad, bottom = 32.dp + navBottom),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
                     if (!state.usageError.isNullOrBlank()) {
@@ -239,13 +248,47 @@ fun UsageAccountDetailScreen(
                             }
                         }
 
-                        items(count = windows.size, key = { "win_${windows[it].first}" }) { idx ->
-                            WindowDetailCard(detail = windows[idx].second)
+                        if (isDesktop && windows.size > 1) {
+                            val pairs = windows.chunked(2)
+                            items(count = pairs.size, key = { "win_row_${pairs[it].first().first}" }) { rowIdx ->
+                                val pair = pairs[rowIdx]
+                                PcDesktopTwoColumnRow(
+                                    horizontalGap = 16.dp,
+                                    verticalGap = 16.dp,
+                                    left = { WindowDetailCard(detail = pair[0].second) },
+                                    right = {
+                                        if (pair.size > 1) {
+                                            WindowDetailCard(detail = pair[1].second)
+                                        }
+                                    },
+                                )
+                            }
+                        } else {
+                            items(count = windows.size, key = { "win_${windows[it].first}" }) { idx ->
+                                WindowDetailCard(detail = windows[idx].second)
+                            }
                         }
 
                         val kiroCredits = acc.kiro
+                        val accountInfoBlock: @Composable () -> Unit = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                PcSectionLabel(label = "Account info")
+                                PcCard {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        AccountKvRow("Status", statusLabel, valueColor = statusFg)
+                                        if (summary.providerKey == UsageProviderKey.CODEX && !acc.codex?.plan.isNullOrBlank()) {
+                                            AccountKvRow("Plan", acc.codex!!.plan!!)
+                                        }
+                                        AccountKvRow("Email", acc.email ?: "—")
+                                        AccountKvRow("Instance ID", acc.id, mono = true)
+                                        AccountKvRow("Last updated", UsageSummary.formatUpdatedAgo(state.usage?.ts, nowMs))
+                                    }
+                                }
+                            }
+                        }
+
                         if (summary.providerKey == UsageProviderKey.KIRO && kiroCredits != null) {
-                            item(key = "sec_kiro_credits") {
+                            val kiroCreditsBlock: @Composable () -> Unit = {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     PcSectionLabel(label = "Credits breakdown")
                                     PcCard {
@@ -273,8 +316,8 @@ fun UsageAccountDetailScreen(
                                 }
                             }
 
-                            if (kiroCredits.bonuses.isNotEmpty()) {
-                                item(key = "sec_kiro_bonuses") {
+                            val kiroBonusesBlock: (@Composable () -> Unit)? = if (kiroCredits.bonuses.isNotEmpty()) {
+                                {
                                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                         PcSectionLabel(label = "Active bonuses")
                                         PcCard {
@@ -308,24 +351,31 @@ fun UsageAccountDetailScreen(
                                         }
                                     }
                                 }
+                            } else {
+                                null
                             }
-                        }
 
-                        item(key = "sec_info") {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                PcSectionLabel(label = "Account info")
-                                PcCard {
-                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        AccountKvRow("Status", statusLabel, valueColor = statusFg)
-                                        if (summary.providerKey == UsageProviderKey.CODEX && !acc.codex?.plan.isNullOrBlank()) {
-                                            AccountKvRow("Plan", acc.codex!!.plan!!)
-                                        }
-                                        AccountKvRow("Email", acc.email ?: "—")
-                                        AccountKvRow("Instance ID", acc.id, mono = true)
-                                        AccountKvRow("Last updated", UsageSummary.formatUpdatedAgo(state.usage?.ts, nowMs))
-                                    }
+                            if (isDesktop) {
+                                item(key = "desktop_kiro_footer") {
+                                    PcDesktopTwoColumnRow(
+                                        horizontalGap = 16.dp,
+                                        verticalGap = 16.dp,
+                                        left = {
+                                            kiroCreditsBlock()
+                                            kiroBonusesBlock?.invoke()
+                                        },
+                                        right = { accountInfoBlock() },
+                                    )
                                 }
+                            } else {
+                                item(key = "sec_kiro_credits") { kiroCreditsBlock() }
+                                if (kiroBonusesBlock != null) {
+                                    item(key = "sec_kiro_bonuses") { kiroBonusesBlock() }
+                                }
+                                item(key = "sec_info") { accountInfoBlock() }
                             }
+                        } else {
+                            item(key = "sec_info") { accountInfoBlock() }
                         }
                     }
                 }

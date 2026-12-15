@@ -58,11 +58,13 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.neekhar.pccontrol.core.storage.ChatBusySendMode
 import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
+import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcBottomSheet
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcCard
 import com.neekhar.pccontrol.core.ui.PcConfirmDialog
+import com.neekhar.pccontrol.core.ui.PcDesktopTwoColumnRow
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcListCard
 import com.neekhar.pccontrol.core.ui.PcListRow
@@ -74,6 +76,8 @@ import com.neekhar.pccontrol.core.ui.PcSegmentOption
 import com.neekhar.pccontrol.core.ui.PcSegmentedControl
 import com.neekhar.pccontrol.core.ui.PcSwitch
 import com.neekhar.pccontrol.core.ui.ProviderBrandIcon
+import com.neekhar.pccontrol.core.ui.pcDesktopSegmentedWidth
+import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 
 private val FIVE_HOUR_THRESHOLDS = listOf(10, 15, 20, 25, 30, 40, 50)
 private val WEEKLY_THRESHOLDS = listOf(5, 10, 15, 20, 25, 30)
@@ -216,7 +220,378 @@ fun AgentSettingsScreen(
                 },
                 modifier = Modifier.fillMaxSize(),
             ) {
-                val sidePad = rememberAdaptiveHorizontalPadding(maxWidth = 920.dp)
+                val windowInfo = LocalPcWindowInfo.current
+                val isDesktop = windowInfo.isDesktopLayout
+                val sidePad = rememberAdaptiveHorizontalPadding(
+                    maxWidth = if (isDesktop) 1200.dp else 920.dp,
+                    wideContent = isDesktop,
+                )
+
+                val usageSectionContent: @Composable () -> Unit = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        PcSectionLabel(
+                            label = "AI usage",
+                            trailing = if (state.usageUpdating) {
+                                {
+                                    Text(
+                                        text = "updating…",
+                                        color = colors.textFaint,
+                                        style = type.micro,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                        )
+
+                        if (!state.usageError.isNullOrBlank()) {
+                            PcErrorBanner(message = state.usageError!!)
+                        }
+
+                        val usage = state.usage
+                        when {
+                            usage == null && state.usageLoading -> {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    UsageSkeletonCard(segments = 1)
+                                    UsageSkeletonCard(segments = 4)
+                                }
+                            }
+                            !usage?.accounts.isNullOrEmpty() -> {
+                                GroupedUsageSection(
+                                    accounts = usage!!.accounts,
+                                    onSelectAccount = { acc, winKey -> onOpenAccountDetail(acc.id, winKey) },
+                                    preferredProvider = preferredProvider,
+                                )
+                            }
+                            state.usageError == null -> {
+                                PcCard {
+                                    Text(text = "No accounts reported.", color = colors.textFaint, style = type.caption)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val activeProviderContent: @Composable () -> Unit = {
+                    when {
+                        isCodexSelected -> {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                PcSectionLabel(label = "Codex")
+                                CodexSettingsCard(
+                                    codex = codex,
+                                    codexModelLabel = codexModelLabel,
+                                    codexModelEfforts = codexModelObj?.efforts,
+                                    codexInst = codexInst,
+                                    saving = state.saving,
+                                    onOpenPicker = { activePicker = it },
+                                    onUpdateSettings = viewModel::updateSettings,
+                                )
+                            }
+                        }
+                        isKiroSelected -> {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                PcSectionLabel(label = "Kiro")
+                                KiroSettingsCard(
+                                    kiro = kiro,
+                                    kiroModelLabel = kiroModelLabel,
+                                    kiroModelEfforts = kiroModelObj?.efforts,
+                                    kiroInst = kiroInst,
+                                    saving = state.saving,
+                                    onOpenPicker = { activePicker = it },
+                                    onUpdateSettings = viewModel::updateSettings,
+                                )
+                            }
+                        }
+                        isGeminiSelected -> {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                PcSectionLabel(label = "Gemini")
+                                GeminiSettingsCard(
+                                    gemini = gemini,
+                                    geminiModelLabel = geminiModelLabel,
+                                    geminiInst = geminiInst,
+                                    saving = state.saving,
+                                    onOpenPicker = { activePicker = it },
+                                    onUpdateSettings = viewModel::updateSettings,
+                                )
+                            }
+                        }
+                        else -> {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                PcSectionLabel(label = "Claude")
+                                ClaudeSettingsCard(
+                                    claude = claude,
+                                    claudeModelLabel = claudeModelLabel,
+                                    showRestart = state.agentState?.engine == "claude",
+                                    saving = state.saving,
+                                    restartingClaude = state.restartingClaude,
+                                    onOpenPicker = { activePicker = it },
+                                    onUpdateSettings = viewModel::updateSettings,
+                                    onRequestRestart = { showRestartConfirm = true },
+                                )
+                            }
+                        }
+                    }
+                }
+
+                val inactiveProviders = listOf("claude", "gemini", "kiro", "codex").filter { it != state.selectedEngine }
+                val otherProvidersContent: @Composable () -> Unit = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        inactiveProviders.forEach { providerKey ->
+                            val isExpanded = providerKey in expandedOtherProviders
+                            val otherTitle = when (providerKey) {
+                                "claude" -> "Claude defaults"
+                                "kiro" -> "Kiro defaults"
+                                "codex" -> "Codex defaults"
+                                else -> "Gemini defaults"
+                            }
+                            val otherSubtitle = when (providerKey) {
+                                "claude" -> {
+                                    val effort = claude?.let { formatEffort(it.effort) } ?: "—"
+                                    "$claudeModelLabel · $effort"
+                                }
+                                "kiro" -> {
+                                    val acc = kiroInst?.label ?: kiro?.instanceId?.ifBlank { "—" } ?: "—"
+                                    "$kiroModelLabel · $acc"
+                                }
+                                "codex" -> {
+                                    val effort = codex?.let { formatEffort(it.reasoningEffort) } ?: "—"
+                                    "$codexModelLabel · $effort"
+                                }
+                                else -> {
+                                    val acc = geminiInst?.label ?: gemini?.instanceId?.ifBlank { "—" } ?: "—"
+                                    "$geminiModelLabel · $acc"
+                                }
+                            }
+
+                            PcListCard(modifier = Modifier.animateContentSize()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .pcHoverHighlight()
+                                        .clickable {
+                                            expandedOtherProviders = if (isExpanded) {
+                                                expandedOtherProviders - providerKey
+                                            } else {
+                                                expandedOtherProviders + providerKey
+                                            }
+                                        }
+                                        .defaultMinSize(minHeight = 56.dp)
+                                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                ) {
+                                    ProviderBrandIcon(
+                                        provider = providerKey,
+                                        tint = if (providerKey == "kiro" || providerKey == "codex") colors.textDim else Color.Unspecified,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(1.dp),
+                                    ) {
+                                        Text(
+                                            text = otherTitle,
+                                            color = colors.text,
+                                            style = type.cardTitle,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = otherSubtitle,
+                                            color = colors.textFaint,
+                                            style = type.caption,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Icon(
+                                        imageVector = if (isExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                        contentDescription = if (isExpanded) "Collapse" else "Expand",
+                                        tint = colors.textFaint,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+
+                                if (isExpanded) {
+                                    HorizontalDivider(
+                                        modifier = Modifier.padding(start = 52.dp),
+                                        color = colors.hairline,
+                                        thickness = 0.5.dp,
+                                    )
+                                    when (providerKey) {
+                                        "claude" -> ClaudeSettingsRows(
+                                            claude = claude,
+                                            claudeModelLabel = claudeModelLabel,
+                                            showRestart = state.agentState?.engine == "claude",
+                                            saving = state.saving,
+                                            restartingClaude = state.restartingClaude,
+                                            onOpenPicker = { activePicker = it },
+                                            onUpdateSettings = viewModel::updateSettings,
+                                            onRequestRestart = { showRestartConfirm = true },
+                                        )
+                                        "kiro" -> KiroSettingsRows(
+                                            kiro = kiro,
+                                            kiroModelLabel = kiroModelLabel,
+                                            kiroModelEfforts = kiroModelObj?.efforts,
+                                            kiroInst = kiroInst,
+                                            saving = state.saving,
+                                            onOpenPicker = { activePicker = it },
+                                            onUpdateSettings = viewModel::updateSettings,
+                                        )
+                                        "codex" -> CodexSettingsRows(
+                                            codex = codex,
+                                            codexModelLabel = codexModelLabel,
+                                            codexModelEfforts = codexModelObj?.efforts,
+                                            codexInst = codexInst,
+                                            saving = state.saving,
+                                            onOpenPicker = { activePicker = it },
+                                            onUpdateSettings = viewModel::updateSettings,
+                                        )
+                                        else -> GeminiSettingsRows(
+                                            gemini = gemini,
+                                            geminiModelLabel = geminiModelLabel,
+                                            geminiInst = geminiInst,
+                                            saving = state.saving,
+                                            onOpenPicker = { activePicker = it },
+                                            onUpdateSettings = viewModel::updateSettings,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val busySendModeContent: @Composable () -> Unit = {
+                    val busyModeOptions = remember {
+                        listOf(
+                            PcSegmentOption(id = ChatBusySendMode.QUEUE, label = ChatBusySendMode.QUEUE.label),
+                            PcSegmentOption(id = ChatBusySendMode.STEER, label = ChatBusySendMode.STEER.label),
+                        )
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        PcSectionLabel(label = "Send while busy")
+                        PcSegmentedControl(
+                            options = busyModeOptions,
+                            selected = state.busySendMode,
+                            onSelect = viewModel::setBusySendMode,
+                            modifier = Modifier.pcDesktopSegmentedWidth(320.dp),
+                        )
+                        Text(
+                            text = if (state.busySendMode == ChatBusySendMode.STEER) {
+                                "Tap Send to steer the active turn. Long-press Send to queue instead."
+                            } else {
+                                "Tap Send to queue behind the active turn. Long-press Send to steer instead."
+                            },
+                            color = colors.textFaint,
+                            style = type.caption,
+                            modifier = Modifier.padding(horizontal = 4.dp),
+                        )
+                    }
+                }
+
+                val alertsSectionContent: @Composable () -> Unit = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        PcSectionLabel(label = "Usage alerts")
+                        PcListCard {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .defaultMinSize(minHeight = 56.dp)
+                                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.NotificationsActive,
+                                    contentDescription = null,
+                                    tint = colors.textDim,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Text(
+                                    text = "Usage alerts",
+                                    color = colors.text,
+                                    style = type.cardTitle,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                PcSwitch(
+                                    checked = alerts?.enabled ?: true,
+                                    enabled = state.settings != null && !state.saving,
+                                    onCheckedChange = { v ->
+                                        viewModel.updateSettings(AgentSettingsPatch(usageAlerts = UsageAlertsPatch(enabled = v)))
+                                    },
+                                )
+                            }
+                            HorizontalDivider(
+                                modifier = Modifier.padding(start = 52.dp),
+                                color = colors.hairline,
+                                thickness = 0.5.dp,
+                            )
+                            PcListRow(
+                                icon = Icons.Rounded.HourglassBottom,
+                                title = "5-hour threshold",
+                                trailing = alerts?.let { "${it.fiveHourPct}% left" } ?: "—",
+                                showChevron = true,
+                                showDivider = true,
+                                onClick = if (alerts != null && !state.saving) {
+                                    {
+                                        activePicker = PickerRequest(
+                                            title = "5-hour alert threshold",
+                                            selectedId = alerts.fiveHourPct.toString(),
+                                            options = FIVE_HOUR_THRESHOLDS.map { pct ->
+                                                PickerOption(pct.toString(), "$pct% left", "Alert at ${100 - pct}% used")
+                                            },
+                                            onSelect = { id ->
+                                                id.toIntOrNull()?.let { pct ->
+                                                    viewModel.updateSettings(AgentSettingsPatch(usageAlerts = UsageAlertsPatch(fiveHourPct = pct)))
+                                                }
+                                            },
+                                        )
+                                    }
+                                } else null,
+                            )
+                            PcListRow(
+                                icon = Icons.Rounded.CalendarMonth,
+                                title = "Weekly threshold",
+                                trailing = alerts?.let { "${it.weeklyPct}% left" } ?: "—",
+                                showChevron = true,
+                                showDivider = false,
+                                onClick = if (alerts != null && !state.saving) {
+                                    {
+                                        activePicker = PickerRequest(
+                                            title = "Weekly alert threshold",
+                                            selectedId = alerts.weeklyPct.toString(),
+                                            options = WEEKLY_THRESHOLDS.map { pct ->
+                                                PickerOption(pct.toString(), "$pct% left", "Alert at ${100 - pct}% used")
+                                            },
+                                            onSelect = { id ->
+                                                id.toIntOrNull()?.let { pct ->
+                                                    viewModel.updateSettings(AgentSettingsPatch(usageAlerts = UsageAlertsPatch(weeklyPct = pct)))
+                                                }
+                                            },
+                                        )
+                                    }
+                                } else null,
+                            )
+                        }
+                    }
+                }
+
+                val convoResetContent: @Composable () -> Unit = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        PcSectionLabel(label = "Conversation")
+                        PcButton(
+                            label = "Start fresh",
+                            variant = PcButtonVariant.Subtle,
+                            busy = state.resetting,
+                            onClick = { showResetConfirm = true },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
@@ -233,6 +608,7 @@ fun AgentSettingsScreen(
                                     val chosen = harnessOptions.getOrNull(idx) ?: return@PcSegmentedControl
                                     viewModel.selectEngine(chosen.id)
                                 },
+                                modifier = Modifier.pcDesktopSegmentedWidth(460.dp),
                             )
                             if (state.isUnavailable) {
                                 Text(
@@ -247,379 +623,38 @@ fun AgentSettingsScreen(
                         }
                     }
 
-                    // ---- AI Usage (selected provider ordered first, unified quota rows) ----
-                    item(key = "usage_section") {
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            PcSectionLabel(
-                                label = "AI usage",
-                                trailing = if (state.usageUpdating) {
-                                    {
-                                        Text(
-                                            text = "updating…",
-                                            color = colors.textFaint,
-                                            style = type.micro,
-                                            maxLines = 1,
-                                            softWrap = false,
-                                        )
-                                    }
-                                } else {
-                                    null
-                                },
-                            )
-
-                            if (!state.usageError.isNullOrBlank()) {
-                                PcErrorBanner(message = state.usageError!!)
-                            }
-
-                            val usage = state.usage
-                            when {
-                                usage == null && state.usageLoading -> {
-                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        UsageSkeletonCard(segments = 1)
-                                        UsageSkeletonCard(segments = 4)
-                                    }
-                                }
-                                !usage?.accounts.isNullOrEmpty() -> {
-                                    GroupedUsageSection(
-                                        accounts = usage!!.accounts,
-                                        onSelectAccount = { acc, winKey -> onOpenAccountDetail(acc.id, winKey) },
-                                        preferredProvider = preferredProvider,
-                                    )
-                                }
-                                state.usageError == null -> {
-                                    PcCard {
-                                        Text(text = "No accounts reported.", color = colors.textFaint, style = type.caption)
-                                    }
-                                }
-                            }
-                        }
-                    }
-
                     if (!state.settingsError.isNullOrBlank()) {
                         item(key = "settings_err") {
                             PcErrorBanner(message = state.settingsError!!)
                         }
                     }
 
-                    // ---- Active provider settings in focus ----
-                    item(key = "section_active_provider") {
-                        when {
-                            isCodexSelected -> {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    PcSectionLabel(label = "Codex")
-                                    CodexSettingsCard(
-                                        codex = codex,
-                                        codexModelLabel = codexModelLabel,
-                                        codexModelEfforts = codexModelObj?.efforts,
-                                        codexInst = codexInst,
-                                        saving = state.saving,
-                                        onOpenPicker = { activePicker = it },
-                                        onUpdateSettings = viewModel::updateSettings,
-                                    )
-                                }
-                            }
-                            isKiroSelected -> {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    PcSectionLabel(label = "Kiro")
-                                    KiroSettingsCard(
-                                        kiro = kiro,
-                                        kiroModelLabel = kiroModelLabel,
-                                        kiroModelEfforts = kiroModelObj?.efforts,
-                                        kiroInst = kiroInst,
-                                        saving = state.saving,
-                                        onOpenPicker = { activePicker = it },
-                                        onUpdateSettings = viewModel::updateSettings,
-                                    )
-                                }
-                            }
-                            isGeminiSelected -> {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    PcSectionLabel(label = "Gemini")
-                                    GeminiSettingsCard(
-                                        gemini = gemini,
-                                        geminiModelLabel = geminiModelLabel,
-                                        geminiInst = geminiInst,
-                                        saving = state.saving,
-                                        onOpenPicker = { activePicker = it },
-                                        onUpdateSettings = viewModel::updateSettings,
-                                    )
-                                }
-                            }
-                            else -> {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    PcSectionLabel(label = "Claude")
-                                    ClaudeSettingsCard(
-                                        claude = claude,
-                                        claudeModelLabel = claudeModelLabel,
-                                        showRestart = state.agentState?.engine == "claude",
-                                        saving = state.saving,
-                                        restartingClaude = state.restartingClaude,
-                                        onOpenPicker = { activePicker = it },
-                                        onUpdateSettings = viewModel::updateSettings,
-                                        onRequestRestart = { showRestartConfirm = true },
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    // ---- Inactive provider settings collapsed cleanly to keep layout tight ----
-                    val inactiveProviders = listOf("claude", "gemini", "kiro", "codex").filter { it != state.selectedEngine }
-                    item(key = "section_other_providers") {
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            inactiveProviders.forEach { providerKey ->
-                                val isExpanded = providerKey in expandedOtherProviders
-                                val otherTitle = when (providerKey) {
-                                    "claude" -> "Claude defaults"
-                                    "kiro" -> "Kiro defaults"
-                                    "codex" -> "Codex defaults"
-                                    else -> "Gemini defaults"
-                                }
-                                val otherSubtitle = when (providerKey) {
-                                    "claude" -> {
-                                        val effort = claude?.let { formatEffort(it.effort) } ?: "—"
-                                        "$claudeModelLabel · $effort"
-                                    }
-                                    "kiro" -> {
-                                        val acc = kiroInst?.label ?: kiro?.instanceId?.ifBlank { "—" } ?: "—"
-                                        "$kiroModelLabel · $acc"
-                                    }
-                                    "codex" -> {
-                                        val effort = codex?.let { formatEffort(it.reasoningEffort) } ?: "—"
-                                        "$codexModelLabel · $effort"
-                                    }
-                                    else -> {
-                                        val acc = geminiInst?.label ?: gemini?.instanceId?.ifBlank { "—" } ?: "—"
-                                        "$geminiModelLabel · $acc"
-                                    }
-                                }
-
-                                PcListCard(modifier = Modifier.animateContentSize()) {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable {
-                                                expandedOtherProviders = if (isExpanded) {
-                                                    expandedOtherProviders - providerKey
-                                                } else {
-                                                    expandedOtherProviders + providerKey
-                                                }
-                                            }
-                                            .defaultMinSize(minHeight = 56.dp)
-                                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                                    ) {
-                                        ProviderBrandIcon(
-                                            provider = providerKey,
-                                            tint = if (providerKey == "kiro" || providerKey == "codex") colors.textDim else Color.Unspecified,
-                                            modifier = Modifier.size(20.dp),
-                                        )
-                                        Column(
-                                            modifier = Modifier.weight(1f),
-                                            verticalArrangement = Arrangement.spacedBy(1.dp),
-                                        ) {
-                                            Text(
-                                                text = otherTitle,
-                                                color = colors.text,
-                                                style = type.cardTitle,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                            Text(
-                                                text = otherSubtitle,
-                                                color = colors.textFaint,
-                                                style = type.caption,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                        Icon(
-                                            imageVector = if (isExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                            contentDescription = if (isExpanded) "Collapse" else "Expand",
-                                            tint = colors.textFaint,
-                                            modifier = Modifier.size(20.dp),
-                                        )
-                                    }
-
-                                    if (isExpanded) {
-                                        HorizontalDivider(
-                                            modifier = Modifier.padding(start = 52.dp),
-                                            color = colors.hairline,
-                                            thickness = 0.5.dp,
-                                        )
-                                        when (providerKey) {
-                                            "claude" -> ClaudeSettingsRows(
-                                                claude = claude,
-                                                claudeModelLabel = claudeModelLabel,
-                                                showRestart = state.agentState?.engine == "claude",
-                                                saving = state.saving,
-                                                restartingClaude = state.restartingClaude,
-                                                onOpenPicker = { activePicker = it },
-                                                onUpdateSettings = viewModel::updateSettings,
-                                                onRequestRestart = { showRestartConfirm = true },
-                                            )
-                                            "kiro" -> KiroSettingsRows(
-                                                kiro = kiro,
-                                                kiroModelLabel = kiroModelLabel,
-                                                kiroModelEfforts = kiroModelObj?.efforts,
-                                                kiroInst = kiroInst,
-                                                saving = state.saving,
-                                                onOpenPicker = { activePicker = it },
-                                                onUpdateSettings = viewModel::updateSettings,
-                                            )
-                                            "codex" -> CodexSettingsRows(
-                                                codex = codex,
-                                                codexModelLabel = codexModelLabel,
-                                                codexModelEfforts = codexModelObj?.efforts,
-                                                codexInst = codexInst,
-                                                saving = state.saving,
-                                                onOpenPicker = { activePicker = it },
-                                                onUpdateSettings = viewModel::updateSettings,
-                                            )
-                                            else -> GeminiSettingsRows(
-                                                gemini = gemini,
-                                                geminiModelLabel = geminiModelLabel,
-                                                geminiInst = geminiInst,
-                                                saving = state.saving,
-                                                onOpenPicker = { activePicker = it },
-                                                onUpdateSettings = viewModel::updateSettings,
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // ---- Chat send behavior while busy ----
-                    item(key = "section_busy_send_mode") {
-                        val busyModeOptions = remember {
-                            listOf(
-                                PcSegmentOption(id = ChatBusySendMode.QUEUE, label = ChatBusySendMode.QUEUE.label),
-                                PcSegmentOption(id = ChatBusySendMode.STEER, label = ChatBusySendMode.STEER.label),
-                            )
-                        }
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            PcSectionLabel(label = "Send while busy")
-                            PcSegmentedControl(
-                                options = busyModeOptions,
-                                selected = state.busySendMode,
-                                onSelect = viewModel::setBusySendMode,
-                            )
-                            Text(
-                                text = if (state.busySendMode == ChatBusySendMode.STEER) {
-                                    "Tap Send to steer the active turn. Long-press Send to queue instead."
-                                } else {
-                                    "Tap Send to queue behind the active turn. Long-press Send to steer instead."
+                    if (isDesktop) {
+                        item(key = "desktop_agent_columns") {
+                            PcDesktopTwoColumnRow(
+                                horizontalGap = 24.dp,
+                                verticalGap = 24.dp,
+                                leftWeight = 1.05f,
+                                rightWeight = 1f,
+                                left = {
+                                    usageSectionContent()
                                 },
-                                color = colors.textFaint,
-                                style = type.caption,
-                                modifier = Modifier.padding(horizontal = 4.dp),
+                                right = {
+                                    activeProviderContent()
+                                    otherProvidersContent()
+                                    busySendModeContent()
+                                    alertsSectionContent()
+                                    convoResetContent()
+                                },
                             )
                         }
-                    }
-
-                    // ---- Usage Alerts ----
-                    item(key = "section_alerts") {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            PcSectionLabel(label = "Usage alerts")
-                            PcListCard {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .defaultMinSize(minHeight = 56.dp)
-                                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.NotificationsActive,
-                                        contentDescription = null,
-                                        tint = colors.textDim,
-                                        modifier = Modifier.size(20.dp),
-                                    )
-                                    Text(
-                                        text = "Usage alerts",
-                                        color = colors.text,
-                                        style = type.cardTitle,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    PcSwitch(
-                                        checked = alerts?.enabled ?: true,
-                                        enabled = state.settings != null && !state.saving,
-                                        onCheckedChange = { v ->
-                                            viewModel.updateSettings(AgentSettingsPatch(usageAlerts = UsageAlertsPatch(enabled = v)))
-                                        },
-                                    )
-                                }
-                                HorizontalDivider(
-                                    modifier = Modifier.padding(start = 52.dp),
-                                    color = colors.hairline,
-                                    thickness = 0.5.dp,
-                                )
-                                PcListRow(
-                                    icon = Icons.Rounded.HourglassBottom,
-                                    title = "5-hour threshold",
-                                    trailing = alerts?.let { "${it.fiveHourPct}% left" } ?: "—",
-                                    showChevron = true,
-                                    showDivider = true,
-                                    onClick = if (alerts != null && !state.saving) {
-                                        {
-                                            activePicker = PickerRequest(
-                                                title = "5-hour alert threshold",
-                                                selectedId = alerts.fiveHourPct.toString(),
-                                                options = FIVE_HOUR_THRESHOLDS.map { pct ->
-                                                    PickerOption(pct.toString(), "$pct% left", "Alert at ${100 - pct}% used")
-                                                },
-                                                onSelect = { id ->
-                                                    id.toIntOrNull()?.let { pct ->
-                                                        viewModel.updateSettings(AgentSettingsPatch(usageAlerts = UsageAlertsPatch(fiveHourPct = pct)))
-                                                    }
-                                                },
-                                            )
-                                        }
-                                    } else null,
-                                )
-                                PcListRow(
-                                    icon = Icons.Rounded.CalendarMonth,
-                                    title = "Weekly threshold",
-                                    trailing = alerts?.let { "${it.weeklyPct}% left" } ?: "—",
-                                    showChevron = true,
-                                    showDivider = false,
-                                    onClick = if (alerts != null && !state.saving) {
-                                        {
-                                            activePicker = PickerRequest(
-                                                title = "Weekly alert threshold",
-                                                selectedId = alerts.weeklyPct.toString(),
-                                                options = WEEKLY_THRESHOLDS.map { pct ->
-                                                    PickerOption(pct.toString(), "$pct% left", "Alert at ${100 - pct}% used")
-                                                },
-                                                onSelect = { id ->
-                                                    id.toIntOrNull()?.let { pct ->
-                                                        viewModel.updateSettings(AgentSettingsPatch(usageAlerts = UsageAlertsPatch(weeklyPct = pct)))
-                                                    }
-                                                },
-                                            )
-                                        }
-                                    } else null,
-                                )
-                            }
-                        }
-                    }
-
-                    // ---- Conversation reset ----
-                    item(key = "section_convo") {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            PcSectionLabel(label = "Conversation")
-                            PcButton(
-                                label = "Start fresh",
-                                variant = PcButtonVariant.Subtle,
-                                busy = state.resetting,
-                                onClick = { showResetConfirm = true },
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
+                    } else {
+                        item(key = "usage_section") { usageSectionContent() }
+                        item(key = "section_active_provider") { activeProviderContent() }
+                        item(key = "section_other_providers") { otherProvidersContent() }
+                        item(key = "section_busy_send_mode") { busySendModeContent() }
+                        item(key = "section_alerts") { alertsSectionContent() }
+                        item(key = "section_convo") { convoResetContent() }
                     }
                 }
             }
@@ -669,6 +704,7 @@ fun AgentSettingsScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .pcHoverHighlight(enabled = !opt.disabled)
                                 .clickable(enabled = !opt.disabled) {
                                     picker.onSelect(opt.id)
                                     activePicker = null

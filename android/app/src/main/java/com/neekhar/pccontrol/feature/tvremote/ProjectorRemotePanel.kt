@@ -84,6 +84,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
@@ -101,6 +106,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.PcDimens
+import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcAnimatedVisibility
 import com.neekhar.pccontrol.core.ui.PcBannerVisibility
 import com.neekhar.pccontrol.core.ui.PcButton
@@ -109,12 +115,14 @@ import com.neekhar.pccontrol.core.ui.PcCard
 import com.neekhar.pccontrol.core.ui.PcCompactTextField
 import com.neekhar.pccontrol.core.ui.PcConfirmDialog
 import com.neekhar.pccontrol.core.ui.PcContentCrossfade
+import com.neekhar.pccontrol.core.ui.PcDesktopTwoColumnRow
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcMotion
 import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
 import com.neekhar.pccontrol.core.ui.PcStatusDot
 import com.neekhar.pccontrol.core.ui.PcTone
+import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import com.neekhar.pccontrol.core.ui.pcPointerHand
 import com.neekhar.pccontrol.core.ui.pcPressScale
 import com.neekhar.pccontrol.core.ui.rememberReducedMotion
@@ -167,11 +175,14 @@ fun ProjectorRemotePanel(
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalPcColors.current
+    val windowInfo = LocalPcWindowInfo.current
+    val useDesktopConsole = windowInfo.isDesktopLayout
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     var showKeyboard by remember { mutableStateOf(false) }
     var prevImeActive by remember { mutableStateOf(false) }
     var textInput by remember { mutableStateOf("") }
+    var desktopTextFocused by remember { mutableStateOf(false) }
     var pinInput by remember { mutableStateOf("") }
     var showUnpairDialog by remember { mutableStateOf(false) }
     var firstTrackpadUse by rememberSaveable { mutableStateOf(true) }
@@ -218,7 +229,48 @@ fun ProjectorRemotePanel(
     }
 
     Column(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .then(
+                if (useDesktopConsole && paired && !desktopTextFocused) {
+                    Modifier.onPreviewKeyEvent { event ->
+                        if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                        when (event.key) {
+                            Key.DirectionUp -> {
+                                onSendKey("DPAD_UP", "SHORT")
+                                true
+                            }
+                            Key.DirectionDown -> {
+                                onSendKey("DPAD_DOWN", "SHORT")
+                                true
+                            }
+                            Key.DirectionLeft -> {
+                                onSendKey("DPAD_LEFT", "SHORT")
+                                true
+                            }
+                            Key.DirectionRight -> {
+                                onSendKey("DPAD_RIGHT", "SHORT")
+                                true
+                            }
+                            Key.Enter, Key.NumPadEnter -> {
+                                onSendKey("DPAD_CENTER", "SHORT")
+                                true
+                            }
+                            Key.Backspace -> {
+                                onSendKey("BACK", "SHORT")
+                                true
+                            }
+                            Key.MoveHome -> {
+                                onSendKey("HOME", "SHORT")
+                                true
+                            }
+                            else -> false
+                        }
+                    }
+                } else {
+                    Modifier
+                },
+            ),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         PcBannerVisibility(
@@ -259,136 +311,178 @@ fun ProjectorRemotePanel(
             )
         }
 
-        // 2. Tactile D-pad or Trackpad surface (with inline top-right mode toggle)
-        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-            val surfaceSize = maxWidth.coerceAtMost(300.dp)
-            PcContentCrossfade(
-                targetState = inputMode,
-                label = "projectorInputModeCrossfade",
-            ) { mode ->
-                if (mode == ProjectorRemoteInputMode.DPAD) {
-                    ProjectorDpadSurface(
-                        diameter = surfaceSize,
-                        onSendKey = onSendKey,
-                        onSwitchToTrackpad = { onSelectInputMode(ProjectorRemoteInputMode.TRACKPAD) },
-                    )
-                } else {
-                    ProjectorTrackpadCard(
-                        height = surfaceSize,
-                        showHint = paired && firstTrackpadUse,
-                        onFirstUse = { firstTrackpadUse = false },
-                        onSendKey = onSendKey,
-                        onSwitchToDpad = { onSelectInputMode(ProjectorRemoteInputMode.DPAD) },
-                    )
-                }
-            }
-        }
-
-        // 4. Navigation & Hardware Controls
-        ProjectorHardwareRow(
-            projectorIsOn = projectorIsOn || remoteStatus?.isOn == true,
-            projectorPowerBusy = projectorPowerBusy,
-            isMuted = remoteStatus?.muted == true,
-            keyboardOpen = showKeyboard,
-            onSendKey = onSendKey,
-            onTogglePower = onTogglePower,
-            onToggleKeyboard = { showKeyboard = !showKeyboard },
-        )
-
-        // 5. Expandable Phone Keyboard bar
-        PcAnimatedVisibility(
-            visible = showKeyboard,
-            label = "projectorKeyboardBar",
-        ) {
-            ProjectorKeyboardBar(
-                value = textInput,
-                sending = sendingText,
-                placeholder = remoteStatus?.imeHint?.takeIf { it.isNotBlank() } ?: "Type into TV search box…",
-                onValueChange = { textInput = it },
-                onSendText = {
-                    val toSend = textInput
-                    if (toSend.isNotEmpty()) {
-                        onSendText(toSend) {
-                            textInput = ""
-                            showKeyboard = false
-                        }
-                    }
-                },
-            )
-        }
-
-        // 6. Quick App Launcher Tiles
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            PcSectionLabel(label = "Apps")
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                val activePkg = remoteStatus?.currentApp?.trim()?.lowercase()
-                QUICK_LAUNCH_APPS.forEach { app ->
-                    val isActive = activePkg != null && app.packages.any { it.equals(activePkg, ignoreCase = true) }
-                    val isLaunching = launchingApp == app.id
-                    val appInteraction = remember(app.id) { MutableInteractionSource() }
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .pcPressScale(
-                                interactionSource = appInteraction,
-                                pressedScale = 0.96f,
-                                enabled = launchingApp == null,
-                            )
-                            .height(48.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(colors.surface)
-                            .pcPointerHand()
-                            .clickable(
-                                enabled = launchingApp == null,
-                                role = Role.Button,
-                                interactionSource = appInteraction,
-                                indication = ripple(),
-                            ) {
-                                onLaunchApp(app.id)
-                            }
-                            .padding(horizontal = 14.dp),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (isLaunching) {
-                            CircularProgressIndicator(
-                                color = colors.accent,
-                                strokeWidth = 1.75.dp,
-                                modifier = Modifier.size(15.dp),
+        PcDesktopTwoColumnRow(
+            useTwoColumns = useDesktopConsole,
+            leftWeight = 1f,
+            rightWeight = 1.15f,
+            horizontalGap = 24.dp,
+            verticalGap = 16.dp,
+            left = {
+                // 2. Tactile D-pad or Trackpad surface (with inline top-right mode toggle)
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                    val surfaceSize = maxWidth.coerceAtMost(300.dp)
+                    PcContentCrossfade(
+                        targetState = inputMode,
+                        label = "projectorInputModeCrossfade",
+                    ) { mode ->
+                        if (mode == ProjectorRemoteInputMode.DPAD) {
+                            ProjectorDpadSurface(
+                                diameter = surfaceSize,
+                                onSendKey = onSendKey,
+                                onSwitchToTrackpad = { onSelectInputMode(ProjectorRemoteInputMode.TRACKPAD) },
                             )
                         } else {
-                            if (isActive) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(colors.accent),
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                            }
-                            Icon(
-                                imageVector = app.icon,
-                                contentDescription = app.label,
-                                tint = colors.textDim,
-                                modifier = Modifier.size(17.dp),
+                            ProjectorTrackpadCard(
+                                height = surfaceSize,
+                                showHint = paired && firstTrackpadUse,
+                                onFirstUse = { firstTrackpadUse = false },
+                                onSendKey = onSendKey,
+                                onSwitchToDpad = { onSelectInputMode(ProjectorRemoteInputMode.DPAD) },
                             )
                         }
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = app.label,
-                            color = if (isActive) colors.text else colors.textDim,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                    }
+                }
+                if (useDesktopConsole && paired) {
+                    Text(
+                        text = "Keyboard: Arrow keys · Enter · Backspace",
+                        color = colors.textFaint,
+                        fontSize = 12.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            right = {
+                // 4. Navigation & Hardware Controls
+                ProjectorHardwareRow(
+                    projectorIsOn = projectorIsOn || remoteStatus?.isOn == true,
+                    projectorPowerBusy = projectorPowerBusy,
+                    isMuted = remoteStatus?.muted == true,
+                    keyboardOpen = showKeyboard || useDesktopConsole,
+                    onSendKey = onSendKey,
+                    onTogglePower = onTogglePower,
+                    onToggleKeyboard = { showKeyboard = !showKeyboard },
+                )
+
+                // 5. Keyboard bar (always available on desktop; expandable on phone)
+                if (useDesktopConsole) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onFocusChanged { desktopTextFocused = it.hasFocus },
+                    ) {
+                        ProjectorKeyboardBar(
+                            value = textInput,
+                            sending = sendingText,
+                            placeholder = remoteStatus?.imeHint?.takeIf { it.isNotBlank() } ?: "Send text to TV…",
+                            onValueChange = { textInput = it },
+                            onSendText = {
+                                val toSend = textInput
+                                if (toSend.isNotEmpty()) {
+                                    onSendText(toSend) {
+                                        textInput = ""
+                                    }
+                                }
+                            },
+                        )
+                    }
+                } else {
+                    PcAnimatedVisibility(
+                        visible = showKeyboard,
+                        label = "projectorKeyboardBar",
+                    ) {
+                        ProjectorKeyboardBar(
+                            value = textInput,
+                            sending = sendingText,
+                            placeholder = remoteStatus?.imeHint?.takeIf { it.isNotBlank() } ?: "Type into TV search box…",
+                            onValueChange = { textInput = it },
+                            onSendText = {
+                                val toSend = textInput
+                                if (toSend.isNotEmpty()) {
+                                    onSendText(toSend) {
+                                        textInput = ""
+                                        showKeyboard = false
+                                    }
+                                }
+                            },
                         )
                     }
                 }
-            }
-        }
+
+                // 6. Quick App Launcher Tiles
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PcSectionLabel(label = "Apps")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        val activePkg = remoteStatus?.currentApp?.trim()?.lowercase()
+                        QUICK_LAUNCH_APPS.forEach { app ->
+                            val isActive = activePkg != null && app.packages.any { it.equals(activePkg, ignoreCase = true) }
+                            val isLaunching = launchingApp == app.id
+                            val appInteraction = remember(app.id) { MutableInteractionSource() }
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .pcPressScale(
+                                        interactionSource = appInteraction,
+                                        pressedScale = 0.96f,
+                                        enabled = launchingApp == null,
+                                    )
+                                    .height(48.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(colors.surface)
+                                    .pcHoverHighlight(enabled = launchingApp == null, interactionSource = appInteraction)
+                                    .clickable(
+                                        enabled = launchingApp == null,
+                                        role = Role.Button,
+                                        interactionSource = appInteraction,
+                                        indication = ripple(),
+                                    ) {
+                                        onLaunchApp(app.id)
+                                    }
+                                    .padding(horizontal = 14.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (isLaunching) {
+                                    CircularProgressIndicator(
+                                        color = colors.accent,
+                                        strokeWidth = 1.75.dp,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                } else {
+                                    if (isActive) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(6.dp)
+                                                .clip(CircleShape)
+                                                .background(colors.accent),
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                    }
+                                    Icon(
+                                        imageVector = app.icon,
+                                        contentDescription = app.label,
+                                        tint = colors.textDim,
+                                        modifier = Modifier.size(17.dp),
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = app.label,
+                                    color = if (isActive) colors.text else colors.textDim,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+        )
     }
 }
 

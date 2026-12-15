@@ -80,6 +80,14 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
@@ -597,6 +605,9 @@ fun PcAppShell(
                                 tvRemoteViewModel = tvRemoteViewModel,
                                 onOpenTvRemote = { nav.navigate(PcRoute.TvRemote) { launchSingleTop = true } },
                                 embeddedInPane = true,
+                                onExpandFullScreen = {
+                                    nav.navigate(PcRoute.SeerrDetail(mediaType = mediaType, id = id))
+                                },
                                 onPlayOnPhoneVersion = { jfId, tmdbId, mType, season, episode, preferOffline, mediaSourceId ->
                                     nav.navigate(
                                         PcRoute.WatchPlayer(
@@ -638,6 +649,9 @@ fun PcAppShell(
                                     onSelectMedia(nextType, nextId, nextSeed)
                                 },
                                 embeddedInPane = true,
+                                onExpandFullScreen = {
+                                    nav.navigate(PcRoute.SeerrPerson(id = personId))
+                                },
                             )
                         }
                     },
@@ -966,7 +980,43 @@ fun PcAppShell(
         Row(
             modifier = modifier
                 .fillMaxSize()
-                .background(colors.bg),
+                .background(colors.bg)
+                .then(
+                    if (!windowInfo.isCompact && !isOnWatchPlayer) {
+                        Modifier.onPreviewKeyEvent { event ->
+                            if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                            when {
+                                event.isCtrlPressed && !event.isAltPressed && !event.isShiftPressed -> {
+                                    val tabIndex = when (event.key) {
+                                        Key.One -> 0
+                                        Key.Two -> 1
+                                        Key.Three -> 2
+                                        Key.Four -> 3
+                                        Key.Five -> 4
+                                        else -> null
+                                    }
+                                    val tab = tabIndex?.let { PcBottomTab.entries.getOrNull(it) }
+                                    if (tab != null) {
+                                        navController.navigateToTopTab(tab.route)
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                event.isAltPressed && !event.isCtrlPressed && event.key == Key.DirectionLeft -> {
+                                    if (currentDestination.isDrillInDestination()) {
+                                        navController.popBackStack()
+                                    } else {
+                                        false
+                                    }
+                                }
+                                else -> false
+                            }
+                        }
+                    } else {
+                        Modifier
+                    },
+                ),
         ) {
             if (showNavRail) {
                 PcNavigationRail(

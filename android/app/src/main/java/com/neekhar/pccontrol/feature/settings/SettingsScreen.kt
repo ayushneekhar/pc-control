@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BugReport
@@ -74,16 +75,19 @@ import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.MonoTextStyle
 import com.neekhar.pccontrol.core.theme.tabular
 import com.neekhar.pccontrol.feature.home.CatCamState
+import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcBottomSheet
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcConfirmDialog
+import com.neekhar.pccontrol.core.ui.PcDesktopTwoColumnRow
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcListCard
 import com.neekhar.pccontrol.core.ui.PcListRow
 import com.neekhar.pccontrol.core.ui.PcScaffold
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
 import com.neekhar.pccontrol.core.ui.PcSwitch
+import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 import com.neekhar.pccontrol.feature.root.RootViewModel
 
@@ -130,10 +134,12 @@ fun SettingsScreen(
         }
     }
 
+    val windowInfo = LocalPcWindowInfo.current
+    val isDesktop = windowInfo.isDesktopLayout
     val listState = rememberLazyListState()
-    LaunchedEffect(focusPcControls) {
+    LaunchedEffect(focusPcControls, isDesktop) {
         if (focusPcControls) {
-            listState.scrollToItem(2) // PC controls follows Connection and Agent.
+            listState.scrollToItem(if (isDesktop) 0 else 2) // PC controls follows Connection and Agent on mobile.
             onControlsFocused()
         }
     }
@@ -144,8 +150,201 @@ fun SettingsScreen(
         applyNavigationBarPadding = false,
     ) { innerPadding ->
         val topPad = innerPadding.calculateTopPadding()
-        val sidePad = rememberAdaptiveHorizontalPadding(maxWidth = 840.dp)
+        val sidePad = rememberAdaptiveHorizontalPadding(
+            maxWidth = if (isDesktop) 1160.dp else 840.dp,
+            wideContent = isDesktop,
+        )
         val pullState = rememberPullToRefreshState()
+
+        val connectionSection: @Composable () -> Unit = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                PcSectionLabel(label = "Connection")
+                PcListCard {
+                    PcListRow(
+                        icon = Icons.Rounded.Dns,
+                        title = state.serverInfo?.host?.takeIf { it.isNotBlank() }
+                            ?: connectionHostSummary(state.serverInfo, state.savedServerUrl),
+                        subtitle = if (state.connectionError.isNullOrBlank()) state.activeTransport.label
+                            else "Offline · ${state.connectionError}",
+                        onClick = openConnection,
+                    )
+                    PcListRow(
+                        icon = Icons.Rounded.Visibility,
+                        title = "Capture rules",
+                        subtitle = "Proxy capture & website rewrites",
+                        showDivider = false,
+                        onClick = onOpenAgentView,
+                    )
+                }
+            }
+        }
+
+        val agentSection: @Composable () -> Unit = {
+            val agentSub = state.agentSummary?.let { a ->
+                val name = when (a.engine) {
+                    "gemini" -> "Gemini"
+                    "kiro" -> "Kiro"
+                    "codex" -> "Codex"
+                    else -> "Claude"
+                }
+                val active = when (a.engine) {
+                    "gemini" -> a.geminiActive
+                    "kiro" -> a.kiroActive
+                    "codex" -> a.codexActive
+                    else -> a.claudeActive
+                }
+                when {
+                    !a.available -> "Unavailable"
+                    a.switching -> "$name · Switching…"
+                    else -> "$name · ${if (active) "Running" else "Stopped"}"
+                }
+            } ?: "Harness, models & AI usage"
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                PcSectionLabel(label = "Agent")
+                PcListCard {
+                    PcListRow(
+                        icon = Icons.Rounded.SmartToy,
+                        title = "Agent settings",
+                        subtitle = agentSub,
+                        showDivider = onOpenMcpServers != null,
+                        onClick = onOpenAgentSettings,
+                    )
+                    if (onOpenMcpServers != null) {
+                        PcListRow(
+                            icon = Icons.Rounded.Extension,
+                            title = "MCP Servers",
+                            subtitleContent = {
+                                Text(
+                                    text = mcpSummary ?: "Tools agents can use",
+                                    color = colors.textFaint,
+                                    style = LocalPcType.current.caption.tabular(),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                            showChevron = true,
+                            showDivider = false,
+                            onClick = onOpenMcpServers,
+                        )
+                    }
+                }
+            }
+        }
+
+        val pcControlsSection: @Composable () -> Unit = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                PcSectionLabel(label = "PC controls")
+                PcListCard {
+                    val root by rootViewModel.uiState.collectAsState()
+                    PcListRow(
+                        icon = Icons.Rounded.Shield,
+                        title = "Root approvals",
+                        subtitle = root.enrollment.label,
+                        onClick = onOpenRootApprovals,
+                    )
+                    KeyringListRow(
+                        status = state.keyringStatus,
+                        vaultSupported = state.keyringVaultSupported,
+                        hasSaved = state.keyringHasSaved,
+                        busy = state.keyringBusy,
+                        error = state.keyringError,
+                        notice = state.keyringNotice,
+                        onUnlock = viewModel::unlockKeyringWithBiometricsOrPrompt,
+                        onSavePassword = viewModel::openKeyringSaveSheet,
+                        onForget = { showForgetConfirm = true },
+                        onDismissNotice = viewModel::clearKeyringFeedback,
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(start = 52.dp), color = colors.hairline)
+                    VpnListRow(
+                        state = state.vpnState,
+                        pending = state.vpnPending,
+                        busy = state.vpnBusy,
+                        error = state.vpnError,
+                        onToggle = viewModel::toggleVpn,
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.padding(start = 52.dp),
+                        color = colors.hairline,
+                        thickness = 0.5.dp,
+                    )
+                    KeyboardLockListRow(
+                        state = state.kbdLockState,
+                        pending = state.kbdLockPending,
+                        busy = state.kbdLockBusy,
+                        error = state.kbdLockError,
+                        onToggle = viewModel::toggleKbdLock,
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.padding(start = 52.dp),
+                        color = colors.hairline,
+                        thickness = 0.5.dp,
+                    )
+                    CatCamsListRow(
+                        state = state.catCamState,
+                        pending = state.catCamPending,
+                        busy = state.catCamBusy,
+                        error = state.catCamError,
+                        onToggle = viewModel::toggleCatCam,
+                    )
+                }
+            }
+        }
+
+        val appSection: @Composable () -> Unit = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                PcSectionLabel(label = "App")
+                PcListCard {
+                    PcListRow(
+                        icon = Icons.Rounded.DarkMode,
+                        title = "Theme",
+                        trailing = state.themeMode.label,
+                        showChevron = true,
+                        showDivider = true,
+                        onClick = { showThemeSheet = true },
+                    )
+                    AppUpdatesListRow(
+                        currentVersionName = state.currentVersionName,
+                        currentVersionCode = state.currentVersionCode,
+                        latestRelease = state.latestRelease,
+                        hasNewer = state.hasNewerApk,
+                        checking = state.updateChecking,
+                        error = state.updateError,
+                        apkUpdateState = state.apkUpdateState,
+                        onCheck = viewModel::checkForApkUpdate,
+                        onDownloadInstall = viewModel::installLatestApk,
+                    )
+                }
+            }
+        }
+
+        val notificationsSection: @Composable () -> Unit = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                NotificationRoutingCard(
+                    settings = state.notifSettings,
+                    expanded = state.notifExpanded,
+                    error = state.notifError,
+                    onToggleExpand = viewModel::toggleNotifExpanded,
+                    onToggleMaster = viewModel::setNotifMaster,
+                    onToggleCategory = viewModel::setNotifCategory,
+                )
+            }
+        }
+
+        val diagnosticsSection: @Composable () -> Unit = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                DiagnosticsListCard(
+                    fcm = state.fcmDiagnostics,
+                    serverRegistered = state.fcmServerRegistered,
+                    checking = state.fcmChecking,
+                    crashCount = state.crashReports.size,
+                    onRetryPush = viewModel::retryPushRegistration,
+                    onOpenNotifSettings = viewModel::openNotificationSettings,
+                    onOpenCrashViewer = { viewModel.setCrashViewerVisible(true) },
+                )
+            }
+        }
+
         PullToRefreshBox(
             isRefreshing = state.isRefreshing,
             onRefresh = {
@@ -172,197 +371,30 @@ fun SettingsScreen(
                 contentPadding = PaddingValues(start = sidePad, end = sidePad, top = topPad, bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(24.dp),
             ) {
-                item(key = "section_connection") {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        PcSectionLabel(label = "Connection")
-                        PcListCard {
-                            PcListRow(
-                                icon = Icons.Rounded.Dns,
-                                title = state.serverInfo?.host?.takeIf { it.isNotBlank() }
-                                    ?: connectionHostSummary(state.serverInfo, state.savedServerUrl),
-                                subtitle = if (state.connectionError.isNullOrBlank()) state.activeTransport.label
-                                    else "Offline · ${state.connectionError}",
-                                onClick = openConnection,
-                            )
-                            PcListRow(
-                                icon = Icons.Rounded.Visibility,
-                                title = "Capture rules",
-                                subtitle = "Proxy capture & website rewrites",
-                                showDivider = false,
-                                onClick = onOpenAgentView,
-                            )
-                        }
-                    }
-                }
-
-                // ---- Agent ----
-                item(key = "section_agent") {
-                    val agentSub = state.agentSummary?.let { a ->
-                        val name = when (a.engine) {
-                            "gemini" -> "Gemini"
-                            "kiro" -> "Kiro"
-                            "codex" -> "Codex"
-                            else -> "Claude"
-                        }
-                        val active = when (a.engine) {
-                            "gemini" -> a.geminiActive
-                            "kiro" -> a.kiroActive
-                            "codex" -> a.codexActive
-                            else -> a.claudeActive
-                        }
-                        when {
-                            !a.available -> "Unavailable"
-                            a.switching -> "$name · Switching…"
-                            else -> "$name · ${if (active) "Running" else "Stopped"}"
-                        }
-                    } ?: "Harness, models & AI usage"
-
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        PcSectionLabel(label = "Agent")
-                        PcListCard {
-                            PcListRow(
-                                icon = Icons.Rounded.SmartToy,
-                                title = "Agent settings",
-                                subtitle = agentSub,
-                                showDivider = onOpenMcpServers != null,
-                                onClick = onOpenAgentSettings,
-                            )
-                            if (onOpenMcpServers != null) {
-                                PcListRow(
-                                    icon = Icons.Rounded.Extension,
-                                    title = "MCP Servers",
-                                    subtitleContent = {
-                                        Text(
-                                            text = mcpSummary ?: "Tools agents can use",
-                                            color = colors.textFaint,
-                                            style = LocalPcType.current.caption.tabular(),
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    },
-                                    showChevron = true,
-                                    showDivider = false,
-                                    onClick = onOpenMcpServers,
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // ---- PC Controls (single grouped PcListCard) ----
-                item(key = "section_pc_controls") {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        PcSectionLabel(label = "PC controls")
-                        PcListCard {
-                            val root by rootViewModel.uiState.collectAsState()
-                            PcListRow(
-                                icon = Icons.Rounded.Shield,
-                                title = "Root approvals",
-                                subtitle = root.enrollment.label,
-                                onClick = onOpenRootApprovals,
-                            )
-                            KeyringListRow(
-                                status = state.keyringStatus,
-                                vaultSupported = state.keyringVaultSupported,
-                                hasSaved = state.keyringHasSaved,
-                                busy = state.keyringBusy,
-                                error = state.keyringError,
-                                notice = state.keyringNotice,
-                                onUnlock = viewModel::unlockKeyringWithBiometricsOrPrompt,
-                                onSavePassword = viewModel::openKeyringSaveSheet,
-                                onForget = { showForgetConfirm = true },
-                                onDismissNotice = viewModel::clearKeyringFeedback,
-                            )
-                            HorizontalDivider(modifier = Modifier.padding(start = 52.dp), color = colors.hairline)
-                            VpnListRow(
-                                state = state.vpnState,
-                                pending = state.vpnPending,
-                                busy = state.vpnBusy,
-                                error = state.vpnError,
-                                onToggle = viewModel::toggleVpn,
-                            )
-                            HorizontalDivider(
-                                modifier = Modifier.padding(start = 52.dp),
-                                color = colors.hairline,
-                                thickness = 0.5.dp,
-                            )
-                            KeyboardLockListRow(
-                                state = state.kbdLockState,
-                                pending = state.kbdLockPending,
-                                busy = state.kbdLockBusy,
-                                error = state.kbdLockError,
-                                onToggle = viewModel::toggleKbdLock,
-                            )
-                            HorizontalDivider(
-                                modifier = Modifier.padding(start = 52.dp),
-                                color = colors.hairline,
-                                thickness = 0.5.dp,
-                            )
-                            CatCamsListRow(
-                                state = state.catCamState,
-                                pending = state.catCamPending,
-                                busy = state.catCamBusy,
-                                error = state.catCamError,
-                                onToggle = viewModel::toggleCatCam,
-                            )
-                        }
-                    }
-                }
-
-                item(key = "section_app") {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        PcSectionLabel(label = "App")
-                        PcListCard {
-                            PcListRow(
-                                icon = Icons.Rounded.DarkMode,
-                                title = "Theme",
-                                trailing = state.themeMode.label,
-                                showChevron = true,
-                                showDivider = true,
-                                onClick = { showThemeSheet = true },
-                            )
-                            AppUpdatesListRow(
-                                currentVersionName = state.currentVersionName,
-                                currentVersionCode = state.currentVersionCode,
-                                latestRelease = state.latestRelease,
-                                hasNewer = state.hasNewerApk,
-                                checking = state.updateChecking,
-                                error = state.updateError,
-                                apkUpdateState = state.apkUpdateState,
-                                onCheck = viewModel::checkForApkUpdate,
-                                onDownloadInstall = viewModel::installLatestApk,
-                            )
-                        }
-                    }
-                }
-
-                // ---- Notifications (compact 2-column check table) ----
-                item(key = "section_notifications") {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        NotificationRoutingCard(
-                            settings = state.notifSettings,
-                            expanded = state.notifExpanded,
-                            error = state.notifError,
-                            onToggleExpand = viewModel::toggleNotifExpanded,
-                            onToggleMaster = viewModel::setNotifMaster,
-                            onToggleCategory = viewModel::setNotifCategory,
+                if (isDesktop) {
+                    item(key = "desktop_settings_grid") {
+                        PcDesktopTwoColumnRow(
+                            horizontalGap = 24.dp,
+                            verticalGap = 24.dp,
+                            left = {
+                                connectionSection()
+                                agentSection()
+                                pcControlsSection()
+                            },
+                            right = {
+                                appSection()
+                                notificationsSection()
+                                diagnosticsSection()
+                            },
                         )
                     }
-                }
-
-                // ---- Diagnostics ----
-                item(key = "section_diagnostics") {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        DiagnosticsListCard(
-                            fcm = state.fcmDiagnostics,
-                            serverRegistered = state.fcmServerRegistered,
-                            checking = state.fcmChecking,
-                            crashCount = state.crashReports.size,
-                            onRetryPush = viewModel::retryPushRegistration,
-                            onOpenNotifSettings = viewModel::openNotificationSettings,
-                            onOpenCrashViewer = { viewModel.setCrashViewerVisible(true) },
-                        )
-                    }
+                } else {
+                    item(key = "section_connection") { connectionSection() }
+                    item(key = "section_agent") { agentSection() }
+                    item(key = "section_pc_controls") { pcControlsSection() }
+                    item(key = "section_app") { appSection() }
+                    item(key = "section_notifications") { notificationsSection() }
+                    item(key = "section_diagnostics") { diagnosticsSection() }
                 }
             }
         }
@@ -831,6 +863,7 @@ private fun NotificationRoutingCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .pcHoverHighlight()
                 .clickable(onClick = onToggleExpand)
                 .defaultMinSize(minHeight = 56.dp)
                 .padding(horizontal = 16.dp, vertical = 10.dp),
@@ -1001,6 +1034,7 @@ private fun CompactCheckToggle(
         modifier = Modifier
             .size(36.dp)
             .clip(RoundedCornerShape(8.dp))
+            .pcHoverHighlight()
             .clickable(role = Role.Checkbox, onClick = onToggle),
         contentAlignment = Alignment.Center,
     ) {
@@ -1293,6 +1327,7 @@ private fun ThemePickerSheet(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .pcHoverHighlight()
                         .clickable { onSelect(mode) }
                         .defaultMinSize(minHeight = 52.dp)
                         .padding(horizontal = 16.dp, vertical = 12.dp),
@@ -1389,11 +1424,13 @@ private fun CrashReportsSheetContent(
                         color = colors.textFaint,
                         style = type.caption.tabular(),
                     )
-                    Text(
-                        text = entry.stackTrace.take(1500),
-                        color = colors.textDim,
-                        style = MonoTextStyle,
-                    )
+                    SelectionContainer {
+                        Text(
+                            text = entry.stackTrace.take(1500),
+                            color = colors.textDim,
+                            style = MonoTextStyle,
+                        )
+                    }
                 }
             }
         }

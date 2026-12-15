@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -63,6 +64,11 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -75,10 +81,16 @@ import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.MonoTextStyle
 import com.neekhar.pccontrol.core.theme.PcDimens
 import com.neekhar.pccontrol.core.theme.TabularNumStyle
+import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcBrandIcons
 import com.neekhar.pccontrol.core.ui.PcCard
+import com.neekhar.pccontrol.core.ui.PcDesktopHorizontalCarousel
+import com.neekhar.pccontrol.core.ui.PcDesktopTwoColumnRow
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcTone
+import com.neekhar.pccontrol.core.ui.pcHorizontalWheelScroll
+import com.neekhar.pccontrol.core.ui.pcHoverHighlight
+import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import java.text.SimpleDateFormat
@@ -117,6 +129,7 @@ fun ReplayTab(
 ) {
     val colors = LocalPcColors.current
     val context = LocalContext.current
+    val windowInfo = LocalPcWindowInfo.current
     val scope = rememberCoroutineScope()
 
     val engine = remember(dataSource, hevcOk) {
@@ -203,7 +216,39 @@ fun ReplayTab(
         Box(
             modifier = modifier
                 .fillMaxSize()
-                .background(colors.media),
+                .background(colors.media)
+                .then(
+                    if (!isInPip) {
+                        Modifier.onPreviewKeyEvent { event ->
+                            if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                            when (event.key) {
+                                Key.Escape -> {
+                                    onToggleFullscreen()
+                                    true
+                                }
+                                Key.Spacebar -> {
+                                    engine.togglePlay()
+                                    true
+                                }
+                                Key.DirectionLeft -> {
+                                    engine.skip(-10.0)
+                                    true
+                                }
+                                Key.DirectionRight -> {
+                                    engine.skip(10.0)
+                                    true
+                                }
+                                Key.F -> {
+                                    onToggleFullscreen()
+                                    true
+                                }
+                                else -> false
+                            }
+                        }
+                    } else {
+                        Modifier
+                    },
+                ),
         ) {
             ReplayVideoTile(
                 cam = big,
@@ -308,10 +353,47 @@ fun ReplayTab(
         return
     }
 
+    val useDesktopStudio = windowInfo.isDesktopLayout
+    val desktopSidePad = if (useDesktopStudio) {
+        rememberAdaptiveHorizontalPadding(maxWidth = 1360.dp, wideContent = true)
+    } else {
+        PcDimens.ScreenPad
+    }
+    val hasPrevVisit = state.visits.any { it.start < wallTime - 6.0 }
+    val hasNextVisit = state.visits.any { it.start > wallTime + 5.0 }
+
     Column(
         modifier = modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
+            .then(
+                if (!windowInfo.isCompact) {
+                    Modifier.onPreviewKeyEvent { event ->
+                        if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                        when (event.key) {
+                            Key.Spacebar -> {
+                                engine.togglePlay()
+                                true
+                            }
+                            Key.DirectionLeft -> {
+                                engine.skip(-10.0)
+                                true
+                            }
+                            Key.DirectionRight -> {
+                                engine.skip(10.0)
+                                true
+                            }
+                            Key.F -> {
+                                onToggleFullscreen()
+                                true
+                            }
+                            else -> false
+                        }
+                    }
+                } else {
+                    Modifier
+                },
+            )
             .padding(
                 top = PcDimens.Space3,
                 bottom = bottomInset,
@@ -319,7 +401,7 @@ fun ReplayTab(
         verticalArrangement = Arrangement.spacedBy(PcDimens.Space3),
     ) {
         if (state.error.isNotEmpty()) {
-            Box(modifier = Modifier.padding(horizontal = PcDimens.ScreenPad)) {
+            Box(modifier = Modifier.padding(horizontal = desktopSidePad)) {
                 PcErrorBanner(
                     title = "Recorder unavailable",
                     message = state.error,
@@ -328,6 +410,372 @@ fun ReplayTab(
             }
         }
 
+        if (useDesktopStudio) {
+            // Desktop Replay Studio: Left (Primary 16:9 + Timeline + Transport/Speed/Clip) | Right (Camera switcher + Secondary 2 feeds + Cat sightings)
+            Box(modifier = Modifier.padding(horizontal = desktopSidePad)) {
+                PcDesktopTwoColumnRow(
+                    useTwoColumns = true,
+                    leftWeight = 2.0f,
+                    rightWeight = 1f,
+                    horizontalGap = 16.dp,
+                    verticalGap = PcDimens.Space3,
+                    left = {
+                        ReplayVideoTile(
+                            cam = big,
+                            tile = state.tiles[big] ?: ReplayTileState(label = big.displayName),
+                            source = state.sources[big],
+                            playing = state.playPerCam[big] == true,
+                            globalPlaying = state.playing,
+                            rate = state.rate,
+                            isBig = true,
+                            fullscreen = false,
+                            snapBusy = snapBusy,
+                            onHandle = { engine.setHandle(big, it) },
+                            onProgress = { engine.onProgress(big, it) },
+                            onError = { engine.onPlayerError(big) },
+                            onTap = { engine.togglePlay() },
+                            onSnapshot = ::saveReplaySnapshot,
+                            onToggleFullscreen = onToggleFullscreen,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(16f / 9f),
+                        )
+
+                        // Clock + Zoom + Now row
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(PcDimens.Space2),
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (wallTime > 0.0) fmtHms(wallTime) else "--:--:--",
+                                    color = colors.text,
+                                    style = MonoTextStyle.copy(
+                                        fontSize = 24.sp,
+                                        lineHeight = 28.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        letterSpacing = (-0.5).sp,
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                )
+                                val subtitle = if (wallTime > 0.0) {
+                                    buildString {
+                                        append(dayName(wallTime))
+                                        append(" · ")
+                                        append(if (now - wallTime < 90.0) "moments ago" else formatAgoSeconds(wallTime, now))
+                                        if (state.rate > 1f) append(" · ${fmtRate(state.rate)} speed")
+                                        if (!state.decoder.isNullOrBlank()) append(" · ${state.decoder}")
+                                    }
+                                } else {
+                                    "Loading recordings…"
+                                }
+                                Text(
+                                    text = subtitle,
+                                    color = colors.textDim,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            SmallTimelineButton(
+                                label = ReplayMath.fmtSpan(state.span),
+                                onClick = { engine.cycleZoom() },
+                            )
+                            SmallTimelineButton(
+                                label = "Now",
+                                icon = Icons.Rounded.SkipNext,
+                                onClick = { engine.goLive() },
+                            )
+                        }
+
+                        // 24h overview + zoomable ribbon timeline
+                        PcCard(contentPadding = PaddingValues(0.dp)) {
+                            OverviewTimelineStrip(
+                                indices = state.indices,
+                                visits = state.visits,
+                                wallTime = wallTime,
+                                span = state.span,
+                                now = now,
+                                onWidthChanged = { engine.setOverviewWidth(it) },
+                                onScrub = { engine.overviewMove(it) },
+                                onScrubEnd = { engine.overviewEnd() },
+                            )
+                            HorizontalDivider(thickness = 0.5.dp, color = colors.hairline)
+                            ZoomableTimelineRibbon(
+                                indices = state.indices,
+                                sightings = state.sightings,
+                                wallTime = wallTime,
+                                span = state.span,
+                                now = now,
+                                big = big,
+                                onWidthChanged = { engine.setRibbonWidth(it) },
+                                onDragStart = { engine.ribbonDragStart() },
+                                onDragDelta = { engine.ribbonDragDelta(it) },
+                                onDragEnd = { engine.ribbonDragEnd(it) },
+                                onPinchZoom = { engine.ribbonPinchZoom(it) },
+                                onTap = { engine.ribbonTap(it) },
+                            )
+                        }
+
+                        // Unified Desktop Transport + Speed + Clip bar
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                TransportChip(label = "−1m", onClick = { engine.skip(-60.0) })
+                                TransportChip(label = "−10s", onClick = { engine.skip(-10.0) })
+                                Box(
+                                    modifier = Modifier
+                                        .size(44.dp)
+                                        .clip(CircleShape)
+                                        .background(colors.accent)
+                                        .pcHoverHighlight()
+                                        .clickable { engine.togglePlay() },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = if (state.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                        contentDescription = if (state.playing) "Pause" else "Play",
+                                        tint = colors.onAccent,
+                                        modifier = Modifier.size(22.dp),
+                                    )
+                                }
+                                TransportChip(label = "+10s", onClick = { engine.skip(10.0) })
+                                TransportChip(label = "+1m", onClick = { engine.skip(60.0) })
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(PcDimens.RadiusSm))
+                                    .background(colors.surface)
+                                    .padding(3.dp),
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                ReplayMath.SPEEDS.forEach { spd ->
+                                    val on = state.rate == spd
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(34.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(if (on) colors.surfaceRaised else Color.Transparent)
+                                            .pcHoverHighlight()
+                                            .clickable { engine.setRate(spd) },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = fmtRate(spd),
+                                            color = if (on) colors.accent else colors.textDim,
+                                            style = TabularNumStyle.copy(fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    }
+                                }
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .height(40.dp)
+                                    .clip(RoundedCornerShape(PcDimens.RadiusSm))
+                                    .background(colors.surfaceRaised)
+                                    .alpha(if (wallTime > 0.0 && !clipBusy) 1f else 0.5f)
+                                    .pcHoverHighlight(enabled = wallTime > 0.0 && !clipBusy)
+                                    .clickable(enabled = wallTime > 0.0 && !clipBusy) { downloadReplayClip() }
+                                    .padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (clipBusy) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = colors.text,
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Download,
+                                        contentDescription = "Save 30s clip",
+                                        tint = colors.text,
+                                        modifier = Modifier.size(17.dp),
+                                    )
+                                }
+                                Text(
+                                    text = "Clip 30s",
+                                    color = colors.text,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
+                    },
+                    right = {
+                        // Camera switcher chips
+                        val camChipState = rememberLazyListState()
+                        LazyRow(
+                            state = camChipState,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .pcHorizontalWheelScroll(camChipState),
+                            horizontalArrangement = Arrangement.spacedBy(PcDimens.Space2),
+                        ) {
+                            items(RecCam.ALL, key = { "desk_cam_${it.id}" }) { cam ->
+                                val selected = cam == big
+                                val hasFootage = (state.indices[cam]?.spans?.isNotEmpty() == true)
+                                Row(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(if (selected) colors.accentSoft else colors.surface)
+                                        .pcHoverHighlight()
+                                        .clickable { engine.setBig(cam) }
+                                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(if (hasFootage) colors.accent else colors.textFaint),
+                                    )
+                                    Text(
+                                        text = cam.displayName,
+                                        color = if (selected) colors.accent else colors.textDim,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
+                            }
+                        }
+
+                        // Synchronized secondary cameras stacked in sidebar
+                        others.forEach { cam ->
+                            ReplayVideoTile(
+                                cam = cam,
+                                tile = state.tiles[cam] ?: ReplayTileState(label = cam.displayName),
+                                source = state.sources[cam],
+                                playing = state.playPerCam[cam] == true,
+                                globalPlaying = state.playing,
+                                rate = state.rate,
+                                isBig = false,
+                                fullscreen = false,
+                                snapBusy = false,
+                                onHandle = { engine.setHandle(cam, it) },
+                                onProgress = { engine.onProgress(cam, it) },
+                                onError = { engine.onPlayerError(cam) },
+                                onTap = { engine.setBig(cam) },
+                                onSnapshot = {},
+                                onToggleFullscreen = {},
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(16f / 9f),
+                            )
+                        }
+
+                        // Cat sightings nav bar
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(PcDimens.Space2),
+                        ) {
+                            SmallTimelineButton(
+                                icon = Icons.Rounded.ChevronLeft,
+                                enabled = hasPrevVisit,
+                                onClick = { engine.prevVisit() },
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(40.dp)
+                                    .clip(CircleShape)
+                                    .background(if (lastSighting != null) colors.warnSoft else colors.surface)
+                                    .pcHoverHighlight(enabled = lastSighting != null)
+                                    .clickable(enabled = lastSighting != null) { engine.lastSighting() }
+                                    .padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = PcBrandIcons.Cat,
+                                    contentDescription = null,
+                                    tint = if (lastSighting != null) colors.warn else colors.textDim,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = when {
+                                        lastSighting != null -> "Last: ${lastSighting.cam.shortName}, ${fmtHm(lastSighting.ts)}"
+                                        state.detectorEnabled == false -> "Cat alerts off"
+                                        else -> "No sightings (24 h)"
+                                    },
+                                    color = if (lastSighting != null) colors.warn else colors.textDim,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            SmallTimelineButton(
+                                icon = Icons.Rounded.ChevronRight,
+                                enabled = hasNextVisit,
+                                onClick = { engine.nextVisit() },
+                            )
+                        }
+
+                        if (state.visits.isNotEmpty()) {
+                            val visitsListState = rememberLazyListState()
+                            PcDesktopHorizontalCarousel(listState = visitsListState) {
+                                LazyRow(
+                                    state = visitsListState,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(PcDimens.Space2),
+                                ) {
+                                    items(
+                                        items = state.visits.asReversed().take(40),
+                                        key = { "desk_visit:${it.cam.id}:${it.start}" },
+                                    ) { visit ->
+                                        val current = wallTime >= visit.start - 5.0 && wallTime <= visit.end + 10.0
+                                        val durMin = ((visit.end - visit.start) / 60.0).roundToInt()
+                                        Column(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(PcDimens.RadiusSm))
+                                                .background(if (current) colors.warnSoft else colors.surface)
+                                                .border(
+                                                    width = 1.dp,
+                                                    color = if (current) colors.warn else colors.hairline,
+                                                    shape = RoundedCornerShape(PcDimens.RadiusSm),
+                                                )
+                                                .pcHoverHighlight()
+                                                .clickable { engine.jumpTo(visit.cam, visit.start) }
+                                                .padding(horizontal = 11.dp, vertical = 6.dp),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                        ) {
+                                            Text(
+                                                text = fmtHm(visit.start),
+                                                color = colors.text,
+                                                style = TabularNumStyle.copy(fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
+                                            )
+                                            Text(
+                                                text = buildString {
+                                                    append(visit.cam.shortName)
+                                                    if (visit.end - visit.start >= 60.0) append(" · ${durMin}m")
+                                                },
+                                                color = colors.textDim,
+                                                fontSize = 11.sp,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                )
+            }
+        } else {
         // Camera selector pills (edge-to-edge)
         LazyRow(
             modifier = Modifier.fillMaxWidth(),
@@ -604,8 +1052,6 @@ fun ReplayTab(
         }
 
         // Cat sightings navigation bar
-        val hasPrevVisit = state.visits.any { it.start < wallTime - 6.0 }
-        val hasNextVisit = state.visits.any { it.start > wallTime + 5.0 }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -697,6 +1143,7 @@ fun ReplayTab(
                     }
                 }
             }
+        }
         }
     }
 }

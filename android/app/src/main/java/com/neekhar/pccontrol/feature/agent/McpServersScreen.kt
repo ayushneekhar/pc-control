@@ -26,6 +26,8 @@ import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.PcDimens
 import com.neekhar.pccontrol.core.theme.tabular
+import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
+import com.neekhar.pccontrol.core.ui.PcDesktopTwoColumnRow
 import com.neekhar.pccontrol.core.ui.PcEmptyState
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcIconButton
@@ -87,7 +89,12 @@ fun McpServersScreen(
             }
         },
     ) { innerPadding ->
-        val sidePad = rememberAdaptiveHorizontalPadding(maxWidth = 720.dp)
+        val windowInfo = LocalPcWindowInfo.current
+        val isDesktop = windowInfo.isDesktopLayout
+        val sidePad = rememberAdaptiveHorizontalPadding(
+            maxWidth = if (isDesktop) 1040.dp else 720.dp,
+            wideContent = isDesktop,
+        )
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize(),
@@ -124,36 +131,84 @@ fun McpServersScreen(
                         body = "Add servers in T3 Code settings.",
                     )
                 }
-                servers.isNotEmpty() -> item(key = "servers") {
-                    PcListCard {
-                        servers.forEachIndexed { i, server ->
+                servers.isNotEmpty() -> if (isDesktop && servers.size > 1) {
+                    val pairs = servers.chunked(2)
+                    items(count = pairs.size, key = { "mcp_row_${pairs[it].first().name}" }) { rowIdx ->
+                        val pair = pairs[rowIdx]
+                        val renderServerCard: @Composable (McpServerInfo) -> Unit = { server ->
                             val on = state.enabledOf(server)
-                            PcListRow(
-                                title = server.name,
-                                subtitleContent = {
-                                    Text(
-                                        text = server.summary.ifBlank { server.transport },
-                                        color = colors.textFaint,
-                                        style = type.caption,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                },
-                                trailingContent = {
-                                    Text(
-                                        text = mcpToolLabel(server),
-                                        color = if (on) colors.textDim else colors.textFaint,
-                                        style = type.caption.tabular(),
-                                        maxLines = 1,
-                                    )
-                                    PcSwitch(
-                                        checked = on,
-                                        onCheckedChange = { viewModel.toggle(server.name, it) },
-                                    )
-                                },
-                                showChevron = false,
-                                showDivider = i < servers.lastIndex,
-                            )
+                            PcListCard {
+                                PcListRow(
+                                    title = server.name,
+                                    subtitleContent = {
+                                        Text(
+                                            text = server.summary.ifBlank { server.transport },
+                                            color = colors.textFaint,
+                                            style = type.caption,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    },
+                                    trailingContent = {
+                                        Text(
+                                            text = mcpToolLabel(server),
+                                            color = if (on) colors.textDim else colors.textFaint,
+                                            style = type.caption.tabular(),
+                                            maxLines = 1,
+                                        )
+                                        PcSwitch(
+                                            checked = on,
+                                            onCheckedChange = { viewModel.toggle(server.name, it) },
+                                        )
+                                    },
+                                    showChevron = false,
+                                    showDivider = false,
+                                )
+                            }
+                        }
+                        PcDesktopTwoColumnRow(
+                            horizontalGap = 14.dp,
+                            verticalGap = 12.dp,
+                            left = { renderServerCard(pair[0]) },
+                            right = {
+                                if (pair.size > 1) {
+                                    renderServerCard(pair[1])
+                                }
+                            },
+                        )
+                    }
+                } else {
+                    item(key = "servers") {
+                        PcListCard {
+                            servers.forEachIndexed { i, server ->
+                                val on = state.enabledOf(server)
+                                PcListRow(
+                                    title = server.name,
+                                    subtitleContent = {
+                                        Text(
+                                            text = server.summary.ifBlank { server.transport },
+                                            color = colors.textFaint,
+                                            style = type.caption,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    },
+                                    trailingContent = {
+                                        Text(
+                                            text = mcpToolLabel(server),
+                                            color = if (on) colors.textDim else colors.textFaint,
+                                            style = type.caption.tabular(),
+                                            maxLines = 1,
+                                        )
+                                        PcSwitch(
+                                            checked = on,
+                                            onCheckedChange = { viewModel.toggle(server.name, it) },
+                                        )
+                                    },
+                                    showChevron = false,
+                                    showDivider = i < servers.lastIndex,
+                                )
+                            }
                         }
                     }
                 }

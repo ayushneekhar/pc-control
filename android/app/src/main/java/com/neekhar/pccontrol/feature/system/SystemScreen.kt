@@ -33,6 +33,7 @@ import com.neekhar.pccontrol.core.ui.PcSegmentOption
 import com.neekhar.pccontrol.core.ui.PcSegmentedControl
 import com.neekhar.pccontrol.core.ui.PcTone
 import com.neekhar.pccontrol.core.ui.PcTwoPaneLayout
+import com.neekhar.pccontrol.core.ui.pcDesktopSegmentedWidth
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.net.URLEncoder
@@ -145,12 +146,14 @@ fun SystemScreen(
                         pagerState.animateScrollToPage(tab.ordinal)
                     }
                 },
-                modifier = Modifier.padding(
-                    start = PcDimens.ScreenPad,
-                    end = PcDimens.ScreenPad,
-                    top = 8.dp,
-                    bottom = 2.dp,
-                ),
+                modifier = Modifier
+                    .padding(
+                        start = PcDimens.ScreenPad,
+                        end = PcDimens.ScreenPad,
+                        top = 8.dp,
+                        bottom = 2.dp,
+                    )
+                    .pcDesktopSegmentedWidth(340.dp),
             )
         },
         listState = activeListState,

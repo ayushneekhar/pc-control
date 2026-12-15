@@ -59,15 +59,19 @@ import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.PcDimens
 import com.neekhar.pccontrol.core.theme.tabular
+import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcCard
+import com.neekhar.pccontrol.core.ui.PcDesktopTwoColumnRow
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcListCard
 import com.neekhar.pccontrol.core.ui.PcListRow
 import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
 import com.neekhar.pccontrol.core.ui.PcTone
+import com.neekhar.pccontrol.core.ui.pcHoverHighlight
+import com.neekhar.pccontrol.core.ui.pcPointerHand
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -94,6 +98,7 @@ fun MusicTab(
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val windowInfo = LocalPcWindowInfo.current
     val scope = rememberCoroutineScope()
 
     var status by remember { mutableStateOf<MusicStatus?>(null) }
@@ -307,317 +312,329 @@ fun MusicTab(
         null
     }
 
-    Column(
+    val useDesktopMusic = windowInfo.isDesktopLayout
+    PcDesktopTwoColumnRow(
         modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(PcDimens.Space3),
-    ) {
-        // YouTube URL / search bar
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(PcDimens.Space2),
-        ) {
-            OutlinedTextField(
-                value = query,
-                onValueChange = {
-                    query = it
-                    if (formError != null) formError = null
-                },
-                placeholder = {
-                    Text(
-                        text = "YouTube link or search…",
-                        color = colors.textFaint,
-                        fontSize = 14.5.sp,
-                        maxLines = 1,
-                    )
-                },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(
-                    keyboardType = KeyboardType.Uri,
-                    imeAction = ImeAction.Go,
-                ),
-                keyboardActions = KeyboardActions(
-                    onGo = { if (query.isNotBlank()) playLink(query, clearField = true) },
-                ),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedTextColor = colors.text,
-                    unfocusedTextColor = colors.text,
-                    focusedContainerColor = colors.surface,
-                    unfocusedContainerColor = colors.surface,
-                    focusedBorderColor = colors.accent,
-                    unfocusedBorderColor = colors.hairline,
-                    cursorColor = colors.accent,
-                ),
-                shape = RoundedCornerShape(PcDimens.RadiusSm),
-                modifier = Modifier.weight(1f),
-            )
-            PcButton(
-                label = "Play",
-                icon = Icons.Rounded.PlayArrow,
-                busy = playBusy,
-                enabled = query.isNotBlank(),
-                onClick = { playLink(query, clearField = true) },
-            )
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(RoundedCornerShape(PcDimens.RadiusSm))
-                    .background(colors.surfaceRaised)
-                    .alpha(if (query.isNotBlank()) 1f else 0.45f)
-                    .clickable(enabled = query.isNotBlank()) {
-                        enqueueLink(query)
-                        query = ""
-                    },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Add,
-                    contentDescription = "Add to queue",
-                    tint = colors.text,
-                    modifier = Modifier.size(20.dp),
-                )
-            }
-        }
-
-        if (!displayError.isNullOrBlank()) {
-            PcErrorBanner(
-                title = displayError,
-                tone = PcTone.Bad,
-            )
-        }
-
-        // Now Playing card
-        PcCard {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = stateLabel,
-                    color = when (stateTone) {
-                        PcTone.Ok -> colors.ok
-                        PcTone.Warn -> colors.warn
-                        PcTone.Bad -> colors.bad
-                        PcTone.Accent -> colors.accent
-                        else -> colors.textDim
-                    },
-                    style = type.caption.copy(fontWeight = FontWeight.Medium),
-                )
-                if (stateStr == "loading") {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(14.dp),
-                        strokeWidth = 2.dp,
-                        color = colors.warn,
-                    )
-                }
-                Box(modifier = Modifier.weight(1f))
-                if (posText == "LIVE") {
-                    PcPill(label = "LIVE", tone = PcTone.Ok)
-                } else if (posText.isNotEmpty()) {
-                    Text(
-                        text = posText,
-                        color = colors.textDim,
-                        style = type.caption.tabular(),
-                    )
-                }
-            }
-
-            Text(
-                text = trackTitle ?: "Nothing playing",
-                color = if (trackTitle != null) colors.text else colors.textDim,
-                style = type.collapsedTitle.copy(
-                    fontWeight = if (trackTitle != null) FontWeight.SemiBold else FontWeight.Medium,
-                ),
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(top = 8.dp, bottom = 10.dp),
-            )
-
-            if (progress != null) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 10.dp)
-                        .height(4.dp)
-                        .clip(CircleShape)
-                        .background(colors.surfaceRaised),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(progress)
-                            .height(4.dp)
-                            .clip(CircleShape)
-                            .background(colors.accent),
-                    )
-                }
-            }
-
-            if (!loadingNote.isNullOrBlank()) {
-                Text(
-                    text = loadingNote,
-                    color = colors.warn,
-                    style = type.caption,
-                    modifier = Modifier.padding(bottom = 8.dp),
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(PcDimens.Space2),
-            ) {
-                PcButton(
-                    label = if (stateStr == "paused") "Resume" else "Pause",
-                    icon = if (stateStr == "paused") Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
-                    variant = PcButtonVariant.Subtle,
-                    enabled = active,
-                    onClick = {
-                        runCommand {
-                            if (stateStr == "paused") repository.resumeMusic() else repository.pauseMusic()
-                        }
-                    },
-                    modifier = Modifier.weight(1f),
-                )
-                PcButton(
-                    label = "Stop",
-                    icon = Icons.Rounded.Stop,
-                    variant = PcButtonVariant.Subtle,
-                    enabled = active || stateStr == "error",
-                    onClick = { runCommand { repository.stopMusic() } },
-                    modifier = Modifier.weight(1f),
-                )
-                PcButton(
-                    label = "Loop",
-                    icon = Icons.Rounded.Repeat,
-                    variant = if (status?.loop == true) PcButtonVariant.Primary else PcButtonVariant.Subtle,
-                    enabled = up,
-                    onClick = { runCommand { repository.setMusicLoop(status?.loop != true) } },
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
-
-        // Speaker volume card
-        PcCard {
+        useTwoColumns = useDesktopMusic,
+        leftWeight = 1.1f,
+        rightWeight = 1f,
+        horizontalGap = 18.dp,
+        verticalGap = PcDimens.Space3,
+        left = {
+            // YouTube URL / search bar
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(PcDimens.Space2),
             ) {
-                val muted = status?.muted == true
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = {
+                        query = it
+                        if (formError != null) formError = null
+                    },
+                    placeholder = {
+                        Text(
+                            text = "YouTube link or search…",
+                            color = colors.textFaint,
+                            fontSize = 14.5.sp,
+                            maxLines = 1,
+                        )
+                    },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Uri,
+                        imeAction = ImeAction.Go,
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onGo = { if (query.isNotBlank()) playLink(query, clearField = true) },
+                    ),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = colors.text,
+                        unfocusedTextColor = colors.text,
+                        focusedContainerColor = colors.surface,
+                        unfocusedContainerColor = colors.surface,
+                        focusedBorderColor = colors.accent,
+                        unfocusedBorderColor = colors.hairline,
+                        cursorColor = colors.accent,
+                    ),
+                    shape = RoundedCornerShape(PcDimens.RadiusSm),
+                    modifier = Modifier.weight(1f),
+                )
+                PcButton(
+                    label = "Play",
+                    icon = Icons.Rounded.PlayArrow,
+                    busy = playBusy,
+                    enabled = query.isNotBlank(),
+                    onClick = { playLink(query, clearField = true) },
+                )
                 Box(
                     modifier = Modifier
-                        .size(40.dp)
+                        .size(44.dp)
                         .clip(RoundedCornerShape(PcDimens.RadiusSm))
-                        .background(if (muted) colors.accentSoft else colors.surfaceRaised)
-                        .alpha(if (hasVol) 1f else 0.5f)
-                        .clickable(enabled = hasVol) {
-                            runCommand { repository.setMusicMuted(!muted) }
+                        .background(colors.surfaceRaised)
+                        .alpha(if (query.isNotBlank()) 1f else 0.45f)
+                        .pcHoverHighlight(enabled = query.isNotBlank())
+                        .clickable(enabled = query.isNotBlank()) {
+                            enqueueLink(query)
+                            query = ""
                         },
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        imageVector = if (muted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
-                        contentDescription = if (muted) "Unmute laptop speakers" else "Mute laptop speakers",
-                        tint = if (muted) colors.accent else colors.text,
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = "Add to queue",
+                        tint = colors.text,
                         modifier = Modifier.size(20.dp),
                     )
                 }
+            }
 
-                Slider(
-                    value = shownVol.toFloat(),
-                    onValueChange = { onVolumeChanged(it.roundToInt()) },
-                    valueRange = 0f..100f,
-                    enabled = hasVol,
-                    colors = SliderDefaults.colors(
-                        thumbColor = colors.accent,
-                        activeTrackColor = colors.accent,
-                        inactiveTrackColor = colors.hairline,
-                        disabledThumbColor = colors.textFaint,
-                        disabledActiveTrackColor = colors.textFaint,
-                    ),
-                    modifier = Modifier.weight(1f),
-                )
-
-                Text(
-                    text = if (hasVol || draggingVol != null) "$shownVol%" else "--",
-                    color = colors.text,
-                    style = type.body.tabular().copy(fontWeight = FontWeight.Medium),
-                    textAlign = TextAlign.End,
-                    modifier = Modifier.width(44.dp),
+            if (!displayError.isNullOrBlank()) {
+                PcErrorBanner(
+                    title = displayError,
+                    tone = PcTone.Bad,
                 )
             }
-        }
 
-        // Up Next queue section
-        if (queue.isNotEmpty()) {
-            PcSectionLabel(
-                label = "Up next (${queue.size})",
-                icon = Icons.AutoMirrored.Rounded.QueueMusic,
-                trailing = {
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            text = "Play next",
-                            color = colors.accent,
-                            style = type.caption.copy(fontWeight = FontWeight.Medium),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .clickable {
-                                    if (queue.isNotEmpty()) {
-                                        val next = queue.removeAt(0)
-                                        playLink(next.url)
-                                    }
-                                }
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
-                        )
-                        Text(
-                            text = "Clear",
-                            color = colors.textDim,
-                            style = type.caption.copy(fontWeight = FontWeight.Medium),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .clickable { queue.clear() }
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
+            // Now Playing card
+            PcCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = stateLabel,
+                        color = when (stateTone) {
+                            PcTone.Ok -> colors.ok
+                            PcTone.Warn -> colors.warn
+                            PcTone.Bad -> colors.bad
+                            PcTone.Accent -> colors.accent
+                            else -> colors.textDim
+                        },
+                        style = type.caption.copy(fontWeight = FontWeight.Medium),
+                    )
+                    if (stateStr == "loading") {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                            color = colors.warn,
                         )
                     }
-                },
-            )
-            PcListCard {
-                queue.forEachIndexed { idx, item ->
-                    PcListRow(
-                        title = item.title,
-                        icon = Icons.Rounded.SkipNext,
-                        showDivider = idx < queue.lastIndex,
+                    Box(modifier = Modifier.weight(1f))
+                    if (posText == "LIVE") {
+                        PcPill(label = "LIVE", tone = PcTone.Ok)
+                    } else if (posText.isNotEmpty()) {
+                        Text(
+                            text = posText,
+                            color = colors.textDim,
+                            style = type.caption.tabular(),
+                        )
+                    }
+                }
+
+                Text(
+                    text = trackTitle ?: "Nothing playing",
+                    color = if (trackTitle != null) colors.text else colors.textDim,
+                    style = type.collapsedTitle.copy(
+                        fontWeight = if (trackTitle != null) FontWeight.SemiBold else FontWeight.Medium,
+                    ),
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 8.dp, bottom = 10.dp),
+                )
+
+                if (progress != null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 10.dp)
+                            .height(4.dp)
+                            .clip(CircleShape)
+                            .background(colors.surfaceRaised),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(progress)
+                                .height(4.dp)
+                                .clip(CircleShape)
+                                .background(colors.accent),
+                        )
+                    }
+                }
+
+                if (!loadingNote.isNullOrBlank()) {
+                    Text(
+                        text = loadingNote,
+                        color = colors.warn,
+                        style = type.caption,
+                        modifier = Modifier.padding(bottom = 8.dp),
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(PcDimens.Space2),
+                ) {
+                    PcButton(
+                        label = if (stateStr == "paused") "Resume" else "Pause",
+                        icon = if (stateStr == "paused") Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                        variant = PcButtonVariant.Subtle,
+                        enabled = active,
                         onClick = {
-                            queue.removeAt(idx)
-                            playLink(item.url)
-                        },
-                        trailingContent = {
-                            IconButton(
-                                onClick = { queue.removeAt(idx) },
-                                modifier = Modifier.size(32.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Close,
-                                    contentDescription = "Remove from queue",
-                                    tint = colors.textFaint,
-                                    modifier = Modifier.size(16.dp),
-                                )
+                            runCommand {
+                                if (stateStr == "paused") repository.resumeMusic() else repository.pauseMusic()
                             }
                         },
+                        modifier = Modifier.weight(1f),
+                    )
+                    PcButton(
+                        label = "Stop",
+                        icon = Icons.Rounded.Stop,
+                        variant = PcButtonVariant.Subtle,
+                        enabled = active || stateStr == "error",
+                        onClick = { runCommand { repository.stopMusic() } },
+                        modifier = Modifier.weight(1f),
+                    )
+                    PcButton(
+                        label = "Loop",
+                        icon = Icons.Rounded.Repeat,
+                        variant = if (status?.loop == true) PcButtonVariant.Primary else PcButtonVariant.Subtle,
+                        enabled = up,
+                        onClick = { runCommand { repository.setMusicLoop(status?.loop != true) } },
+                        modifier = Modifier.weight(1f),
                     )
                 }
             }
-        }
 
-        // Recent tracks section
-        if (recent.isNotEmpty()) {
-            PcSectionLabel(label = "Recent")
-            PcListCard {
-                recent.forEachIndexed { idx, item ->
-                    val isCurrent = active && status?.url == item.url
-                    PcListRow(
-                        title = item.title?.takeIf { it.isNotBlank() } ?: item.url,
+            // Speaker volume card
+            PcCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(PcDimens.Space2),
+                ) {
+                    val muted = status?.muted == true
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(PcDimens.RadiusSm))
+                            .background(if (muted) colors.accentSoft else colors.surfaceRaised)
+                            .alpha(if (hasVol) 1f else 0.5f)
+                            .pcHoverHighlight(enabled = hasVol)
+                            .clickable(enabled = hasVol) {
+                                runCommand { repository.setMusicMuted(!muted) }
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = if (muted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                            contentDescription = if (muted) "Unmute laptop speakers" else "Mute laptop speakers",
+                            tint = if (muted) colors.accent else colors.text,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+
+                    Slider(
+                        value = shownVol.toFloat(),
+                        onValueChange = { onVolumeChanged(it.roundToInt()) },
+                        valueRange = 0f..100f,
+                        enabled = hasVol,
+                        colors = SliderDefaults.colors(
+                            thumbColor = colors.accent,
+                            activeTrackColor = colors.accent,
+                            inactiveTrackColor = colors.hairline,
+                            disabledThumbColor = colors.textFaint,
+                            disabledActiveTrackColor = colors.textFaint,
+                        ),
+                        modifier = Modifier.weight(1f),
+                    )
+
+                    Text(
+                        text = if (hasVol || draggingVol != null) "$shownVol%" else "--",
+                        color = colors.text,
+                        style = type.body.tabular().copy(fontWeight = FontWeight.Medium),
+                        textAlign = TextAlign.End,
+                        modifier = Modifier.width(44.dp),
+                    )
+                }
+            }
+        },
+        right = {
+            // Up Next queue section
+            if (queue.isNotEmpty()) {
+                PcSectionLabel(
+                    label = "Up next (${queue.size})",
+                    icon = Icons.AutoMirrored.Rounded.QueueMusic,
+                    trailing = {
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = "Play next",
+                                color = colors.accent,
+                                style = type.caption.copy(fontWeight = FontWeight.Medium),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .pcHoverHighlight()
+                                    .clickable {
+                                        if (queue.isNotEmpty()) {
+                                            val next = queue.removeAt(0)
+                                            playLink(next.url)
+                                        }
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                            Text(
+                                text = "Clear",
+                                color = colors.textDim,
+                                style = type.caption.copy(fontWeight = FontWeight.Medium),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .pcHoverHighlight()
+                                    .clickable { queue.clear() }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    },
+                )
+                PcListCard {
+                    queue.forEachIndexed { idx, item ->
+                        PcListRow(
+                            title = item.title,
+                            icon = Icons.Rounded.SkipNext,
+                            showDivider = idx < queue.lastIndex,
+                            onClick = {
+                                queue.removeAt(idx)
+                                playLink(item.url)
+                            },
+                            trailingContent = {
+                                IconButton(
+                                    onClick = { queue.removeAt(idx) },
+                                    modifier = Modifier
+                                        .size(32.dp)
+                                        .pcPointerHand(),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Remove from queue",
+                                        tint = colors.textFaint,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+
+            // Recent tracks section
+            if (recent.isNotEmpty()) {
+                PcSectionLabel(label = "Recent")
+                PcListCard {
+                    recent.forEachIndexed { idx, item ->
+                        val isCurrent = active && status?.url == item.url
+                        PcListRow(
+                            title = item.title?.takeIf { it.isNotBlank() } ?: item.url,
                         leading = {
                             Icon(
                                 imageVector = if (isCurrent) Icons.AutoMirrored.Rounded.VolumeUp else Icons.Rounded.PlayArrow,
@@ -636,7 +653,9 @@ fun MusicTab(
                                 }
                                 IconButton(
                                     onClick = { enqueueLink(item.url, item.title) },
-                                    modifier = Modifier.size(32.dp),
+                                    modifier = Modifier
+                                        .size(32.dp)
+                                        .pcPointerHand(),
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Add,
@@ -652,8 +671,9 @@ fun MusicTab(
                     )
                 }
             }
-        }
-    }
+            }
+        },
+    )
 }
 
 private fun fmtDuration(seconds: Double): String {

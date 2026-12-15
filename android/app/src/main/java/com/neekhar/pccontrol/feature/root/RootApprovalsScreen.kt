@@ -2,9 +2,11 @@ package com.neekhar.pccontrol.feature.root
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -14,6 +16,7 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.neekhar.pccontrol.core.theme.PcTheme
 import com.neekhar.pccontrol.core.theme.tabular
+import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcCard
@@ -32,7 +35,8 @@ fun RootApprovalsScreen(viewModel: RootViewModel, onBack: () -> Unit) {
         onPauseOrDispose {}
     }
     PcScaffold(title = "Root approvals", onBack = onBack, listState = list) { padding ->
-        val side = rememberAdaptiveHorizontalPadding(maxWidth = 840.dp)
+        val windowInfo = LocalPcWindowInfo.current
+        val side = rememberAdaptiveHorizontalPadding(maxWidth = if (windowInfo.isDesktopLayout) 760.dp else 840.dp)
         LazyColumn(
             state = list,
             contentPadding = PaddingValues(side, padding.calculateTopPadding(), side, 24.dp),
@@ -43,7 +47,9 @@ fun RootApprovalsScreen(viewModel: RootViewModel, onBack: () -> Unit) {
                     Text(state.enrollment.label, style = type.collapsedTitle, color = colors.text)
                     Text("Host · ${state.host.ifBlank { "Unknown" }}", style = type.body, color = colors.textDim)
                     Text("Phone fingerprint", style = type.caption)
-                    Text(state.deviceFingerprint ?: "No key yet", style = type.cardTitle.tabular(), color = colors.text)
+                    SelectionContainer {
+                        Text(state.deviceFingerprint ?: "No key yet", style = type.cardTitle.tabular(), color = colors.text)
+                    }
                 }
             }
             state.enrollmentError?.let { message -> item { PcErrorBanner(message = message) } }
@@ -59,29 +65,54 @@ fun RootApprovalsScreen(viewModel: RootViewModel, onBack: () -> Unit) {
                 }
                 Text(instructions, style = type.body, color = colors.text)
             }
-            if (state.enrollment != EnrollmentState.ENROLLED && state.enrollment != EnrollmentState.CHECKING) {
+            if (windowInfo.isDesktopLayout) {
+                item {
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        if (state.enrollment != EnrollmentState.ENROLLED && state.enrollment != EnrollmentState.CHECKING) {
+                            PcButton(
+                                label = when (state.enrollment) {
+                                    EnrollmentState.INVALID -> "Replace invalid key"
+                                    EnrollmentState.PENDING, EnrollmentState.REJECTED -> "Submit key again"
+                                    else -> "Set up this phone"
+                                },
+                                variant = PcButtonVariant.Subtle,
+                                enabled = !state.enrollmentBusy && state.busyKey == null,
+                                onClick = viewModel::requestEnrollment,
+                            )
+                        }
+                        PcButton(
+                            label = "Check enrollment",
+                            variant = PcButtonVariant.Subtle,
+                            busy = state.enrollmentBusy,
+                            onClick = viewModel::refreshEnrollmentState,
+                        )
+                    }
+                }
+            } else {
+                if (state.enrollment != EnrollmentState.ENROLLED && state.enrollment != EnrollmentState.CHECKING) {
+                    item {
+                        PcButton(
+                            label = when (state.enrollment) {
+                                EnrollmentState.INVALID -> "Replace invalid key"
+                                EnrollmentState.PENDING, EnrollmentState.REJECTED -> "Submit key again"
+                                else -> "Set up this phone"
+                            },
+                            variant = PcButtonVariant.Subtle,
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = !state.enrollmentBusy && state.busyKey == null,
+                            onClick = viewModel::requestEnrollment,
+                        )
+                    }
+                }
                 item {
                     PcButton(
-                        label = when (state.enrollment) {
-                            EnrollmentState.INVALID -> "Replace invalid key"
-                            EnrollmentState.PENDING, EnrollmentState.REJECTED -> "Submit key again"
-                            else -> "Set up this phone"
-                        },
+                        label = "Check enrollment",
                         variant = PcButtonVariant.Subtle,
                         modifier = Modifier.fillMaxWidth(),
-                        enabled = !state.enrollmentBusy && state.busyKey == null,
-                        onClick = viewModel::requestEnrollment,
+                        busy = state.enrollmentBusy,
+                        onClick = viewModel::refreshEnrollmentState,
                     )
                 }
-            }
-            item {
-                PcButton(
-                    label = "Check enrollment",
-                    variant = PcButtonVariant.Subtle,
-                    modifier = Modifier.fillMaxWidth(),
-                    busy = state.enrollmentBusy,
-                    onClick = viewModel::refreshEnrollmentState,
-                )
             }
         }
     }

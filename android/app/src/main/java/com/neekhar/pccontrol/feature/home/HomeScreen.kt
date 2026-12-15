@@ -96,10 +96,12 @@ import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.PcDimens
 import com.neekhar.pccontrol.core.theme.tabular
+import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcBottomSheet
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcCard
 import com.neekhar.pccontrol.core.ui.PcContentCrossfade
+import com.neekhar.pccontrol.core.ui.PcDesktopTwoColumnRow
 import com.neekhar.pccontrol.core.ui.PcListCard
 import com.neekhar.pccontrol.core.ui.PcListRow
 import com.neekhar.pccontrol.core.ui.PcMotion
@@ -273,12 +275,14 @@ fun HomeScreenContent(
     val colors = LocalPcColors.current
     val type = LocalPcType.current
     val context = LocalContext.current
+    val windowInfo = LocalPcWindowInfo.current
+    val useDesktopBento = windowInfo.isDesktopLayout
     val pullState = rememberPullToRefreshState()
     val listState = rememberLazyListState()
     val isCamerasVisible by remember(listState) {
         derivedStateOf {
             val visible = listState.layoutInfo.visibleItemsInfo
-            visible.any { it.key == "cameras" }
+            visible.any { it.key == "cameras" || it.key == "desktop_bento" }
         }
     }
     val snapshotsEnabled = isTailscale &&
@@ -320,7 +324,10 @@ fun HomeScreenContent(
         modifier = modifier,
     ) { innerPadding ->
         val topPad = innerPadding.calculateTopPadding()
-        val extraSidePad = (rememberAdaptiveHorizontalPadding(maxWidth = 1040.dp, wideContent = true) - PcDimens.ScreenPad).coerceAtLeast(0.dp)
+        val extraSidePad = (rememberAdaptiveHorizontalPadding(
+            maxWidth = if (useDesktopBento) 1240.dp else 1040.dp,
+            wideContent = true,
+        ) - PcDimens.ScreenPad).coerceAtLeast(0.dp)
         PullToRefreshBox(
             isRefreshing = state.isRefreshing,
             onRefresh = onRefresh,
@@ -368,21 +375,24 @@ fun HomeScreenContent(
                                     val vitals = v ?: return@PcContentCrossfade
                                     val gib = 1024.0 * 1024.0 * 1024.0
                                     val cpuTemp = ServiceHelpers.primaryCpuTemp(vitals)
-                                    PcStatStrip(
-                                        onClick = onOpenVitals,
-                                        items = listOf(
+                                    val statItems = buildList {
+                                        add(
                                             PcStatItem(
                                                 label = "CPU",
                                                 value = "${vitals.cpu.roundToInt()}",
                                                 unit = "%",
                                                 valueColor = if (vitals.cpu >= 80.0) colors.warn else null,
                                             ),
+                                        )
+                                        add(
                                             PcStatItem(
                                                 label = "Memory",
                                                 value = String.format(Locale.US, "%.1f", vitals.mem.used / gib),
                                                 unit = "/ ${(vitals.mem.total / gib).roundToInt()} GB",
                                                 valueColor = if (vitals.mem.pct >= 80.0) colors.warn else null,
                                             ),
+                                        )
+                                        add(
                                             PcStatItem(
                                                 label = "Temp",
                                                 value = cpuTemp?.let { "${it.roundToInt()}" } ?: "–",
@@ -394,7 +404,26 @@ fun HomeScreenContent(
                                                     else -> null
                                                 },
                                             ),
-                                        ),
+                                        )
+                                        if (useDesktopBento && state.hddFreeBytes != null) {
+                                            val hddGb = state.hddFreeBytes / gib
+                                            val hddText = if (hddGb >= 1024.0) {
+                                                String.format(Locale.US, "%.1f", hddGb / 1024.0) to "TB free"
+                                            } else {
+                                                "${hddGb.roundToInt()}" to "GB free"
+                                            }
+                                            add(
+                                                PcStatItem(
+                                                    label = "Storage",
+                                                    value = hddText.first,
+                                                    unit = hddText.second,
+                                                ),
+                                            )
+                                        }
+                                    }
+                                    PcStatStrip(
+                                        onClick = onOpenVitals,
+                                        items = statItems,
                                     )
                                 }
                                 0 -> PcStatStrip(
@@ -443,6 +472,117 @@ fun HomeScreenContent(
                     }
                 }
 
+                if (useDesktopBento) {
+                    item(key = "desktop_bento") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = PcDimens.ScreenPad)
+                                .padding(top = 20.dp),
+                        ) {
+                            PcDesktopTwoColumnRow(
+                                useTwoColumns = true,
+                                leftWeight = 1.15f,
+                                rightWeight = 1f,
+                                horizontalGap = 20.dp,
+                                verticalGap = 18.dp,
+                                left = {
+                                    // Watch section
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        PcSectionLabel(label = "Watch", prominent = true) {
+                                            if (!state.isOffline && (tvState?.isPlaying == true || continueWatching != null)) {
+                                                HomeSectionActionButton("Browse", onClick = onOpenSeerr)
+                                            }
+                                        }
+                                        if (!state.isOffline && tvState?.isPlaying == true) {
+                                            TvNowPlayingBar(
+                                                state = tvState,
+                                                resolveImageUrl = resolveTvImageUrl,
+                                                onTogglePlayPause = onToggleTvPlayPause,
+                                                onOpenRemote = onOpenTvRemote,
+                                                onSkipSegment = onSkipTvSegment,
+                                                voiceState = voiceState,
+                                                onToggleVoice = onToggleTvVoice,
+                                            )
+                                        } else {
+                                            val resume = continueWatching?.takeUnless { state.isOffline }
+                                            if (resume != null) {
+                                                HomeWatchResumeCard(
+                                                    resume = resume,
+                                                    artUrl = resolveWatchImageUrl(
+                                                        resume.backdrop?.takeIf { it.isNotBlank() } ?: resume.poster,
+                                                    ),
+                                                    onClick = { onResumeWatch(resume) },
+                                                )
+                                            } else {
+                                                PcListCard {
+                                                    PcListRow(
+                                                        title = "Browse Watch",
+                                                        subtitle = "Movies, TV & offline downloads",
+                                                        icon = Icons.Rounded.Movie,
+                                                        showDivider = false,
+                                                        onClick = onOpenSeerr,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Cameras mosaic card
+                                    if (state.catCamEnabled) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                            ) {
+                                                PcSectionLabel(label = "Cameras", prominent = true)
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                ) {
+                                                    HomeSectionActionButton(
+                                                        label = "Replay",
+                                                        onClick = { onOpenCams("replay") },
+                                                    )
+                                                    HomeSectionActionButton(
+                                                        label = "Music",
+                                                        onClick = { onOpenCams("music") },
+                                                    )
+                                                }
+                                            }
+                                            CamerasMosaicCard(
+                                                baseUrl = state.baseUrl,
+                                                okHttpClient = okHttpClient,
+                                                snapshotsEnabled = snapshotsEnabled,
+                                                heroLiveEnabled = heroLiveEnabled,
+                                                detectState = state.detectState,
+                                                latestSighting = state.latestSighting,
+                                                onClick = { onOpenCams(null) },
+                                            )
+                                        }
+                                    }
+                                },
+                                right = {
+                                    HomeRoutes(
+                                        state = state,
+                                        tvState = tvState,
+                                        desktopBento = true,
+                                        onOpenSeerr = onOpenSeerr,
+                                        onOpenTvRemote = onOpenTvRemote,
+                                        onOpenSpace = onOpenSpace,
+                                        onOpenDownloads = onOpenDownloads,
+                                        onOpenAgentView = onOpenAgentView,
+                                        onOpenCams = onOpenCams,
+                                        onOpenServices = onOpenServices,
+                                        onOpenVitals = onOpenVitals,
+                                        onOpenSettings = onOpenSettings,
+                                    )
+                                },
+                            )
+                        }
+                    }
+                } else {
                 item(key = "activity") {
                     Column(
                         modifier = Modifier.padding(horizontal = PcDimens.ScreenPad).padding(top = 20.dp),
@@ -549,6 +689,7 @@ fun HomeScreenContent(
                             )
                         }
                     }
+                }
                 }
             }
         }
@@ -1167,6 +1308,7 @@ private val defaultShortcuts = listOf("remote", "downloads", "space", "services"
 private fun HomeRoutes(
     state: HomeUiState,
     tvState: TvRemoteUiState?,
+    desktopBento: Boolean = false,
     onOpenSeerr: () -> Unit,
     onOpenTvRemote: () -> Unit,
     onOpenSpace: () -> Unit,
@@ -1217,30 +1359,91 @@ private fun HomeRoutes(
         }
     }.distinctBy { it.id }
     val shortcuts = pinned.mapNotNull { id -> routes.find { it.id == id } }
-    Column(modifier = Modifier.padding(horizontal = PcDimens.ScreenPad), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    val colors = LocalPcColors.current
+    val type = LocalPcType.current
+    Column(
+        modifier = if (desktopBento) Modifier.fillMaxWidth() else Modifier.padding(horizontal = PcDimens.ScreenPad),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
         PcSectionLabel(label = "Shortcuts", prominent = true) {
             HomeSectionActionButton("Edit") { editing = true }
         }
-        PcListCard {
-            shortcuts.forEachIndexed { index, route ->
-                PcListRow(
-                    title = route.title,
-                    icon = route.icon,
-                    trailing = when (route.id) {
-                        "downloads" -> transfers.activeCount.takeIf { it > 0 }?.let { "$it active" }
-                        "space" -> route.subtitle
-                        else -> null
-                    },
-                    showChevron = true,
-                    showDivider = index < shortcuts.lastIndex,
-                    onClick = route.open,
-                )
+        if (desktopBento && shortcuts.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                shortcuts.chunked(2).forEach { rowItems ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        rowItems.forEach { route ->
+                            val badgeText = when (route.id) {
+                                "downloads" -> transfers.activeCount.takeIf { it > 0 }?.let { "$it active" } ?: route.subtitle
+                                "space" -> route.subtitle
+                                else -> route.subtitle
+                            }
+                            PcCard(
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(14.dp),
+                                onClick = route.open,
+                            ) {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Icon(
+                                            imageVector = route.icon,
+                                            contentDescription = null,
+                                            tint = colors.accent,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                    Text(
+                                        text = route.title,
+                                        color = colors.text,
+                                        style = type.cardTitle,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (!badgeText.isNullOrBlank()) {
+                                        Text(
+                                            text = badgeText,
+                                            color = colors.textDim,
+                                            style = type.caption.tabular(),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (rowItems.size == 1) Spacer(modifier = Modifier.weight(1f))
+                    }
+                }
             }
-            if (shortcuts.isEmpty()) {
-                PcListRow(title = "Choose shortcuts", onClick = { editing = true }, showDivider = false)
+        } else {
+            PcListCard {
+                shortcuts.forEachIndexed { index, route ->
+                    PcListRow(
+                        title = route.title,
+                        icon = route.icon,
+                        trailing = when (route.id) {
+                            "downloads" -> transfers.activeCount.takeIf { it > 0 }?.let { "$it active" }
+                            "space" -> route.subtitle
+                            else -> null
+                        },
+                        showChevron = true,
+                        showDivider = index < shortcuts.lastIndex,
+                        onClick = route.open,
+                    )
+                }
+                if (shortcuts.isEmpty()) {
+                    PcListRow(title = "Choose shortcuts", onClick = { editing = true }, showDivider = false)
+                }
             }
         }
-        PcSectionLabel(label = "All routes", prominent = true, modifier = Modifier.padding(top = 18.dp))
+        PcSectionLabel(label = "All routes", prominent = true, modifier = Modifier.padding(top = 12.dp))
         PcListCard {
             routes.forEachIndexed { index, route ->
                 PcListRow(

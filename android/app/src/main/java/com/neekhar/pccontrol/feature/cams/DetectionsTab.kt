@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -51,6 +52,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -72,6 +78,8 @@ import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.PcDimens
 import com.neekhar.pccontrol.core.theme.TabularNumStyle
 import com.neekhar.pccontrol.core.theme.tabular
+import com.neekhar.pccontrol.core.ui.AdaptiveLayoutMetrics
+import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcBrandIcons
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
@@ -79,6 +87,8 @@ import com.neekhar.pccontrol.core.ui.PcEmptyState
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcTone
+import com.neekhar.pccontrol.core.ui.pcHorizontalWheelScroll
+import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -104,8 +114,10 @@ fun DetectionsTab(
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val windowInfo = LocalPcWindowInfo.current
     val scope = rememberCoroutineScope()
     val activeTransport by repository.apiClient.activeTransport.collectAsState()
+    val gridColumns = AdaptiveLayoutMetrics.detectionsGridColumns(windowInfo.contentWidthDp, windowInfo.isCompact)
 
     var camFilter by remember { mutableStateOf("all") }
     var snaps by remember { mutableStateOf<List<DetectionSnap>>(emptyList()) }
@@ -173,10 +185,12 @@ fun DetectionsTab(
             .background(colors.bg),
     ) {
         // Horizontal camera filter chips
+        val filterScroll = rememberScrollState()
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
+                .pcHorizontalWheelScroll(filterScroll)
+                .horizontalScroll(filterScroll)
                 .padding(horizontal = PcDimens.ScreenPad, vertical = 10.dp),
             horizontalArrangement = Arrangement.spacedBy(PcDimens.Space2),
             verticalAlignment = Alignment.CenterVertically,
@@ -188,6 +202,7 @@ fun DetectionsTab(
                         .height(34.dp)
                         .clip(CircleShape)
                         .background(if (active) colors.accentSoft else colors.surface)
+                        .pcHoverHighlight()
                         .clickable {
                             selectedIdx = null
                             error = null
@@ -281,7 +296,7 @@ fun DetectionsTab(
                             )
                         } else {
                             LazyVerticalGrid(
-                                columns = GridCells.Fixed(2),
+                                columns = GridCells.Fixed(gridColumns),
                                 contentPadding = PaddingValues(
                                     start = PcDimens.ScreenPad,
                                     end = PcDimens.ScreenPad,
@@ -293,7 +308,7 @@ fun DetectionsTab(
                                 modifier = Modifier.fillMaxSize(),
                             ) {
                                 if (error != null) {
-                                    item(span = { GridItemSpan(2) }) {
+                                    item(span = { GridItemSpan(gridColumns) }) {
                                         PcErrorBanner(
                                             title = "Refresh failed",
                                             message = error,
@@ -505,10 +520,33 @@ private fun DetectionFullScreenViewer(
             decorFitsSystemWindows = false,
         ),
     ) {
+        val windowInfo = LocalPcWindowInfo.current
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(colors.media),
+                .background(colors.media)
+                .onPreviewKeyEvent { event ->
+                    if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                    when (event.key) {
+                        Key.Escape -> {
+                            onDismiss()
+                            true
+                        }
+                        Key.DirectionLeft -> {
+                            if (index > 0) {
+                                onPrev()
+                                true
+                            } else false
+                        }
+                        Key.DirectionRight -> {
+                            if (index < total - 1) {
+                                onNext()
+                                true
+                            } else false
+                        }
+                        else -> false
+                    }
+                },
         ) {
             // Header
             Row(
@@ -584,43 +622,50 @@ private fun DetectionFullScreenViewer(
 
             // Footer controls
             HorizontalDivider(thickness = 0.5.dp, color = colors.hairline)
-            Row(
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(colors.bg)
                     .navigationBarsPadding()
                     .padding(horizontal = PcDimens.ScreenPad, vertical = PcDimens.Space3),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(PcDimens.Space2),
+                contentAlignment = Alignment.Center,
             ) {
-                PcButton(
-                    label = "Prev",
-                    icon = Icons.Rounded.ChevronLeft,
-                    variant = PcButtonVariant.Subtle,
-                    compact = true,
-                    enabled = index > 0,
-                    onClick = onPrev,
-                )
-                if (canJumpToReplay) {
+                Row(
+                    modifier = Modifier.then(
+                        if (windowInfo.isCompact) Modifier.fillMaxWidth() else Modifier.widthIn(max = 560.dp).fillMaxWidth(),
+                    ),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(PcDimens.Space2),
+                ) {
                     PcButton(
-                        label = "Jump to Replay",
-                        icon = Icons.Rounded.History,
-                        variant = PcButtonVariant.Primary,
+                        label = "Prev",
+                        icon = Icons.Rounded.ChevronLeft,
+                        variant = PcButtonVariant.Subtle,
                         compact = true,
-                        onClick = onJumpToReplay,
-                        modifier = Modifier.weight(1f),
+                        enabled = index > 0,
+                        onClick = onPrev,
                     )
-                } else {
-                    Spacer(modifier = Modifier.weight(1f))
+                    if (canJumpToReplay) {
+                        PcButton(
+                            label = "Jump to Replay",
+                            icon = Icons.Rounded.History,
+                            variant = PcButtonVariant.Primary,
+                            compact = true,
+                            onClick = onJumpToReplay,
+                            modifier = Modifier.weight(1f),
+                        )
+                    } else {
+                        Spacer(modifier = Modifier.weight(1f))
+                    }
+                    PcButton(
+                        label = "Next",
+                        icon = Icons.Rounded.ChevronRight,
+                        variant = PcButtonVariant.Subtle,
+                        compact = true,
+                        enabled = index < total - 1,
+                        onClick = onNext,
+                    )
                 }
-                PcButton(
-                    label = "Next",
-                    icon = Icons.Rounded.ChevronRight,
-                    variant = PcButtonVariant.Subtle,
-                    compact = true,
-                    enabled = index < total - 1,
-                    onClick = onNext,
-                )
             }
         }
     }

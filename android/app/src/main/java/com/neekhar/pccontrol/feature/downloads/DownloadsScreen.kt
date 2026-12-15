@@ -17,6 +17,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -35,6 +37,7 @@ import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -49,9 +52,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -65,14 +70,20 @@ import com.neekhar.pccontrol.core.storage.LocalCache
 import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.PcDimens
 import com.neekhar.pccontrol.core.theme.TabularNumStyle
+import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcCard
+import com.neekhar.pccontrol.core.ui.PcContextDropdownMenu
+import com.neekhar.pccontrol.core.ui.PcContextMenuItem
+import com.neekhar.pccontrol.core.ui.PcDesktopTwoColumnRow
 import com.neekhar.pccontrol.core.ui.PcEmptyState
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcProgressBar
 import com.neekhar.pccontrol.core.ui.PcScaffold
+import com.neekhar.pccontrol.core.ui.onSecondaryClick
+import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
 import com.neekhar.pccontrol.core.ui.PcSwitch
@@ -167,7 +178,12 @@ fun DownloadsScreenContent(
             },
             modifier = Modifier.fillMaxSize(),
         ) {
-            val sidePad = rememberAdaptiveHorizontalPadding(maxWidth = 920.dp)
+            val windowInfo = LocalPcWindowInfo.current
+            val useDesktopTable = windowInfo.isDesktopLayout
+            val sidePad = rememberAdaptiveHorizontalPadding(
+                maxWidth = if (useDesktopTable) 1240.dp else 920.dp,
+                wideContent = useDesktopTable,
+            )
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
@@ -189,45 +205,97 @@ fun DownloadsScreenContent(
                     }
                 }
 
-                // Controls card: Alt speed limit + Jellyfin library refresh
+                // Controls card: compact desktop toolbar on DeX; stacked on phone
                 item(key = "controls") {
-                    PcCard {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Speed,
-                                contentDescription = null,
-                                tint = if (state.altSpeedEnabled) colors.warn else colors.textDim,
-                                modifier = Modifier.size(20.dp),
-                            )
-                            Text(
-                                text = "Alt speed limit",
-                                color = colors.text,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Medium,
-                                modifier = Modifier.weight(1f),
-                            )
-                            PcSwitch(
-                                checked = state.altSpeedEnabled,
-                                onCheckedChange = onToggleAltSpeed,
-                                enabled = state.data != null && !state.altSpeedBusy,
+                    if (useDesktopTable) {
+                        PcCard(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Speed,
+                                        contentDescription = null,
+                                        tint = if (state.altSpeedEnabled) colors.warn else colors.textDim,
+                                        modifier = Modifier.size(19.dp),
+                                    )
+                                    Text(
+                                        text = "Alt speed limit",
+                                        color = colors.text,
+                                        fontSize = 14.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    PcSwitch(
+                                        checked = state.altSpeedEnabled,
+                                        onCheckedChange = onToggleAltSpeed,
+                                        enabled = state.data != null && !state.altSpeedBusy,
+                                    )
+                                }
+
+                                Spacer(modifier = Modifier.weight(1f))
+
+                                if (total != null) {
+                                    Text(
+                                        text = "↓ ${PcFormatters.formatRate(total.speed)}  ·  ↑ ${PcFormatters.formatRate(total.upspeed)}",
+                                        color = colors.textDim,
+                                        style = TabularNumStyle.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                                    )
+                                }
+
+                                PcButton(
+                                    label = if (state.jellyfinRefreshed) "Jellyfin refreshed" else "Refresh Jellyfin",
+                                    onClick = onRefreshJellyfin,
+                                    variant = PcButtonVariant.Subtle,
+                                    icon = if (state.jellyfinRefreshed) Icons.Filled.Check else Icons.Filled.Refresh,
+                                    busy = state.jellyfinBusy,
+                                    compact = true,
+                                )
+                            }
+                        }
+                    } else {
+                        PcCard {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Speed,
+                                    contentDescription = null,
+                                    tint = if (state.altSpeedEnabled) colors.warn else colors.textDim,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Text(
+                                    text = "Alt speed limit",
+                                    color = colors.text,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                PcSwitch(
+                                    checked = state.altSpeedEnabled,
+                                    onCheckedChange = onToggleAltSpeed,
+                                    enabled = state.data != null && !state.altSpeedBusy,
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.height(10.dp))
+
+                            PcButton(
+                                label = if (state.jellyfinRefreshed) "Jellyfin refreshed" else "Refresh Jellyfin library",
+                                onClick = onRefreshJellyfin,
+                                variant = PcButtonVariant.Subtle,
+                                icon = if (state.jellyfinRefreshed) Icons.Filled.Check else Icons.Filled.Refresh,
+                                busy = state.jellyfinBusy,
+                                compact = true,
+                                modifier = Modifier.fillMaxWidth(),
                             )
                         }
-
-                        Spacer(modifier = Modifier.height(10.dp))
-
-                        PcButton(
-                            label = if (state.jellyfinRefreshed) "Jellyfin refreshed" else "Refresh Jellyfin library",
-                            onClick = onRefreshJellyfin,
-                            variant = PcButtonVariant.Subtle,
-                            icon = if (state.jellyfinRefreshed) Icons.Filled.Check else Icons.Filled.Refresh,
-                            busy = state.jellyfinBusy,
-                            compact = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
                     }
                 }
 
@@ -238,28 +306,59 @@ fun DownloadsScreenContent(
                         Spacer(modifier = Modifier.height(4.dp))
                         PcSectionLabel(label = "Needs attention")
                     }
-                    if (data.radarr.available && data.radarr.items.isNotEmpty()) {
-                        item(key = "stuck_radarr") {
-                            StuckArrCard(
-                                label = "Radarr",
-                                url = "${state.baseUrl.trimEnd('/')}:7878/activity/queue",
-                                queue = data.radarr,
-                                retrying = state.retryingArrApp == "radarr",
-                                onRetry = { onRetryArr("radarr") },
-                                onOpenExternal = { openBrowser(context, it) },
+                    val hasRadarr = data.radarr.available && data.radarr.items.isNotEmpty()
+                    val hasSonarr = data.sonarr.available && data.sonarr.items.isNotEmpty()
+                    if (useDesktopTable && hasRadarr && hasSonarr) {
+                        item(key = "stuck_desktop_pair") {
+                            PcDesktopTwoColumnRow(
+                                useTwoColumns = true,
+                                horizontalGap = 14.dp,
+                                left = {
+                                    StuckArrCard(
+                                        label = "Radarr",
+                                        url = "${state.baseUrl.trimEnd('/')}:7878/activity/queue",
+                                        queue = data.radarr,
+                                        retrying = state.retryingArrApp == "radarr",
+                                        onRetry = { onRetryArr("radarr") },
+                                        onOpenExternal = { openBrowser(context, it) },
+                                    )
+                                },
+                                right = {
+                                    StuckArrCard(
+                                        label = "Sonarr",
+                                        url = "${state.baseUrl.trimEnd('/')}:8989/activity/queue",
+                                        queue = data.sonarr,
+                                        retrying = state.retryingArrApp == "sonarr",
+                                        onRetry = { onRetryArr("sonarr") },
+                                        onOpenExternal = { openBrowser(context, it) },
+                                    )
+                                },
                             )
                         }
-                    }
-                    if (data.sonarr.available && data.sonarr.items.isNotEmpty()) {
-                        item(key = "stuck_sonarr") {
-                            StuckArrCard(
-                                label = "Sonarr",
-                                url = "${state.baseUrl.trimEnd('/')}:8989/activity/queue",
-                                queue = data.sonarr,
-                                retrying = state.retryingArrApp == "sonarr",
-                                onRetry = { onRetryArr("sonarr") },
-                                onOpenExternal = { openBrowser(context, it) },
-                            )
+                    } else {
+                        if (hasRadarr) {
+                            item(key = "stuck_radarr") {
+                                StuckArrCard(
+                                    label = "Radarr",
+                                    url = "${state.baseUrl.trimEnd('/')}:7878/activity/queue",
+                                    queue = data.radarr,
+                                    retrying = state.retryingArrApp == "radarr",
+                                    onRetry = { onRetryArr("radarr") },
+                                    onOpenExternal = { openBrowser(context, it) },
+                                )
+                            }
+                        }
+                        if (hasSonarr) {
+                            item(key = "stuck_sonarr") {
+                                StuckArrCard(
+                                    label = "Sonarr",
+                                    url = "${state.baseUrl.trimEnd('/')}:8989/activity/queue",
+                                    queue = data.sonarr,
+                                    retrying = state.retryingArrApp == "sonarr",
+                                    onRetry = { onRetryArr("sonarr") },
+                                    onOpenExternal = { openBrowser(context, it) },
+                                )
+                            }
                         }
                     }
                 }
@@ -287,12 +386,35 @@ fun DownloadsScreenContent(
                             },
                         )
                     }
-                    items(items = visibleDriveJobs, key = { "drive_${it.id}" }) { job ->
-                        DriveTransferCard(
-                            job = job,
-                            cancelling = state.cancellingJobId == job.id,
-                            onCancel = { onCancelDriveJob(job.id) },
-                        )
+                    if (useDesktopTable && visibleDriveJobs.size > 1) {
+                        items(
+                            items = visibleDriveJobs.chunked(2),
+                            key = { row -> "drive_row_" + row.joinToString(",") { it.id } },
+                        ) { pair ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                pair.forEach { job ->
+                                    Box(modifier = Modifier.weight(1f)) {
+                                        DriveTransferCard(
+                                            job = job,
+                                            cancelling = state.cancellingJobId == job.id,
+                                            onCancel = { onCancelDriveJob(job.id) },
+                                        )
+                                    }
+                                }
+                                if (pair.size == 1) Spacer(modifier = Modifier.weight(1f))
+                            }
+                        }
+                    } else {
+                        items(items = visibleDriveJobs, key = { "drive_${it.id}" }) { job ->
+                            DriveTransferCard(
+                                job = job,
+                                cancelling = state.cancellingJobId == job.id,
+                                onCancel = { onCancelDriveJob(job.id) },
+                            )
+                        }
                     }
                 }
 
@@ -336,6 +458,16 @@ fun DownloadsScreenContent(
                                     body = "Active and recent qBittorrent transfers appear here.",
                                 )
                             }
+                        }
+                    }
+                    useDesktopTable -> {
+                        item(key = "desktop_torrents_table") {
+                            DesktopTorrentTableCard(
+                                torrents = state.torrents,
+                                busyHash = state.busyTorrentHash,
+                                onTogglePause = onTogglePause,
+                                onDeleteClick = { pendingDeleteTorrent = it },
+                            )
                         }
                     }
                     else -> {
@@ -813,6 +945,264 @@ private fun TorrentSkeletonCard() {
 }
 
 @Composable
+private fun DesktopTorrentTableCard(
+    torrents: List<TorrentItem>,
+    busyHash: String?,
+    onTogglePause: (TorrentItem) -> Unit,
+    onDeleteClick: (TorrentItem) -> Unit,
+) {
+    val colors = LocalPcColors.current
+    PcCard(contentPadding = PaddingValues(0.dp)) {
+        // Table column header
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(colors.surfaceRaised)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = "Name",
+                color = colors.textDim,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(2.3f),
+            )
+            Text(
+                text = "State",
+                color = colors.textDim,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.width(104.dp),
+            )
+            Text(
+                text = "Progress",
+                color = colors.textDim,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.width(126.dp),
+            )
+            Text(
+                text = "Size",
+                color = colors.textDim,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                textAlign = TextAlign.End,
+                modifier = Modifier.width(110.dp),
+            )
+            Text(
+                text = "Speed / ETA",
+                color = colors.textDim,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                textAlign = TextAlign.End,
+                modifier = Modifier.width(146.dp),
+            )
+            Text(
+                text = "Actions",
+                color = colors.textDim,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                textAlign = TextAlign.End,
+                modifier = Modifier.width(76.dp),
+            )
+        }
+
+        torrents.forEachIndexed { idx, item ->
+            val busy = busyHash == item.hash
+            val pct = (item.progress * 100.0).roundToInt().coerceIn(0, 100)
+            val barColor = when {
+                item.state == "error" -> colors.bad
+                item.state == "stalled" -> colors.warn
+                item.state == "seeding" -> colors.ok
+                item.paused -> colors.textFaint
+                else -> colors.accent
+            }
+            val sizeLabel = if (item.size > 0L) {
+                "${PcFormatters.formatBytes(item.done, 1)} / ${PcFormatters.formatBytes(item.size, 1)}"
+            } else {
+                "–"
+            }
+            val speedEta = buildString {
+                if (item.speed > 0.0) append("↓ ${PcFormatters.formatRate(item.speed)}")
+                if (item.speed > 0.0 && item.upspeed > 0.0) append(" · ")
+                if (item.upspeed > 0.0) append("↑ ${PcFormatters.formatRate(item.upspeed)}")
+                if (item.eta != null && item.eta > 0L) {
+                    if (isNotEmpty()) append(" · ")
+                    append(PcFormatters.formatDuration(item.eta))
+                }
+                if (isEmpty() && item.ratio > 0.0) {
+                    append(String.format(Locale.US, "%.2fx", item.ratio))
+                }
+            }.ifEmpty { "–" }
+
+            var menuExpanded by remember(item.hash) { mutableStateOf(false) }
+            var menuAnchor by remember(item.hash) { mutableStateOf(Offset.Zero) }
+
+            HorizontalDivider(thickness = 0.5.dp, color = colors.hairline)
+            Box(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .pcHoverHighlight(handCursor = false)
+                        .onSecondaryClick { offset ->
+                            menuAnchor = offset
+                            menuExpanded = true
+                        }
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.weight(2.3f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = item.name,
+                            color = colors.text,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (item.category.isNotBlank()) {
+                            Text(
+                                text = item.category,
+                                color = colors.textFaint,
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+
+                    Box(modifier = Modifier.width(104.dp)) {
+                        PcPill(
+                            label = item.state.ifBlank { "unknown" },
+                            tone = torrentStateTone(item.state),
+                        )
+                    }
+
+                    Column(
+                        modifier = Modifier.width(126.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = "$pct%",
+                            color = colors.text,
+                            style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                        )
+                        PcProgressBar(
+                            progress = item.progress.toFloat().coerceIn(0f, 1f),
+                            color = barColor,
+                            height = 4.dp,
+                        )
+                    }
+
+                    Text(
+                        text = sizeLabel,
+                        color = colors.textDim,
+                        style = TabularNumStyle.copy(fontSize = 12.sp),
+                        textAlign = TextAlign.End,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.width(110.dp),
+                    )
+
+                    Text(
+                        text = speedEta,
+                        color = colors.textDim,
+                        style = TabularNumStyle.copy(fontSize = 12.sp),
+                        textAlign = TextAlign.End,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.width(146.dp),
+                    )
+
+                    Row(
+                        modifier = Modifier.width(76.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(colors.surfaceRaised)
+                                .alpha(if (busy) 0.5f else 1f)
+                                .pcHoverHighlight(enabled = !busy)
+                                .clickable(enabled = !busy) { onTogglePause(item) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (busy) {
+                                CircularProgressIndicator(
+                                    color = colors.text,
+                                    strokeWidth = 1.8.dp,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = if (item.paused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
+                                    contentDescription = if (item.paused) "Resume" else "Pause",
+                                    tint = colors.text,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(colors.badSoft)
+                                .alpha(if (busy) 0.5f else 1f)
+                                .pcHoverHighlight(enabled = !busy)
+                                .clickable(enabled = !busy) { onDeleteClick(item) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Delete,
+                                contentDescription = "Delete torrent",
+                                tint = colors.bad,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                }
+
+                PcContextDropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                    anchorOffset = menuAnchor,
+                    headerTitle = item.name,
+                    headerSubtitle = "$pct% · $sizeLabel",
+                ) {
+                    PcContextMenuItem(
+                        label = if (item.paused) "Resume torrent" else "Pause torrent",
+                        icon = if (item.paused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
+                        enabled = !busy,
+                        onClick = {
+                            menuExpanded = false
+                            onTogglePause(item)
+                        },
+                    )
+                    PcContextMenuItem(
+                        label = "Delete torrent…",
+                        icon = Icons.Filled.Delete,
+                        danger = true,
+                        enabled = !busy,
+                        onClick = {
+                            menuExpanded = false
+                            onDeleteClick(item)
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun DeleteTorrentDialog(
     torrentName: String,
     onKeepFiles: () -> Unit,
@@ -820,12 +1210,23 @@ private fun DeleteTorrentDialog(
     onDismiss: () -> Unit,
 ) {
     val colors = LocalPcColors.current
+    val windowInfo = LocalPcWindowInfo.current
+    val useDesktopWidth = !windowInfo.isCompact
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = true),
+        properties = DialogProperties(usePlatformDefaultWidth = !useDesktopWidth),
     ) {
         Column(
             modifier = Modifier
+                .then(
+                    if (useDesktopWidth) {
+                        Modifier
+                            .padding(horizontal = 24.dp)
+                            .widthIn(max = 440.dp)
+                    } else {
+                        Modifier
+                    },
+                )
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(PcDimens.RadiusMd))
                 .background(colors.surface)

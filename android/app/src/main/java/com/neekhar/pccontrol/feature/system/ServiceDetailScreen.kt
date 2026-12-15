@@ -11,6 +11,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -117,6 +119,7 @@ fun ServiceDetailScreen(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ServiceDetailScreenContent(
     state: ServiceDetailUiState,
@@ -225,6 +228,119 @@ fun ServiceDetailScreenContent(
                     }
                 }
 
+                // Metadata + Controls (compact single desktop header when embedded in two-pane, stacked cards on mobile)
+                if (embeddedInPane) {
+                    item(key = "desktop_service_header") {
+                        val isTransitioning = state.busyAction != null ||
+                            ServiceHelpers.isTransitioning(svc?.active.orEmpty(), svc?.sub.orEmpty())
+                        val dotColor = when {
+                            isTransitioning -> colors.warn
+                            svc?.active == "active" -> colors.ok
+                            svc?.active == "failed" -> colors.bad
+                            else -> colors.textFaint
+                        }
+                        val statusHeadline = when (state.busyAction) {
+                            ServiceAction.RESTART -> "restarting…"
+                            ServiceAction.START -> "starting…"
+                            ServiceAction.STOP -> "stopping…"
+                            null -> svc?.active?.ifBlank { "unknown" } ?: "unknown"
+                        }
+                        val runningFor = svc?.since?.takeIf { it.isNotBlank() }?.let { PcFormatters.formatServiceSince(it) }
+
+                        PcCard {
+                            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    PcStatusDot(color = dotColor, size = 8.dp)
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Text(
+                                                text = statusHeadline,
+                                                color = colors.text,
+                                                style = type.cardTitle.copy(fontWeight = FontWeight.SemiBold),
+                                            )
+                                            PcPill(
+                                                label = svc?.enabled?.ifBlank { "static" } ?: "static",
+                                                tone = if (svc?.enabled == "enabled") PcTone.Ok else PcTone.Dim,
+                                            )
+                                        }
+                                        val subDesc = svc?.description?.takeIf { it.isNotBlank() }
+                                            ?: svc?.sub?.takeIf { it.isNotBlank() }
+                                        if (subDesc != null) {
+                                            Text(
+                                                text = subDesc,
+                                                color = colors.textDim,
+                                                style = type.caption,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        if (!state.isActive) {
+                                            PcButton(
+                                                label = "Start",
+                                                onClick = { onAction(ServiceAction.START) },
+                                                variant = PcButtonVariant.Primary,
+                                                icon = Icons.Rounded.PlayArrow,
+                                                busy = state.busyAction == ServiceAction.START,
+                                                enabled = state.busyAction == null,
+                                                compact = true,
+                                            )
+                                        } else if (!state.isProtected) {
+                                            PcButton(
+                                                label = "Stop",
+                                                onClick = { pendingConfirmAction = ServiceAction.STOP },
+                                                variant = PcButtonVariant.Danger,
+                                                icon = Icons.Rounded.Stop,
+                                                busy = state.busyAction == ServiceAction.STOP,
+                                                enabled = state.busyAction == null,
+                                                compact = true,
+                                            )
+                                        }
+                                        PcButton(
+                                            label = "Restart",
+                                            onClick = { pendingConfirmAction = ServiceAction.RESTART },
+                                            variant = if (state.isActive && state.isProtected) PcButtonVariant.Primary else PcButtonVariant.Subtle,
+                                            icon = Icons.Rounded.RestartAlt,
+                                            busy = state.busyAction == ServiceAction.RESTART,
+                                            enabled = state.busyAction == null,
+                                            compact = true,
+                                        )
+                                    }
+                                }
+
+                                val metaChips = buildList {
+                                    if (!runningFor.isNullOrBlank()) add("Up $runningFor")
+                                    if (svc != null && svc.pid > 0) add("PID ${svc.pid}")
+                                    if (svc?.memory != null && svc.memory > 0L) add(PcFormatters.formatBytes(svc.memory, digits = 0))
+                                    if (svc?.restarts != null && svc.restarts > 0) add("${svc.restarts} restarts")
+                                    if (!svc?.type.isNullOrBlank()) add(svc!!.type)
+                                    if (!svc?.result.isNullOrBlank() && svc?.result != "success") add("Result: ${svc!!.result}")
+                                }
+                                if (metaChips.isNotEmpty()) {
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        metaChips.forEach { chip ->
+                                            PcPill(label = chip, tone = PcTone.Dim)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
                 // Metadata card
                 item(key = "metadata") {
                     val isTransitioning = state.busyAction != null ||
@@ -337,6 +453,7 @@ fun ServiceDetailScreenContent(
                             modifier = Modifier.weight(1f),
                         )
                     }
+                }
                 }
 
                 // Journalctl Logs Viewer

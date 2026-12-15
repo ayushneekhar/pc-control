@@ -28,6 +28,7 @@ import androidx.compose.material.icons.rounded.CalendarToday
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material3.CircularProgressIndicator
@@ -62,6 +63,7 @@ import com.neekhar.pccontrol.core.ui.PcCard
 import com.neekhar.pccontrol.core.ui.PcDesktopHorizontalCarousel
 import com.neekhar.pccontrol.core.ui.PcEmptyState
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
+import com.neekhar.pccontrol.core.ui.PcIconButton
 import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcScaffold
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
@@ -69,6 +71,7 @@ import com.neekhar.pccontrol.core.ui.PcSegmentOption
 import com.neekhar.pccontrol.core.ui.PcSegmentedControl
 import com.neekhar.pccontrol.core.ui.PcTone
 import com.neekhar.pccontrol.core.ui.PcTwoPaneLayout
+import com.neekhar.pccontrol.core.ui.pcDesktopSegmentedWidth
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import com.neekhar.pccontrol.core.ui.pcPressScale
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
@@ -80,6 +83,7 @@ fun SeerrPersonScreen(
     onBack: () -> Unit,
     onOpenDetail: (mediaType: String, id: Int, seed: SeerrItem?) -> Unit,
     embeddedInPane: Boolean = false,
+    onExpandFullScreen: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -103,6 +107,17 @@ fun SeerrPersonScreen(
         title = state.displayName,
         onBack = onBack,
         compactHeader = embeddedInPane,
+        actions = {
+            if (embeddedInPane && onExpandFullScreen != null) {
+                PcIconButton(
+                    icon = Icons.Rounded.OpenInFull,
+                    contentDescription = "Open full screen",
+                    onClick = onExpandFullScreen,
+                    tint = colors.textDim,
+                    iconSize = 20.dp,
+                )
+            }
+        },
         listState = listState,
     ) { innerPadding ->
         val topPad = innerPadding.calculateTopPadding()
@@ -272,18 +287,18 @@ fun SeerrPersonScreen(
                                     }
                                 }
                                 item(key = "filmography_segmented_r") {
-                                    PcSegmentedControl(
-                                        options = listOf(
-                                            PcSegmentOption(SeerrPersonMediaFilter.ALL, "All (${state.credits.size})"),
-                                            PcSegmentOption(SeerrPersonMediaFilter.MOVIE, "Movies (${state.movieCount})"),
-                                            PcSegmentOption(SeerrPersonMediaFilter.TV, "TV (${state.tvCount})"),
-                                        ),
-                                        selected = state.mediaFilter,
-                                        onSelect = viewModel::selectMediaFilter,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = PcDimens.ScreenPad),
-                                    )
+                                    Box(modifier = Modifier.padding(horizontal = PcDimens.ScreenPad)) {
+                                        PcSegmentedControl(
+                                            options = listOf(
+                                                PcSegmentOption(SeerrPersonMediaFilter.ALL, "All (${state.credits.size})"),
+                                                PcSegmentOption(SeerrPersonMediaFilter.MOVIE, "Movies (${state.movieCount})"),
+                                                PcSegmentOption(SeerrPersonMediaFilter.TV, "TV (${state.tvCount})"),
+                                            ),
+                                            selected = state.mediaFilter,
+                                            onSelect = viewModel::selectMediaFilter,
+                                            modifier = Modifier.pcDesktopSegmentedWidth(400.dp),
+                                        )
+                                    }
                                 }
                                 if (state.filteredCredits.isEmpty()) {
                                     item(key = "empty_credits_r") {

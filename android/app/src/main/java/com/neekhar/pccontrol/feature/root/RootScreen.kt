@@ -30,6 +30,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Cancel
@@ -58,6 +59,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -71,6 +73,7 @@ import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.MonoTextStyle
 import com.neekhar.pccontrol.core.theme.PcDimens
 import com.neekhar.pccontrol.core.theme.tabular
+import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcBannerVisibility
 import com.neekhar.pccontrol.core.ui.PcBottomSheet
 import com.neekhar.pccontrol.core.ui.PcButton
@@ -78,12 +81,15 @@ import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcCard
 import com.neekhar.pccontrol.core.ui.PcConfirmDialog
 import com.neekhar.pccontrol.core.ui.PcContentCrossfade
+import com.neekhar.pccontrol.core.ui.PcEmptyState
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcListCard
 import com.neekhar.pccontrol.core.ui.PcMotion
 import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcScaffold
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
+import com.neekhar.pccontrol.core.ui.PcTwoPaneLayout
+import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import com.neekhar.pccontrol.core.ui.pcPressScale
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 import com.neekhar.pccontrol.core.ui.rememberReducedMotion
@@ -132,6 +138,8 @@ fun RootScreen(
 
     val listState = rememberLazyListState()
     val reducedMotion = rememberReducedMotion()
+    val windowInfo = LocalPcWindowInfo.current
+    val isDesktopMasterDetail = windowInfo.isDesktopLayout
     val visiblePending = state.visiblePending
     val waitingLoading = state.rootdState == RootdState.UNKNOWN && !state.isLive && visiblePending.isEmpty()
 
@@ -144,245 +152,306 @@ fun RootScreen(
     ) { innerPadding ->
         val topPad = innerPadding.calculateTopPadding()
         val extraSidePad = (rememberAdaptiveHorizontalPadding(maxWidth = 840.dp) - PcDimens.ScreenPad).coerceAtLeast(0.dp)
-        PullToRefreshBox(
-            isRefreshing = state.isRefreshing,
-            onRefresh = viewModel::refresh,
-            state = pullState,
-            indicator = {
-                PullToRefreshDefaults.Indicator(
-                    state = pullState,
-                    isRefreshing = state.isRefreshing,
-                    containerColor = colors.surfaceRaised,
-                    color = colors.accent,
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = topPad),
-                )
-            },
-            modifier = Modifier.fillMaxSize(),
-        ) {
-            LazyColumn(
-                state = listState,
+        val rootListPane: @Composable (PaddingValues, String?) -> Unit = { listContentPadding, activeSelectedId ->
+            PullToRefreshBox(
+                isRefreshing = state.isRefreshing,
+                onRefresh = viewModel::refresh,
+                state = pullState,
+                indicator = {
+                    PullToRefreshDefaults.Indicator(
+                        state = pullState,
+                        isRefreshing = state.isRefreshing,
+                        containerColor = colors.surfaceRaised,
+                        color = colors.accent,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = topPad),
+                    )
+                },
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(
-                    start = extraSidePad,
-                    end = extraSidePad,
-                    top = topPad,
-                    bottom = PcDimens.Space8,
-                ),
-                verticalArrangement = Arrangement.spacedBy(PcDimens.Space2),
             ) {
-                item(key = "banner_not_installed") {
-                    PcBannerVisibility(
-                        visible = state.rootdState == RootdState.NOT_INSTALLED,
-                        label = "rootBannerNotInstalled",
-                    ) {
-                        PcCard(
-                            modifier = Modifier.padding(
-                                start = PcDimens.ScreenPad,
-                                end = PcDimens.ScreenPad,
-                                bottom = PcDimens.Space4,
-                            ),
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = listContentPadding,
+                    verticalArrangement = Arrangement.spacedBy(PcDimens.Space2),
+                ) {
+                    item(key = "banner_not_installed") {
+                        PcBannerVisibility(
+                            visible = state.rootdState == RootdState.NOT_INSTALLED,
+                            label = "rootBannerNotInstalled",
                         ) {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text(
-                                    text = "rootd isn't installed yet",
-                                    color = colors.text,
-                                    style = type.cardTitle.copy(fontWeight = FontWeight.SemiBold),
-                                )
-                                Text(
-                                    text = "Root approvals need the root daemon on the laptop. Run this once in a terminal:",
-                                    color = colors.textDim,
-                                    style = type.body,
-                                )
-                                Text(
-                                    text = "sudo ~/code/pc-control/server/install-rootd.sh",
-                                    color = colors.accent,
-                                    style = MonoTextStyle.copy(
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = type.caption.fontSize,
-                                        lineHeight = type.caption.lineHeight,
-                                    ),
-                                )
-                            }
-                        }
-                    }
-                }
-
-                item(key = "banner_down") {
-                    PcBannerVisibility(
-                        visible = state.rootdState == RootdState.DOWN,
-                        label = "rootBannerDown",
-                    ) {
-                        PcErrorBanner(
-                            message = "rootd is not running · Check: sudo systemctl status rootd",
-                            modifier = Modifier.padding(
-                                start = PcDimens.ScreenPad,
-                                end = PcDimens.ScreenPad,
-                                bottom = PcDimens.Space4,
-                            ),
-                        )
-                    }
-                }
-
-                item(key = "banner_enroll") {
-                    PcBannerVisibility(
-                        visible = state.rootdState == RootdState.OK && state.enrollment !in listOf(EnrollmentState.CHECKING, EnrollmentState.ENROLLED),
-                        label = "rootBannerEnroll",
-                    ) {
-                        PcCard(
-                            modifier = Modifier.padding(
-                                start = PcDimens.ScreenPad,
-                                end = PcDimens.ScreenPad,
-                                bottom = PcDimens.Space4,
-                            ),
-                        ) {
-                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Fingerprint,
-                                        contentDescription = null,
-                                        tint = colors.warn,
-                                        modifier = Modifier.size(20.dp),
-                                    )
+                            PcCard(
+                                modifier = Modifier.padding(
+                                    start = PcDimens.ScreenPad,
+                                    end = PcDimens.ScreenPad,
+                                    bottom = PcDimens.Space4,
+                                ),
+                            ) {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Text(
-                                        text = "Check root approvals",
+                                        text = "rootd isn't installed yet",
                                         color = colors.text,
                                         style = type.cardTitle.copy(fontWeight = FontWeight.SemiBold),
                                     )
+                                    Text(
+                                        text = "Root approvals need the root daemon on the laptop. Run this once in a terminal:",
+                                        color = colors.textDim,
+                                        style = type.body,
+                                    )
+                                    SelectionContainer {
+                                        Text(
+                                            text = "sudo ~/code/pc-control/server/install-rootd.sh",
+                                            color = colors.accent,
+                                            style = MonoTextStyle.copy(
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = type.caption.fontSize,
+                                                lineHeight = type.caption.lineHeight,
+                                            ),
+                                        )
+                                    }
                                 }
-                                Text(
-                                    text = state.enrollment.label,
-                                    color = colors.textDim,
-                                    style = type.body,
-                                )
-                                PcButton(
-                                    label = "Root approvals",
-                                    variant = PcButtonVariant.Subtle,
-                                    onClick = onOpenRootApprovals,
-                                )
                             }
                         }
                     }
-                }
 
-                item(key = "sec_waiting") {
-                    PcSectionLabel(
-                        label = "Waiting for you",
-                        modifier = Modifier.padding(horizontal = PcDimens.ScreenPad),
-                    )
-                }
-
-                if (visiblePending.isEmpty()) {
-                    item(key = "empty_waiting") {
-                        PcContentCrossfade(
-                            targetState = waitingLoading,
-                            durationMillis = PcMotion.CrossfadeSkeleton,
-                            label = "rootWaitingCrossfade",
-                            modifier = Modifier
-                                .animateItem(
-                                    fadeInSpec = PcMotion.fadeSpec(PcMotion.CrossfadeSkeleton, reducedMotion),
-                                    placementSpec = PcMotion.gentleSpec(reducedMotion),
-                                    fadeOutSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
-                                )
-                                .padding(horizontal = PcDimens.ScreenPad),
-                        ) { loading ->
-                            if (loading) {
-                                RootWaitingSkeletonCard()
-                            } else {
-                                CompactRootEmptyCard()
-                            }
-                        }
-                    }
-                } else {
-                    items(
-                        count = visiblePending.size,
-                        key = { "pending_${visiblePending[it].id}" },
-                    ) { idx ->
-                        val req = visiblePending[idx]
-                        PendingRequestCard(
-                            host = state.host,
-                            req = req,
-                            busyKey = state.busyKey,
-                            onDecide = { d -> viewModel.decide(req, d) },
-                            onOpenDetail = { viewModel.openDetail(req.id) },
-                            modifier = Modifier
-                                .animateItem(
-                                    fadeInSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, reducedMotion),
-                                    placementSpec = PcMotion.gentleSpec(reducedMotion),
-                                    fadeOutSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, reducedMotion),
-                                )
-                                .padding(
+                    item(key = "banner_down") {
+                        PcBannerVisibility(
+                            visible = state.rootdState == RootdState.DOWN,
+                            label = "rootBannerDown",
+                        ) {
+                            PcErrorBanner(
+                                message = "rootd is not running · Check: sudo systemctl status rootd",
+                                modifier = Modifier.padding(
                                     start = PcDimens.ScreenPad,
                                     end = PcDimens.ScreenPad,
-                                    top = if (idx > 0) 4.dp else 0.dp,
+                                    bottom = PcDimens.Space4,
                                 ),
-                        )
-                    }
-                }
-
-                item(key = "sec_history") {
-                    PcSectionLabel(
-                        label = "History",
-                        modifier = Modifier.padding(
-                            start = PcDimens.ScreenPad,
-                            end = PcDimens.ScreenPad,
-                            top = PcDimens.Space4,
-                        ),
-                    )
-                }
-
-                item(key = "history_err") {
-                    var lastHistErr by remember { mutableStateOf(state.historyError) }
-                    if (state.historyError != null) lastHistErr = state.historyError
-                    PcBannerVisibility(
-                        visible = state.historyError != null,
-                        label = "rootHistoryErrBanner",
-                    ) {
-                        lastHistErr?.let { err ->
-                            PcErrorBanner(
-                                message = err,
-                                modifier = Modifier.padding(horizontal = PcDimens.ScreenPad),
                             )
                         }
                     }
-                }
 
-                if (state.history.isEmpty() && state.historyError == null) {
-                    item(key = "history_empty") {
-                        Text(
-                            text = "No commands yet.",
-                            color = colors.textFaint,
-                            style = type.caption,
-                            modifier = Modifier.padding(horizontal = PcDimens.ScreenPad + 4.dp),
+                    item(key = "banner_enroll") {
+                        PcBannerVisibility(
+                            visible = state.rootdState == RootdState.OK && state.enrollment !in listOf(EnrollmentState.CHECKING, EnrollmentState.ENROLLED),
+                            label = "rootBannerEnroll",
+                        ) {
+                            PcCard(
+                                modifier = Modifier.padding(
+                                    start = PcDimens.ScreenPad,
+                                    end = PcDimens.ScreenPad,
+                                    bottom = PcDimens.Space4,
+                                ),
+                            ) {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Fingerprint,
+                                            contentDescription = null,
+                                            tint = colors.warn,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                        Text(
+                                            text = "Check root approvals",
+                                            color = colors.text,
+                                            style = type.cardTitle.copy(fontWeight = FontWeight.SemiBold),
+                                        )
+                                    }
+                                    Text(
+                                        text = state.enrollment.label,
+                                        color = colors.textDim,
+                                        style = type.body,
+                                    )
+                                    PcButton(
+                                        label = "Root approvals",
+                                        variant = PcButtonVariant.Subtle,
+                                        onClick = onOpenRootApprovals,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    item(key = "sec_waiting") {
+                        PcSectionLabel(
+                            label = "Waiting for you",
+                            modifier = Modifier.padding(horizontal = PcDimens.ScreenPad),
                         )
                     }
-                } else if (state.history.isNotEmpty()) {
-                    item(key = "history_list") {
-                        PcListCard(modifier = Modifier.padding(horizontal = PcDimens.ScreenPad)) {
-                            state.history.forEachIndexed { idx, item ->
-                                if (idx > 0) {
-                                    HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
+
+                    if (visiblePending.isEmpty()) {
+                        item(key = "empty_waiting") {
+                            PcContentCrossfade(
+                                targetState = waitingLoading,
+                                durationMillis = PcMotion.CrossfadeSkeleton,
+                                label = "rootWaitingCrossfade",
+                                modifier = Modifier
+                                    .animateItem(
+                                        fadeInSpec = PcMotion.fadeSpec(PcMotion.CrossfadeSkeleton, reducedMotion),
+                                        placementSpec = PcMotion.gentleSpec(reducedMotion),
+                                        fadeOutSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                                    )
+                                    .padding(horizontal = PcDimens.ScreenPad),
+                            ) { loading ->
+                                if (loading) {
+                                    RootWaitingSkeletonCard()
+                                } else {
+                                    CompactRootEmptyCard()
                                 }
-                                HistoryRow(
-                                    req = item,
-                                    onClick = { viewModel.openDetail(item.id) },
+                            }
+                        }
+                    } else {
+                        items(
+                            count = visiblePending.size,
+                            key = { "pending_${visiblePending[it].id}" },
+                        ) { idx ->
+                            val req = visiblePending[idx]
+                            PendingRequestCard(
+                                host = state.host,
+                                req = req,
+                                busyKey = state.busyKey,
+                                onDecide = { d -> viewModel.decide(req, d) },
+                                onOpenDetail = { viewModel.openDetail(req.id) },
+                                modifier = Modifier
+                                    .animateItem(
+                                        fadeInSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, reducedMotion),
+                                        placementSpec = PcMotion.gentleSpec(reducedMotion),
+                                        fadeOutSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, reducedMotion),
+                                    )
+                                    .padding(
+                                        start = PcDimens.ScreenPad,
+                                        end = PcDimens.ScreenPad,
+                                        top = if (idx > 0) 4.dp else 0.dp,
+                                    ),
+                            )
+                        }
+                    }
+
+                    item(key = "sec_history") {
+                        PcSectionLabel(
+                            label = "History",
+                            modifier = Modifier.padding(
+                                start = PcDimens.ScreenPad,
+                                end = PcDimens.ScreenPad,
+                                top = PcDimens.Space4,
+                            ),
+                        )
+                    }
+
+                    item(key = "history_err") {
+                        var lastHistErr by remember { mutableStateOf(state.historyError) }
+                        if (state.historyError != null) lastHistErr = state.historyError
+                        PcBannerVisibility(
+                            visible = state.historyError != null,
+                            label = "rootHistoryErrBanner",
+                        ) {
+                            lastHistErr?.let { err ->
+                                PcErrorBanner(
+                                    message = err,
+                                    modifier = Modifier.padding(horizontal = PcDimens.ScreenPad),
                                 )
+                            }
+                        }
+                    }
+
+                    if (state.history.isEmpty() && state.historyError == null) {
+                        item(key = "history_empty") {
+                            Text(
+                                text = "No commands yet.",
+                                color = colors.textFaint,
+                                style = type.caption,
+                                modifier = Modifier.padding(horizontal = PcDimens.ScreenPad + 4.dp),
+                            )
+                        }
+                    } else if (state.history.isNotEmpty()) {
+                        item(key = "history_list") {
+                            PcListCard(modifier = Modifier.padding(horizontal = PcDimens.ScreenPad)) {
+                                state.history.forEachIndexed { idx, item ->
+                                    if (idx > 0) {
+                                        HorizontalDivider(color = colors.hairline, thickness = 0.5.dp)
+                                    }
+                                    HistoryRow(
+                                        req = item,
+                                        selected = activeSelectedId != null && activeSelectedId == item.id,
+                                        onClick = { viewModel.openDetail(item.id) },
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
         }
+
+        if (isDesktopMasterDetail) {
+            PcTwoPaneLayout(
+                listPaneWidth = if (windowInfo.isWideDesktop) 460.dp else 400.dp,
+                listPane = {
+                    rootListPane(
+                        PaddingValues(
+                            start = 0.dp,
+                            end = 0.dp,
+                            top = topPad,
+                            bottom = PcDimens.Space8,
+                        ),
+                        state.selectedId,
+                    )
+                },
+                detailPane = {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(top = topPad),
+                    ) {
+                        if (state.selectedId != null) {
+                            RootDetailSheetContent(
+                                host = state.host,
+                                req = state.detailRequest,
+                                loading = state.detailLoading,
+                                error = state.detailError,
+                                busyKey = state.busyKey,
+                                onDecide = { r, d -> viewModel.decide(r, d) },
+                                onClose = viewModel::closeDetail,
+                                embeddedInPane = true,
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(32.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                PcEmptyState(
+                                    icon = Icons.Rounded.Security,
+                                    title = "Select a request",
+                                    body = "Choose a pending approval or past root command on the left to inspect its arguments and output.",
+                                )
+                            }
+                        }
+                    }
+                },
+            )
+        } else {
+            rootListPane(
+                PaddingValues(
+                    start = extraSidePad,
+                    end = extraSidePad,
+                    top = topPad,
+                    bottom = PcDimens.Space8,
+                ),
+                null,
+            )
+        }
     }
 
-    if (state.selectedId != null) {
+    if (state.selectedId != null && !isDesktopMasterDetail) {
         PcBottomSheet(
             onDismissRequest = viewModel::closeDetail,
             contentPadding = PaddingValues(0.dp),
+            desktopMaxWidth = 640.dp,
         ) {
             RootDetailSheetContent(
                 host = state.host,
@@ -575,6 +644,7 @@ private fun PendingRequestCard(
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
                     .background(colors.surfaceRaised)
+                    .pcHoverHighlight(enabled = !longCmd)
                     .clickable(enabled = !longCmd) { showArgs = !showArgs }
                     .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -839,6 +909,7 @@ private fun ArgvList(argv: List<String>) {
 @Composable
 private fun HistoryRow(
     req: RootRequest,
+    selected: Boolean = false,
     onClick: () -> Unit,
 ) {
     val colors = LocalPcColors.current
@@ -847,6 +918,8 @@ private fun HistoryRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .background(if (selected) colors.surfaceRaised else Color.Transparent)
+            .pcHoverHighlight()
             .clickable(onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -916,6 +989,7 @@ private fun RootDetailSheetContent(
     busyKey: String?,
     onDecide: (RootRequest, Decision) -> Unit,
     onClose: () -> Unit,
+    embeddedInPane: Boolean = false,
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
@@ -925,7 +999,10 @@ private fun RootDetailSheetContent(
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 18.dp, vertical = 12.dp),
+            .padding(
+                horizontal = if (embeddedInPane) 24.dp else 18.dp,
+                vertical = if (embeddedInPane) 16.dp else 12.dp,
+            ),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         PcContentCrossfade(
@@ -969,19 +1046,23 @@ private fun RootDetailSheetContent(
                             .background(colors.surfaceRaised)
                             .padding(12.dp),
                     ) {
-                        Text(
-                            text = "# $cmd",
-                            color = colors.text,
-                            style = MonoTextStyle.copy(
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = type.caption.fontSize,
-                                lineHeight = type.caption.lineHeight,
-                            ),
-                        )
+                        SelectionContainer {
+                            Text(
+                                text = "# $cmd",
+                                color = colors.text,
+                                style = MonoTextStyle.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = type.caption.fontSize,
+                                    lineHeight = type.caption.lineHeight,
+                                ),
+                            )
+                        }
                     }
 
                     Text("$host · UID ${req.uid} · ${formatClock(req.created)}", style = type.caption.tabular())
-                    ArgvList(argv = req.argv)
+                    SelectionContainer {
+                        ArgvList(argv = req.argv)
+                    }
 
                     if (req.status == "pending" && longCmd) {
                         Row(
@@ -1074,13 +1155,17 @@ private fun RootDetailSheetContent(
             }
         }
 
-        PcButton(
-            label = "Close",
-            variant = PcButtonVariant.Subtle,
-            onClick = onClose,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Spacer(modifier = Modifier.height(16.dp))
+        if (!embeddedInPane) {
+            PcButton(
+                label = "Close",
+                variant = PcButtonVariant.Subtle,
+                onClick = onClose,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(modifier = Modifier.height(16.dp))
+        } else {
+            Spacer(modifier = Modifier.height(24.dp))
+        }
     }
 }
 
@@ -1140,15 +1225,17 @@ private fun OutputBlock(title: String, text: String, isError: Boolean) {
                 .horizontalScroll(rememberScrollState())
                 .padding(12.dp),
         ) {
-            Text(
-                text = trimmed,
-                color = colors.text,
-                style = MonoTextStyle.copy(
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = type.caption.fontSize,
-                    lineHeight = type.caption.lineHeight,
-                ),
-            )
+            SelectionContainer {
+                Text(
+                    text = trimmed,
+                    color = colors.text,
+                    style = MonoTextStyle.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = type.caption.fontSize,
+                        lineHeight = type.caption.lineHeight,
+                    ),
+                )
+            }
         }
     }
 }

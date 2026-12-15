@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -68,6 +69,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -87,6 +93,7 @@ import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.PcDimens
 import com.neekhar.pccontrol.core.theme.tabular
+import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcBannerVisibility
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
@@ -98,7 +105,11 @@ import com.neekhar.pccontrol.core.ui.PcSegmentOption
 import com.neekhar.pccontrol.core.ui.PcSegmentedControl
 import com.neekhar.pccontrol.core.ui.PcStatusDot
 import com.neekhar.pccontrol.core.ui.PcTone
+import com.neekhar.pccontrol.core.ui.pcDesktopSegmentedWidth
+import com.neekhar.pccontrol.core.ui.pcHoverHighlight
+import com.neekhar.pccontrol.core.ui.pcPointerHand
 import com.neekhar.pccontrol.core.ui.pcPressScale
+import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 import com.neekhar.pccontrol.feature.cams.CamsMediaTools.findActivity
 import kotlinx.coroutines.Job
@@ -564,7 +575,18 @@ fun CamsScreen(
     val fsCam = fullscreenCam
     if (fsCam != null && stackActive) {
         val fsFeed = feeds[fsCam] ?: LiveCamFeed(fsCam, LinkState(), null)
-        Box(modifier = Modifier.fillMaxSize()) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .onPreviewKeyEvent { event ->
+                    if (event.type == KeyEventType.KeyDown && event.key == Key.Escape) {
+                        fullscreenCam = null
+                        true
+                    } else {
+                        false
+                    }
+                },
+        ) {
             LiveFullscreenOverlay(
                 feed = fsFeed,
                 snapshotBaseUrl = apiClient.tailscaleBaseUrl,
@@ -624,12 +646,14 @@ fun CamsScreen(
                         if (it != CamsTab.REPLAY) replayFullscreen = false
                         activeTab = it
                     },
-                    modifier = Modifier.padding(
-                        start = PcDimens.ScreenPad,
-                        end = PcDimens.ScreenPad,
-                        top = 8.dp,
-                        bottom = 2.dp,
-                    ),
+                    modifier = Modifier
+                        .padding(
+                            start = PcDimens.ScreenPad,
+                            end = PcDimens.ScreenPad,
+                            top = 8.dp,
+                            bottom = 2.dp,
+                        )
+                        .pcDesktopSegmentedWidth(480.dp),
                 )
             }
         } else {
@@ -640,15 +664,17 @@ fun CamsScreen(
         showStatusBarScrim = !inReplayFullscreen,
         actions = {
             if (!inReplayFullscreen) {
-                // Toggle between Hero + thumbnail strip (default) and stacked grid
+                // Toggle between Hero + thumbnail strip (default) and stacked/wall grid
                 if (stackActive && activeTab == CamsTab.LIVE) {
                     IconButton(
                         onClick = { stackedLayout = !stackedLayout },
-                        modifier = Modifier.size(48.dp),
+                        modifier = Modifier
+                            .size(48.dp)
+                            .pcPointerHand(),
                     ) {
                         Icon(
                             imageVector = if (stackedLayout) Icons.Rounded.Dashboard else Icons.Rounded.ViewAgenda,
-                            contentDescription = if (stackedLayout) "Switch to hero view" else "Switch to stacked view",
+                            contentDescription = if (stackedLayout) "Switch to hero view" else "Switch to grid view",
                             tint = if (stackedLayout) colors.accent else colors.textDim,
                             modifier = Modifier.size(21.dp),
                         )
@@ -658,7 +684,9 @@ fun CamsScreen(
                 Box {
                     IconButton(
                         onClick = { menuExpanded = true },
-                        modifier = Modifier.size(48.dp),
+                        modifier = Modifier
+                            .size(48.dp)
+                            .pcPointerHand(),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.MoreVert,
@@ -781,13 +809,14 @@ fun CamsScreen(
             ) {
                 when {
                     !stackActive -> {
+                        val offPad = rememberAdaptiveHorizontalPadding(maxWidth = 760.dp)
                         Column(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .verticalScroll(rememberScrollState())
                                 .padding(
-                                    start = PcDimens.ScreenPad,
-                                    end = PcDimens.ScreenPad,
+                                    start = offPad,
+                                    end = offPad,
                                     top = PcDimens.Space4,
                                     bottom = PcDimens.Space6,
                                 ),
@@ -889,13 +918,14 @@ fun CamsScreen(
                     }
 
                     activeTab == CamsTab.MUSIC -> {
+                        val musicPad = rememberAdaptiveHorizontalPadding(maxWidth = 1140.dp, wideContent = true)
                         Column(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .verticalScroll(rememberScrollState())
                                 .padding(
-                                    start = PcDimens.ScreenPad,
-                                    end = PcDimens.ScreenPad,
+                                    start = musicPad,
+                                    end = musicPad,
                                     top = PcDimens.Space3,
                                     bottom = 24.dp,
                                 ),
@@ -1054,15 +1084,21 @@ private fun ListenTalkBar(
     val colors = LocalPcColors.current
     val type = LocalPcType.current
     val view = LocalView.current
+    val windowInfo = LocalPcWindowInfo.current
     val reducedMotion = rememberReducedMotion()
     val currentOnTalkPressDown by rememberUpdatedState(onTalkPressDown)
     val currentOnTalkRelease by rememberUpdatedState(onTalkRelease)
 
-    Row(
+    Box(
         modifier = modifier
             .fillMaxWidth()
             .background(colors.bg)
             .padding(horizontal = PcDimens.ScreenPad, vertical = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+    Row(
+        modifier = Modifier
+            .then(if (windowInfo.isCompact) Modifier.fillMaxWidth() else Modifier.widthIn(max = 560.dp).fillMaxWidth()),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1114,6 +1150,7 @@ private fun ListenTalkBar(
                 .clip(RoundedCornerShape(12.dp))
                 .background(listenBg)
                 .border(0.5.dp, listenBorder, RoundedCornerShape(12.dp))
+                .pcHoverHighlight(interactionSource = listenInteraction)
                 .clickable(
                     interactionSource = listenInteraction,
                     indication = ripple(),
@@ -1198,6 +1235,7 @@ private fun ListenTalkBar(
                 .clip(RoundedCornerShape(12.dp))
                 .background(talkBg)
                 .border(0.5.dp, talkBorder, RoundedCornerShape(12.dp))
+                .pcHoverHighlight()
                 .pointerInput(Unit) {
                     awaitEachGesture {
                         awaitFirstDown(requireUnconsumed = false)
@@ -1237,6 +1275,7 @@ private fun ListenTalkBar(
                 overflow = TextOverflow.Ellipsis,
             )
         }
+    }
     }
 }
 

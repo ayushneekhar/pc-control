@@ -71,6 +71,7 @@ import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.OfflinePin
+import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -100,6 +101,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -130,6 +132,10 @@ import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcCard
 import com.neekhar.pccontrol.core.ui.PcConfirmDialog
 import com.neekhar.pccontrol.core.ui.PcContentCrossfade
+import com.neekhar.pccontrol.core.ui.PcContextDropdownMenu
+import com.neekhar.pccontrol.core.ui.PcContextMenuItem
+import com.neekhar.pccontrol.core.ui.PcDesktopHorizontalCarousel
+import com.neekhar.pccontrol.core.ui.PcDesktopTwoColumnRow
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcListCard
 import com.neekhar.pccontrol.core.ui.PcListRow
@@ -141,6 +147,7 @@ import com.neekhar.pccontrol.core.ui.PcStatusBarScrim
 import com.neekhar.pccontrol.core.ui.PcTone
 import com.neekhar.pccontrol.core.ui.RollingNumberText
 import com.neekhar.pccontrol.core.ui.onSecondaryClick
+import com.neekhar.pccontrol.core.ui.pcHorizontalWheelScroll
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import com.neekhar.pccontrol.core.ui.pcPressScale
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
@@ -170,6 +177,7 @@ fun SeerrDetailScreen(
     tvRemoteViewModel: TvRemoteViewModel? = null,
     onOpenTvRemote: () -> Unit = {},
     embeddedInPane: Boolean = false,
+    onExpandFullScreen: (() -> Unit)? = null,
     onPlayOnPhoneVersion: ((jellyfinItemId: String?, tmdbId: Int?, mediaType: String?, season: Int?, episode: Int?, preferOffline: Boolean, mediaSourceId: String?) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -191,10 +199,16 @@ fun SeerrDetailScreen(
     var pendingDownloadEpisode by remember { mutableStateOf<WatchEpisode?>(null) }
     val navIcon = if (embeddedInPane) Icons.Rounded.Close else Icons.AutoMirrored.Rounded.ArrowBack
     val navDesc = if (embeddedInPane) "Close detail" else "Back"
-    val adaptiveSideInset = if (embeddedInPane || windowInfo.isCompact) {
+    val useDesktopFullScreen = !embeddedInPane && windowInfo.isDesktopLayout
+    val adaptiveSideInset = if (embeddedInPane || windowInfo.isCompact || useDesktopFullScreen) {
         0.dp
     } else {
         (rememberAdaptiveHorizontalPadding(maxWidth = 960.dp, minPadding = 0.dp)).coerceAtLeast(0.dp)
+    }
+    val desktopContentSidePad = if (useDesktopFullScreen) {
+        rememberAdaptiveHorizontalPadding(maxWidth = 1220.dp, minPadding = 24.dp, wideContent = true)
+    } else {
+        18.dp
     }
 
     val offlineById = remember(offlineItems) {
@@ -332,7 +346,952 @@ fun SeerrDetailScreen(
                 bottom = 40.dp + navBottom,
             ),
         ) {
-            // Top backdrop or plain top bar
+            if (useDesktopFullScreen) {
+                // Cinematic Desktop Full-Screen Hero Banner + 2-Column Layout
+                item(key = "desktop_hero") {
+                    val backInteraction = remember { MutableInteractionSource() }
+                    val isAvailable = item != null && (item.status == SeerrStatus.AVAILABLE || item.status == SeerrStatus.PARTIAL)
+                    val hasCompletedOffline = movieOfflineItem?.isCompleted == true
+                    val canPlayOnPhone = isAvailable || hasCompletedOffline
+                    val projectorPrimary = isAvailable && tvRemoteViewModel != null
+                    val mediaPills = SeerrHelpers.mediaBadgePills(item?.mediaBadges)
+                    val playOnPhoneAction: () -> Unit = {
+                        if (item != null) {
+                            val targetJfId = when {
+                                hasCompletedOffline && !state.isTv -> movieOfflineItem?.jellyfinItemId
+                                !item.resumeJellyfinItemId.isNullOrBlank() -> item.resumeJellyfinItemId
+                                hasCompletedOffline -> movieOfflineItem?.jellyfinItemId
+                                else -> null
+                            }
+                            val targetMediaType = if (state.isTv && !item.resumeJellyfinItemId.isNullOrBlank()) {
+                                "episode"
+                            } else {
+                                state.mediaType
+                            }
+                            launchPhonePlayer(
+                                targetJfId,
+                                item.id,
+                                targetMediaType,
+                                if (state.isTv) item.resumeSeasonNumber else null,
+                                if (state.isTv) item.resumeEpisodeNumber else null,
+                            )
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 340.dp)
+                            .background(colors.bg),
+                    ) {
+                        if (hasBackdrop) {
+                            AsyncImage(
+                                model = viewModel.resolveImageUrl(item!!.backdrop),
+                                contentDescription = item.title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .matchParentSize()
+                                    .graphicsLayer {
+                                        val p = if (reducedMotion) 1f else entranceProgress.value
+                                        alpha = p
+                                    },
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .matchParentSize()
+                                    .background(
+                                        Brush.horizontalGradient(
+                                            0.0f to colors.bg.copy(alpha = 0.92f),
+                                            0.45f to colors.bg.copy(alpha = 0.72f),
+                                            0.80f to colors.bg.copy(alpha = 0.35f),
+                                            1.0f to colors.bg.copy(alpha = 0.55f),
+                                        ),
+                                    ),
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .matchParentSize()
+                                    .background(
+                                        Brush.verticalGradient(
+                                            0.0f to colors.bg.copy(alpha = 0.45f),
+                                            0.25f to Color.Transparent,
+                                            0.72f to colors.bg.copy(alpha = 0.72f),
+                                            1.0f to colors.bg,
+                                        ),
+                                    ),
+                            )
+                        }
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .statusBarsPadding()
+                                .padding(
+                                    start = desktopContentSidePad,
+                                    end = desktopContentSidePad,
+                                    top = 14.dp,
+                                    bottom = 24.dp,
+                                ),
+                            verticalArrangement = Arrangement.spacedBy(20.dp),
+                        ) {
+                            // Top navigation row
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(38.dp)
+                                        .pcPressScale(interactionSource = backInteraction, pressedScale = 0.93f)
+                                        .clip(CircleShape)
+                                        .background(colors.mediaChip)
+                                        .border(0.5.dp, colors.mediaChipBorder, CircleShape)
+                                        .pcHoverHighlight()
+                                        .clickable(
+                                            interactionSource = backInteraction,
+                                            indication = ripple(),
+                                            onClick = onBack,
+                                        ),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = navIcon,
+                                        contentDescription = navDesc,
+                                        tint = colors.onMedia,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                                Text(
+                                    text = if (state.isTv) "TV show" else "Movie",
+                                    color = if (hasBackdrop) colors.onMediaDim else colors.textDim,
+                                    style = type.caption.copy(fontWeight = FontWeight.Medium),
+                                )
+                            }
+
+                            // Poster + ClearLogo/Meta + Actions row
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(22.dp),
+                                verticalAlignment = Alignment.Bottom,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .border(1.dp, colors.hairline, RoundedCornerShape(14.dp)),
+                                ) {
+                                    SeerrPoster(
+                                        url = viewModel.resolveImageUrl(item?.poster),
+                                        mediaType = state.mediaType,
+                                        size = SeerrPosterSize.LG,
+                                    )
+                                }
+
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    val displayTitle = item?.title?.takeIf { it.isNotBlank() }
+                                        ?: if (state.loading) "Loading…" else "Untitled"
+                                    WatchClearLogoTitle(
+                                        title = displayTitle,
+                                        logoUrl = viewModel.resolveImageUrl(item?.logoUrl),
+                                        fallbackStyle = TextStyle(
+                                            fontSize = 30.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            lineHeight = 35.sp,
+                                            letterSpacing = (-0.4).sp,
+                                        ),
+                                        fallbackColor = if (hasBackdrop) colors.onMedia else colors.text,
+                                        maxHeight = 76.dp,
+                                        maxWidth = 340.dp,
+                                        fallbackMaxLines = 2,
+                                    )
+
+                                    if (!item?.tagline.isNullOrBlank()) {
+                                        Text(
+                                            text = "“${item!!.tagline}”",
+                                            color = if (hasBackdrop) colors.onMediaDim else colors.textDim,
+                                            fontSize = 14.sp,
+                                            lineHeight = 19.sp,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+
+                                    if (metaLine.isNotEmpty()) {
+                                        Text(
+                                            text = metaLine,
+                                            color = if (hasBackdrop) colors.onMediaDim else colors.textDim,
+                                            style = TabularNumStyle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Medium),
+                                        )
+                                    }
+
+                                    // Status + Genres + Quality pills
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        if (item != null) {
+                                            SeerrStatusPill(status = item.status, showDot = true)
+                                            item.genres.take(4).forEach { genre ->
+                                                PcPill(label = genre, tone = PcTone.Dim)
+                                            }
+                                            mediaPills.forEach { pill ->
+                                                val isHighlight = pill == "4K" || pill == "Dolby Vision" || pill == "HDR10+" || pill == "HDR10"
+                                                Box(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(8.dp))
+                                                        .background(colors.surface.copy(alpha = 0.88f))
+                                                        .border(0.5.dp, colors.hairline, RoundedCornerShape(8.dp))
+                                                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                                                ) {
+                                                    Text(
+                                                        text = pill,
+                                                        color = if (isHighlight) colors.text else colors.textDim,
+                                                        style = TabularNumStyle.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
+                                                        maxLines = 1,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Inline ratings pills
+                                    if (item?.ratings != null) {
+                                        SeerrRatingsStrip(
+                                            ratings = item.ratings,
+                                            horizontalPadding = 0.dp,
+                                        )
+                                    }
+
+                                    // Compact desktop action buttons row (no full-bleed stretched buttons)
+                                    if (item != null) {
+                                        val showDownload = !state.isTv && (isAvailable || movieOfflineItem != null)
+                                        val primaryTrailerUrl = item.trailerUrl?.takeIf { it.isNotBlank() }
+                                            ?: item.trailers.firstOrNull()?.url?.takeIf { it.isNotBlank() }
+                                        val watchedJfId = item.jellyfinItemId?.takeIf { it.isNotBlank() }
+                                            ?: item.resumeJellyfinItemId?.takeIf { it.isNotBlank() && !state.isTv }
+                                        val canToggleWatched = watchedJfId != null
+                                        val canSearchSubtitles = !state.isTv && watchedJfId != null
+
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                            modifier = Modifier.padding(top = 4.dp),
+                                        ) {
+                                            if (canPlayOnPhone) {
+                                                if (projectorPrimary) {
+                                                    val activeTvName = tvState?.connectedDeviceName?.takeIf { it.isNotBlank() }
+                                                        ?: tvState?.selectedDeviceName?.takeIf { sel ->
+                                                            sel.isNotBlank() && tvState.availableDevices.any {
+                                                                it.deviceName.equals(sel, ignoreCase = true)
+                                                            }
+                                                        }
+                                                        ?: tvState?.availableDevices?.firstOrNull()?.deviceName?.takeIf { it.isNotBlank() }
+                                                        ?: tvState?.projectorName?.takeIf { it.isNotBlank() }
+                                                        ?: "Lumio Arc 7"
+                                                    val tvResumable = item.resumePositionTicks > SeerrHelpers.RESUME_THRESHOLD_TICKS
+                                                    val tvPrimaryLabel = state.playOnTvStatus
+                                                        ?: if (tvResumable) "Resume on $activeTvName" else "Play on $activeTvName"
+                                                    val hasMultipleTvs = (tvState?.availableDevices?.size ?: 0) > 1
+                                                    DetailPrimaryTvPlayButton(
+                                                        label = tvPrimaryLabel,
+                                                        sentStatus = state.playOnTvStatus != null,
+                                                        busy = state.playingOnTv,
+                                                        enabled = !state.loading,
+                                                        showSwitcher = hasMultipleTvs,
+                                                        onClick = {
+                                                            smartCast.cast(forcePicker = false) { picked ->
+                                                                viewModel.playOnTv(
+                                                                    sessionId = picked?.sessionId,
+                                                                    deviceName = picked?.deviceName,
+                                                                )
+                                                            }
+                                                        },
+                                                        onOpenPicker = {
+                                                            smartCast.cast(forcePicker = true) { picked ->
+                                                                viewModel.playOnTv(
+                                                                    sessionId = picked?.sessionId,
+                                                                    deviceName = picked?.deviceName,
+                                                                )
+                                                            }
+                                                        },
+                                                        modifier = Modifier.widthIn(min = 190.dp, max = 300.dp),
+                                                    )
+                                                    PcButton(
+                                                        label = "Play here",
+                                                        onClick = playOnPhoneAction,
+                                                        variant = PcButtonVariant.Subtle,
+                                                        icon = Icons.Rounded.PlayArrow,
+                                                        enabled = !state.loading,
+                                                        compact = true,
+                                                    )
+                                                } else {
+                                                    val effectiveResumeTicks = maxOf(
+                                                        item.resumePositionTicks,
+                                                        movieOfflineItem?.resumePositionTicks ?: 0L,
+                                                    )
+                                                    val primaryPlayLabel = SeerrHelpers.formatPlayButtonLabel(
+                                                        resumePositionTicks = effectiveResumeTicks,
+                                                        isOffline = hasCompletedOffline,
+                                                        episodeLabel = if (state.isTv) item.resumeEpisodeLabel else null,
+                                                    )
+                                                    PcButton(
+                                                        label = primaryPlayLabel,
+                                                        onClick = playOnPhoneAction,
+                                                        variant = PcButtonVariant.Primary,
+                                                        icon = Icons.Rounded.PlayArrow,
+                                                        enabled = !state.loading,
+                                                        compact = true,
+                                                    )
+                                                }
+                                            }
+                                            if (!state.isTv && state.canRequestMovie) {
+                                                PcButton(
+                                                    label = if (item.status == SeerrStatus.DELETED) "Request again" else "Request movie",
+                                                    onClick = viewModel::requestMovie,
+                                                    variant = PcButtonVariant.Primary,
+                                                    icon = Icons.Rounded.Add,
+                                                    busy = state.submitting,
+                                                    enabled = !state.loading && !state.submitting,
+                                                    compact = true,
+                                                )
+                                            }
+                                            if (state.isTv && state.pickableSeasons.isNotEmpty()) {
+                                                PcButton(
+                                                    label = if (state.selectedSeasons.isNotEmpty()) {
+                                                        "Request ${state.selectedSeasons.size} ${if (state.selectedSeasons.size == 1) "season" else "seasons"}"
+                                                    } else {
+                                                        "Request seasons"
+                                                    },
+                                                    onClick = viewModel::openSeasonSheet,
+                                                    variant = if (canPlayOnPhone) PcButtonVariant.Subtle else PcButtonVariant.Primary,
+                                                    icon = Icons.Rounded.Add,
+                                                    busy = state.submitting,
+                                                    enabled = !state.loading && !state.submitting,
+                                                    compact = true,
+                                                )
+                                            }
+                                            if (showDownload) {
+                                                val dl = movieOfflineItem
+                                                val dlBusy = state.enqueuingDownloadKey == "movie:${state.tmdbId}"
+                                                val dlLabel = when (dl?.status) {
+                                                    OfflineDownloadStatus.COMPLETED -> "Downloaded"
+                                                    OfflineDownloadStatus.DOWNLOADING ->
+                                                        if (dl.isTranscoding) "Encoding" else "${dl.progressPercent}%"
+                                                    OfflineDownloadStatus.QUEUED ->
+                                                        if (dl.isTranscoding) "Encoding" else "Queued"
+                                                    OfflineDownloadStatus.PAUSED, OfflineDownloadStatus.FAILED -> "Resume"
+                                                    null -> "Download"
+                                                }
+                                                val dlIcon = when (dl?.status) {
+                                                    OfflineDownloadStatus.COMPLETED -> Icons.Rounded.OfflinePin
+                                                    OfflineDownloadStatus.DOWNLOADING, OfflineDownloadStatus.QUEUED -> Icons.Rounded.Pause
+                                                    OfflineDownloadStatus.PAUSED, OfflineDownloadStatus.FAILED, null -> Icons.Rounded.Download
+                                                }
+                                                PcButton(
+                                                    label = dlLabel,
+                                                    onClick = {
+                                                        when (dl?.status) {
+                                                            OfflineDownloadStatus.COMPLETED -> pendingDeleteOffline = dl
+                                                            OfflineDownloadStatus.DOWNLOADING, OfflineDownloadStatus.QUEUED ->
+                                                                viewModel.pauseOfflineDownload(dl.jellyfinItemId)
+                                                            OfflineDownloadStatus.PAUSED, OfflineDownloadStatus.FAILED ->
+                                                                viewModel.resumeOfflineDownload(dl.jellyfinItemId)
+                                                            null -> pendingDownloadMovie = true
+                                                        }
+                                                    },
+                                                    variant = PcButtonVariant.Subtle,
+                                                    icon = dlIcon,
+                                                    busy = dlBusy,
+                                                    enabled = !dlBusy,
+                                                    compact = true,
+                                                )
+                                            }
+                                            if (primaryTrailerUrl != null) {
+                                                PcButton(
+                                                    label = "Trailer",
+                                                    onClick = { openExternalUrl(primaryTrailerUrl) },
+                                                    variant = PcButtonVariant.Subtle,
+                                                    icon = Icons.Rounded.PlayCircleOutline,
+                                                    compact = true,
+                                                )
+                                            }
+                                            if (canToggleWatched) {
+                                                PcButton(
+                                                    label = if (item.played) "Watched" else "Mark watched",
+                                                    onClick = viewModel::toggleWatched,
+                                                    variant = PcButtonVariant.Subtle,
+                                                    icon = if (item.played) Icons.Rounded.CheckCircle else Icons.Rounded.Check,
+                                                    busy = state.togglingWatched,
+                                                    enabled = !state.togglingWatched,
+                                                    compact = true,
+                                                )
+                                            }
+                                            if (canSearchSubtitles) {
+                                                PcButton(
+                                                    label = "Subtitles",
+                                                    onClick = { viewModel.openSubtitleSearch(watchedJfId) },
+                                                    variant = PcButtonVariant.Subtle,
+                                                    icon = Icons.Rounded.Subtitles,
+                                                    compact = true,
+                                                )
+                                            }
+                                            if (state.playOnTvShowRemoteAction) {
+                                                PcButton(
+                                                    label = "Open TV Remote",
+                                                    onClick = onOpenTvRemote,
+                                                    variant = PcButtonVariant.Subtle,
+                                                    icon = Icons.Rounded.Tv,
+                                                    compact = true,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Error / notices strip
+                if (!state.error.isNullOrBlank() || !state.tailscaleNotice.isNullOrBlank() || !state.playOnTvError.isNullOrBlank()) {
+                    item(key = "desktop_banners") {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = desktopContentSidePad, vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (!state.error.isNullOrBlank()) {
+                                PcErrorBanner(title = "Watch", message = state.error)
+                            }
+                            if (!state.tailscaleNotice.isNullOrBlank()) {
+                                PcErrorBanner(
+                                    title = "Tailscale required",
+                                    message = state.tailscaleNotice,
+                                    tone = PcTone.Warn,
+                                    actionLabel = "Dismiss",
+                                    onAction = viewModel::dismissTailscaleNotice,
+                                )
+                            }
+                            if (!state.playOnTvError.isNullOrBlank()) {
+                                PcErrorBanner(
+                                    title = "Play on TV",
+                                    message = state.playOnTvError,
+                                    tone = PcTone.Warn,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Desktop 2-Column Body: Left (Overview + Episodes + Cast + Recommended) | Right (Versions + Seasons + Collection + Details + Crew)
+                item(key = "desktop_two_col_body") {
+                    val showDetailSkeleton = state.loading && item?.cast.isNullOrEmpty() && item?.ratings == null
+                    val overviewText = item?.overview?.trim().orEmpty()
+                    val gdriveArchive = item?.gdriveArchive
+                    val activeDownload = state.activeDownload
+                    val activeSyncGroups = state.matchingSyncPlayGroups
+                    val epData = state.currentSeasonEpisodes
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = desktopContentSidePad, vertical = 8.dp),
+                    ) {
+                        PcDesktopTwoColumnRow(
+                            useTwoColumns = true,
+                            leftWeight = 1.65f,
+                            rightWeight = 1f,
+                            horizontalGap = 20.dp,
+                            verticalGap = 16.dp,
+                            left = {
+                                if (gdriveArchive != null && (gdriveArchive.archived || state.gdriveRestoreJobs.isNotEmpty())) {
+                                    GDriveArchiveRestoreCard(
+                                        archive = gdriveArchive,
+                                        jobs = state.gdriveRestoreJobs,
+                                        restoring = state.restoringFromGDrive,
+                                        error = state.gdriveRestoreError,
+                                        onRestoreAll = { viewModel.restoreFromGDrive() },
+                                    )
+                                }
+
+                                if (activeDownload != null) {
+                                    WatchActiveDownloadCard(download = activeDownload)
+                                }
+
+                                if (item != null && activeSyncGroups.isNotEmpty()) {
+                                    activeSyncGroups.forEach { spGroup ->
+                                        WatchTogetherJoinRow(
+                                            group = spGroup,
+                                            onClick = {
+                                                val targetJfId = spGroup.nowPlayingItemId?.takeIf { it.isNotBlank() }
+                                                    ?: item.resumeJellyfinItemId?.takeIf { it.isNotBlank() }
+                                                    ?: item.jellyfinItemId?.takeIf { it.isNotBlank() }
+                                                val localMatch = targetJfId?.let { offlineById[it] }?.takeIf { it.isCompleted }
+                                                    ?: if (!state.isTv && movieOfflineItem?.isCompleted == true) movieOfflineItem else null
+                                                val targetType = spGroup.nowPlayingMediaType?.takeIf { it.isNotBlank() }
+                                                    ?: if (state.isTv && targetJfId != null && targetJfId != item.jellyfinItemId) "episode" else state.mediaType
+                                                onJoinSyncPlay(
+                                                    spGroup.groupId,
+                                                    localMatch?.jellyfinItemId ?: targetJfId,
+                                                    if (localMatch != null) null else item.id,
+                                                    localMatch?.mediaType ?: targetType,
+                                                    localMatch != null,
+                                                )
+                                            },
+                                        )
+                                    }
+                                }
+
+                                if (showDetailSkeleton) {
+                                    SeerrDetailContentSkeleton()
+                                } else if (overviewText.isNotEmpty()) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        PcSectionLabel(label = "Overview")
+                                        PcCard(modifier = Modifier.fillMaxWidth()) {
+                                            Text(
+                                                text = overviewText,
+                                                color = colors.textDim,
+                                                fontSize = 14.sp,
+                                                lineHeight = 22.sp,
+                                            )
+                                        }
+                                    }
+                                }
+
+                                // Episodes Browser
+                                if (state.isTv && state.browsableSeasons.isNotEmpty()) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        PcSectionLabel(
+                                            label = "Episodes",
+                                            trailing = epData?.let { data ->
+                                                {
+                                                    val countLabel = if (data.availableCount > 0) {
+                                                        "${data.availableCount} of ${data.totalCount} available"
+                                                    } else {
+                                                        "${data.totalCount} ${if (data.totalCount == 1) "episode" else "episodes"}"
+                                                    }
+                                                    Text(
+                                                        text = countLabel,
+                                                        color = colors.textFaint,
+                                                        style = TabularNumStyle.copy(fontSize = 12.sp),
+                                                    )
+                                                }
+                                            },
+                                        )
+                                        val seasonRowState = rememberLazyListState()
+                                        LazyRow(
+                                            state = seasonRowState,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .pcHorizontalWheelScroll(seasonRowState),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            items(state.browsableSeasons, key = { "desk_ep_season:${it.seasonNumber}" }) { season ->
+                                                val label = if (season.seasonNumber == 0) "Specials" else "Season ${season.seasonNumber}"
+                                                SeerrFilterChip(
+                                                    label = label,
+                                                    count = season.episodeCount.takeIf { it > 0 },
+                                                    selected = state.selectedEpisodeSeason == season.seasonNumber,
+                                                    onClick = { viewModel.selectEpisodeSeason(season.seasonNumber) },
+                                                )
+                                            }
+                                        }
+
+                                        when {
+                                            state.loadingEpisodes && epData == null -> SeerrEpisodesSkeleton()
+                                            !state.episodesError.isNullOrBlank() && epData == null -> {
+                                                PcErrorBanner(
+                                                    title = "Episodes",
+                                                    message = state.episodesError,
+                                                    tone = PcTone.Warn,
+                                                    actionLabel = "Retry",
+                                                    onAction = viewModel::retrySeasonEpisodes,
+                                                )
+                                            }
+                                            epData != null && epData.episodes.isNotEmpty() -> {
+                                                PcListCard(modifier = Modifier.fillMaxWidth()) {
+                                                    epData.episodes.forEachIndexed { idx, ep ->
+                                                        val epOffline = ep.jellyfinItemId?.let { offlineById[it] }
+                                                        WatchEpisodeRow(
+                                                            episode = ep,
+                                                            offlineItem = epOffline,
+                                                            enqueuingDownload = ep.jellyfinItemId != null && state.enqueuingDownloadKey == ep.jellyfinItemId,
+                                                            togglingWatched = ep.jellyfinItemId != null && state.busyEpisodeWatchedId == ep.jellyfinItemId,
+                                                            resolveImageUrl = viewModel::resolveImageUrl,
+                                                            playingOnTv = state.playingEpisodeId == ep.jellyfinItemId,
+                                                            playEnabled = state.playingEpisodeId == null && !state.playingOnTv,
+                                                            onPlayOnPhone = {
+                                                                launchPhonePlayer(
+                                                                    ep.jellyfinItemId,
+                                                                    state.tmdbId,
+                                                                    "episode",
+                                                                    ep.seasonNumber,
+                                                                    ep.episodeNumber,
+                                                                )
+                                                            },
+                                                            onToggleWatched = { viewModel.toggleEpisodeWatched(ep) },
+                                                            onDownloadAction = {
+                                                                when (epOffline?.status) {
+                                                                    OfflineDownloadStatus.COMPLETED -> pendingDeleteOffline = epOffline
+                                                                    OfflineDownloadStatus.DOWNLOADING, OfflineDownloadStatus.QUEUED ->
+                                                                        viewModel.pauseOfflineDownload(epOffline.jellyfinItemId)
+                                                                    OfflineDownloadStatus.PAUSED, OfflineDownloadStatus.FAILED ->
+                                                                        viewModel.resumeOfflineDownload(epOffline.jellyfinItemId)
+                                                                    null -> pendingDownloadEpisode = ep
+                                                                }
+                                                            },
+                                                            onPlayOnTv = { forcePicker ->
+                                                                smartCast.castWithSyncPlay(forcePicker = forcePicker) { picked, withSyncPlay ->
+                                                                    val matchingGroup = if (withSyncPlay) state.matchingSyncPlayGroups.firstOrNull()?.groupId else null
+                                                                    viewModel.playEpisodeOnTv(
+                                                                        episode = ep,
+                                                                        sessionId = picked?.sessionId,
+                                                                        deviceName = picked?.deviceName,
+                                                                        startSyncPlay = withSyncPlay,
+                                                                        syncPlayGroupId = matchingGroup,
+                                                                    )
+                                                                }
+                                                            },
+                                                        )
+                                                        if (idx < epData.episodes.lastIndex) {
+                                                            HorizontalDivider(
+                                                                thickness = 0.5.dp,
+                                                                color = colors.hairline,
+                                                                modifier = Modifier.padding(horizontal = 14.dp),
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Cast horizontal carousel
+                                if (item != null && item.cast.isNotEmpty()) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        PcSectionLabel(label = "Cast")
+                                        val castListState = rememberLazyListState()
+                                        PcDesktopHorizontalCarousel(listState = castListState) {
+                                            LazyRow(
+                                                state = castListState,
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            ) {
+                                                items(item.cast, key = { "desk_cast:${it.id}" }) { member ->
+                                                    SeerrCastCard(
+                                                        member = member,
+                                                        onClick = { onOpenPerson(member.id, member.name, member.profilePath) },
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Recommendations horizontal carousel
+                                if (item != null && item.recommendations.isNotEmpty()) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        PcSectionLabel(label = "Recommended")
+                                        val recListState = rememberLazyListState()
+                                        PcDesktopHorizontalCarousel(listState = recListState) {
+                                            LazyRow(
+                                                state = recListState,
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            ) {
+                                                items(
+                                                    items = item.recommendations,
+                                                    key = { "desk_rec:${it.mediaType}:${it.id}" },
+                                                ) { rec ->
+                                                    SeerrRecommendationCard(
+                                                        item = rec,
+                                                        onClick = {
+                                                            if (!rec.isCollection) {
+                                                                onOpenDetail(rec.mediaType, rec.id, rec)
+                                                            }
+                                                        },
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            right = {
+                                // Multi-version selector
+                                if (item != null && !state.isTv && item.mediaSources.size > 1) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        PcSectionLabel(label = "Version")
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            item.mediaSources.forEach { src ->
+                                                val selected = src.id == (state.selectedMediaSourceId ?: item.mediaSources.first().id)
+                                                val chipInteraction = remember { MutableInteractionSource() }
+                                                Box(
+                                                    modifier = Modifier
+                                                        .pcPressScale(interactionSource = chipInteraction, pressedScale = 0.96f)
+                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .background(if (selected) colors.accentSoft else colors.surface)
+                                                        .border(
+                                                            width = 0.5.dp,
+                                                            color = if (selected) colors.accent else colors.hairline,
+                                                            shape = RoundedCornerShape(10.dp),
+                                                        )
+                                                        .pcHoverHighlight(interactionSource = chipInteraction)
+                                                        .clickable(
+                                                            interactionSource = chipInteraction,
+                                                            indication = ripple(),
+                                                        ) { viewModel.selectMediaSource(src.id) }
+                                                        .padding(horizontal = 11.dp, vertical = 7.dp),
+                                                ) {
+                                                    Text(
+                                                        text = src.label.ifBlank { src.name },
+                                                        color = if (selected) colors.accent else colors.text,
+                                                        style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                                                        maxLines = 1,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // TV Seasons request list
+                                if (state.isTv && item != null && item.seasons.isNotEmpty()) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        PcSectionLabel(
+                                            label = "Seasons (${item.seasons.size})",
+                                            trailing = if (state.pickableSeasons.size > 1) {
+                                                {
+                                                    Text(
+                                                        text = if (state.allPickableSeasonsSelected) "Clear" else "Select all",
+                                                        color = colors.accent,
+                                                        fontSize = 13.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(6.dp))
+                                                            .pcHoverHighlight()
+                                                            .clickable(onClick = viewModel::toggleAllSeasons)
+                                                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                                                    )
+                                                }
+                                            } else {
+                                                null
+                                            },
+                                        )
+                                        PcListCard(modifier = Modifier.fillMaxWidth()) {
+                                            item.seasons.forEachIndexed { idx, season ->
+                                                val locked = !SeerrHelpers.isRequestableSeason(season.status)
+                                                val checked = season.seasonNumber in state.selectedSeasons
+                                                val sub = buildList {
+                                                    if (season.episodeCount > 0) add("${season.episodeCount} eps")
+                                                    season.airDate?.take(4)?.takeIf { it.all(Char::isDigit) }?.let { add(it) }
+                                                }.joinToString(" · ").takeIf { it.isNotEmpty() }
+
+                                                PcListRow(
+                                                    title = season.name.ifBlank { "Season ${season.seasonNumber}" },
+                                                    subtitle = sub,
+                                                    showChevron = false,
+                                                    showDivider = idx < item.seasons.lastIndex,
+                                                    onClick = if (locked) null else {
+                                                        { viewModel.toggleSeason(season.seasonNumber) }
+                                                    },
+                                                    trailingContent = {
+                                                        if (locked) {
+                                                            SeerrStatusPill(status = season.status)
+                                                        } else {
+                                                            Row(
+                                                                verticalAlignment = Alignment.CenterVertically,
+                                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                            ) {
+                                                                SeerrStatusPill(status = season.status)
+                                                                Icon(
+                                                                    imageVector = if (checked) Icons.Rounded.CheckBox else Icons.Rounded.CheckBoxOutlineBlank,
+                                                                    contentDescription = null,
+                                                                    tint = if (checked) colors.accent else colors.textFaint,
+                                                                    modifier = Modifier.size(22.dp),
+                                                                )
+                                                            }
+                                                        }
+                                                    },
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Collection
+                                if (item?.collection != null) {
+                                    val colRef = item.collection
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        PcSectionLabel(label = "Collection")
+                                        PcCard(
+                                            onClick = { viewModel.openCollection(colRef) },
+                                            contentPadding = PaddingValues(12.dp),
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                            ) {
+                                                SeerrPoster(
+                                                    url = colRef.poster,
+                                                    mediaType = "collection",
+                                                    size = SeerrPosterSize.SM,
+                                                )
+                                                Column(
+                                                    modifier = Modifier.weight(1f),
+                                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                                ) {
+                                                    Text(
+                                                        text = colRef.name,
+                                                        color = colors.text,
+                                                        fontSize = 14.5.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    Text(
+                                                        text = "View collection & request missing",
+                                                        color = colors.textFaint,
+                                                        fontSize = 12.sp,
+                                                    )
+                                                }
+                                                Icon(
+                                                    imageVector = Icons.Rounded.ChevronRight,
+                                                    contentDescription = null,
+                                                    tint = colors.textFaint,
+                                                    modifier = Modifier.size(20.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Details KV card
+                                if (kvRows.isNotEmpty()) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        PcSectionLabel(label = "Details")
+                                        PcCard(modifier = Modifier.fillMaxWidth()) {
+                                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                                kvRows.forEachIndexed { idx, row ->
+                                                    Row(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                                    ) {
+                                                        Text(
+                                                            text = row.label,
+                                                            color = colors.textFaint,
+                                                            fontSize = 13.sp,
+                                                            fontWeight = FontWeight.Medium,
+                                                        )
+                                                        Spacer(modifier = Modifier.width(12.dp))
+                                                        if (row.url != null) {
+                                                            Text(
+                                                                text = row.value,
+                                                                color = colors.accent,
+                                                                fontSize = 13.sp,
+                                                                fontFamily = FontFamily.Monospace,
+                                                                modifier = Modifier
+                                                                    .clip(RoundedCornerShape(6.dp))
+                                                                    .pcHoverHighlight()
+                                                                    .clickable { openExternalUrl(row.url) }
+                                                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                                                            )
+                                                        } else {
+                                                            Text(
+                                                                text = row.value,
+                                                                color = colors.text,
+                                                                style = TabularNumStyle.copy(
+                                                                    fontSize = 13.sp,
+                                                                    fontWeight = FontWeight.Medium,
+                                                                ),
+                                                                maxLines = 2,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                            )
+                                                        }
+                                                    }
+                                                    if (idx < kvRows.lastIndex) {
+                                                        HorizontalDivider(thickness = 0.5.dp, color = colors.hairline)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Existing requests
+                                if (item != null && item.requests.isNotEmpty()) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        PcSectionLabel(label = "Requests")
+                                        PcCard(contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)) {
+                                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                item.requests.take(3).forEach { req ->
+                                                    val line = buildString {
+                                                        append("Requested")
+                                                        if (req.requestedBy.isNotBlank()) append(" by ${req.requestedBy}")
+                                                        if (req.seasons.isNotEmpty()) {
+                                                            append(" · ")
+                                                            append(req.seasons.joinToString(", ") { "S$it" })
+                                                        }
+                                                        val age = SeerrHelpers.formatIsoAge(req.createdAt)
+                                                        if (age.isNotBlank()) append(" · $age")
+                                                    }
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Schedule,
+                                                            contentDescription = null,
+                                                            tint = colors.textFaint,
+                                                            modifier = Modifier.size(15.dp),
+                                                        )
+                                                        Text(
+                                                            text = line,
+                                                            color = colors.textDim,
+                                                            style = TabularNumStyle.copy(fontSize = 12.5.sp),
+                                                            maxLines = 2,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Crew
+                                if (item != null && item.crew.isNotEmpty()) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        PcSectionLabel(label = "Crew")
+                                        PcListCard(modifier = Modifier.fillMaxWidth()) {
+                                            item.crew.forEachIndexed { idx, crew ->
+                                                PcListRow(
+                                                    title = crew.name,
+                                                    subtitle = crew.job,
+                                                    showChevron = true,
+                                                    showDivider = idx < item.crew.lastIndex,
+                                                    leading = {
+                                                        SeerrPersonAvatar(url = crew.profilePath, size = 36.dp)
+                                                    },
+                                                    onClick = { onOpenPerson(crew.id, crew.name, crew.profilePath) },
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                        )
+                    }
+                }
+            } else {
+            // Top backdrop or plain top bar (Compact phone + Medium + Split-pane inspector)
             item(key = "header") {
                 val backInteraction = remember { MutableInteractionSource() }
                 if (hasBackdrop) {
@@ -381,6 +1340,34 @@ fun SeerrDetailScreen(
                                 modifier = Modifier.size(20.dp),
                             )
                         }
+                        if (embeddedInPane && onExpandFullScreen != null) {
+                            val expandInteraction = remember { MutableInteractionSource() }
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .statusBarsPadding()
+                                    .padding(end = 18.dp, top = 12.dp)
+                                    .size(38.dp)
+                                    .pcPressScale(interactionSource = expandInteraction, pressedScale = 0.93f)
+                                    .clip(CircleShape)
+                                    .background(colors.mediaChip)
+                                    .border(0.5.dp, colors.mediaChipBorder, CircleShape)
+                                    .pcHoverHighlight()
+                                    .clickable(
+                                        interactionSource = expandInteraction,
+                                        indication = ripple(),
+                                        onClick = onExpandFullScreen,
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.OpenInFull,
+                                    contentDescription = "Open full screen",
+                                    tint = colors.onMedia,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
                     }
                 } else {
                     Row(
@@ -415,7 +1402,31 @@ fun SeerrDetailScreen(
                             text = if (state.isTv) "TV show" else "Movie",
                             color = colors.textDim,
                             style = type.body.copy(fontWeight = FontWeight.Medium),
+                            modifier = Modifier.weight(1f),
                         )
+                        if (embeddedInPane && onExpandFullScreen != null) {
+                            val expandInteraction = remember { MutableInteractionSource() }
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .pcPressScale(interactionSource = expandInteraction, pressedScale = 0.93f)
+                                    .clip(CircleShape)
+                                    .pcHoverHighlight()
+                                    .clickable(
+                                        interactionSource = expandInteraction,
+                                        indication = ripple(),
+                                        onClick = onExpandFullScreen,
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.OpenInFull,
+                                    contentDescription = "Open full screen",
+                                    tint = colors.textDim,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -599,8 +1610,12 @@ fun SeerrDetailScreen(
                         Box(modifier = Modifier.padding(horizontal = 18.dp)) {
                             PcSectionLabel(label = "Version")
                         }
+                        val seasonChipState = rememberLazyListState()
                         LazyRow(
-                            modifier = Modifier.fillMaxWidth(),
+                            state = seasonChipState,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .pcHorizontalWheelScroll(seasonChipState),
                             contentPadding = PaddingValues(horizontal = 18.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
@@ -1138,8 +2153,12 @@ fun SeerrDetailScreen(
                                 },
                             )
                         }
+                        val seasonChipState = rememberLazyListState()
                         LazyRow(
-                            modifier = Modifier.fillMaxWidth(),
+                            state = seasonChipState,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .pcHorizontalWheelScroll(seasonChipState),
                             contentPadding = PaddingValues(horizontal = 18.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
@@ -1415,15 +2434,19 @@ fun SeerrDetailScreen(
                         Box(modifier = Modifier.padding(horizontal = 18.dp)) {
                             PcSectionLabel(label = "Cast")
                         }
-                        LazyRow(
-                            contentPadding = PaddingValues(horizontal = 18.dp),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            items(item.cast, key = { "cast:${it.id}" }) { member ->
-                                SeerrCastCard(
-                                    member = member,
-                                    onClick = { onOpenPerson(member.id, member.name, member.profilePath) },
-                                )
+                        val castState = rememberLazyListState()
+                        PcDesktopHorizontalCarousel(listState = castState) {
+                            LazyRow(
+                                state = castState,
+                                contentPadding = PaddingValues(horizontal = 18.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                items(item.cast, key = { "cast:${it.id}" }) { member ->
+                                    SeerrCastCard(
+                                        member = member,
+                                        onClick = { onOpenPerson(member.id, member.name, member.profilePath) },
+                                    )
+                                }
                             }
                         }
                     }
@@ -1529,26 +2552,31 @@ fun SeerrDetailScreen(
                         Box(modifier = Modifier.padding(horizontal = 18.dp)) {
                             PcSectionLabel(label = "Recommended")
                         }
-                        LazyRow(
-                            contentPadding = PaddingValues(horizontal = 18.dp),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            items(
-                                items = item.recommendations,
-                                key = { "rec:${it.mediaType}:${it.id}" },
-                            ) { rec ->
-                                SeerrRecommendationCard(
-                                    item = rec,
-                                    onClick = {
-                                        if (!rec.isCollection) {
-                                            onOpenDetail(rec.mediaType, rec.id, rec)
-                                        }
-                                    },
-                                )
+                        val recState = rememberLazyListState()
+                        PcDesktopHorizontalCarousel(listState = recState) {
+                            LazyRow(
+                                state = recState,
+                                contentPadding = PaddingValues(horizontal = 18.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                items(
+                                    items = item.recommendations,
+                                    key = { "rec:${it.mediaType}:${it.id}" },
+                                ) { rec ->
+                                    SeerrRecommendationCard(
+                                        item = rec,
+                                        onClick = {
+                                            if (!rec.isCollection) {
+                                                onOpenDetail(rec.mediaType, rec.id, rec)
+                                            }
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
                 }
+            }
             }
         }
 
@@ -1758,6 +2786,7 @@ private data class RatingCellData(
 private fun SeerrRatingsStrip(
     ratings: SeerrRatings,
     modifier: Modifier = Modifier,
+    horizontalPadding: androidx.compose.ui.unit.Dp = 18.dp,
 ) {
     val colors = LocalPcColors.current
     val cells = buildList {
@@ -1817,9 +2846,13 @@ private fun SeerrRatingsStrip(
 
     if (cells.isEmpty()) return
 
+    val ratingsListState = rememberLazyListState()
     LazyRow(
-        modifier = modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(horizontal = 18.dp),
+        state = ratingsListState,
+        modifier = modifier
+            .fillMaxWidth()
+            .pcHorizontalWheelScroll(ratingsListState),
+        contentPadding = PaddingValues(horizontal = horizontalPadding),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         items(cells, key = { it.key }) { cell ->
@@ -2367,7 +3400,11 @@ private fun WatchEpisodeRow(
         }
     }.joinToString(" · ")
     val rowInteraction = remember { MutableInteractionSource() }
+    val windowInfo = LocalPcWindowInfo.current
+    var menuExpanded by remember { mutableStateOf(false) }
+    var menuAnchor by remember { mutableStateOf(Offset.Zero) }
 
+    Box(modifier = Modifier.fillMaxWidth()) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -2375,6 +3412,11 @@ private fun WatchEpisodeRow(
                 if (canPlay) {
                     Modifier
                         .pcPressScale(interactionSource = rowInteraction, pressedScale = 0.985f)
+                        .pcHoverHighlight(interactionSource = rowInteraction)
+                        .onSecondaryClick { offset ->
+                            menuAnchor = offset
+                            menuExpanded = true
+                        }
                         .clickable(
                             interactionSource = rowInteraction,
                             indication = ripple(),
@@ -2395,7 +3437,7 @@ private fun WatchEpisodeRow(
             // 16:9 episode still thumbnail with play badge, watched checkmark & resume progress bar
             Box(
                 modifier = Modifier
-                    .width(114.dp)
+                    .width(if (windowInfo.isDesktopLayout) 144.dp else 114.dp)
                     .aspectRatio(16f / 9f)
                     .clip(RoundedCornerShape(8.dp))
                     .background(colors.surfaceRaised),
@@ -2776,10 +3818,69 @@ private fun WatchEpisodeRow(
                 color = colors.textDim,
                 fontSize = 12.5.sp,
                 lineHeight = 17.5.sp,
-                maxLines = 2,
+                maxLines = if (windowInfo.isDesktopLayout) 3 else 2,
                 overflow = TextOverflow.Ellipsis,
             )
         }
+    }
+
+    if (canPlay) {
+        PcContextDropdownMenu(
+            expanded = menuExpanded,
+            onDismissRequest = { menuExpanded = false },
+            anchorOffset = menuAnchor,
+            headerTitle = "E${episode.episodeNumber} · ${episode.name.ifBlank { "Episode ${episode.episodeNumber}" }}",
+            headerSubtitle = metaLine.takeIf { it.isNotBlank() },
+        ) {
+            PcContextMenuItem(
+                label = "Play here",
+                icon = Icons.Rounded.PlayArrow,
+                iconTint = colors.accent,
+                onClick = {
+                    menuExpanded = false
+                    onPlayOnPhone()
+                },
+            )
+            if (episode.available && !episode.jellyfinItemId.isNullOrBlank()) {
+                PcContextMenuItem(
+                    label = "Play on TV",
+                    icon = Icons.Rounded.Tv,
+                    enabled = playEnabled,
+                    onClick = {
+                        menuExpanded = false
+                        onPlayOnTv(false)
+                    },
+                )
+                PcContextMenuItem(
+                    label = "Choose TV device…",
+                    icon = Icons.Rounded.Tv,
+                    enabled = playEnabled,
+                    onClick = {
+                        menuExpanded = false
+                        onPlayOnTv(true)
+                    },
+                )
+                PcContextMenuItem(
+                    label = if (episode.played) "Mark unwatched" else "Mark watched",
+                    icon = if (episode.played) Icons.Rounded.CheckCircle else Icons.Rounded.Check,
+                    enabled = !togglingWatched,
+                    onClick = {
+                        menuExpanded = false
+                        onToggleWatched()
+                    },
+                )
+            }
+            PcContextMenuItem(
+                label = if (isOfflineReady) "Delete offline download" else "Download offline",
+                icon = if (isOfflineReady) Icons.Rounded.OfflinePin else Icons.Rounded.Download,
+                enabled = !enqueuingDownload,
+                onClick = {
+                    menuExpanded = false
+                    onDownloadAction()
+                },
+            )
+        }
+    }
     }
 }
 

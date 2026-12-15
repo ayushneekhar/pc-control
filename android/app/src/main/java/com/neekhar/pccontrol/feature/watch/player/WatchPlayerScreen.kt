@@ -66,6 +66,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AspectRatio
@@ -225,6 +226,7 @@ private enum class GestureOverlayKind {
     SEEK_BACK,
     SEEK_FORWARD,
     ASPECT,
+    SPEED,
 }
 
 private data class GestureOverlayState(
@@ -829,12 +831,74 @@ fun WatchPlayerScreen(
                             bumpHud()
                             true
                         }
-                        Key.DirectionLeft -> {
+                        Key.DirectionLeft, Key.J -> {
                             seekByMs(-10_000L)
                             true
                         }
-                        Key.DirectionRight -> {
+                        Key.DirectionRight, Key.L -> {
                             seekByMs(10_000L)
+                            true
+                        }
+                        Key.Zero, Key.One, Key.Two, Key.Three, Key.Four,
+                        Key.Five, Key.Six, Key.Seven, Key.Eight, Key.Nine -> {
+                            val digit = when (keyEvent.key) {
+                                Key.Zero -> 0
+                                Key.One -> 1
+                                Key.Two -> 2
+                                Key.Three -> 3
+                                Key.Four -> 4
+                                Key.Five -> 5
+                                Key.Six -> 6
+                                Key.Seven -> 7
+                                Key.Eight -> 8
+                                else -> 9
+                            }
+                            val dur = latestState.durationMs.takeIf { it > 0L } ?: latestState.runtimeMs
+                            if (dur > 0L) {
+                                val target = (dur * (digit * 0.1f)).toLong().coerceIn(0L, dur)
+                                if (latestSyncPlayState.joined) {
+                                    viewModel.requestSyncPlaySeek(target)
+                                } else {
+                                    exoPlayer.seekTo(target)
+                                    viewModel.onUserSeek(target)
+                                }
+                                viewModel.setControlsVisible(true)
+                                bumpHud()
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        Key.LeftBracket, Key.RightBracket -> {
+                            val opts = WatchPlayerHelpers.SPEED_OPTIONS
+                            val curIdx = opts.indexOfFirst { kotlin.math.abs(it - latestState.playbackSpeed) < 0.01f }
+                                .takeIf { it >= 0 } ?: opts.indexOf(1.0f).coerceAtLeast(0)
+                            val nextIdx = if (keyEvent.key == Key.RightBracket) {
+                                (curIdx + 1).coerceAtMost(opts.lastIndex)
+                            } else {
+                                (curIdx - 1).coerceAtLeast(0)
+                            }
+                            val nextSpeed = opts[nextIdx]
+                            viewModel.selectPlaybackSpeed(nextSpeed)
+                            gestureOverlay = GestureOverlayState(
+                                kind = GestureOverlayKind.SPEED,
+                                label = WatchPlayerHelpers.formatSpeed(nextSpeed),
+                            )
+                            gestureOverlayTick++
+                            bumpHud()
+                            true
+                        }
+                        Key.N -> {
+                            if (latestState.nextEpisode != null) {
+                                viewModel.playNextEpisodeNow()
+                                bumpHud()
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        Key.P -> {
+                            enterPip()
                             true
                         }
                         Key.DirectionUp -> {
@@ -1741,6 +1805,176 @@ fun WatchPlayerScreen(
                                 )
                             }
 
+                            if (windowInfo.isDesktopLayout) {
+                                // Native desktop transport bar: Left (transport + inline volume + time) | Right (utilities + fullscreen)
+                                var desktopVolFrac by remember(audioManager, gestureOverlayTick) {
+                                    val maxV = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 15
+                                    val curV = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 7
+                                    val muted = audioManager?.isStreamMute(AudioManager.STREAM_MUSIC) == true || curV == 0
+                                    mutableFloatStateOf(if (muted || maxV <= 0) 0f else curV.toFloat() / maxV.toFloat())
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        DesktopTransportIconButton(
+                                            icon = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                            contentDescription = if (state.isPlaying) "Pause" else "Play",
+                                            highlighted = true,
+                                            onClick = {
+                                                togglePlayPause()
+                                                bumpHud()
+                                            },
+                                        )
+                                        DesktopTransportIconButton(
+                                            icon = Icons.Rounded.Replay10,
+                                            contentDescription = "Rewind 10 seconds",
+                                            onClick = { seekByMs(-10_000L) },
+                                        )
+                                        DesktopTransportIconButton(
+                                            icon = Icons.Rounded.Forward10,
+                                            contentDescription = "Forward 10 seconds",
+                                            onClick = { seekByMs(10_000L) },
+                                        )
+                                        if (state.nextEpisode != null) {
+                                            DesktopTransportIconButton(
+                                                icon = Icons.Rounded.SkipNext,
+                                                contentDescription = "Next episode",
+                                                onClick = {
+                                                    viewModel.playNextEpisodeNow()
+                                                    bumpHud()
+                                                },
+                                            )
+                                        }
+
+                                        Spacer(modifier = Modifier.width(6.dp))
+
+                                        // Mute toggle + inline desktop volume slider
+                                        DesktopTransportIconButton(
+                                            icon = if (desktopVolFrac <= 0.01f) {
+                                                Icons.AutoMirrored.Rounded.VolumeOff
+                                            } else {
+                                                Icons.AutoMirrored.Rounded.VolumeUp
+                                            },
+                                            contentDescription = if (desktopVolFrac <= 0.01f) "Unmute" else "Mute",
+                                            onClick = {
+                                                audioManager?.adjustStreamVolume(
+                                                    AudioManager.STREAM_MUSIC,
+                                                    AudioManager.ADJUST_TOGGLE_MUTE,
+                                                    0,
+                                                )
+                                                val maxV = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 15
+                                                val curV = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 0
+                                                val muted = audioManager?.isStreamMute(AudioManager.STREAM_MUSIC) == true || curV == 0
+                                                desktopVolFrac = if (muted || maxV <= 0) 0f else curV.toFloat() / maxV.toFloat()
+                                                bumpHud()
+                                            },
+                                        )
+                                        DesktopVolumeSlider(
+                                            fraction = desktopVolFrac,
+                                            onFractionChange = { frac ->
+                                                desktopVolFrac = frac
+                                                val maxV = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 15
+                                                val nextV = (frac * maxV).roundToInt().coerceIn(0, maxV)
+                                                audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, nextV, 0)
+                                                bumpHud()
+                                            },
+                                        )
+
+                                        Spacer(modifier = Modifier.width(10.dp))
+
+                                        Text(
+                                            text = "${WatchPlayerHelpers.formatTimeMs(displayPosition)} / ${WatchPlayerHelpers.formatTimeMs(effectiveDuration)}",
+                                            color = DarkPcColors.onMediaDim,
+                                            style = TabularNumStyle.copy(
+                                                fontSize = 12.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                            ),
+                                            maxLines = 1,
+                                        )
+                                    }
+
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        PlayerBottomAction(
+                                            icon = Icons.Rounded.Subtitles,
+                                            label = "Subtitles",
+                                            highlighted = state.selectedSubtitleId != null,
+                                            onClick = {
+                                                viewModel.openSheet(WatchPlayerSheet.TRACKS)
+                                                bumpHud()
+                                            },
+                                        )
+                                        if (state.chapters.isNotEmpty()) {
+                                            PlayerBottomAction(
+                                                icon = Icons.AutoMirrored.Rounded.FormatListBulleted,
+                                                label = "Chapters",
+                                                onClick = {
+                                                    viewModel.openSheet(WatchPlayerSheet.CHAPTERS)
+                                                    bumpHud()
+                                                },
+                                            )
+                                        }
+                                        val hasActiveControl = state.playbackSpeed != 1.0f ||
+                                            state.aspectMode != PlayerAspectMode.FIT ||
+                                            state.audioBoostDb > 0 ||
+                                            state.sleepTimerPreset != SleepTimerPreset.OFF
+                                        val controlsLabel = when {
+                                            state.playbackSpeed != 1.0f -> WatchPlayerHelpers.formatSpeed(state.playbackSpeed)
+                                            state.audioBoostDb > 0 -> "+${state.audioBoostDb}dB"
+                                            else -> "Controls"
+                                        }
+                                        PlayerBottomAction(
+                                            icon = Icons.Rounded.Tune,
+                                            label = controlsLabel,
+                                            highlighted = hasActiveControl,
+                                            onClick = {
+                                                viewModel.openSheet(WatchPlayerSheet.SPEED)
+                                                bumpHud()
+                                            },
+                                        )
+                                        PlayerBottomAction(
+                                            icon = Icons.Rounded.AspectRatio,
+                                            label = state.aspectMode.label,
+                                            highlighted = state.aspectMode != PlayerAspectMode.FIT,
+                                            onClick = {
+                                                val next = viewModel.cycleAspectMode()
+                                                gestureOverlay = GestureOverlayState(
+                                                    kind = GestureOverlayKind.ASPECT,
+                                                    label = next.label,
+                                                )
+                                                gestureOverlayTick++
+                                                bumpHud()
+                                            },
+                                        )
+                                        DesktopTransportIconButton(
+                                            icon = if (isImmersiveFullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
+                                            contentDescription = if (isImmersiveFullscreen) "Exit fullscreen" else "Fullscreen",
+                                            onClick = {
+                                                isImmersiveFullscreen = !isImmersiveFullscreen
+                                                bumpHud()
+                                            },
+                                        )
+                                        DesktopTransportIconButton(
+                                            icon = Icons.Rounded.Lock,
+                                            contentDescription = "Lock controls",
+                                            onClick = {
+                                                viewModel.toggleLock()
+                                                bumpHud()
+                                            },
+                                        )
+                                    }
+                                }
+                            } else {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1816,6 +2050,7 @@ fun WatchPlayerScreen(
                                         },
                                     )
                                 }
+                            }
                             }
                         }
 
@@ -2848,6 +3083,81 @@ private fun PlayerBottomAction(
 }
 
 @Composable
+private fun DesktopTransportIconButton(
+    icon: ImageVector,
+    contentDescription: String,
+    highlighted: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(36.dp)
+            .clip(CircleShape)
+            .background(if (highlighted) DarkPcColors.accentSoft else Color.Transparent)
+            .pcHoverHighlight(interactionSource = interactionSource)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = ripple(),
+                onClick = onClick,
+            ),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = if (highlighted) DarkPcColors.accent else Color.White,
+            modifier = Modifier.size(21.dp),
+        )
+    }
+}
+
+@Composable
+private fun DesktopVolumeSlider(
+    fraction: Float,
+    onFractionChange: (Float) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val safeFrac = fraction.coerceIn(0f, 1f)
+    var sliderWidthPx by remember { mutableFloatStateOf(1f) }
+    Box(
+        modifier = modifier
+            .width(84.dp)
+            .height(28.dp)
+            .pcPointerHand()
+            .onSizeChanged { sliderWidthPx = it.width.toFloat().coerceAtLeast(1f) }
+            .pointerInput(Unit) {
+                detectTapGestures { offset ->
+                    onFractionChange((offset.x / sliderWidthPx).coerceIn(0f, 1f))
+                }
+            }
+            .pointerInput(Unit) {
+                detectHorizontalDragGestures { change, _ ->
+                    change.consume()
+                    onFractionChange((change.position.x / sliderWidthPx).coerceIn(0f, 1f))
+                }
+            },
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(4.dp)
+                .clip(CircleShape)
+                .background(Color.White.copy(alpha = 0.24f)),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(safeFrac)
+                    .fillMaxHeight()
+                    .clip(CircleShape)
+                    .background(DarkPcColors.accent),
+            )
+        }
+    }
+}
+
+@Composable
 private fun PlayerGesturePill(
     overlay: GestureOverlayState,
 ) {
@@ -2858,6 +3168,7 @@ private fun PlayerGesturePill(
         GestureOverlayKind.SEEK_BACK -> Icons.Rounded.Replay10
         GestureOverlayKind.SEEK_FORWARD -> Icons.Rounded.Forward10
         GestureOverlayKind.ASPECT -> Icons.Rounded.AspectRatio
+        GestureOverlayKind.SPEED -> Icons.Rounded.Speed
     }
     Column(
         modifier = Modifier
@@ -3132,21 +3443,40 @@ private fun PlayerSelectionOverlay(
     onLeaveSyncPlayGroup: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val windowInfo = LocalPcWindowInfo.current
+    val dockSidePanel = windowInfo.isDesktopLayout
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.72f))
+            .background(Color.Black.copy(alpha = if (dockSidePanel) 0.44f else 0.72f))
             .clickable(onClick = onDismiss),
-        contentAlignment = Alignment.Center,
+        contentAlignment = if (dockSidePanel) Alignment.CenterEnd else Alignment.Center,
     ) {
         Column(
-            modifier = Modifier
-                .widthIn(min = 320.dp, max = 580.dp)
-                .fillMaxHeight(0.84f)
-                .clip(RoundedCornerShape(16.dp))
-                .background(DarkPcColors.surface)
-                .clickable(enabled = false) {}
-                .padding(18.dp),
+            modifier = if (dockSidePanel) {
+                val drawerShape = RoundedCornerShape(topStart = 16.dp, bottomStart = 16.dp)
+                Modifier
+                    .width(400.dp)
+                    .fillMaxHeight()
+                    .clip(drawerShape)
+                    .background(DarkPcColors.surface)
+                    .border(
+                        width = 0.5.dp,
+                        color = DarkPcColors.hairline,
+                        shape = drawerShape,
+                    )
+                    .safeDrawingPadding()
+                    .clickable(enabled = false) {}
+                    .padding(20.dp)
+            } else {
+                Modifier
+                    .widthIn(min = 320.dp, max = 580.dp)
+                    .fillMaxHeight(0.84f)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(DarkPcColors.surface)
+                    .clickable(enabled = false) {}
+                    .padding(18.dp)
+            },
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(

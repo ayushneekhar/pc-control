@@ -21,15 +21,19 @@ import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -39,6 +43,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Error
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Warning
@@ -72,6 +77,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -1159,8 +1165,12 @@ fun PcSheetDragHandle(modifier: Modifier = Modifier) {
 }
 
 /**
- * Shared Material 3 [ModalBottomSheet] wrapper using `PcTheme.colors.surface` (never `#000000`
- * black-on-black), compact [PcSheetDragHandle], and clean bottom `navigationBarsPadding()`.
+ * Shared adaptive sheet/dialog wrapper:
+ * - On Compact phones: Material 3 [ModalBottomSheet] using `PcTheme.colors.surface` (never `#000000`
+ *   black-on-black), compact [PcSheetDragHandle], and clean bottom `navigationBarsPadding()`.
+ * - On Medium / Expanded DeX windows: centered desktop modal [Dialog] with bounded width, hairline
+ *   border, close button when titled, and Escape/outside-click dismissal so sheets never stretch
+ *   across the bottom of a 1080p/1440p monitor.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -1169,6 +1179,7 @@ fun PcBottomSheet(
     modifier: Modifier = Modifier,
     sheetState: SheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
     title: String? = null,
+    desktopMaxWidth: Dp = 540.dp,
     contentPadding: PaddingValues = PaddingValues(
         start = PcDimens.ScreenPad,
         end = PcDimens.ScreenPad,
@@ -1179,31 +1190,99 @@ fun PcBottomSheet(
 ) {
     val colors = PcTheme.colors
     val type = PcTheme.type
-    ModalBottomSheet(
-        onDismissRequest = onDismissRequest,
-        modifier = modifier,
-        sheetState = sheetState,
-        containerColor = colors.surface,
-        contentColor = colors.text,
-        scrimColor = colors.overlay,
-        dragHandle = { PcSheetDragHandle() },
-        shape = RoundedCornerShape(topStart = PcDimens.RadiusXl, topEnd = PcDimens.RadiusXl),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(contentPadding),
+    val windowInfo = LocalPcWindowInfo.current
+
+    if (windowInfo.isCompact) {
+        ModalBottomSheet(
+            onDismissRequest = onDismissRequest,
+            modifier = modifier,
+            sheetState = sheetState,
+            containerColor = colors.surface,
+            contentColor = colors.text,
+            scrimColor = colors.overlay,
+            dragHandle = { PcSheetDragHandle() },
+            shape = RoundedCornerShape(topStart = PcDimens.RadiusXl, topEnd = PcDimens.RadiusXl),
         ) {
-            if (!title.isNullOrBlank()) {
-                Text(
-                    text = title,
-                    color = colors.text,
-                    style = type.collapsedTitle,
-                    modifier = Modifier.padding(bottom = PcDimens.Space3),
-                )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(contentPadding),
+            ) {
+                if (!title.isNullOrBlank()) {
+                    Text(
+                        text = title,
+                        color = colors.text,
+                        style = type.collapsedTitle,
+                        modifier = Modifier.padding(bottom = PcDimens.Space3),
+                    )
+                }
+                content()
             }
-            content()
+        }
+    } else {
+        val layoutDirection = LocalLayoutDirection.current
+        val maxWidth = AdaptiveLayoutMetrics.desktopDialogMaxWidthDp(
+            availableWidthDp = windowInfo.widthDp,
+            preferredMaxDp = desktopMaxWidth.value.toInt(),
+        ).dp
+        val maxHeight = (windowInfo.heightDp * 0.86f).toInt().coerceAtLeast(320).dp
+        val resolvedPadding = PaddingValues(
+            start = contentPadding.calculateStartPadding(layoutDirection),
+            end = contentPadding.calculateEndPadding(layoutDirection),
+            top = maxOf(contentPadding.calculateTopPadding(), 16.dp),
+            bottom = maxOf(contentPadding.calculateBottomPadding(), 16.dp),
+        )
+        val dialogShape = RoundedCornerShape(PcDimens.RadiusLg)
+
+        Dialog(
+            onDismissRequest = onDismissRequest,
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                dismissOnBackPress = true,
+                dismissOnClickOutside = true,
+            ),
+        ) {
+            Column(
+                modifier = modifier
+                    .padding(horizontal = 24.dp, vertical = 20.dp)
+                    .widthIn(max = maxWidth)
+                    .heightIn(max = maxHeight)
+                    .fillMaxWidth()
+                    .clip(dialogShape)
+                    .background(colors.surface)
+                    .border(0.5.dp, colors.hairline, dialogShape)
+                    .padding(resolvedPadding),
+            ) {
+                if (!title.isNullOrBlank()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = PcDimens.Space3),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(PcDimens.Space2),
+                    ) {
+                        Text(
+                            text = title,
+                            color = colors.text,
+                            style = type.collapsedTitle,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        PcIconButton(
+                            icon = Icons.Rounded.Close,
+                            contentDescription = "Close",
+                            onClick = onDismissRequest,
+                            tint = colors.textDim,
+                            iconSize = 18.dp,
+                            visualSize = 32.dp,
+                            modifier = Modifier.size(34.dp),
+                        )
+                    }
+                }
+                content()
+            }
         }
     }
 }
@@ -1353,12 +1432,23 @@ fun PcConfirmDialog(
     confirmBusy: Boolean = false,
 ) {
     val colors = PcTheme.colors
+    val windowInfo = LocalPcWindowInfo.current
+    val useDesktopWidth = !windowInfo.isCompact
     Dialog(
         onDismissRequest = { if (!confirmBusy) onDismiss() },
-        properties = DialogProperties(usePlatformDefaultWidth = true),
+        properties = DialogProperties(usePlatformDefaultWidth = !useDesktopWidth),
     ) {
         Column(
             modifier = Modifier
+                .then(
+                    if (useDesktopWidth) {
+                        Modifier
+                            .padding(horizontal = 24.dp)
+                            .widthIn(max = 440.dp)
+                    } else {
+                        Modifier
+                    },
+                )
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(PcDimens.RadiusLg))
                 .background(colors.surface)

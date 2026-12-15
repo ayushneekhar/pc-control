@@ -63,6 +63,7 @@ import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcAnimatedVisibility
 import com.neekhar.pccontrol.core.ui.PcCard
 import com.neekhar.pccontrol.core.ui.PcContentCrossfade
+import com.neekhar.pccontrol.core.ui.PcDesktopTwoColumnRow
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcListCard
 import com.neekhar.pccontrol.core.ui.PcListRow
@@ -121,7 +122,11 @@ fun VitalsTab(
     val colors = LocalPcColors.current
     val type = LocalPcType.current
     val windowInfo = LocalPcWindowInfo.current
-    val sidePad = rememberAdaptiveHorizontalPadding(maxWidth = 1040.dp, wideContent = true)
+    val useDesktopDashboard = windowInfo.isDesktopLayout
+    val sidePad = rememberAdaptiveHorizontalPadding(
+        maxWidth = if (useDesktopDashboard) 1240.dp else 1040.dp,
+        wideContent = true,
+    )
     val v = state.vitals
 
     PcContentCrossfade(
@@ -177,9 +182,30 @@ fun VitalsTab(
             ),
             verticalArrangement = Arrangement.spacedBy(PcDimens.Space3),
         ) {
-            // 1. Hero CPU Card (metricHero tabular + auto-scaled Canvas sparkline)
-            item(key = "cpu_hero") {
-                CpuHeroCard(vitals = currentVitals, history = state.history)
+            // 1. CPU Hero + Network (side-by-side on desktop; stacked on phone)
+            if (useDesktopDashboard) {
+                item(key = "desktop_cpu_network") {
+                    PcDesktopTwoColumnRow(
+                        useTwoColumns = true,
+                        leftWeight = 1.3f,
+                        rightWeight = 1f,
+                        horizontalGap = PcDimens.Space4,
+                        left = {
+                            CpuHeroCard(vitals = currentVitals, history = state.history)
+                        },
+                        right = {
+                            NetworkVitalsSection(
+                                vitals = currentVitals,
+                                history = state.history,
+                                topSpacer = false,
+                            )
+                        },
+                    )
+                }
+            } else {
+                item(key = "cpu_hero") {
+                    CpuHeroCard(vitals = currentVitals, history = state.history)
+                }
             }
 
             item(key = "resources") {
@@ -218,100 +244,188 @@ fun VitalsTab(
                 }
             }
 
-            // 4. Temperatures
+            // 4-7. Temperatures + Power/I/O + Disks (2-column telemetry grid on desktop)
             val temps = ServiceHelpers.sortedTemperatures(currentVitals.temps)
-            if (temps.isNotEmpty()) {
-                item(key = "temps_section") {
-                    Column(
-                        modifier = Modifier.padding(top = PcDimens.Space3),
-                        verticalArrangement = Arrangement.spacedBy(PcDimens.Space2),
-                    ) {
-                        PcSectionLabel(label = "Temperatures")
-                        PcListCard {
-                            temps.forEachIndexed { idx, (key, tempC) ->
-                                val targetTempColor = when {
-                                    tempC >= 85.0 -> colors.bad
-                                    tempC >= 70.0 -> colors.warn
-                                    else -> colors.text
-                                }
-                                val tempColor by animateColorAsState(
-                                    targetValue = targetTempColor,
-                                    animationSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, rememberReducedMotion()),
-                                    label = "vitalsTempColor_$key",
-                                )
-                                PcListRow(
-                                    title = ServiceHelpers.prettyTempLabel(key),
-                                    trailingContent = {
-                                        Row(verticalAlignment = Alignment.Bottom) {
-                                            RollingNumberText(
-                                                text = "${tempC.roundToInt()}",
-                                                color = tempColor,
-                                                style = type.cardTitle.tabular().copy(fontWeight = FontWeight.Medium),
-                                                textAlign = TextAlign.End,
+            if (useDesktopDashboard) {
+                item(key = "desktop_temps_disks") {
+                    PcDesktopTwoColumnRow(
+                        useTwoColumns = true,
+                        leftWeight = 0.9f,
+                        rightWeight = 1.1f,
+                        horizontalGap = PcDimens.Space4,
+                        verticalGap = PcDimens.Space3,
+                        left = {
+                            if (temps.isNotEmpty()) {
+                                Column(verticalArrangement = Arrangement.spacedBy(PcDimens.Space2)) {
+                                    PcSectionLabel(label = "Temperatures")
+                                    PcListCard {
+                                        temps.forEachIndexed { idx, (key, tempC) ->
+                                            val targetTempColor = when {
+                                                tempC >= 85.0 -> colors.bad
+                                                tempC >= 70.0 -> colors.warn
+                                                else -> colors.text
+                                            }
+                                            val tempColor by animateColorAsState(
+                                                targetValue = targetTempColor,
+                                                animationSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, rememberReducedMotion()),
+                                                label = "vitalsTempColorDesk_$key",
                                             )
-                                            Text(
-                                                text = "°C",
-                                                color = colors.textDim,
-                                                style = type.caption.tabular(),
+                                            PcListRow(
+                                                title = ServiceHelpers.prettyTempLabel(key),
+                                                trailingContent = {
+                                                    Row(verticalAlignment = Alignment.Bottom) {
+                                                        RollingNumberText(
+                                                            text = "${tempC.roundToInt()}",
+                                                            color = tempColor,
+                                                            style = type.cardTitle.tabular().copy(fontWeight = FontWeight.Medium),
+                                                            textAlign = TextAlign.End,
+                                                        )
+                                                        Text(
+                                                            text = "°C",
+                                                            color = colors.textDim,
+                                                            style = type.caption.tabular(),
+                                                        )
+                                                    }
+                                                },
+                                                showChevron = false,
+                                                showDivider = idx < temps.lastIndex,
                                             )
                                         }
-                                    },
-                                    showChevron = false,
-                                    showDivider = idx < temps.lastIndex,
-                                )
+                                    }
+                                }
+                            }
+                        },
+                        right = {
+                            Column(verticalArrangement = Arrangement.spacedBy(PcDimens.Space2)) {
+                                PcSectionLabel(label = "Power & I/O")
+                                PcListCard {
+                                    PcListRow(
+                                        title = "Battery",
+                                        subtitle = currentVitals.bat?.let { if (it.plugged) "Plugged in" else "On battery" } ?: "No battery",
+                                        trailingContent = {
+                                            RollingNumberText(
+                                                text = currentVitals.bat?.let { "${it.pct.roundToInt()}%" } ?: "–",
+                                                color = colors.textDim,
+                                                style = type.caption.tabular(),
+                                                textAlign = TextAlign.End,
+                                            )
+                                        },
+                                        showChevron = false,
+                                        showDivider = true,
+                                    )
+                                    PcListRow(
+                                        title = "Disk I/O",
+                                        trailingContent = {
+                                            RollingNumberText(
+                                                text = "↓ ${PcFormatters.formatRate(currentVitals.diskIo.r)} · ↑ ${PcFormatters.formatRate(currentVitals.diskIo.w)}",
+                                                color = colors.textDim,
+                                                style = type.caption.tabular(),
+                                                textAlign = TextAlign.End,
+                                            )
+                                        },
+                                        showChevron = false,
+                                        showDivider = false,
+                                    )
+                                }
+                            }
+                            DisksVitalsSection(disks = currentVitals.disks, topSpacer = false)
+                        },
+                    )
+                }
+            } else {
+                if (temps.isNotEmpty()) {
+                    item(key = "temps_section") {
+                        Column(
+                            modifier = Modifier.padding(top = PcDimens.Space3),
+                            verticalArrangement = Arrangement.spacedBy(PcDimens.Space2),
+                        ) {
+                            PcSectionLabel(label = "Temperatures")
+                            PcListCard {
+                                temps.forEachIndexed { idx, (key, tempC) ->
+                                    val targetTempColor = when {
+                                        tempC >= 85.0 -> colors.bad
+                                        tempC >= 70.0 -> colors.warn
+                                        else -> colors.text
+                                    }
+                                    val tempColor by animateColorAsState(
+                                        targetValue = targetTempColor,
+                                        animationSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, rememberReducedMotion()),
+                                        label = "vitalsTempColor_$key",
+                                    )
+                                    PcListRow(
+                                        title = ServiceHelpers.prettyTempLabel(key),
+                                        trailingContent = {
+                                            Row(verticalAlignment = Alignment.Bottom) {
+                                                RollingNumberText(
+                                                    text = "${tempC.roundToInt()}",
+                                                    color = tempColor,
+                                                    style = type.cardTitle.tabular().copy(fontWeight = FontWeight.Medium),
+                                                    textAlign = TextAlign.End,
+                                                )
+                                                Text(
+                                                    text = "°C",
+                                                    color = colors.textDim,
+                                                    style = type.caption.tabular(),
+                                                )
+                                            }
+                                        },
+                                        showChevron = false,
+                                        showDivider = idx < temps.lastIndex,
+                                    )
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            // 5. Power & I/O
-            item(key = "power_io") {
-                Column(
-                    modifier = Modifier.padding(top = PcDimens.Space3),
-                    verticalArrangement = Arrangement.spacedBy(PcDimens.Space2),
-                ) {
-                    PcSectionLabel(label = "Power & I/O")
-                    PcListCard {
-                        PcListRow(
-                            title = "Battery",
-                            subtitle = currentVitals.bat?.let { if (it.plugged) "Plugged in" else "On battery" } ?: "No battery",
-                            trailingContent = {
-                                RollingNumberText(
-                                    text = currentVitals.bat?.let { "${it.pct.roundToInt()}%" } ?: "–",
-                                    color = colors.textDim,
-                                    style = type.caption.tabular(),
-                                    textAlign = TextAlign.End,
-                                )
-                            },
-                            showChevron = false,
-                            showDivider = true,
-                        )
-                        PcListRow(
-                            title = "Disk I/O",
-                            trailingContent = {
-                                RollingNumberText(
-                                    text = "↓ ${PcFormatters.formatRate(currentVitals.diskIo.r)} · ↑ ${PcFormatters.formatRate(currentVitals.diskIo.w)}",
-                                    color = colors.textDim,
-                                    style = type.caption.tabular(),
-                                    textAlign = TextAlign.End,
-                                )
-                            },
-                            showChevron = false,
-                            showDivider = false,
-                        )
+                // 5. Power & I/O
+                item(key = "power_io") {
+                    Column(
+                        modifier = Modifier.padding(top = PcDimens.Space3),
+                        verticalArrangement = Arrangement.spacedBy(PcDimens.Space2),
+                    ) {
+                        PcSectionLabel(label = "Power & I/O")
+                        PcListCard {
+                            PcListRow(
+                                title = "Battery",
+                                subtitle = currentVitals.bat?.let { if (it.plugged) "Plugged in" else "On battery" } ?: "No battery",
+                                trailingContent = {
+                                    RollingNumberText(
+                                        text = currentVitals.bat?.let { "${it.pct.roundToInt()}%" } ?: "–",
+                                        color = colors.textDim,
+                                        style = type.caption.tabular(),
+                                        textAlign = TextAlign.End,
+                                    )
+                                },
+                                showChevron = false,
+                                showDivider = true,
+                            )
+                            PcListRow(
+                                title = "Disk I/O",
+                                trailingContent = {
+                                    RollingNumberText(
+                                        text = "↓ ${PcFormatters.formatRate(currentVitals.diskIo.r)} · ↑ ${PcFormatters.formatRate(currentVitals.diskIo.w)}",
+                                        color = colors.textDim,
+                                        style = type.caption.tabular(),
+                                        textAlign = TextAlign.End,
+                                    )
+                                },
+                                showChevron = false,
+                                showDivider = false,
+                            )
+                        }
                     }
                 }
-            }
 
-            // 6. Network
-            item(key = "network") {
-                NetworkVitalsSection(vitals = currentVitals, history = state.history)
-            }
+                // 6. Network
+                item(key = "network") {
+                    NetworkVitalsSection(vitals = currentVitals, history = state.history)
+                }
 
-            // 7. Disks
-            item(key = "disks") {
-                DisksVitalsSection(disks = currentVitals.disks)
+                // 7. Disks
+                item(key = "disks") {
+                    DisksVitalsSection(disks = currentVitals.disks)
+                }
             }
 
             // 8. Top Processes
@@ -483,6 +597,7 @@ private fun MetricTile(reading: ResourceReading, modifier: Modifier) {
 private fun NetworkVitalsSection(
     vitals: VitalsResponse,
     history: List<VitalsHistPoint>,
+    topSpacer: Boolean = true,
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
@@ -494,7 +609,7 @@ private fun NetworkVitalsSection(
     val txSeries = remember(history) { history.map { it.tx } }
 
     Column(
-        modifier = Modifier.padding(top = PcDimens.Space3),
+        modifier = if (topSpacer) Modifier.padding(top = PcDimens.Space3) else Modifier,
         verticalArrangement = Arrangement.spacedBy(PcDimens.Space2),
     ) {
         PcSectionLabel(label = "Network")
@@ -594,12 +709,15 @@ private fun NetworkVitalsSection(
 }
 
 @Composable
-private fun DisksVitalsSection(disks: List<DiskUsage>) {
+private fun DisksVitalsSection(
+    disks: List<DiskUsage>,
+    topSpacer: Boolean = true,
+) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
     val trackColor = vitalsProgressTrackColor()
     Column(
-        modifier = Modifier.padding(top = PcDimens.Space3),
+        modifier = if (topSpacer) Modifier.padding(top = PcDimens.Space3) else Modifier,
         verticalArrangement = Arrangement.spacedBy(PcDimens.Space2),
     ) {
         PcSectionLabel(label = "Disks")
@@ -853,6 +971,154 @@ private fun ProcessesVitalsSection(
                                 color = colors.textFaint,
                                 style = type.caption,
                             )
+                        } else if (!LocalPcWindowInfo.current.isCompact) {
+                            // Crisp sortable desktop process table
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(colors.surfaceRaised)
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Text(
+                                    text = "Process" + if (state.sortKey == ProcessSortKey.NAME) (if (state.sortDescending) " ▾" else " ▴") else "",
+                                    color = if (state.sortKey == ProcessSortKey.NAME) colors.accent else colors.textDim,
+                                    style = type.caption.copy(fontWeight = FontWeight.Medium),
+                                    modifier = Modifier
+                                        .weight(1.4f)
+                                        .pcPointerHand()
+                                        .clickable { onSelectSort(ProcessSortKey.NAME) },
+                                )
+                                Text(
+                                    text = "PID" + if (state.sortKey == ProcessSortKey.PID) (if (state.sortDescending) " ▾" else " ▴") else "",
+                                    color = if (state.sortKey == ProcessSortKey.PID) colors.accent else colors.textDim,
+                                    style = type.caption.tabular().copy(fontWeight = FontWeight.Medium),
+                                    textAlign = TextAlign.End,
+                                    modifier = Modifier
+                                        .width(64.dp)
+                                        .pcPointerHand()
+                                        .clickable { onSelectSort(ProcessSortKey.PID) },
+                                )
+                                Text(
+                                    text = "User",
+                                    color = colors.textDim,
+                                    style = type.caption.copy(fontWeight = FontWeight.Medium),
+                                    modifier = Modifier.width(84.dp),
+                                )
+                                Text(
+                                    text = "Thr",
+                                    color = colors.textDim,
+                                    style = type.caption.tabular().copy(fontWeight = FontWeight.Medium),
+                                    textAlign = TextAlign.End,
+                                    modifier = Modifier.width(42.dp),
+                                )
+                                Text(
+                                    text = "CPU" + if (state.sortKey == ProcessSortKey.CPU) (if (state.sortDescending) " ▾" else " ▴") else "",
+                                    color = if (state.sortKey == ProcessSortKey.CPU) colors.accent else colors.textDim,
+                                    style = type.caption.tabular().copy(fontWeight = FontWeight.Medium),
+                                    textAlign = TextAlign.End,
+                                    modifier = Modifier
+                                        .width(64.dp)
+                                        .pcPointerHand()
+                                        .clickable { onSelectSort(ProcessSortKey.CPU) },
+                                )
+                                Text(
+                                    text = "Memory" + if (state.sortKey == ProcessSortKey.MEM) (if (state.sortDescending) " ▾" else " ▴") else "",
+                                    color = if (state.sortKey == ProcessSortKey.MEM) colors.accent else colors.textDim,
+                                    style = type.caption.tabular().copy(fontWeight = FontWeight.Medium),
+                                    textAlign = TextAlign.End,
+                                    modifier = Modifier
+                                        .width(76.dp)
+                                        .pcPointerHand()
+                                        .clickable { onSelectSort(ProcessSortKey.MEM) },
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(4.dp))
+                            shown.forEachIndexed { idx, proc ->
+                                if (idx > 0) {
+                                    HorizontalDivider(thickness = 0.5.dp, color = colors.hairline)
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .pcHoverHighlight(handCursor = false)
+                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.weight(1.4f),
+                                        verticalArrangement = Arrangement.spacedBy(1.dp),
+                                    ) {
+                                        Text(
+                                            text = proc.name,
+                                            color = colors.text,
+                                            style = type.body.copy(fontWeight = FontWeight.Medium),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (proc.cmd.isNotBlank()) {
+                                            Text(
+                                                text = proc.cmd.take(120),
+                                                color = colors.textFaint,
+                                                style = MonoTextStyle.copy(
+                                                    fontSize = type.micro.fontSize,
+                                                    lineHeight = type.micro.lineHeight,
+                                                ),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = proc.pid.toString(),
+                                        color = colors.textFaint,
+                                        style = MonoTextStyle.copy(fontSize = type.caption.fontSize),
+                                        textAlign = TextAlign.End,
+                                        modifier = Modifier.width(64.dp),
+                                    )
+                                    Text(
+                                        text = proc.user.ifBlank { "–" },
+                                        color = colors.textDim,
+                                        style = type.caption,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.width(84.dp),
+                                    )
+                                    Text(
+                                        text = proc.thr?.toString() ?: "–",
+                                        color = colors.textFaint,
+                                        style = type.caption.tabular(),
+                                        textAlign = TextAlign.End,
+                                        modifier = Modifier.width(42.dp),
+                                    )
+                                    Text(
+                                        text = String.format(Locale.US, "%.1f%%", proc.cpu),
+                                        color = if (proc.cpu > 50.0) colors.bad else colors.text,
+                                        style = type.caption.tabular().copy(fontWeight = FontWeight.Medium),
+                                        textAlign = TextAlign.End,
+                                        modifier = Modifier.width(64.dp),
+                                    )
+                                    Text(
+                                        text = PcFormatters.formatBytes(proc.rss, digits = 0),
+                                        color = colors.textDim,
+                                        style = type.caption.tabular(),
+                                        textAlign = TextAlign.End,
+                                        modifier = Modifier.width(76.dp),
+                                    )
+                                }
+                            }
+                            if (filteredCount > shown.size) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    text = "Showing ${shown.size} of $filteredCount",
+                                    color = colors.textFaint,
+                                    style = type.caption.tabular(),
+                                )
+                            }
                         } else {
                             shown.forEachIndexed { idx, proc ->
                                 if (idx > 0) {

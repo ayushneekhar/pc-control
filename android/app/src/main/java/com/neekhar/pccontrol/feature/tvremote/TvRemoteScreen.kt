@@ -106,6 +106,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -143,6 +148,8 @@ import com.neekhar.pccontrol.core.ui.PcSectionLabel
 import com.neekhar.pccontrol.core.ui.PcSegmentedControl
 import com.neekhar.pccontrol.core.ui.PcTone
 import com.neekhar.pccontrol.core.ui.RollingNumberText
+import com.neekhar.pccontrol.core.ui.pcDesktopSegmentedWidth
+import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import com.neekhar.pccontrol.core.ui.pcPointerHand
 import com.neekhar.pccontrol.core.ui.pcPressScale
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
@@ -268,7 +275,42 @@ fun TvRemoteScreen(
     )
 
     PcScaffold(
-        modifier = modifier,
+        modifier = modifier.then(
+            if (!windowInfo.isCompact && state.activeTab == TvRemoteTab.NOW_PLAYING && state.isPlaying) {
+                Modifier.onPreviewKeyEvent { event ->
+                    if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                    when (event.key) {
+                        Key.Spacebar -> {
+                            viewModel.togglePlayPause()
+                            true
+                        }
+                        Key.DirectionLeft -> {
+                            viewModel.seekRelative(-10.0)
+                            true
+                        }
+                        Key.DirectionRight -> {
+                            viewModel.seekRelative(10.0)
+                            true
+                        }
+                        Key.DirectionUp -> {
+                            viewModel.volumeUp()
+                            true
+                        }
+                        Key.DirectionDown -> {
+                            viewModel.volumeDown()
+                            true
+                        }
+                        Key.M -> {
+                            viewModel.toggleMute()
+                            true
+                        }
+                        else -> false
+                    }
+                }
+            } else {
+                Modifier
+            },
+        ),
         title = state.deviceName,
         statusText = statusText,
         statusTone = statusTone,
@@ -351,6 +393,7 @@ fun TvRemoteScreen(
                             if (idx == 0) TvRemoteTab.NOW_PLAYING else TvRemoteTab.REMOTE,
                         )
                     },
+                    modifier = Modifier.pcDesktopSegmentedWidth(360.dp),
                 )
 
                 state.projectorPowerActionLabel?.takeIf { it.isNotBlank() }?.let { powerLabel ->
@@ -1993,14 +2036,21 @@ private fun TvTrackPickerDialog(
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val windowInfo = LocalPcWindowInfo.current
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = true),
+        properties = DialogProperties(usePlatformDefaultWidth = windowInfo.isCompact),
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
+                .then(
+                    if (windowInfo.isCompact) {
+                        Modifier.fillMaxWidth()
+                    } else {
+                        Modifier.widthIn(max = 460.dp).fillMaxWidth().padding(horizontal = 24.dp)
+                    },
+                )
                 .clip(RoundedCornerShape(PcDimens.RadiusLg))
                 .background(colors.surface)
                 .border(0.5.dp, colors.hairline, RoundedCornerShape(PcDimens.RadiusLg))
@@ -2027,6 +2077,7 @@ private fun TvTrackPickerDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .defaultMinSize(minHeight = 52.dp)
+                            .pcHoverHighlight()
                             .pcPointerHand()
                             .clickable(
                                 role = Role.RadioButton,
@@ -2142,15 +2193,22 @@ private fun TvSubtitlePickerDialog(
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val windowInfo = LocalPcWindowInfo.current
     val inSubView = searchOpen || syncOpen
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = true),
+        properties = DialogProperties(usePlatformDefaultWidth = windowInfo.isCompact),
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
+                .then(
+                    if (windowInfo.isCompact) {
+                        Modifier.fillMaxWidth()
+                    } else {
+                        Modifier.widthIn(max = 520.dp).fillMaxWidth().padding(horizontal = 24.dp)
+                    },
+                )
                 .clip(RoundedCornerShape(PcDimens.RadiusLg))
                 .background(colors.surface)
                 .border(0.5.dp, colors.hairline, RoundedCornerShape(PcDimens.RadiusLg))
@@ -3233,14 +3291,21 @@ private fun TvSpeedPickerDialog(
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val windowInfo = LocalPcWindowInfo.current
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = true),
+        properties = DialogProperties(usePlatformDefaultWidth = windowInfo.isCompact),
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
+                .then(
+                    if (windowInfo.isCompact) {
+                        Modifier.fillMaxWidth()
+                    } else {
+                        Modifier.widthIn(max = 400.dp).fillMaxWidth().padding(horizontal = 24.dp)
+                    },
+                )
                 .clip(RoundedCornerShape(PcDimens.RadiusLg))
                 .background(colors.surface)
                 .border(0.5.dp, colors.hairline, RoundedCornerShape(PcDimens.RadiusLg))
@@ -3267,6 +3332,7 @@ private fun TvSpeedPickerDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .defaultMinSize(minHeight = 50.dp)
+                            .pcHoverHighlight()
                             .pcPointerHand()
                             .clickable(
                                 role = Role.RadioButton,

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -50,10 +51,12 @@ import androidx.compose.ui.unit.dp
 import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.MonoTextStyle
+import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcCard
 import com.neekhar.pccontrol.core.ui.PcConfirmDialog
+import com.neekhar.pccontrol.core.ui.PcDesktopTwoColumnRow
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcListCard
 import com.neekhar.pccontrol.core.ui.PcListRow
@@ -61,6 +64,9 @@ import com.neekhar.pccontrol.core.ui.PcScaffold
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
 import com.neekhar.pccontrol.core.ui.PcSegmentedControl
 import com.neekhar.pccontrol.core.ui.PcSwitch
+import com.neekhar.pccontrol.core.ui.pcDesktopSegmentedWidth
+import com.neekhar.pccontrol.core.ui.pcHoverHighlight
+import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 
 private val ACTION_CHOICES = listOf(
     Triple("replace_page", Icons.Rounded.Description, "Show my page"),
@@ -111,13 +117,19 @@ fun AgentRuleScreen(
         listState = listState,
         applyNavigationBarPadding = false,
     ) { innerPadding ->
+        val windowInfo = LocalPcWindowInfo.current
+        val isDesktop = windowInfo.isDesktopLayout
+        val sidePad = rememberAdaptiveHorizontalPadding(
+            maxWidth = if (isDesktop) 1120.dp else 840.dp,
+            wideContent = isDesktop,
+        )
         Box(modifier = Modifier.fillMaxSize()) {
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
-                    start = 18.dp,
-                    end = 18.dp,
+                    start = sidePad,
+                    end = sidePad,
                     top = innerPadding.calculateTopPadding(),
                     bottom = 32.dp + navBottom,
                 ),
@@ -189,104 +201,120 @@ fun AgentRuleScreen(
                         MatchMode.CUSTOM -> draft.customMatchType
                     }
 
-                    item(key = "sec_rule") {
-                        PcSectionLabel(label = "Rule")
-                    }
-                    item(key = "card_rule") {
-                        PcCard {
-                            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = AgentViewRules.actionLabel(draft.action),
-                                            color = colors.text,
-                                            style = type.cardTitle,
-                                        )
-                                        Text(
-                                            text = if (state.ruleUrl.isNotBlank()) split.host else rule.match,
-                                            color = colors.textDim,
-                                            style = type.caption,
+                    val ruleCardBlock: @Composable () -> Unit = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            PcSectionLabel(label = "Rule")
+                            PcCard {
+                                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = AgentViewRules.actionLabel(draft.action),
+                                                color = colors.text,
+                                                style = type.cardTitle,
+                                            )
+                                            Text(
+                                                text = if (state.ruleUrl.isNotBlank()) split.host else rule.match,
+                                                color = colors.textDim,
+                                                style = type.caption,
+                                            )
+                                        }
+                                        PcSwitch(
+                                            checked = draft.enabled,
+                                            onCheckedChange = { v -> viewModel.updateDraft { it.copy(enabled = v) } },
                                         )
                                     }
-                                    PcSwitch(
-                                        checked = draft.enabled,
-                                        onCheckedChange = { v -> viewModel.updateDraft { it.copy(enabled = v) } },
-                                    )
-                                }
 
-                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text(text = "Name", color = colors.textDim, style = type.caption)
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(text = "Name", color = colors.textDim, style = type.caption)
+                                        OutlinedTextField(
+                                            value = draft.name,
+                                            onValueChange = { v -> viewModel.updateDraft { it.copy(name = v) } },
+                                            singleLine = true,
+                                            placeholder = { Text("Rule name", color = colors.textFaint, style = type.body) },
+                                            shape = RoundedCornerShape(12.dp),
+                                            colors = fieldColors,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    val matchCardBlock: @Composable () -> Unit = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            PcSectionLabel(label = "Match")
+                            PcCard {
+                                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    PcSegmentedControl(
+                                        options = MatchMode.entries.map { it.label },
+                                        selectedIndex = MatchMode.entries.indexOf(draft.matchMode),
+                                        onSelect = { idx ->
+                                            val mode = MatchMode.entries[idx]
+                                            viewModel.updateDraft {
+                                                it.copy(
+                                                    matchMode = mode,
+                                                    customMatchType = when (mode) {
+                                                        MatchMode.EXACT -> "regex"
+                                                        MatchMode.SITE -> "glob"
+                                                        MatchMode.CUSTOM -> it.customMatchType
+                                                    },
+                                                )
+                                            }
+                                        },
+                                        modifier = Modifier.pcDesktopSegmentedWidth(360.dp),
+                                    )
+
                                     OutlinedTextField(
-                                        value = draft.name,
-                                        onValueChange = { v -> viewModel.updateDraft { it.copy(name = v) } },
+                                        value = shownMatch,
+                                        onValueChange = { v ->
+                                            viewModel.updateDraft {
+                                                it.copy(
+                                                    matchMode = MatchMode.CUSTOM,
+                                                    customMatch = v,
+                                                    customMatchType = shownMatchType,
+                                                )
+                                            }
+                                        },
                                         singleLine = true,
-                                        placeholder = { Text("Rule name", color = colors.textFaint, style = type.body) },
+                                        placeholder = { Text("Match pattern", color = colors.textFaint, style = type.body) },
+                                        textStyle = MonoTextStyle,
                                         shape = RoundedCornerShape(12.dp),
                                         colors = fieldColors,
                                         modifier = Modifier.fillMaxWidth(),
                                     )
+
+                                    if (draft.matchMode == MatchMode.CUSTOM) {
+                                        PcSegmentedControl(
+                                            options = listOf("Glob", "Regex"),
+                                            selectedIndex = if (draft.customMatchType == "regex") 1 else 0,
+                                            onSelect = { idx ->
+                                                viewModel.updateDraft { it.copy(customMatchType = if (idx == 1) "regex" else "glob") }
+                                            },
+                                            modifier = Modifier.pcDesktopSegmentedWidth(260.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
 
-                    item(key = "sec_match") {
-                        PcSectionLabel(label = "Match")
-                    }
-                    item(key = "card_match") {
-                        PcCard {
-                            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                PcSegmentedControl(
-                                    options = MatchMode.entries.map { it.label },
-                                    selectedIndex = MatchMode.entries.indexOf(draft.matchMode),
-                                    onSelect = { idx ->
-                                        val mode = MatchMode.entries[idx]
-                                        viewModel.updateDraft {
-                                            it.copy(
-                                                matchMode = mode,
-                                                customMatchType = when (mode) {
-                                                    MatchMode.EXACT -> "regex"
-                                                    MatchMode.SITE -> "glob"
-                                                    MatchMode.CUSTOM -> it.customMatchType
-                                                },
-                                            )
-                                        }
-                                    },
-                                )
-
-                                OutlinedTextField(
-                                    value = shownMatch,
-                                    onValueChange = { v ->
-                                        viewModel.updateDraft {
-                                            it.copy(
-                                                matchMode = MatchMode.CUSTOM,
-                                                customMatch = v,
-                                                customMatchType = shownMatchType,
-                                            )
-                                        }
-                                    },
-                                    singleLine = true,
-                                    placeholder = { Text("Match pattern", color = colors.textFaint, style = type.body) },
-                                    textStyle = MonoTextStyle,
-                                    shape = RoundedCornerShape(12.dp),
-                                    colors = fieldColors,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-
-                                if (draft.matchMode == MatchMode.CUSTOM) {
-                                    PcSegmentedControl(
-                                        options = listOf("Glob", "Regex"),
-                                        selectedIndex = if (draft.customMatchType == "regex") 1 else 0,
-                                        onSelect = { idx ->
-                                            viewModel.updateDraft { it.copy(customMatchType = if (idx == 1) "regex" else "glob") }
-                                        },
-                                    )
-                                }
-                            }
+                    if (isDesktop) {
+                        item(key = "desktop_rule_match") {
+                            PcDesktopTwoColumnRow(
+                                horizontalGap = 20.dp,
+                                verticalGap = 12.dp,
+                                left = { ruleCardBlock() },
+                                right = { matchCardBlock() },
+                            )
                         }
+                    } else {
+                        item(key = "card_rule") { ruleCardBlock() }
+                        item(key = "card_match") { matchCardBlock() }
                     }
 
                     // Action-specific editor
@@ -514,6 +542,7 @@ fun AgentRuleScreen(
                                                     .fillMaxWidth()
                                                     .clip(RoundedCornerShape(12.dp))
                                                     .background(if (selected) colors.surfaceRaised else colors.surface)
+                                                    .pcHoverHighlight()
                                                     .clickable { viewModel.updateDraft { it.copy(blockMode = id) } }
                                                     .padding(12.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
@@ -540,25 +569,48 @@ fun AgentRuleScreen(
 
                     // Delete & Save actions
                     item(key = "actions") {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            PcButton(
-                                label = "Delete",
-                                variant = PcButtonVariant.Danger,
-                                onClick = { showDeleteConfirm = true },
-                                modifier = Modifier.weight(1f),
-                            )
-                            PcButton(
-                                label = "Save",
-                                variant = PcButtonVariant.Primary,
-                                busy = state.busyAction == "save",
-                                onClick = viewModel::saveRule,
-                                modifier = Modifier.weight(2f),
-                            )
+                        if (isDesktop) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End),
+                            ) {
+                                PcButton(
+                                    label = "Delete",
+                                    variant = PcButtonVariant.Danger,
+                                    onClick = { showDeleteConfirm = true },
+                                    modifier = Modifier.widthIn(min = 120.dp),
+                                )
+                                PcButton(
+                                    label = "Save",
+                                    variant = PcButtonVariant.Primary,
+                                    busy = state.busyAction == "save",
+                                    onClick = viewModel::saveRule,
+                                    modifier = Modifier.widthIn(min = 160.dp),
+                                )
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                PcButton(
+                                    label = "Delete",
+                                    variant = PcButtonVariant.Danger,
+                                    onClick = { showDeleteConfirm = true },
+                                    modifier = Modifier.weight(1f),
+                                )
+                                PcButton(
+                                    label = "Save",
+                                    variant = PcButtonVariant.Primary,
+                                    busy = state.busyAction == "save",
+                                    onClick = viewModel::saveRule,
+                                    modifier = Modifier.weight(2f),
+                                )
+                            }
                         }
                     }
                 }

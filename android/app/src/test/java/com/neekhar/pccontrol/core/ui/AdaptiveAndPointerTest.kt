@@ -76,6 +76,49 @@ class AdaptiveAndPointerTest {
     }
 
     @Test
+    fun `isDesktopLayout excludes compact phones and landscape phones with compact height`() {
+        assertFalse(AdaptiveLayoutMetrics.isDesktopLayout(PcWidthClass.Compact, heightCompact = false))
+        assertFalse(AdaptiveLayoutMetrics.isDesktopLayout(PcWidthClass.Medium, heightCompact = false))
+        assertFalse(AdaptiveLayoutMetrics.isDesktopLayout(PcWidthClass.Expanded, heightCompact = true))
+        assertTrue(AdaptiveLayoutMetrics.isDesktopLayout(PcWidthClass.Expanded, heightCompact = false))
+    }
+
+    @Test
+    fun `watch media metrics preserve phone sizes and scale smoothly on DeX`() {
+        assertEquals(430, AdaptiveLayoutMetrics.watchHeroHeightDp(390, 844, isCompact = true))
+        assertEquals(340, AdaptiveLayoutMetrics.watchHeroHeightDp(680, 900, isCompact = false))
+        assertEquals(420, AdaptiveLayoutMetrics.watchHeroHeightDp(1440, 960, isCompact = false))
+        assertEquals(310, AdaptiveLayoutMetrics.watchHeroHeightDp(1000, 600, isCompact = false))
+
+        assertEquals(108, AdaptiveLayoutMetrics.watchPosterCardWidthDp(390, isCompact = true))
+        assertEquals(124, AdaptiveLayoutMetrics.watchPosterCardWidthDp(700, isCompact = false))
+        assertEquals(140, AdaptiveLayoutMetrics.watchPosterCardWidthDp(960, isCompact = false))
+        assertEquals(152, AdaptiveLayoutMetrics.watchPosterCardWidthDp(1280, isCompact = false))
+
+        assertEquals(214, AdaptiveLayoutMetrics.watchContinueCardWidthDp(390, isCompact = true))
+        assertEquals(240, AdaptiveLayoutMetrics.watchContinueCardWidthDp(700, isCompact = false))
+        assertEquals(264, AdaptiveLayoutMetrics.watchContinueCardWidthDp(960, isCompact = false))
+        assertEquals(288, AdaptiveLayoutMetrics.watchContinueCardWidthDp(1280, isCompact = false))
+    }
+
+    @Test
+    fun `dashboard, detections grid, and desktop dialog widths scale across window sizes`() {
+        assertEquals(1, AdaptiveLayoutMetrics.dashboardColumns(PcWidthClass.Compact, heightCompact = false, availableWidthDp = 390))
+        assertEquals(1, AdaptiveLayoutMetrics.dashboardColumns(PcWidthClass.Expanded, heightCompact = true, availableWidthDp = 900))
+        assertEquals(1, AdaptiveLayoutMetrics.dashboardColumns(PcWidthClass.Expanded, heightCompact = false, availableWidthDp = 780))
+        assertEquals(2, AdaptiveLayoutMetrics.dashboardColumns(PcWidthClass.Expanded, heightCompact = false, availableWidthDp = 1100))
+
+        assertEquals(2, AdaptiveLayoutMetrics.detectionsGridColumns(390, isCompact = true))
+        assertEquals(3, AdaptiveLayoutMetrics.detectionsGridColumns(700, isCompact = false))
+        assertEquals(4, AdaptiveLayoutMetrics.detectionsGridColumns(1024, isCompact = false))
+        assertEquals(5, AdaptiveLayoutMetrics.detectionsGridColumns(1440, isCompact = false))
+
+        assertEquals(540, AdaptiveLayoutMetrics.desktopDialogMaxWidthDp(1280, preferredMaxDp = 540))
+        assertEquals(452, AdaptiveLayoutMetrics.desktopDialogMaxWidthDp(500, preferredMaxDp = 540))
+        assertEquals(320, AdaptiveLayoutMetrics.desktopDialogMaxWidthDp(350, preferredMaxDp = 540))
+    }
+
+    @Test
     fun `PointerMath horizontal wheel resolves trackpad X and shift-wheel without trapping vertical scroll`() {
         assertEquals(96f, PointerMath.resolveHorizontalWheelDeltaPx(scrollDeltaX = 1f, scrollDeltaY = 0f, shiftPressed = false), 0.001f)
         assertEquals(-96f, PointerMath.resolveHorizontalWheelDeltaPx(scrollDeltaX = -1f, scrollDeltaY = 0.5f, shiftPressed = false), 0.001f)

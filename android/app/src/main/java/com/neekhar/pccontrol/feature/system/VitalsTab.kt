@@ -1002,17 +1002,23 @@ private fun ProcessesVitalsSection(
                                         .clickable { onSelectSort(ProcessSortKey.PID) },
                                 )
                                 Text(
-                                    text = "User",
-                                    color = colors.textDim,
+                                    text = "User" + if (state.sortKey == ProcessSortKey.USER) (if (state.sortDescending) " ▾" else " ▴") else "",
+                                    color = if (state.sortKey == ProcessSortKey.USER) colors.accent else colors.textDim,
                                     style = type.caption.copy(fontWeight = FontWeight.Medium),
-                                    modifier = Modifier.width(84.dp),
+                                    modifier = Modifier
+                                        .width(84.dp)
+                                        .pcPointerHand()
+                                        .clickable { onSelectSort(ProcessSortKey.USER) },
                                 )
                                 Text(
-                                    text = "Thr",
-                                    color = colors.textDim,
+                                    text = "Thr" + if (state.sortKey == ProcessSortKey.THREADS) (if (state.sortDescending) " ▾" else " ▴") else "",
+                                    color = if (state.sortKey == ProcessSortKey.THREADS) colors.accent else colors.textDim,
                                     style = type.caption.tabular().copy(fontWeight = FontWeight.Medium),
                                     textAlign = TextAlign.End,
-                                    modifier = Modifier.width(42.dp),
+                                    modifier = Modifier
+                                        .width(42.dp)
+                                        .pcPointerHand()
+                                        .clickable { onSelectSort(ProcessSortKey.THREADS) },
                                 )
                                 Text(
                                     text = "CPU" + if (state.sortKey == ProcessSortKey.CPU) (if (state.sortDescending) " ▾" else " ▴") else "",
@@ -1025,14 +1031,14 @@ private fun ProcessesVitalsSection(
                                         .clickable { onSelectSort(ProcessSortKey.CPU) },
                                 )
                                 Text(
-                                    text = "Memory" + if (state.sortKey == ProcessSortKey.MEM) (if (state.sortDescending) " ▾" else " ▴") else "",
-                                    color = if (state.sortKey == ProcessSortKey.MEM) colors.accent else colors.textDim,
+                                    text = "Memory" + if (state.sortKey == ProcessSortKey.RSS) (if (state.sortDescending) " ▾" else " ▴") else "",
+                                    color = if (state.sortKey == ProcessSortKey.RSS) colors.accent else colors.textDim,
                                     style = type.caption.tabular().copy(fontWeight = FontWeight.Medium),
                                     textAlign = TextAlign.End,
                                     modifier = Modifier
                                         .width(76.dp)
                                         .pcPointerHand()
-                                        .clickable { onSelectSort(ProcessSortKey.MEM) },
+                                        .clickable { onSelectSort(ProcessSortKey.RSS) },
                                 )
                             }
                             Spacer(modifier = Modifier.height(4.dp))

@@ -405,8 +405,9 @@ fun HomeScreenContent(
                                                 },
                                             ),
                                         )
-                                        if (useDesktopBento && state.hddFreeBytes != null) {
-                                            val hddGb = state.hddFreeBytes / gib
+                                        val freeBytes = state.hddFreeBytes
+                                        if (useDesktopBento && freeBytes != null) {
+                                            val hddGb = freeBytes / gib
                                             val hddText = if (hddGb >= 1024.0) {
                                                 String.format(Locale.US, "%.1f", hddGb / 1024.0) to "TB free"
                                             } else {

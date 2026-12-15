@@ -1,6 +1,7 @@
 package com.neekhar.pccontrol.feature.watch.downloads
 
 import com.neekhar.pccontrol.feature.watch.WatchLan
+import com.neekhar.pccontrol.feature.watch.mediaSourceMatches
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
@@ -697,7 +698,7 @@ class WatchDownloadManager(
         // Credentials stay in memory. Re-fetch metadata after a process restart or pause.
         val lan = if (currentItem.transcodeJobId.isNullOrBlank()) {
             (lanQueue.remove(id) ?: fetchDownloadInfoBlocking(base, id, currentItem.mediaSourceId))
-                ?.takeIf { it.mediaSourceId == currentItem.mediaSourceId }
+                ?.takeIf { mediaSourceMatches(currentItem.mediaSourceId, it.mediaSourceId) }
                 ?.run { WatchLan(lanBaseUrl, lanDirectUrl, lanServerId, lanToken).select(context) }
         } else null
         val result = WatchDownloadTransfer.downloadWithResume(

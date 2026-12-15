@@ -81,13 +81,54 @@ class WatchDownloadTransferTest {
     }
 
     @Test
-    fun `probe caches positive and negative results until expiry or network change`() {
+    fun `probe caches success for 60s but failure for only 5s`() {
         val cache = ProbeCache()
         assertTrue(cache.check("home", 0) { true })
         assertTrue(cache.check("home", 59_999) { error("cached") })
         assertEquals(false, cache.check("home", 60_000) { false })
-        assertEquals(false, cache.check("home", 60_001) { error("cached") })
-        assertTrue(cache.check("new wifi", 60_002) { true })
+        assertEquals(false, cache.check("home", 64_999) { error("cached") })
+        assertTrue(cache.check("home", 65_000) { true })
+        assertTrue(cache.check("new wifi", 65_001) { true })
+        assertEquals(PROBE_FAIL_TTL_MS, 5_000L)
+        assertEquals(PROBE_OK_TTL_MS, 60_000L)
+    }
+
+    @Test
+    fun `probe falls back to default socket when wifi-bound socket fails`() {
+        val cache = ProbeCache()
+        val failures = mutableListOf<String>()
+        val candidates = listOf(LanCandidate("wifi:1/x", "wifi"), LanCandidate("default:1/x", "default"))
+        val chosen = firstReachable(candidates, cache, 0, onFailure = { key, _ -> failures += key }) {
+            if (it == "wifi") throw IOException("EPERM bind") else true
+        }
+        assertEquals("default", chosen?.socketFactory)
+        assertEquals(listOf("wifi:1/x"), failures)
+        // Wifi failure is negatively cached briefly; default success stays cached.
+        val again = firstReachable(candidates, cache, 4_999) { error("cached") }
+        assertEquals("default", again?.socketFactory)
+        // After 5s the wifi socket is retried and preferred again if it works.
+        val retried = firstReachable(candidates, cache, 5_000) { it == "wifi" }
+        assertEquals("wifi", retried?.socketFactory)
+    }
+
+    @Test
+    fun `probe uses default socket when no wifi network is found and reports total failure`() {
+        val cache = ProbeCache()
+        val only = listOf(LanCandidate("default:0/x", "default"))
+        assertEquals("default", firstReachable(only, cache, 0) { true }?.socketFactory)
+        val failures = mutableListOf<Throwable?>()
+        val none = firstReachable(listOf(LanCandidate("default:9/x", "default")), cache, 0,
+            onFailure = { _, e -> failures += e }) { false }
+        assertEquals(null, none)
+        assertEquals(listOf<Throwable?>(null), failures)
+    }
+
+    @Test
+    fun `blank expected media source accepts download-info`() {
+        assertTrue(mediaSourceMatches("", "abc"))
+        assertTrue(mediaSourceMatches(null, "abc"))
+        assertTrue(mediaSourceMatches("abc", "abc"))
+        assertEquals(false, mediaSourceMatches("abc", "def"))
     }
 
     @Test

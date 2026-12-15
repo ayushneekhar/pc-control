@@ -23,6 +23,7 @@ internal sealed interface WatchDownloadTransferResult {
 
 internal object WatchDownloadTransfer {
     const val MAX_TRANSIENT_RETRIES = 6
+    const val MAX_LAN_RETRIES = 2
     val RETRY_BACKOFF_MS = longArrayOf(1_000L, 2_000L, 4_000L, 8_000L, 12_000L, 15_000L)
     private const val SLEEP_SLICE_MS = 200L
     private const val PROGRESS_INTERVAL_MS = 500L
@@ -41,6 +42,10 @@ internal object WatchDownloadTransfer {
         return header.substring(slash + 1).trim().toLongOrNull()
     }
 
+    /**
+     * Downloads over [lan] when given, else over [url]. After a LAN failure [lanResolver] re-probes
+     * the LAN so a brief Wi-Fi drop resumes there; without it, the first failure moves to [url].
+     */
     fun downloadWithResume(
         client: OkHttpClient,
         url: String,
@@ -50,6 +55,7 @@ internal object WatchDownloadTransfer {
         isCancelled: () -> Boolean,
         isPaused: () -> Boolean,
         lan: LanRoute? = null,
+        lanResolver: (() -> LanRoute?)? = null,
         onCallCreated: (Call) -> Unit = {},
         onCallFinished: () -> Unit = {},
         onTransportChanged: (String?) -> Unit = {},
@@ -59,6 +65,7 @@ internal object WatchDownloadTransfer {
     ): WatchDownloadTransferResult {
         var knownTotalBytes = initialTotalBytes.coerceAtLeast(0L)
         var consecutiveFailures = 0
+        var consecutiveLanFailures = 0
         var route = lan
         var lastReportedTransport: String? = null
 
@@ -211,13 +218,34 @@ internal object WatchDownloadTransfer {
                     )
                 }
                 if (route != null) {
+                    if (diskBytes > startOffset) consecutiveLanFailures = 0
                     route = null
+                    while (lanResolver != null && route == null && consecutiveLanFailures < MAX_LAN_RETRIES) {
+                        consecutiveLanFailures += 1
+                        onProgress(diskBytes, maxOf(knownTotalBytes, diskBytes), 0L, true)
+                        val shouldContinue = sleepInterruptibly(
+                            durationMs = backoffMsForFailure(consecutiveLanFailures),
+                            isCancelled = isCancelled,
+                            isPaused = isPaused,
+                            sleepStepMs = sleepStepMs,
+                        )
+                        if (!shouldContinue) {
+                            if (isCancelled()) return WatchDownloadTransferResult.Cancelled
+                            return WatchDownloadTransferResult.Paused(
+                                downloadedBytes = diskBytes,
+                                totalBytes = maxOf(knownTotalBytes, diskBytes),
+                            )
+                        }
+                        // Null may just mean Wi-Fi is still reassociating, so it uses up one attempt.
+                        route = lanResolver()
+                    }
+                    if (route != null) continue // Resume on LAN at the flushed file length.
                     val fallbackTransport = WatchOfflineHelpers.classifyDownloadTransport(url)
                     if (fallbackTransport != lastReportedTransport) {
                         lastReportedTransport = fallbackTransport
                         onTransportChanged(fallbackTransport)
                     }
-                    continue // Reopen the proxy at the flushed file length without a retry delay.
+                    continue // Reopen the proxy at the flushed file length without a further delay.
                 }
                 val madeProgress = diskBytes > startOffset
                 if (madeProgress) {

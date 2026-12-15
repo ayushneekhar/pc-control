@@ -3,12 +3,14 @@ package com.neekhar.pccontrol.feature.watch
 import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadTransfer
 import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadTransferResult
 import com.neekhar.pccontrol.feature.watch.downloads.WatchOfflineHelpers
+import okhttp3.Dns
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
+import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
@@ -24,6 +26,7 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -164,6 +167,181 @@ class WatchDownloadTransferTest {
         assertTrue(result is WatchDownloadTransferResult.Completed)
         assertEquals(listOf("LAN", "Tailscale"), transports)
         assertArrayEquals(data, file.readBytes())
+    }
+
+    private val lanUrl = "http://jellyfin.watch.invalid/video".toHttpUrl()
+    private val proxyUrl = "https://hp.tail1234.ts.net/video"
+
+    /** Serves [data] from the requested Range offset, dropping the connection after [failAfter] bytes if set. */
+    private fun rangeClient(data: ByteArray, seenRanges: MutableList<String?>, failAfter: Int? = null) =
+        clientWithInterceptor { chain ->
+            val req = chain.request()
+            val range = req.header("Range")
+            seenRanges += range
+            val start = range?.removePrefix("bytes=")?.removeSuffix("-")?.toInt() ?: 0
+            val tail = data.copyOfRange(start, data.size)
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                .code(if (range == null) 200 else 206).message("OK")
+                .header("Content-Range", "bytes $start-${data.size - 1}/${data.size}")
+                .body(
+                    if (failAfter == null) tail.toResponseBody()
+                    else streamingBody(tail.size.toLong(), failingAfterBytesStream(tail, failAfter)),
+                )
+                .build()
+        }
+
+    @Test
+    fun `transient LAN failures re-resolve and resume over LAN with progress resetting the retry budget`() {
+        val data = ByteArray(10_000) { it.toByte() }
+        val file = File(tempFolder.root, "lan_roam.mkv")
+        val ranges = mutableListOf<String?>()
+        val transports = mutableListOf<String?>()
+        val sleeps = mutableListOf<Long>()
+        var resolves = 0
+        val flaky = LanRoute(rangeClient(data, ranges, failAfter = 2_000), lanUrl, "user-token")
+        val healthy = LanRoute(rangeClient(data, ranges), lanUrl, "user-token")
+
+        val result = WatchDownloadTransfer.downloadWithResume(
+            clientWithInterceptor { error("must stay on LAN") },
+            proxyUrl, "test", file, 10_000L, { false }, { false },
+            lan = flaky,
+            lanResolver = { if (++resolves < 4) flaky else healthy },
+            onTransportChanged = { transports += it },
+            sleepStepMs = { sleeps += it },
+        )
+
+        assertEquals(WatchDownloadTransferResult.Completed(10_000L), result)
+        assertEquals(listOf(null, "bytes=2000-", "bytes=4000-", "bytes=6000-", "bytes=8000-"), ranges)
+        assertEquals(4, resolves) // More than MAX_LAN_RETRIES, since every attempt made progress.
+        assertEquals(4_000L, sleeps.sum())
+        assertEquals(listOf<String?>("LAN"), transports)
+        assertArrayEquals(data, file.readBytes())
+    }
+
+    @Test
+    fun `LAN returning on the second probe still resumes over LAN`() {
+        val data = ByteArray(5_000) { it.toByte() }
+        val file = File(tempFolder.root, "lan_slow_roam.mkv")
+        val ranges = mutableListOf<String?>()
+        val transports = mutableListOf<String?>()
+        val sleeps = mutableListOf<Long>()
+        var resolves = 0
+
+        val result = WatchDownloadTransfer.downloadWithResume(
+            clientWithInterceptor { error("must stay on LAN") },
+            proxyUrl, "test", file, 5_000L, { false }, { false },
+            lan = LanRoute(rangeClient(data, ranges, failAfter = 1_000), lanUrl, "user-token"),
+            lanResolver = {
+                if (++resolves == 1) null else LanRoute(rangeClient(data, ranges), lanUrl, "user-token")
+            },
+            onTransportChanged = { transports += it },
+            sleepStepMs = { sleeps += it },
+        )
+
+        assertEquals(WatchDownloadTransferResult.Completed(5_000L), result)
+        assertEquals(listOf(null, "bytes=1000-"), ranges)
+        assertEquals(3_000L, sleeps.sum())
+        assertEquals(listOf<String?>("LAN"), transports)
+        assertArrayEquals(data, file.readBytes())
+    }
+
+    @Test
+    fun `unreachable LAN re-probe falls back to Tailscale with Range resume`() {
+        val data = ByteArray(10_000) { it.toByte() }
+        val file = File(tempFolder.root, "lan_gone.mkv")
+        val lanRanges = mutableListOf<String?>()
+        val proxyRanges = mutableListOf<String?>()
+        val transports = mutableListOf<String?>()
+        var resolves = 0
+
+        val result = WatchDownloadTransfer.downloadWithResume(
+            rangeClient(data, proxyRanges),
+            proxyUrl, "test", file, 10_000L, { false }, { false },
+            lan = LanRoute(rangeClient(data, lanRanges, failAfter = 4_000), lanUrl, "user-token"),
+            lanResolver = { resolves++; null },
+            onTransportChanged = { transports += it },
+            sleepStepMs = {},
+        )
+
+        assertEquals(WatchDownloadTransferResult.Completed(10_000L), result)
+        assertEquals(WatchDownloadTransfer.MAX_LAN_RETRIES, resolves)
+        assertEquals(listOf<String?>(null), lanRanges)
+        assertEquals(listOf<String?>("bytes=4000-"), proxyRanges)
+        assertEquals(listOf<String?>("LAN", "Tailscale"), transports)
+        assertArrayEquals(data, file.readBytes())
+    }
+
+    @Test
+    fun `LAN that probes fine but never transfers falls back after two retries`() {
+        val data = ByteArray(3_000) { it.toByte() }
+        val file = File(tempFolder.root, "lan_stuck.mkv")
+        val proxyRanges = mutableListOf<String?>()
+        val transports = mutableListOf<String?>()
+        val sleeps = mutableListOf<Long>()
+        var lanCalls = 0
+        val dead = LanRoute(clientWithInterceptor { lanCalls++; throw IOException("reset") }, lanUrl, "user-token")
+
+        val result = WatchDownloadTransfer.downloadWithResume(
+            rangeClient(data, proxyRanges),
+            proxyUrl, "test", file, 3_000L, { false }, { false },
+            lan = dead,
+            lanResolver = { dead },
+            onTransportChanged = { transports += it },
+            sleepStepMs = { sleeps += it },
+        )
+
+        assertEquals(WatchDownloadTransferResult.Completed(3_000L), result)
+        assertEquals(1 + WatchDownloadTransfer.MAX_LAN_RETRIES, lanCalls)
+        assertEquals(3_000L, sleeps.sum())
+        assertEquals(listOf<String?>("LAN", "Tailscale"), transports)
+        assertArrayEquals(data, file.readBytes())
+    }
+
+    @Test
+    fun `pausing or cancelling during LAN retry backoff exits without re-probing`() {
+        for (cancel in listOf(false, true)) {
+            val file = File(tempFolder.root, "lan_stop_$cancel.mkv")
+            var stopped = false
+            val result = WatchDownloadTransfer.downloadWithResume(
+                clientWithInterceptor { error("unexpected proxy call") },
+                proxyUrl, "test", file, 3_000L,
+                isCancelled = { cancel && stopped },
+                isPaused = { !cancel && stopped },
+                lan = LanRoute(clientWithInterceptor { throw IOException("reset") }, lanUrl, "user-token"),
+                lanResolver = { error("unexpected re-probe") },
+                sleepStepMs = { stopped = true },
+            )
+            val expected = if (cancel) WatchDownloadTransferResult.Cancelled
+            else WatchDownloadTransferResult.Paused(0L, 3_000L)
+            assertEquals(expected, result)
+        }
+    }
+
+    @Test
+    fun `playback falls back once then stays on the proxy without re-probing LAN`() {
+        val watchLan = WatchLan("http://192.168.1.2:8096", "http://192.168.1.2:8096/Videos/1/stream", "id", "token")
+        var lanCalls = 0
+        var resolves = 0
+        // Fail below the interceptors, as a real network failure would.
+        val networkFailure = LanRoute(
+            OkHttpClient.Builder().retryOnConnectionFailure(false).dns(object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> {
+                    lanCalls++
+                    throw IOException("network down")
+                }
+            }).build(),
+            lanUrl, "token",
+        )
+        val proxy = rangeClient(ByteArray(10), mutableListOf())
+        val request = Request.Builder().url(proxyUrl).build()
+        repeat(2) {
+            watchLan.stream(proxy, request) { resolves++; networkFailure }.execute().use {
+                assertEquals(200, it.code)
+                assertEquals(10, it.body!!.bytes().size)
+            }
+        }
+        assertEquals(1, resolves)
+        assertEquals(1, lanCalls)
     }
 
     @Test

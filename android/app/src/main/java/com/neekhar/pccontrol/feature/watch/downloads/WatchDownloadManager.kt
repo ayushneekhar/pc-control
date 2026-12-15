@@ -696,13 +696,24 @@ class WatchDownloadManager(
         }
 
         // Credentials stay in memory. Re-fetch metadata after a process restart or pause.
-        val lan = if (currentItem.transcodeJobId.isNullOrBlank()) {
-            (lanQueue.remove(id) ?: fetchDownloadInfoBlocking(base, id, currentItem.mediaSourceId))
-                ?.takeIf { mediaSourceMatches(currentItem.mediaSourceId, it.mediaSourceId) }
-                ?.run { WatchLan(lanBaseUrl, lanDirectUrl, lanServerId, lanToken).select(context) }
-        } else null
+        val lanEligible = currentItem.transcodeJobId.isNullOrBlank()
+        val mediaSourceId = currentItem.mediaSourceId
+        fun fetchLanInfo() = fetchDownloadInfoBlocking(base, id, mediaSourceId)
+        fun selectLan(info: WatchDownloadInfoResponse?) = info
+            ?.takeIf { mediaSourceMatches(mediaSourceId, it.mediaSourceId) }
+            ?.run { WatchLan(lanBaseUrl, lanDirectUrl, lanServerId, lanToken).select(context) }
+        var lanInfo = if (lanEligible) lanQueue.remove(id) ?: fetchLanInfo() else null
+        val lan = selectLan(lanInfo)
+        // Re-probe with the networks available now; refresh metadata only if the known LAN address fails.
+        val lanResolver = {
+            selectLan(lanInfo) ?: fetchLanInfo()?.let { fresh ->
+                lanInfo = fresh
+                selectLan(fresh)
+            }
+        }
         val result = WatchDownloadTransfer.downloadWithResume(
             lan = lan,
+            lanResolver = lanResolver,
             client = downloadClient,
             url = fullUrl,
             userAgent = PcApiClient.USER_AGENT,

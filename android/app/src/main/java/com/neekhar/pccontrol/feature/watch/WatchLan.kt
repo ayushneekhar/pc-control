@@ -86,11 +86,13 @@ internal class WatchLan(
     private val serverId: String,
     private val token: String,
 ) {
-    @Volatile private var failed = false
+    // Playback only: once a LAN stream fails, later Media3 opens stay on the proxy instead of looping.
+    @Volatile private var streamFailed = false
 
+    // Safe to call again after a failure: each call re-reads the current networks and re-probes via ProbeCache.
     // Called on the download worker or Media3 loader, never on the UI thread.
     fun select(context: Context): LanRoute? = runCatching {
-        if (failed || token.isBlank() || serverId.isBlank()) return null
+        if (token.isBlank() || serverId.isBlank()) return null
         val base = baseUrl.toHttpUrlOrNull() ?: return null
         val direct = directUrl.toHttpUrlOrNull() ?: return null
         if (base.scheme != "http" || !directUrl.startsWith("$baseUrl/Videos/") ||
@@ -126,12 +128,8 @@ internal class WatchLan(
                     if (hostname == HOST) listOf(ip) else throw UnknownHostException(hostname)
             })
             .followRedirects(false).retryOnConnectionFailure(false)
-            .connectTimeout(1500, TimeUnit.MILLISECONDS).readTimeout(5, TimeUnit.SECONDS)
-            .eventListener(object : EventListener() {
-                override fun callFailed(call: Call, ioe: IOException) {
-                    if (!call.isCanceled()) failed = true
-                }
-            }).build()
+            .connectTimeout(1500, TimeUnit.MILLISECONDS).readTimeout(30, TimeUnit.SECONDS)
+            .build()
         val chosen = firstReachable(
             candidates, probes, System.nanoTime() / 1_000_000,
             onFailure = { key, error ->
@@ -139,7 +137,7 @@ internal class WatchLan(
                     (error?.let { "${it.javaClass.simpleName}: ${it.message}" } ?: "server mismatch"))
             },
         ) { factory ->
-            val probe = clientFor(factory).newBuilder().eventListener(EventListener.NONE)
+            val probe = clientFor(factory).newBuilder()
                 .callTimeout(2500, TimeUnit.MILLISECONDS)
                 .readTimeout(2500, TimeUnit.MILLISECONDS).build()
             fun get(path: String): String {
@@ -157,23 +155,33 @@ internal class WatchLan(
         LanRoute(client, direct.newBuilder().host(HOST).build(), token)
     }.onFailure { Log.w(TAG, "LAN route selection failed: ${it.javaClass.simpleName}: ${it.message}") }.getOrNull()
 
-    fun stream(context: Context, proxy: OkHttpClient, original: Request): Call {
-        val route = select(context) ?: return proxy.newCall(original)
-        val client = route.client.newBuilder().addInterceptor { chain ->
-            val response = try {
-                chain.proceed(chain.request())
-            } catch (e: IOException) {
-                if (chain.call().isCanceled()) throw e
-                null
-            }
-            if (response != null && response.code in listOf(200, 206)) {
-                response.newBuilder().request(original).build()
-            } else {
-                response?.close()
-                failed = true
-                proxy.newCall(original).execute()
-            }
-        }.build()
+    fun stream(context: Context, proxy: OkHttpClient, original: Request): Call =
+        stream(proxy, original) { select(context) }
+
+    internal fun stream(proxy: OkHttpClient, original: Request, resolveRoute: () -> LanRoute?): Call {
+        val route = (if (streamFailed) null else resolveRoute()) ?: return proxy.newCall(original)
+        val client = route.client.newBuilder()
+            .readTimeout(5, TimeUnit.SECONDS) // Playback must fall back before its buffer drains.
+            .eventListener(object : EventListener() {
+                override fun callFailed(call: Call, ioe: IOException) {
+                    if (!call.isCanceled()) streamFailed = true
+                }
+            })
+            .addInterceptor { chain ->
+                val response = try {
+                    chain.proceed(chain.request())
+                } catch (e: IOException) {
+                    if (chain.call().isCanceled()) throw e
+                    null
+                }
+                if (response != null && response.code in listOf(200, 206)) {
+                    response.newBuilder().request(original).build()
+                } else {
+                    response?.close()
+                    streamFailed = true
+                    proxy.newCall(original).execute()
+                }
+            }.build()
         return client.newCall(route.request(original))
     }
 }

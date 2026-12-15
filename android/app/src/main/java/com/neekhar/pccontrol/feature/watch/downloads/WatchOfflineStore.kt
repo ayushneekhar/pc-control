@@ -201,7 +201,7 @@ class WatchOfflineStore(
             val fixed = _items.value.map { item ->
                 if (item.status == OfflineDownloadStatus.DOWNLOADING) {
                     changed = true
-                    item.copy(status = OfflineDownloadStatus.PAUSED, speedBytesPerSec = 0L)
+                    item.copy(status = OfflineDownloadStatus.PAUSED, speedBytesPerSec = 0L, activeTransport = null)
                 } else {
                     item
                 }

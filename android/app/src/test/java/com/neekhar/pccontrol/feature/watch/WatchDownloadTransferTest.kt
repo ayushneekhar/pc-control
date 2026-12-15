@@ -2,6 +2,7 @@ package com.neekhar.pccontrol.feature.watch
 
 import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadTransfer
 import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadTransferResult
+import com.neekhar.pccontrol.feature.watch.downloads.WatchOfflineHelpers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
 import okhttp3.MediaType
@@ -105,20 +106,45 @@ class WatchDownloadTransferTest {
         }
         val proxy = clientWithInterceptor { chain ->
             val req = chain.request()
-            assertEquals("tail.example", req.url.host)
+            assertEquals("hp.tail1234.ts.net", req.url.host)
             assertEquals(null, req.header("Authorization"))
             assertEquals("bytes=4100-", req.header("Range"))
             Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(206).message("Partial")
                 .header("Content-Range", "bytes 4100-9999/10000")
                 .body(data.copyOfRange(4100, 10000).toResponseBody()).build()
         }
+        val transports = mutableListOf<String?>()
         val result = WatchDownloadTransfer.downloadWithResume(
-            proxy, "https://tail.example/video", "test", file, 10000L, { false }, { false },
+            proxy, "https://hp.tail1234.ts.net/video", "test", file, 10000L, { false }, { false },
             lan = LanRoute(lan, "http://jellyfin.watch.invalid/video".toHttpUrl(), "user-token"),
+            onTransportChanged = { transports.add(it) },
             sleepStepMs = { error("unexpected backoff") },
         )
         assertTrue(result is WatchDownloadTransferResult.Completed)
+        assertEquals(listOf("LAN", "Tailscale"), transports)
         assertArrayEquals(data, file.readBytes())
+    }
+
+    @Test
+    fun `classifyDownloadTransport maps RFC-1918 LAN, Tailscale, and Cloudflare URLs`() {
+        assertEquals("LAN", WatchOfflineHelpers.classifyDownloadTransport("http://192.168.1.50:8096/Videos/1/stream"))
+        assertEquals("LAN", WatchOfflineHelpers.classifyDownloadTransport("http://10.0.0.12:8096/Videos/1/stream"))
+        assertEquals("LAN", WatchOfflineHelpers.classifyDownloadTransport("http://172.16.0.5:8096/Videos/1/stream"))
+        assertEquals("LAN", WatchOfflineHelpers.classifyDownloadTransport("http://172.31.255.1:8096/Videos/1/stream"))
+
+        assertEquals("Tailscale", WatchOfflineHelpers.classifyDownloadTransport("https://hp-pavilion.tail1234.ts.net/pc/api/watch/download/1"))
+        assertEquals("Tailscale", WatchOfflineHelpers.classifyDownloadTransport("https://hp.ts.net/pc/api/watch/download/1"))
+        assertEquals("Tailscale", WatchOfflineHelpers.classifyDownloadTransport("http://100.64.0.1:1990/pc/api/watch/download/1"))
+        assertEquals("Tailscale", WatchOfflineHelpers.classifyDownloadTransport("https://100.101.102.103/pc/api/watch/download/1"))
+
+        assertEquals("Cloudflare", WatchOfflineHelpers.classifyDownloadTransport("https://api.neekhar.dev/pc/api/watch/download/1"))
+        assertEquals("Cloudflare", WatchOfflineHelpers.classifyDownloadTransport("https://cdn.example.com/movie.mkv"))
+        assertEquals("Cloudflare", WatchOfflineHelpers.classifyDownloadTransport("http://172.15.0.1:8096/Videos/1/stream"))
+        assertEquals("Cloudflare", WatchOfflineHelpers.classifyDownloadTransport("http://172.32.0.1:8096/Videos/1/stream"))
+
+        assertEquals(null, WatchOfflineHelpers.classifyDownloadTransport(null))
+        assertEquals(null, WatchOfflineHelpers.classifyDownloadTransport(""))
+        assertEquals(null, WatchOfflineHelpers.classifyDownloadTransport("/pc/api/watch/download/1"))
     }
 
     @Test

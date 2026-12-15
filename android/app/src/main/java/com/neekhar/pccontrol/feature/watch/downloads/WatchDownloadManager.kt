@@ -383,7 +383,7 @@ class WatchDownloadManager(
         activeCalls.remove(jellyfinItemId)?.cancel()
         store.update(jellyfinItemId) { cur ->
             if (cur.status == OfflineDownloadStatus.DOWNLOADING || cur.status == OfflineDownloadStatus.QUEUED) {
-                cur.copy(status = OfflineDownloadStatus.PAUSED, speedBytesPerSec = 0L)
+                cur.copy(status = OfflineDownloadStatus.PAUSED, speedBytesPerSec = 0L, activeTransport = null)
             } else {
                 cur
             }
@@ -399,7 +399,12 @@ class WatchDownloadManager(
         pausedFlags.remove(jellyfinItemId)
         cancelledFlags.remove(jellyfinItemId)
         val updated = store.update(jellyfinItemId) {
-            it.copy(status = OfflineDownloadStatus.QUEUED, errorMessage = null, speedBytesPerSec = 0L)
+            it.copy(
+                status = OfflineDownloadStatus.QUEUED,
+                errorMessage = null,
+                speedBytesPerSec = 0L,
+                activeTransport = null,
+            )
         } ?: cur
         startDownloadService()
         return WatchDownloadEnqueueResult.Enqueued(updated)
@@ -637,7 +642,9 @@ class WatchDownloadManager(
                 continue
             }
             if (pausedFlags[id]?.get() == true) {
-                store.update(id) { it.copy(status = OfflineDownloadStatus.PAUSED, speedBytesPerSec = 0L) }
+                store.update(id) {
+                    it.copy(status = OfflineDownloadStatus.PAUSED, speedBytesPerSec = 0L, activeTransport = null)
+                }
                 continue
             }
             downloadSingleItemBlocking(next, onProgress, onItemCompleted)
@@ -668,6 +675,7 @@ class WatchDownloadManager(
                 downloadedBytes = startOffset,
                 speedBytesPerSec = 0L,
                 errorMessage = null,
+                activeTransport = null,
             )
         } ?: currentItem
         onProgress(activeItem)
@@ -680,6 +688,7 @@ class WatchDownloadManager(
                     status = OfflineDownloadStatus.FAILED,
                     errorMessage = "Missing download URL",
                     speedBytesPerSec = 0L,
+                    activeTransport = null,
                 )
             }
             return
@@ -702,6 +711,16 @@ class WatchDownloadManager(
             isPaused = { pausedFlags[id]?.get() == true },
             onCallCreated = { call -> activeCalls[id] = call },
             onCallFinished = { activeCalls.remove(id) },
+            onTransportChanged = { transport ->
+                val snap = store.update(id, persist = false) {
+                    if (it.activeTransport == transport) {
+                        it
+                    } else {
+                        it.copy(activeTransport = transport)
+                    }
+                }
+                if (snap != null) onProgress(snap)
+            },
             onProgress = { downloadedBytes, totalBytes, speedBps, persist ->
                 val snap = store.update(id, persist = persist) {
                     it.copy(
@@ -731,6 +750,7 @@ class WatchDownloadManager(
                         downloadedBytes = result.downloadedBytes,
                         totalBytes = maxOf(it.totalBytes, result.totalBytes),
                         speedBytesPerSec = 0L,
+                        activeTransport = null,
                     )
                 }
             }
@@ -742,6 +762,7 @@ class WatchDownloadManager(
                         totalBytes = maxOf(it.totalBytes, result.totalBytes),
                         speedBytesPerSec = 0L,
                         errorMessage = "Connect to Tailscale to download video",
+                        activeTransport = null,
                     )
                 }
             }
@@ -753,6 +774,7 @@ class WatchDownloadManager(
                         totalBytes = maxOf(it.totalBytes, result.totalBytes),
                         speedBytesPerSec = 0L,
                         errorMessage = result.errorMessage,
+                        activeTransport = null,
                     )
                 }
             }
@@ -821,6 +843,7 @@ class WatchDownloadManager(
                 subtitles = if (savedSubs.isNotEmpty()) savedSubs else it.subtitles,
                 pendingSubtitles = emptyList(),
                 completedAtMs = System.currentTimeMillis(),
+                activeTransport = null,
             )
         }
         if (done != null) {

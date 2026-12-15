@@ -2394,25 +2394,51 @@ private fun WatchOfflineActiveCard(
         val prof = item.profileBadgeLabel ?: "NVENC"
         if (item.progressPercent > 0) "Encoding $prof on PC" else "Encoding $prof on PC…"
     } else {
+        val transport = item.activeTransport?.takeIf { it.isNotBlank() }
+        val spd = WatchOfflineHelpers.formatSpeed(item.speedBytesPerSec)
+        val sizePart = when {
+            item.totalBytes > 0L ->
+                "${WatchOfflineHelpers.formatBytes(item.downloadedBytes)} / ${WatchOfflineHelpers.formatBytes(item.totalBytes)}"
+            item.downloadedBytes > 0L ->
+                WatchOfflineHelpers.formatBytes(item.downloadedBytes)
+            else -> null
+        }
         buildList {
             when (item.status) {
-                OfflineDownloadStatus.DOWNLOADING -> add(
-                    item.profileBadgeLabel?.let { "Downloading $it" } ?: "Downloading",
-                )
-                OfflineDownloadStatus.QUEUED -> add(
-                    item.profileBadgeLabel?.let { "Queued ($it)" } ?: "Queued",
-                )
-                OfflineDownloadStatus.PAUSED -> add("Paused")
-                OfflineDownloadStatus.FAILED -> add(item.errorMessage ?: "Failed")
-                OfflineDownloadStatus.COMPLETED -> add("Downloaded")
+                OfflineDownloadStatus.DOWNLOADING -> {
+                    if (transport != null) {
+                        add(transport)
+                        item.profileBadgeLabel?.let { add(it) }
+                        if (spd.isNotEmpty()) add(spd)
+                        if (sizePart != null) {
+                            add(sizePart)
+                        } else if (spd.isEmpty()) {
+                            add("Downloading")
+                        }
+                    } else {
+                        add(item.profileBadgeLabel?.let { "Downloading $it" } ?: "Downloading")
+                        if (spd.isNotEmpty()) add(spd)
+                        if (sizePart != null) add(sizePart)
+                    }
+                }
+                OfflineDownloadStatus.QUEUED -> {
+                    add(item.profileBadgeLabel?.let { "Queued ($it)" } ?: "Queued")
+                    if (transport != null) add(transport)
+                    if (sizePart != null) add(sizePart)
+                }
+                OfflineDownloadStatus.PAUSED -> {
+                    add("Paused")
+                    if (sizePart != null) add(sizePart)
+                }
+                OfflineDownloadStatus.FAILED -> {
+                    add(item.errorMessage ?: "Failed")
+                    if (sizePart != null) add(sizePart)
+                }
+                OfflineDownloadStatus.COMPLETED -> {
+                    add("Downloaded")
+                    if (sizePart != null) add(sizePart)
+                }
             }
-            if (item.totalBytes > 0L) {
-                add("${WatchOfflineHelpers.formatBytes(item.downloadedBytes)} / ${WatchOfflineHelpers.formatBytes(item.totalBytes)}")
-            } else if (item.downloadedBytes > 0L) {
-                add(WatchOfflineHelpers.formatBytes(item.downloadedBytes))
-            }
-            val spd = WatchOfflineHelpers.formatSpeed(item.speedBytesPerSec)
-            if (isDownloading && spd.isNotEmpty()) add(spd)
         }.joinToString(" · ")
     }
 

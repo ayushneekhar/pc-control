@@ -1,6 +1,7 @@
 package com.neekhar.pccontrol.feature.watch.downloads
 
 import kotlinx.serialization.Serializable
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -112,6 +113,7 @@ data class OfflineWatchItem(
     val transcodeStatus: String? = null,
     val transcodeProgress: Float = 0f,
     val watchedAtMs: Long? = null,
+    val activeTransport: String? = null,
 ) {
     val isCompleted: Boolean
         get() = status == OfflineDownloadStatus.COMPLETED && localVideoPath.isNotBlank()
@@ -236,9 +238,51 @@ sealed interface WatchDownloadEnqueueResult {
 }
 
 object WatchOfflineHelpers {
+    const val TRANSPORT_LAN = "LAN"
+    const val TRANSPORT_TAILSCALE = "Tailscale"
+    const val TRANSPORT_CLOUDFLARE = "Cloudflare"
+
     private const val KB = 1024.0
     private const val MB = 1024.0 * 1024.0
     private const val GB = 1024.0 * 1024.0 * 1024.0
+
+    fun classifyDownloadTransport(url: String?): String? {
+        val raw = url?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        val host = raw.toHttpUrlOrNull()?.host?.trim()?.lowercase(Locale.US)
+            ?.takeIf { it.isNotEmpty() }
+            ?: return null
+
+        val octets = parseIpv4Octets(host)
+        if (octets != null) {
+            val a = octets[0]
+            val b = octets[1]
+            return when {
+                a == 10 -> TRANSPORT_LAN
+                a == 172 && b in 16..31 -> TRANSPORT_LAN
+                a == 192 && b == 168 -> TRANSPORT_LAN
+                a == 100 -> TRANSPORT_TAILSCALE
+                else -> TRANSPORT_CLOUDFLARE
+            }
+        }
+
+        return when {
+            host == "ts.net" || host.endsWith(".ts.net") -> TRANSPORT_TAILSCALE
+            else -> TRANSPORT_CLOUDFLARE
+        }
+    }
+
+    private fun parseIpv4Octets(host: String): IntArray? {
+        val parts = host.split('.')
+        if (parts.size != 4) return null
+        val out = IntArray(4)
+        for (i in 0 until 4) {
+            val v = parts[i].toIntOrNull() ?: return null
+            if (v !in 0..255) return null
+            out[i] = v
+        }
+        return out
+    }
 
     fun formatBytes(bytes: Long): String {
         if (bytes <= 0L) return "0 B"

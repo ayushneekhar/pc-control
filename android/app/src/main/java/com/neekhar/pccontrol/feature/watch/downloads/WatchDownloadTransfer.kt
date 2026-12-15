@@ -52,6 +52,7 @@ internal object WatchDownloadTransfer {
         lan: LanRoute? = null,
         onCallCreated: (Call) -> Unit = {},
         onCallFinished: () -> Unit = {},
+        onTransportChanged: (String?) -> Unit = {},
         onProgress: (downloadedBytes: Long, totalBytes: Long, speedBytesPerSec: Long, persist: Boolean) -> Unit = { _, _, _, _ -> },
         clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
         sleepStepMs: (Long) -> Unit = { Thread.sleep(it) },
@@ -59,12 +60,23 @@ internal object WatchDownloadTransfer {
         var knownTotalBytes = initialTotalBytes.coerceAtLeast(0L)
         var consecutiveFailures = 0
         var route = lan
+        var lastReportedTransport: String? = null
 
         while (true) {
             if (isCancelled()) return WatchDownloadTransferResult.Cancelled
             val startOffset = if (videoFile.isFile) videoFile.length() else 0L
             if (isPaused()) {
                 return WatchDownloadTransferResult.Paused(startOffset, maxOf(knownTotalBytes, startOffset))
+            }
+
+            val currentTransport = if (route != null) {
+                WatchOfflineHelpers.TRANSPORT_LAN
+            } else {
+                WatchOfflineHelpers.classifyDownloadTransport(url)
+            }
+            if (currentTransport != lastReportedTransport) {
+                lastReportedTransport = currentTransport
+                onTransportChanged(currentTransport)
             }
 
             val reqBuilder = Request.Builder()
@@ -200,6 +212,11 @@ internal object WatchDownloadTransfer {
                 }
                 if (route != null) {
                     route = null
+                    val fallbackTransport = WatchOfflineHelpers.classifyDownloadTransport(url)
+                    if (fallbackTransport != lastReportedTransport) {
+                        lastReportedTransport = fallbackTransport
+                        onTransportChanged(fallbackTransport)
+                    }
                     continue // Reopen the proxy at the flushed file length without a retry delay.
                 }
                 val madeProgress = diskBytes > startOffset

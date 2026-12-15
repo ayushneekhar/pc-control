@@ -179,6 +179,7 @@ class WatchDownloadService : Service() {
                 if (pct > 0) "Encoding $prof · $pct%" else "Encoding $prof on PC…"
             } else {
                 buildList {
+                    item.activeTransport?.takeIf { it.isNotBlank() }?.let { add(it) }
                     if (item.totalBytes > 0L) {
                         add("$pct%")
                         add("${WatchOfflineHelpers.formatBytes(item.downloadedBytes)} / ${WatchOfflineHelpers.formatBytes(item.totalBytes)}")

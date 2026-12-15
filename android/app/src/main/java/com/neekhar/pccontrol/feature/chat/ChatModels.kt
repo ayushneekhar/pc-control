@@ -916,7 +916,7 @@ data class ActiveQuotaStatus(
     val activeLabel: String,
     val usedPct: Int,
     val remainingPct: Int,
-    val windowShortLabel: String, // "5h" or "7d"
+    val windowShortLabel: String, // "5h", "wk", or "mo"
     val resetsIn: String? = null,
     val isNearLimit: Boolean = false, // >= 90% used
     val isAtLimit: Boolean = false, // >= 98% used

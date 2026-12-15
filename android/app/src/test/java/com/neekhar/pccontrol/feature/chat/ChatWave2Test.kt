@@ -425,4 +425,56 @@ class ChatWave2Test {
         val uiState = ChatUiState(engine = ChatEngines.CODEX, agentSettings = settings)
         assertEquals("GPT-6.3-Astra · Persist · Fast", uiState.modelChipLabel)
     }
+
+    @Test
+    fun composerQuotaPillLabelAndWeeklyWindowAreShortAndUnambiguous() {
+        val weeklyUsage = AgentUsageResponse(
+            accounts = listOf(
+                AgentUsageAccount(
+                    id = "claude",
+                    harness = "claude",
+                    label = "Claude",
+                    signedIn = true,
+                    fiveHour = AgentUsageWindow(remainingPct = 98.0, usedPct = 2.0),
+                    weekly = AgentUsageWindow(remainingPct = 70.0, usedPct = 30.0, refreshesIn = "3d 4h"),
+                ),
+            ),
+        )
+        val weeklyStatus = QuotaStatusResolver.resolve(
+            engine = ChatEngines.CLAUDE,
+            settings = null,
+            usage = weeklyUsage,
+            now = Instant.ofEpochSecond(1_700_000_000L),
+        )
+        assertNotNull(weeklyStatus)
+        assertEquals("wk", weeklyStatus!!.windowShortLabel)
+        assertEquals("70% wk", formatQuotaPillLabel(weeklyStatus))
+
+        val fiveHourStatus = ActiveQuotaStatus(
+            activeLabel = "Claude",
+            usedPct = 2,
+            remainingPct = 98,
+            windowShortLabel = "5h",
+            resetsIn = "4h",
+        )
+        assertEquals("98% 5h", formatQuotaPillLabel(fiveHourStatus))
+
+        val monthlyStatus = ActiveQuotaStatus(
+            activeLabel = "Kiro",
+            usedPct = 12,
+            remainingPct = 88,
+            windowShortLabel = "mo",
+            resetsIn = "12d",
+        )
+        assertEquals("88% mo", formatQuotaPillLabel(monthlyStatus))
+
+        val highUsageWeekly = ActiveQuotaStatus(
+            activeLabel = "Claude",
+            usedPct = 82,
+            remainingPct = 18,
+            windowShortLabel = "wk",
+            resetsIn = "14h",
+        )
+        assertEquals("18% wk · 14h", formatQuotaPillLabel(highUsageWeekly))
+    }
 }

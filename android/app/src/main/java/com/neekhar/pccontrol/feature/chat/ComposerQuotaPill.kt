@@ -80,7 +80,7 @@ object QuotaStatusResolver {
     private fun constrainingWindow(account: AgentUsageAccount, nowMs: Long): WindowReading? {
         if (!account.signedIn || !account.error.isNullOrBlank()) return null
         val w5 = readWindow(account.fiveHour, "5h", nowMs)
-        val w7 = readWindow(account.weekly, "7d", nowMs)
+        val w7 = readWindow(account.weekly, "wk", nowMs)
         val wMo = readWindow(account.monthly, "mo", nowMs)
         return listOfNotNull(w5, w7, wMo).maxByOrNull { it.usedPct }
     }
@@ -318,6 +318,21 @@ object QuotaStatusResolver {
 }
 
 /**
+ * Formats the concise inline label shown inside [ComposerQuotaPill], e.g.
+ * "70% wk", "98% 5h", "88% mo", or "18% wk · 14h" when utilization is >= 75%.
+ */
+internal fun formatQuotaPillLabel(quota: ActiveQuotaStatus): String = buildString {
+    append("${quota.remainingPct}%")
+    val win = quota.windowShortLabel.trim()
+    if (win.isNotEmpty()) {
+        append(" $win")
+    }
+    if (!quota.resetsIn.isNullOrBlank() && quota.usedPct >= 75) {
+        append(" · ${quota.resetsIn}")
+    }
+}
+
+/**
  * Compact, non-intrusive inline quota indicator pill sitting cleanly in the composer bar strip.
  */
 @Composable
@@ -389,15 +404,8 @@ fun ComposerQuotaPill(
                         .background(toneColor),
                 )
             }
-            val labelText = buildString {
-                append("${quota.remainingPct}% left")
-                append(" · ${quota.windowShortLabel}")
-                if (!quota.resetsIn.isNullOrBlank() && quota.usedPct >= 75) {
-                    append(" · ${quota.resetsIn}")
-                }
-            }
             Text(
-                text = labelText,
+                text = formatQuotaPillLabel(quota),
                 color = if (quota.isNearLimit) colors.bad else colors.textDim,
                 style = type.micro.tabular(),
                 maxLines = 1,

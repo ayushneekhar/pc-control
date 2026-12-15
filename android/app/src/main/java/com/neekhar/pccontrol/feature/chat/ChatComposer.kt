@@ -65,6 +65,7 @@ import androidx.compose.material.icons.rounded.FormatQuote
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.ripple
@@ -198,6 +199,7 @@ fun ChatComposer(
     stashedDrafts: List<StashedDraft> = emptyList(),
     pendingQuestion: PendingUserRequest? = null,
     pendingSecret: PendingUserRequest? = null,
+    dismissedQuestion: PendingUserRequest? = null,
     pendingInputCount: Int = 0,
     submittingRequestIds: Set<String> = emptySet(),
     queuedRuns: List<QueuedRunItem> = emptyList(),
@@ -212,6 +214,7 @@ fun ChatComposer(
     onSubmitPendingQuestion: (PendingUserRequest, JsonObject) -> Unit = { _, _ -> },
     onSubmitSecretRequest: (PendingUserRequest, Map<String, String>?) -> Unit = { _, _ -> },
     onDismissPendingRequest: (String) -> Unit = {},
+    onReopenPendingRequest: (String) -> Unit = {},
     onEditQueuedRun: (QueuedRunItem, String?) -> Unit = { _, _ -> },
     onCancelQueuedRun: (QueuedRunItem) -> Unit = {},
     onSteerQueuedRun: (QueuedRunItem) -> Unit = {},
@@ -309,9 +312,74 @@ fun ChatComposer(
         }
     }
 
-    val canSend = (hasDraftText || pendingAttachmentsCount > 0 || quotedCitations.isNotEmpty()) && uploadingCount == 0
+    var lastPendingQuestion by remember { mutableStateOf(pendingQuestion) }
+    if (pendingQuestion != null) lastPendingQuestion = pendingQuestion
+
+    // Question mode: an active T3 question is fused onto the composer and the composer text is
+    // its custom ("Other") answer. Secrets keep their own card and take priority.
+    val questionMode = pendingQuestion != null && pendingSecret == null
+    val questionState = remember(lastPendingQuestion?.key) { QuestionComposerState() }
+    val activeQuestion = if (questionMode) {
+        pendingQuestion?.questions?.getOrNull(questionState.index)
+    } else {
+        null
+    }
+    val questionSubmitting = questionMode && pendingQuestion?.key?.let { it in submittingRequestIds } == true
+    val canAnswerQuestion = questionMode && !questionSubmitting &&
+        QuestionComposerLogic.canSend(activeQuestion, questionState.selections, hasDraftText)
+
+    fun navigateQuestion(target: Int) {
+        val req = pendingQuestion ?: return
+        val current = req.questions.getOrNull(questionState.index)
+        val next = req.questions.getOrNull(target) ?: return
+        if (current != null) {
+            val typed = draftState.text.toString().trim()
+            if (typed.isEmpty()) questionState.customText.remove(current.key) else questionState.customText[current.key] = typed
+        }
+        questionState.index = target
+        val restored = questionState.customText[next.key].orEmpty()
+        if (restored.isEmpty()) draftState.clearText() else draftState.setTextAndPlaceCursorAtEnd(restored)
+    }
+
+    fun sendQuestionAnswer() {
+        val req = pendingQuestion ?: return
+        if (questionSubmitting) return
+        when (
+            val result = QuestionComposerLogic.onSend(
+                questions = req.questions,
+                index = questionState.index,
+                selections = questionState.selections,
+                customText = questionState.customText,
+                typed = draftState.text.toString(),
+            )
+        ) {
+            QuestionComposerLogic.SendResult.None -> Unit
+            is QuestionComposerLogic.SendResult.Advance -> {
+                questionState.customText.clear()
+                questionState.customText.putAll(result.customText)
+                questionState.index = result.index
+                val restored = req.questions.getOrNull(result.index)?.let { result.customText[it.key] }.orEmpty()
+                if (restored.isEmpty()) draftState.clearText() else draftState.setTextAndPlaceCursorAtEnd(restored)
+            }
+            is QuestionComposerLogic.SendResult.Submit -> {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                draftState.clearText()
+                onSubmitPendingQuestion(req, result.answers)
+            }
+        }
+    }
+
+    val canSend = if (questionMode) {
+        canAnswerQuestion
+    } else {
+        (hasDraftText || pendingAttachmentsCount > 0 || quotedCitations.isNotEmpty()) && uploadingCount == 0
+    }
     val canAddAttachment = (pendingAttachmentsCount + uploadingCount) < MAX_ATTACHMENTS
-    val showStopAction = running && !hasDraftText && pendingAttachmentsCount == 0 && quotedCitations.isEmpty()
+    val showStopAction = if (questionMode) {
+        running && !canAnswerQuestion && !questionSubmitting
+    } else {
+        running && !hasDraftText && pendingAttachmentsCount == 0 && quotedCitations.isEmpty()
+    }
     val glassSurface = colors.surface.copy(alpha = if (colors.isDark) 0.80f else 0.88f)
     val glassBorder = if (colors.isDark) Color.White.copy(alpha = 0.12f) else colors.hairline
     val innerButtonBg = colors.surfaceRaised.copy(alpha = if (colors.isDark) 0.82f else 0.90f)
@@ -339,8 +407,8 @@ fun ChatComposer(
     var lastPendingSecret by remember { mutableStateOf(pendingSecret) }
     if (pendingSecret != null) lastPendingSecret = pendingSecret
 
-    var lastPendingQuestion by remember { mutableStateOf(pendingQuestion) }
-    if (pendingQuestion != null) lastPendingQuestion = pendingQuestion
+    var lastDismissedQuestion by remember { mutableStateOf(dismissedQuestion) }
+    if (dismissedQuestion != null) lastDismissedQuestion = dismissedQuestion
 
     var lastQueuedRuns by remember { mutableStateOf(queuedRuns) }
     if (queuedRuns.isNotEmpty()) lastQueuedRuns = queuedRuns
@@ -410,19 +478,13 @@ fun ChatComposer(
             }
         }
 
-        // Wave 2: Interactive T3 pending question card
+        // Pending question hidden via Later / ×: tiny pill to bring it back into the composer
         ComposerTrayVisibility(
-            visible = pendingQuestion != null && pendingSecret == null,
-            label = "composerQuestionCard",
+            visible = !questionMode && pendingSecret == null && dismissedQuestion != null,
+            label = "composerQuestionReopen",
         ) {
-            lastPendingQuestion?.let { qReq ->
-                PendingQuestionCard(
-                    request = qReq,
-                    pendingCount = pendingInputCount,
-                    submitting = qReq.key in submittingRequestIds,
-                    onSubmit = onSubmitPendingQuestion,
-                    onDismiss = onDismissPendingRequest,
-                )
+            lastDismissedQuestion?.let { dq ->
+                PendingQuestionReopenPill(request = dq, onReopen = onReopenPendingRequest)
             }
         }
 
@@ -717,346 +779,395 @@ fun ChatComposer(
             }
         }
 
-        // Translucent floating glass composer pill: + on left | expanding multiline input | mic | provider icon | Send/Stop
-        Row(
-            verticalAlignment = Alignment.Bottom,
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        // Question mode fuses the question panel and the input row into one solid surface card.
+        val fusedShape = RoundedCornerShape(22.dp)
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(26.dp))
-                .background(glassSurface)
-                .border(
-                    width = if (editingState != null) 1.dp else 0.75.dp,
-                    color = composerBorderColor,
-                    shape = RoundedCornerShape(26.dp),
-                )
-                .clickable(
-                    interactionSource = pillTapInteraction,
-                    indication = null,
-                ) {
-                    runCatching { focusRequester.requestFocus() }
-                }
-                .padding(horizontal = 4.dp, vertical = 4.dp),
+                .then(
+                    if (questionMode) {
+                        Modifier
+                            .clip(fusedShape)
+                            .background(colors.surface)
+                            .border(0.5.dp, colors.hairline, fusedShape)
+                    } else {
+                        Modifier
+                    },
+                ),
         ) {
-            // Direct attach button: tap = Photo Picker, long-press / right-click = File Picker (44dp touch target)
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(44.dp)
-                    .alpha(if (canAddAttachment) 1f else 0.4f)
-                    .clip(CircleShape)
-                    .pcHoverHighlight(enabled = canAddAttachment)
-                    .onSecondaryClick(enabled = canAddAttachment) {
-                        filePickerLauncher.launch("*/*")
+            ComposerTrayVisibility(
+                visible = questionMode,
+                label = "composerQuestionPanel",
+            ) {
+                lastPendingQuestion?.let { qReq ->
+                    Column {
+                        PendingQuestionPanel(
+                            request = qReq,
+                            state = questionState,
+                            submitting = qReq.key in submittingRequestIds,
+                            canSubmit = canAnswerQuestion,
+                            onSubmit = { sendQuestionAnswer() },
+                            onNavigate = { navigateQuestion(it) },
+                            onDismiss = onDismissPendingRequest,
+                            pendingCount = pendingInputCount,
+                        )
+                        HorizontalDivider(thickness = 0.5.dp, color = colors.hairline)
                     }
-                    .combinedClickable(
-                        enabled = canAddAttachment,
-                        onClickLabel = "Attach photo",
-                        onLongClickLabel = "Attach file",
-                        onClick = {
-                            photoPickerLauncher.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
-                            )
+                }
+            }
+
+            // Translucent floating glass composer pill: + on left | expanding multiline input | mic | provider icon | Send/Stop
+            Row(
+                verticalAlignment = Alignment.Bottom,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(
+                        if (questionMode) {
+                            Modifier
+                        } else {
+                            Modifier
+                                .clip(RoundedCornerShape(26.dp))
+                                .background(glassSurface)
+                                .border(
+                                    width = if (editingState != null) 1.dp else 0.75.dp,
+                                    color = composerBorderColor,
+                                    shape = RoundedCornerShape(26.dp),
+                                )
                         },
-                        onLongClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    )
+                    .clickable(
+                        interactionSource = pillTapInteraction,
+                        indication = null,
+                    ) {
+                        runCatching { focusRequester.requestFocus() }
+                    }
+                    .padding(horizontal = 4.dp, vertical = 4.dp),
+            ) {
+                // Direct attach button: tap = Photo Picker, long-press / right-click = File Picker (44dp touch target)
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(44.dp)
+                        .alpha(if (canAddAttachment) 1f else 0.4f)
+                        .clip(CircleShape)
+                        .pcHoverHighlight(enabled = canAddAttachment)
+                        .onSecondaryClick(enabled = canAddAttachment) {
                             filePickerLauncher.launch("*/*")
-                        },
-                    ),
-            ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(innerButtonBg),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Add,
-                        contentDescription = "Attach photo (hold for file)",
-                        tint = colors.text,
-                        modifier = Modifier.size(19.dp),
-                    )
-                }
-            }
-
-            // Auto-expanding multiline input with Gboard image paste (contentReceiver)
-            Box(
-                contentAlignment = Alignment.CenterStart,
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 44.dp)
-                    .padding(horizontal = 4.dp, vertical = 10.dp),
-            ) {
-                BasicTextField(
-                    state = draftState,
-                    enabled = true,
-                    inputTransformation = ChatListAutoFormatTransformation,
-                    textStyle = type.body.copy(color = colors.text),
-                    keyboardOptions = KeyboardOptions(
-                        capitalization = KeyboardCapitalization.Sentences,
-                        autoCorrectEnabled = true,
-                        keyboardType = KeyboardType.Text,
-                        imeAction = ImeAction.Default,
-                    ),
-                    lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 1, maxHeightInLines = 6),
-                    cursorBrush = SolidColor(colors.accent),
-                    decorator = { innerTextField ->
-                        Box(modifier = Modifier.fillMaxWidth()) {
-                            if (draftState.text.isEmpty()) {
-                                val placeholder = when {
-                                    canSteerOrQueue && busySendMode == ChatBusySendMode.STEER ->
-                                        "Steer ${ChatLogic.formatEngineLabel(engine)}…"
-                                    canSteerOrQueue ->
-                                        "Queue follow-up for ${ChatLogic.formatEngineLabel(engine)}…"
-                                    else ->
-                                        "Message ${ChatLogic.formatEngineLabel(engine)}"
-                                }
-                                Text(
-                                    text = placeholder,
-                                    color = colors.textFaint,
-                                    style = type.body,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            innerTextField()
                         }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .pcTextCursor(enabled = true)
-                        .focusRequester(focusRequester)
-                        .onFocusChanged { focusState ->
-                            if (focusState.isFocused) {
-                                onPrewarm()
-                            }
-                        }
-                        .contentReceiver(receiveContentListener),
-                )
-            }
-
-            // Native SpeechRecognizer voice input button (40dp touch target)
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(40.dp)
-                    .alpha(if (voiceController.isAvailable) 1f else 0.45f)
-                    .clip(CircleShape)
-                    .pcHoverHighlight()
-                    .clickable {
-                        if (voiceController.listening) {
-                            voiceController.finish()
-                        } else {
-                            voiceController.start()
-                        }
-                    },
-            ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(CircleShape)
-                        .background(if (voiceController.listening) colors.accentSoft else innerButtonBg),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Mic,
-                        contentDescription = if (voiceController.listening) "Stop voice input" else "Voice input",
-                        tint = if (voiceController.listening) colors.accent else colors.textDim,
-                        modifier = Modifier.size(17.dp),
-                    )
-                }
-            }
-
-            // Icon-only official provider button directly left of Send/Stop (40dp touch target)
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .pcHoverHighlight()
-                    .clickable(onClick = onOpenModelPicker),
-            ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(CircleShape)
-                        .background(innerButtonBg),
-                ) {
-                    ProviderBrandIcon(
-                        provider = engine,
-                        contentDescription = if (modelChipLabel.isNotBlank()) {
-                            "Switch model ($modelChipLabel)"
-                        } else {
-                            "Switch model and effort"
-                        },
-                        modifier = Modifier.size(17.dp),
-                    )
-                }
-            }
-
-            // Send / Queue / Stop button (44dp touch target) with smooth scale + crossfade morph & tactile press
-            val isBusySteerDefault = canSteerOrQueue && busySendMode == ChatBusySendMode.STEER
-            val actionMode = when {
-                showStopAction -> ComposerActionMode.STOP
-                sending && !canSend -> ComposerActionMode.SENDING
-                isBusySteerDefault -> ComposerActionMode.STEER
-                else -> ComposerActionMode.SEND
-            }
-            val actionEnabled = showStopAction || canSend
-            val actionInteraction = remember { MutableInteractionSource() }
-            val actionBg by animateColorAsState(
-                targetValue = when {
-                    showStopAction -> colors.badSoft
-                    canSend -> colors.accent
-                    else -> innerButtonBg
-                },
-                animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
-                label = "composerActionBg",
-            )
-            val sendIconTint by animateColorAsState(
-                targetValue = if (canSend) colors.onAccent else colors.textFaint,
-                animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
-                label = "composerSendTint",
-            )
-            val actionClickLabel = when {
-                showStopAction -> "Stop generation"
-                !canSteerOrQueue -> "Send message"
-                isBusySteerDefault -> "Steer active turn"
-                else -> "Queue message"
-            }
-            val actionLongClickLabel = when {
-                showStopAction -> null
-                !canSteerOrQueue -> "Stash draft"
-                isBusySteerDefault -> "Queue message"
-                else -> "Steer active turn"
-            }
-            val sendContentDescription = when {
-                !canSteerOrQueue -> "Send message"
-                isBusySteerDefault -> "Steer active turn (hold to queue)"
-                else -> "Queue message (hold to steer)"
-            }
-
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(44.dp)
-                    .pcPressScale(
-                        interactionSource = actionInteraction,
-                        pressedScale = 0.94f,
-                        enabled = actionEnabled,
-                    )
-                    .clip(CircleShape)
-                    .pcHoverHighlight(enabled = actionEnabled)
-                    .onSecondaryClick(enabled = !showStopAction && canSend && canSteerOrQueue) {
-                        if (voiceController.listening) voiceController.finish()
-                        onSend(busySendMode.opposite)
-                    }
-                    .combinedClickable(
-                        interactionSource = actionInteraction,
-                        indication = ripple(),
-                        enabled = actionEnabled,
-                        onClickLabel = actionClickLabel,
-                        onLongClickLabel = actionLongClickLabel,
-                        onClick = {
-                            if (showStopAction) {
-                                onStopGeneration()
-                            } else {
-                                if (voiceController.listening) voiceController.finish()
-                                onSend(if (canSteerOrQueue) busySendMode else null)
-                            }
-                        },
-                        onLongClick = if (showStopAction) {
-                            null
-                        } else {
-                            {
-                                if (canSteerOrQueue) {
-                                    if (voiceController.listening) voiceController.finish()
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    onSend(busySendMode.opposite)
-                                } else if (hasDraftText) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    onStashDraft()
-                                }
-                            }
-                        },
-                    ),
-            ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(actionBg),
-                ) {
-                    AnimatedContent(
-                        targetState = actionMode,
-                        transitionSpec = {
-                            if (reducedMotion) {
-                                ContentTransform(
-                                    targetContentEnter = EnterTransition.None,
-                                    initialContentExit = ExitTransition.None,
-                                    sizeTransform = SizeTransform(clip = false),
+                        .combinedClickable(
+                            enabled = canAddAttachment,
+                            onClickLabel = "Attach photo",
+                            onLongClickLabel = "Attach file",
+                            onClick = {
+                                photoPickerLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
                                 )
-                            } else {
-                                ContentTransform(
-                                    targetContentEnter = scaleIn(
-                                        initialScale = 0.72f,
-                                        animationSpec = PcMotion.SpringSnappy,
-                                    ) + fadeIn(
-                                        animationSpec = tween(
-                                            durationMillis = PcMotion.FadeFast,
-                                            easing = PcMotion.EaseOut,
-                                        ),
-                                    ),
-                                    initialContentExit = scaleOut(
-                                        targetScale = 0.72f,
-                                        animationSpec = PcMotion.SpringSnappy,
-                                    ) + fadeOut(
-                                        animationSpec = tween(
-                                            durationMillis = PcMotion.FadeFast,
-                                            easing = PcMotion.EaseIn,
-                                        ),
-                                    ),
-                                    sizeTransform = SizeTransform(clip = false),
-                                )
-                            }
-                        },
+                            },
+                            onLongClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                filePickerLauncher.launch("*/*")
+                            },
+                        ),
+                ) {
+                    Box(
                         contentAlignment = Alignment.Center,
-                        label = "composerActionMorph",
-                    ) { mode ->
-                        when (mode) {
-                            ComposerActionMode.STOP -> Icon(
-                                imageVector = Icons.Rounded.Stop,
-                                contentDescription = "Stop generation",
-                                tint = colors.bad,
-                                modifier = Modifier.size(18.dp),
-                            )
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(innerButtonBg),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "Attach photo (hold for file)",
+                            tint = colors.text,
+                            modifier = Modifier.size(19.dp),
+                        )
+                    }
+                }
 
-                            ComposerActionMode.SENDING -> CircularProgressIndicator(
-                                color = colors.accent,
-                                strokeWidth = 2.dp,
-                                modifier = Modifier.size(16.dp),
-                            )
+                // Auto-expanding multiline input with Gboard image paste (contentReceiver)
+                Box(
+                    contentAlignment = Alignment.CenterStart,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 44.dp)
+                        .padding(horizontal = 4.dp, vertical = 10.dp),
+                ) {
+                    BasicTextField(
+                        state = draftState,
+                        enabled = true,
+                        inputTransformation = ChatListAutoFormatTransformation,
+                        textStyle = type.body.copy(color = colors.text),
+                        keyboardOptions = KeyboardOptions(
+                            capitalization = KeyboardCapitalization.Sentences,
+                            autoCorrectEnabled = true,
+                            keyboardType = KeyboardType.Text,
+                            imeAction = ImeAction.Default,
+                        ),
+                        lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 1, maxHeightInLines = 6),
+                        cursorBrush = SolidColor(colors.accent),
+                        decorator = { innerTextField ->
+                            Box(modifier = Modifier.fillMaxWidth()) {
+                                if (draftState.text.isEmpty()) {
+                                    val placeholder = QuestionComposerLogic.placeholder(
+                                        activeQuestion = activeQuestion,
+                                        engineLabel = ChatLogic.formatEngineLabel(engine),
+                                        canSteerOrQueue = canSteerOrQueue,
+                                        busySendMode = busySendMode,
+                                    )
+                                    Text(
+                                        text = placeholder,
+                                        color = colors.textFaint,
+                                        style = type.body,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                innerTextField()
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .pcTextCursor(enabled = true)
+                            .focusRequester(focusRequester)
+                            .onFocusChanged { focusState ->
+                                if (focusState.isFocused) {
+                                    onPrewarm()
+                                }
+                            }
+                            .contentReceiver(receiveContentListener),
+                    )
+                }
 
-                            ComposerActionMode.STEER -> Icon(
-                                imageVector = Icons.Rounded.Bolt,
-                                contentDescription = sendContentDescription,
-                                tint = sendIconTint,
-                                modifier = Modifier.size(19.dp),
-                            )
+                // Native SpeechRecognizer voice input button (40dp touch target)
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .alpha(if (voiceController.isAvailable) 1f else 0.45f)
+                        .clip(CircleShape)
+                        .pcHoverHighlight()
+                        .clickable {
+                            if (voiceController.listening) {
+                                voiceController.finish()
+                            } else {
+                                voiceController.start()
+                            }
+                        },
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(if (voiceController.listening) colors.accentSoft else innerButtonBg),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Mic,
+                            contentDescription = if (voiceController.listening) "Stop voice input" else "Voice input",
+                            tint = if (voiceController.listening) colors.accent else colors.textDim,
+                            modifier = Modifier.size(17.dp),
+                        )
+                    }
+                }
 
-                            ComposerActionMode.SEND -> Icon(
-                                imageVector = Icons.Rounded.ArrowUpward,
-                                contentDescription = sendContentDescription,
-                                tint = sendIconTint,
-                                modifier = Modifier.size(19.dp),
-                            )
+                // Icon-only official provider button directly left of Send/Stop (40dp touch target)
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .pcHoverHighlight()
+                        .clickable(onClick = onOpenModelPicker),
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(innerButtonBg),
+                    ) {
+                        ProviderBrandIcon(
+                            provider = engine,
+                            contentDescription = if (modelChipLabel.isNotBlank()) {
+                                "Switch model ($modelChipLabel)"
+                            } else {
+                                "Switch model and effort"
+                            },
+                            modifier = Modifier.size(17.dp),
+                        )
+                    }
+                }
+
+                // Send / Queue / Stop button (44dp touch target) with smooth scale + crossfade morph & tactile press
+                val isBusySteerDefault = !questionMode && canSteerOrQueue && busySendMode == ChatBusySendMode.STEER
+                val actionMode = when {
+                    questionSubmitting -> ComposerActionMode.SENDING
+                    showStopAction -> ComposerActionMode.STOP
+                    sending && !canSend && !questionMode -> ComposerActionMode.SENDING
+                    isBusySteerDefault -> ComposerActionMode.STEER
+                    else -> ComposerActionMode.SEND
+                }
+                val actionEnabled = showStopAction || canSend
+                val actionInteraction = remember { MutableInteractionSource() }
+                val actionBg by animateColorAsState(
+                    targetValue = when {
+                        showStopAction -> colors.badSoft
+                        canSend -> colors.accent
+                        else -> innerButtonBg
+                    },
+                    animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                    label = "composerActionBg",
+                )
+                val sendIconTint by animateColorAsState(
+                    targetValue = if (canSend) colors.onAccent else colors.textFaint,
+                    animationSpec = PcMotion.fadeSpec(PcMotion.FadeFast, reducedMotion),
+                    label = "composerSendTint",
+                )
+                val actionClickLabel = when {
+                    showStopAction -> "Stop generation"
+                    questionMode -> "Send answer"
+                    !canSteerOrQueue -> "Send message"
+                    isBusySteerDefault -> "Steer active turn"
+                    else -> "Queue message"
+                }
+                val actionLongClickLabel = when {
+                    showStopAction || questionMode -> null
+                    !canSteerOrQueue -> "Stash draft"
+                    isBusySteerDefault -> "Queue message"
+                    else -> "Steer active turn"
+                }
+                val sendContentDescription = when {
+                    questionMode -> "Send answer"
+                    !canSteerOrQueue -> "Send message"
+                    isBusySteerDefault -> "Steer active turn (hold to queue)"
+                    else -> "Queue message (hold to steer)"
+                }
+
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(44.dp)
+                        .pcPressScale(
+                            interactionSource = actionInteraction,
+                            pressedScale = 0.94f,
+                            enabled = actionEnabled,
+                        )
+                        .clip(CircleShape)
+                        .pcHoverHighlight(enabled = actionEnabled)
+                        .onSecondaryClick(enabled = !questionMode && !showStopAction && canSend && canSteerOrQueue) {
+                            if (voiceController.listening) voiceController.finish()
+                            onSend(busySendMode.opposite)
+                        }
+                        .combinedClickable(
+                            interactionSource = actionInteraction,
+                            indication = ripple(),
+                            enabled = actionEnabled,
+                            onClickLabel = actionClickLabel,
+                            onLongClickLabel = actionLongClickLabel,
+                            onClick = {
+                                if (showStopAction) {
+                                    onStopGeneration()
+                                } else if (questionMode) {
+                                    if (voiceController.listening) voiceController.finish()
+                                    sendQuestionAnswer()
+                                } else {
+                                    if (voiceController.listening) voiceController.finish()
+                                    onSend(if (canSteerOrQueue) busySendMode else null)
+                                }
+                            },
+                            onLongClick = if (showStopAction || questionMode) {
+                                null
+                            } else {
+                                {
+                                    if (canSteerOrQueue) {
+                                        if (voiceController.listening) voiceController.finish()
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        onSend(busySendMode.opposite)
+                                    } else if (hasDraftText) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        onStashDraft()
+                                    }
+                                }
+                            },
+                        ),
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(actionBg),
+                    ) {
+                        AnimatedContent(
+                            targetState = actionMode,
+                            transitionSpec = {
+                                if (reducedMotion) {
+                                    ContentTransform(
+                                        targetContentEnter = EnterTransition.None,
+                                        initialContentExit = ExitTransition.None,
+                                        sizeTransform = SizeTransform(clip = false),
+                                    )
+                                } else {
+                                    ContentTransform(
+                                        targetContentEnter = scaleIn(
+                                            initialScale = 0.72f,
+                                            animationSpec = PcMotion.SpringSnappy,
+                                        ) + fadeIn(
+                                            animationSpec = tween(
+                                                durationMillis = PcMotion.FadeFast,
+                                                easing = PcMotion.EaseOut,
+                                            ),
+                                        ),
+                                        initialContentExit = scaleOut(
+                                            targetScale = 0.72f,
+                                            animationSpec = PcMotion.SpringSnappy,
+                                        ) + fadeOut(
+                                            animationSpec = tween(
+                                                durationMillis = PcMotion.FadeFast,
+                                                easing = PcMotion.EaseIn,
+                                            ),
+                                        ),
+                                        sizeTransform = SizeTransform(clip = false),
+                                    )
+                                }
+                            },
+                            contentAlignment = Alignment.Center,
+                            label = "composerActionMorph",
+                        ) { mode ->
+                            when (mode) {
+                                ComposerActionMode.STOP -> Icon(
+                                    imageVector = Icons.Rounded.Stop,
+                                    contentDescription = "Stop generation",
+                                    tint = colors.bad,
+                                    modifier = Modifier.size(18.dp),
+                                )
+
+                                ComposerActionMode.SENDING -> CircularProgressIndicator(
+                                    color = colors.accent,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(16.dp),
+                                )
+
+                                ComposerActionMode.STEER -> Icon(
+                                    imageVector = Icons.Rounded.Bolt,
+                                    contentDescription = sendContentDescription,
+                                    tint = sendIconTint,
+                                    modifier = Modifier.size(19.dp),
+                                )
+
+                                ComposerActionMode.SEND -> Icon(
+                                    imageVector = Icons.Rounded.ArrowUpward,
+                                    contentDescription = sendContentDescription,
+                                    tint = sendIconTint,
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            }
                         }
                     }
                 }
-            }
+        }
         }
     }
 }

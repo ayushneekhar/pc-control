@@ -1,5 +1,6 @@
 package com.neekhar.pccontrol.feature.chat
 
+import com.neekhar.pccontrol.core.storage.ChatBusySendMode
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -201,5 +202,96 @@ class ChatPendingInputTest {
         )
         assertNull(ChatLogic.backgroundTaskSubtitle(ChatBackgroundTask(status = "running")))
         assertEquals("Waiting…", ChatLogic.backgroundTaskSubtitle(ChatBackgroundTask(status = "waiting")))
+    }
+
+    @Test
+    fun duplicateOrBlankDescriptionsAreHidden() {
+        assertFalse(QuestionComposerLogic.showDescription(PendingQuestionOption("Yes", "Yes", "Yes")))
+        assertFalse(QuestionComposerLogic.showDescription(PendingQuestionOption("Ship it", "ship", "  ship IT ")))
+        assertFalse(QuestionComposerLogic.showDescription(PendingQuestionOption("No", "No", null)))
+        assertFalse(QuestionComposerLogic.showDescription(PendingQuestionOption("No", "No", "   ")))
+        assertTrue(QuestionComposerLogic.showDescription(PendingQuestionOption("Yes", "Yes", "Ship it")))
+    }
+
+    @Test
+    fun composerTextIsSubmittedAsTheCustomAnswerForASingleQuestion() {
+        val q = PendingQuestion(
+            key = "deploy",
+            question = "Ship now?",
+            options = listOf(PendingQuestionOption("Yes", "Yes"), PendingQuestionOption("No", "No")),
+        )
+        assertFalse(QuestionComposerLogic.canSend(q, emptyMap(), hasTypedText = false))
+        assertTrue(QuestionComposerLogic.canSend(q, emptyMap(), hasTypedText = true))
+        assertTrue(QuestionComposerLogic.canSend(q, mapOf("deploy" to setOf("Yes")), hasTypedText = false))
+
+        val typed = QuestionComposerLogic.onSend(listOf(q), 0, emptyMap(), emptyMap(), "  Ship tomorrow ")
+        typed as QuestionComposerLogic.SendResult.Submit
+        assertEquals("Ship tomorrow", typed.answers["deploy"]!!.jsonPrimitive.content)
+
+        val picked = QuestionComposerLogic.onSend(listOf(q), 0, mapOf("deploy" to setOf("No")), emptyMap(), "")
+        picked as QuestionComposerLogic.SendResult.Submit
+        assertEquals("No", picked.answers["deploy"]!!.jsonPrimitive.content)
+
+        assertEquals(
+            QuestionComposerLogic.SendResult.None,
+            QuestionComposerLogic.onSend(listOf(q), 0, emptyMap(), emptyMap(), "   "),
+        )
+
+        // Questions that disallow custom answers ignore composer text.
+        val strict = q.copy(allowCustomAnswer = false)
+        assertFalse(QuestionComposerLogic.canSend(strict, emptyMap(), hasTypedText = true))
+        assertEquals(
+            QuestionComposerLogic.SendResult.None,
+            QuestionComposerLogic.onSend(listOf(strict), 0, emptyMap(), emptyMap(), "maybe"),
+        )
+        assertEquals("Pick an option above…", QuestionComposerLogic.placeholder(strict, "Gemini", true, ChatBusySendMode.STEER))
+    }
+
+    @Test
+    fun composerSendAdvancesMultiQuestionPromptsThenSubmitsAll() {
+        val req = PendingInputParser.parse(obj(questionRaw))!!
+        val qs = req.questions
+        val first = QuestionComposerLogic.onSend(qs, 0, mapOf("deploy" to setOf("Yes")), emptyMap(), "")
+        first as QuestionComposerLogic.SendResult.Advance
+        assertEquals(1, first.index)
+
+        val last = QuestionComposerLogic.onSend(qs, 1, mapOf("deploy" to setOf("Yes")), first.customText, "laptop")
+        last as QuestionComposerLogic.SendResult.Submit
+        assertEquals("Yes", last.answers["deploy"]!!.jsonPrimitive.content)
+        assertEquals(listOf("laptop"), last.answers["targets"]!!.jsonArray.map { it.jsonPrimitive.content })
+
+        // Submitting on the last question with an earlier one unanswered jumps back to it.
+        val jump = QuestionComposerLogic.onSend(qs, 1, mapOf("targets" to setOf("phone")), emptyMap(), "")
+        jump as QuestionComposerLogic.SendResult.Advance
+        assertEquals(0, jump.index)
+    }
+
+    @Test
+    fun dismissingViaLaterRevertsComposerToNormalModeAndReopenRestoresIt() {
+        val q = PendingInputParser.parse(obj(questionRaw))!!
+        val active = ChatUiState(running = true, pendingRequests = listOf(q))
+        assertEquals(q, active.visiblePendingQuestion)
+        assertNull(active.dismissedPendingQuestion)
+        assertEquals(
+            "Or type another answer…",
+            QuestionComposerLogic.placeholder(active.visiblePendingQuestion?.questions?.get(1), "Gemini", true, ChatBusySendMode.STEER),
+        )
+
+        val later = ChatReducer.dismissPendingRequest(active, q.key)
+        assertNull(later.visiblePendingQuestion)
+        assertEquals(q, later.dismissedPendingQuestion)
+        assertEquals(
+            "Steer Gemini…",
+            QuestionComposerLogic.placeholder(later.visiblePendingQuestion?.questions?.get(1), "Gemini", true, ChatBusySendMode.STEER),
+        )
+        assertEquals("Message Gemini", QuestionComposerLogic.placeholder(null, "Gemini", false, ChatBusySendMode.STEER))
+
+        val reopened = ChatReducer.reopenPendingRequest(later, q.key)
+        assertEquals(q, reopened.visiblePendingQuestion)
+        assertNull(reopened.dismissedPendingQuestion)
+
+        // Once answered on the server, nothing is left to reopen.
+        val answered = ChatReducer.onPendingInputs(later, emptyList(), emptyList())
+        assertNull(answered.dismissedPendingQuestion)
     }
 }

@@ -18,52 +18,61 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.input.TextFieldLineLimits
-import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardCapitalization
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.tabular
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
-import kotlinx.serialization.json.JsonObject
 
 /**
- * Interactive T3-style question card rendered above the composer when the active agent
- * asks the user a pending single-select, multi-select, or free-form question.
+ * Per-request UI state for the composer-integrated question panel. Hoisted into [ChatComposer]
+ * because the composer text box is the custom ("Other") answer and Send advances / submits.
+ */
+@Stable
+class QuestionComposerState {
+    /** question.key -> selected option values */
+    val selections = mutableStateMapOf<String, Set<String>>()
+
+    /** question.key -> typed answer stashed when navigating away from that question */
+    val customText = mutableStateMapOf<String, String>()
+
+    var index by mutableIntStateOf(0)
+}
+
+/**
+ * T3-style question panel fused onto the top of the composer: compact header, the active
+ * question and its options. There is no separate "Other" field; the composer input below is it.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun PendingQuestionCard(
+fun PendingQuestionPanel(
     request: PendingUserRequest,
+    state: QuestionComposerState,
     submitting: Boolean,
-    onSubmit: (request: PendingUserRequest, answers: JsonObject) -> Unit,
+    canSubmit: Boolean,
+    onSubmit: () -> Unit,
+    onNavigate: (index: Int) -> Unit,
     onDismiss: (requestKey: String) -> Unit,
     modifier: Modifier = Modifier,
     pendingCount: Int = 1,
@@ -71,48 +80,19 @@ fun PendingQuestionCard(
     val colors = LocalPcColors.current
     val type = LocalPcType.current
     val haptic = LocalHapticFeedback.current
+    val total = request.questions.size
+    val index = state.index.coerceIn(0, (total - 1).coerceAtLeast(0))
+    val q = request.questions.getOrNull(index) ?: return
+    val isLast = index >= total - 1
 
-    // Keyed by question.key -> selected option values
-    val selections = remember(request.requestId) { mutableStateMapOf<String, Set<String>>() }
-    // Keyed by question.key -> whether custom "Other" text input is active
-    val otherActive = remember(request.requestId) { mutableStateMapOf<String, Boolean>() }
-    // Keyed by question.key -> custom "Other" text state (state-based for native IME swipe & autocorrect)
-    val otherStates = remember(request.requestId) {
-        request.questions.associate { it.key to TextFieldState() }
-    }
-
-    fun customFor(q: PendingQuestion): String {
-        val useOther = otherActive[q.key] == true || q.options.isEmpty()
-        return if (useOther) otherStates[q.key]?.text?.toString()?.trim().orEmpty() else ""
-    }
-
-    fun answerFor(q: PendingQuestion): String {
-        val picked = selections[q.key].orEmpty().toMutableList()
-        val custom = customFor(q)
-        if (custom.isNotEmpty()) {
-            picked.add(custom)
-        }
-        return picked.distinct().joinToString(", ")
-    }
-
-    val answeredCount = request.questions.count { answerFor(it).isNotBlank() }
-    val canSubmit = !submitting && answeredCount > 0 &&
-        (request.questions.size == 1 || answeredCount == request.questions.size)
-
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(colors.surface)
-            .border(0.5.dp, colors.hairline, RoundedCornerShape(16.dp)),
-    ) {
-        // Header strip
+    Column(modifier = modifier.fillMaxWidth()) {
+        // Compact header: dot · title / "Question 1 of 2" · +N more · Later · ×
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 14.dp, end = 8.dp, top = 11.dp, bottom = 9.dp),
+                .padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 2.dp),
         ) {
             Box(
                 modifier = Modifier
@@ -121,14 +101,13 @@ fun PendingQuestionCard(
                     .background(colors.accent),
             )
             Text(
-                text = request.title?.takeIf { it.isNotBlank() }
-                    ?: if (request.questions.size == 1) {
-                        request.questions[0].header?.takeIf { it.isNotBlank() } ?: "Question"
-                    } else {
-                        "Questions"
-                    },
-                color = colors.text,
-                style = type.cardTitle.copy(fontWeight = FontWeight.SemiBold),
+                text = if (total > 1) {
+                    "Question ${index + 1} of $total"
+                } else {
+                    q.header?.takeIf { it.isNotBlank() } ?: request.title?.takeIf { it.isNotBlank() } ?: "Question"
+                },
+                color = colors.textDim,
+                style = type.label.tabular(),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
@@ -144,21 +123,20 @@ fun PendingQuestionCard(
                         .padding(horizontal = 8.dp, vertical = 3.dp),
                 )
             }
-            if (request.questions.size > 1) {
-                Text(
-                    text = "$answeredCount / ${request.questions.size}",
-                    color = colors.textDim,
-                    style = type.micro.tabular(),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(colors.surfaceRaised)
-                        .padding(horizontal = 8.dp, vertical = 3.dp),
-                )
-            }
+            Text(
+                text = "Later",
+                color = colors.textDim,
+                style = type.chip,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .pcHoverHighlight(enabled = !submitting)
+                    .clickable(enabled = !submitting) { onDismiss(request.key) }
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+            )
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .size(30.dp)
+                    .size(36.dp)
                     .clip(CircleShape)
                     .pcHoverHighlight(enabled = !submitting)
                     .clickable(enabled = !submitting) { onDismiss(request.key) },
@@ -172,245 +150,159 @@ fun PendingQuestionCard(
             }
         }
 
-        HorizontalDivider(thickness = 0.5.dp, color = colors.hairline)
-
-        // Scrollable questions list (capped height so composer & chat stay usable)
+        // Active question + options (capped height so the chat stays usable)
         Column(
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 300.dp)
+                .heightIn(max = 280.dp)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(start = 14.dp, end = 14.dp, top = 2.dp, bottom = 10.dp),
         ) {
-            request.questions.forEachIndexed { idx, q ->
-                if (idx > 0) {
-                    HorizontalDivider(thickness = 0.5.dp, color = colors.hairline)
+            if (total > 1 && !q.header.isNullOrBlank()) {
+                Text(text = q.header, color = colors.textFaint, style = type.micro)
+            }
+            Text(
+                text = q.question,
+                color = colors.text,
+                style = type.body.copy(fontWeight = FontWeight.Medium),
+            )
+            if (q.multiSelect && q.options.isNotEmpty()) {
+                Text(text = "Select one or more", color = colors.textFaint, style = type.micro)
+            }
+
+            val selectedSet = state.selections[q.key].orEmpty()
+            val onPick: (PendingQuestionOption) -> Unit = { opt ->
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                val isSelected = opt.value in selectedSet
+                state.selections[q.key] = when {
+                    q.multiSelect && isSelected -> selectedSet - opt.value
+                    q.multiSelect -> selectedSet + opt.value
+                    isSelected -> emptySet()
+                    else -> setOf(opt.value)
                 }
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (!q.header.isNullOrBlank() && request.questions.size > 1) {
-                        Text(
-                            text = q.header,
-                            color = colors.textDim,
-                            style = type.label,
+            }
+            val hasDescriptions = q.options.any { QuestionComposerLogic.showDescription(it) }
+            if (hasDescriptions) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (opt in q.options) {
+                        QuestionOptionRow(
+                            option = opt,
+                            selected = opt.value in selectedSet,
+                            enabled = !submitting,
+                            onClick = { onPick(opt) },
                         )
                     }
+                }
+            } else if (q.options.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    for (opt in q.options) {
+                        QuestionOptionPill(
+                            label = opt.label,
+                            selected = opt.value in selectedSet,
+                            enabled = !submitting,
+                            onClick = { onPick(opt) },
+                        )
+                    }
+                }
+            }
+
+            // Prev / Next-or-Submit (Send in the composer does the same)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                if (index > 0) {
                     Text(
-                        text = q.question,
-                        color = colors.text,
-                        style = type.body.copy(fontWeight = FontWeight.Medium),
+                        text = "Prev",
+                        color = colors.textDim,
+                        style = type.chip,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.surfaceRaised)
+                            .pcHoverHighlight(enabled = !submitting)
+                            .clickable(enabled = !submitting) { onNavigate(index - 1) }
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
                     )
-                    if (q.multiSelect && q.options.isNotEmpty()) {
-                        Text(
-                            text = "Select one or more",
-                            color = colors.textFaint,
-                            style = type.micro,
+                }
+                Spacer(Modifier.weight(1f))
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .height(32.dp)
+                        .alpha(if (canSubmit || submitting) 1f else 0.45f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (canSubmit) colors.accent else colors.surfaceRaised)
+                        .pcHoverHighlight(enabled = canSubmit)
+                        .clickable(enabled = canSubmit, onClick = onSubmit)
+                        .padding(horizontal = 14.dp),
+                ) {
+                    if (submitting) {
+                        CircularProgressIndicator(
+                            color = colors.accent,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(14.dp),
                         )
-                    }
-
-                    val selectedSet = selections[q.key].orEmpty()
-                    val hasDescriptions = q.options.any { !it.description.isNullOrBlank() }
-
-                    if (q.options.isNotEmpty()) {
-                        if (hasDescriptions) {
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                for (opt in q.options) {
-                                    val isSelected = opt.value in selectedSet
-                                    QuestionOptionRow(
-                                        option = opt,
-                                        selected = isSelected,
-                                        enabled = !submitting,
-                                        onClick = {
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            if (q.multiSelect) {
-                                                selections[q.key] = if (isSelected) {
-                                                    selectedSet - opt.value
-                                                } else {
-                                                    selectedSet + opt.value
-                                                }
-                                            } else {
-                                                selections[q.key] = setOf(opt.value)
-                                                otherActive[q.key] = false
-                                            }
-                                        },
-                                    )
-                                }
-                            }
-                        } else {
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                for (opt in q.options) {
-                                    val isSelected = opt.value in selectedSet
-                                    QuestionOptionPill(
-                                        label = opt.label,
-                                        selected = isSelected,
-                                        enabled = !submitting,
-                                        onClick = {
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            if (q.multiSelect) {
-                                                selections[q.key] = if (isSelected) {
-                                                    selectedSet - opt.value
-                                                } else {
-                                                    selectedSet + opt.value
-                                                }
-                                            } else {
-                                                selections[q.key] = setOf(opt.value)
-                                                otherActive[q.key] = false
-                                            }
-                                        },
-                                    )
-                                }
-
-                                // Built-in "Other" pill toggle
-                                val isOtherOpen = otherActive[q.key] == true
-                                if (q.allowCustomAnswer) QuestionOptionPill(
-                                    label = "Other",
-                                    selected = isOtherOpen,
-                                    enabled = !submitting,
-                                    leadingEdit = true,
-                                    onClick = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        val nextOpen = !isOtherOpen
-                                        otherActive[q.key] = nextOpen
-                                        if (nextOpen && !q.multiSelect) {
-                                            selections[q.key] = emptySet()
-                                        }
-                                    },
-                                )
-                            }
-                        }
-
-                        if (hasDescriptions && q.allowCustomAnswer) {
-                            val isOtherOpen = otherActive[q.key] == true
-                            QuestionOptionPill(
-                                label = "Other…",
-                                selected = isOtherOpen,
-                                enabled = !submitting,
-                                leadingEdit = true,
-                                onClick = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    val nextOpen = !isOtherOpen
-                                    otherActive[q.key] = nextOpen
-                                    if (nextOpen && !q.multiSelect) {
-                                        selections[q.key] = emptySet()
-                                    }
-                                },
-                            )
-                        }
-                    }
-
-                    // Custom "Other" or free-form answer field
-                    val showTextField = q.options.isEmpty() || otherActive[q.key] == true
-                    WorkLogExpandVisibility(
-                        visible = showTextField,
-                        label = "pendingQuestionOtherInput",
-                    ) {
-                        val otherState = otherStates[q.key] ?: remember(request.requestId, q.key) { TextFieldState() }
-                        Box(
-                            contentAlignment = Alignment.CenterStart,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(colors.bg)
-                                .border(0.5.dp, colors.hairline, RoundedCornerShape(12.dp))
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                        ) {
-                            BasicTextField(
-                                state = otherState,
-                                enabled = !submitting,
-                                textStyle = type.body.copy(color = colors.text),
-                                cursorBrush = SolidColor(colors.accent),
-                                keyboardOptions = KeyboardOptions(
-                                    capitalization = KeyboardCapitalization.Sentences,
-                                    autoCorrectEnabled = true,
-                                    keyboardType = KeyboardType.Text,
-                                    imeAction = ImeAction.Default,
-                                ),
-                                lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 1, maxHeightInLines = 4),
-                                decorator = { innerTextField ->
-                                    Box(modifier = Modifier.fillMaxWidth()) {
-                                        if (otherState.text.isEmpty()) {
-                                            Text(
-                                                text = if (q.options.isEmpty()) "Type your answer…" else "Type custom answer…",
-                                                color = colors.textFaint,
-                                                style = type.body,
-                                            )
-                                        }
-                                        innerTextField()
-                                    }
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
+                    } else {
+                        Text(
+                            text = if (isLast) "Submit" else "Next",
+                            color = if (canSubmit) colors.onAccent else colors.textFaint,
+                            style = type.chip.copy(fontWeight = FontWeight.SemiBold),
+                        )
                     }
                 }
             }
         }
+    }
+}
 
-        HorizontalDivider(thickness = 0.5.dp, color = colors.hairline)
-
-        // Footer actions
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+/** Tiny pill shown above the composer after `Later` / `×` while the question is still unanswered. */
+@Composable
+fun PendingQuestionReopenPill(
+    request: PendingUserRequest,
+    onReopen: (requestKey: String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalPcColors.current
+    val type = LocalPcType.current
+    val label = request.questions.firstOrNull()?.header?.takeIf { it.isNotBlank() }
+        ?: request.title?.takeIf { it.isNotBlank() }
+        ?: "Question"
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(colors.surface)
+            .border(0.5.dp, colors.hairline, RoundedCornerShape(999.dp))
+            .pcHoverHighlight()
+            .clickable { onReopen(request.key) }
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+    ) {
+        Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-        ) {
-            Spacer(Modifier.weight(1f))
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .height(38.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(colors.surfaceRaised)
-                    .pcHoverHighlight(enabled = !submitting)
-                    .clickable(enabled = !submitting) { onDismiss(request.key) }
-                    .padding(horizontal = 14.dp),
-            ) {
-                Text(
-                    text = "Later",
-                    color = colors.textDim,
-                    style = type.chip,
-                )
-            }
-
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .height(38.dp)
-                    .alpha(if (canSubmit) 1f else 0.45f)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(if (canSubmit) colors.accent else colors.surfaceRaised)
-                    .pcHoverHighlight(enabled = canSubmit)
-                    .clickable(enabled = canSubmit) {
-                        val payload = PendingInputParser.questionAnswers(
-                            questions = request.questions,
-                            selections = request.questions.associate { it.key to selections[it.key].orEmpty() },
-                            customText = request.questions.associate { it.key to customFor(it) },
-                        )
-                        onSubmit(request, payload)
-                    }
-                    .padding(horizontal = 16.dp),
-            ) {
-                if (submitting) {
-                    CircularProgressIndicator(
-                        color = colors.onAccent,
-                        strokeWidth = 2.dp,
-                        modifier = Modifier.size(16.dp),
-                    )
-                } else {
-                    Text(
-                        text = "Submit",
-                        color = if (canSubmit) colors.onAccent else colors.textFaint,
-                        style = type.chip.copy(fontWeight = FontWeight.SemiBold),
-                    )
-                }
-            }
-        }
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(colors.accent),
+        )
+        Text(
+            text = "Pending: $label",
+            color = colors.textDim,
+            style = type.micro,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        Text(
+            text = "Answer",
+            color = colors.accent,
+            style = type.micro.copy(fontWeight = FontWeight.SemiBold),
+        )
     }
 }
 
@@ -419,7 +311,6 @@ private fun QuestionOptionPill(
     label: String,
     selected: Boolean,
     enabled: Boolean,
-    leadingEdit: Boolean = false,
     onClick: () -> Unit,
 ) {
     val colors = LocalPcColors.current
@@ -445,13 +336,6 @@ private fun QuestionOptionPill(
                 contentDescription = null,
                 tint = colors.accent,
                 modifier = Modifier.size(14.dp),
-            )
-        } else if (leadingEdit) {
-            Icon(
-                imageVector = Icons.Rounded.Edit,
-                contentDescription = null,
-                tint = colors.textDim,
-                modifier = Modifier.size(13.dp),
             )
         }
         Text(
@@ -515,9 +399,9 @@ private fun QuestionOptionRow(
                 color = if (selected) colors.accent else colors.text,
                 style = type.body.copy(fontWeight = FontWeight.Medium),
             )
-            if (!option.description.isNullOrBlank()) {
+            if (QuestionComposerLogic.showDescription(option)) {
                 Text(
-                    text = option.description,
+                    text = option.description.orEmpty(),
                     color = colors.textDim,
                     style = type.caption,
                 )

@@ -1486,10 +1486,11 @@ class ChatViewModel(
     }
 
     fun dismissPendingRequest(requestKey: String) {
-        if (requestKey.isBlank()) return
-        _uiState.update { state ->
-            state.copy(dismissedRequestIds = state.dismissedRequestIds + requestKey)
-        }
+        _uiState.update { state -> ChatReducer.dismissPendingRequest(state, requestKey) }
+    }
+
+    fun reopenPendingRequest(requestKey: String) {
+        _uiState.update { state -> ChatReducer.reopenPendingRequest(state, requestKey) }
     }
 
     fun editQueuedRun(item: QueuedRunItem, updatedText: String?) {

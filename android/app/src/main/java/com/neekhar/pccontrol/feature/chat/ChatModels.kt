@@ -1,6 +1,7 @@
 package com.neekhar.pccontrol.feature.chat
 
 import androidx.compose.runtime.Immutable
+import com.neekhar.pccontrol.core.storage.ChatBusySendMode
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
@@ -855,6 +856,97 @@ object PendingInputParser {
     /** Required fields filled (optional fields may stay empty). */
     fun canSave(fields: List<PendingSecretField>, values: Map<String, String>): Boolean =
         fields.isNotEmpty() && fields.all { it.optional || !values[it.name].isNullOrEmpty() }
+}
+
+/**
+ * Pure rules for the composer-integrated question panel: the composer text box doubles as the
+ * custom ("Other") answer for the active question, and Send advances / submits.
+ */
+object QuestionComposerLogic {
+
+    sealed interface SendResult {
+        /** Nothing to send (no selection and no usable typed text). */
+        data object None : SendResult
+
+        /** Move to [index]; [customText] carries the typed answer stored for the left question. */
+        data class Advance(val index: Int, val customText: Map<String, String>) : SendResult
+
+        data class Submit(val answers: JsonObject) : SendResult
+    }
+
+    /** Hide descriptions that are empty or merely repeat the label. */
+    fun showDescription(option: PendingQuestionOption): Boolean {
+        val desc = option.description
+        return !desc.isNullOrBlank() && !desc.trim().equals(option.label.trim(), ignoreCase = true)
+    }
+
+    /** Typed composer text counts as an answer only when the question accepts free text. */
+    fun acceptsTypedAnswer(question: PendingQuestion): Boolean =
+        question.allowCustomAnswer || question.options.isEmpty()
+
+    fun isAnswered(question: PendingQuestion, selections: Map<String, Set<String>>, customText: Map<String, String>): Boolean {
+        val picked = selections[question.key].orEmpty().any { v -> question.options.any { it.value == v } }
+        val typed = acceptsTypedAnswer(question) && customText[question.key]?.isNotBlank() == true
+        return picked || typed
+    }
+
+    /**
+     * Whether the composer Send button should answer the current question right now. Takes a
+     * boolean (not the text) so keystrokes don't recompose the composer chrome.
+     */
+    fun canSend(
+        question: PendingQuestion?,
+        selections: Map<String, Set<String>>,
+        hasTypedText: Boolean,
+    ): Boolean {
+        question ?: return false
+        return isAnswered(question, selections, if (hasTypedText) mapOf(question.key to "x") else emptyMap())
+    }
+
+    /**
+     * Send from the composer. [typed] is the composer text for the question at [index]. On the
+     * last question (or a single question) every question must be answered, otherwise we jump to
+     * the first unanswered one.
+     */
+    fun onSend(
+        questions: List<PendingQuestion>,
+        index: Int,
+        selections: Map<String, Set<String>>,
+        customText: Map<String, String>,
+        typed: String,
+    ): SendResult {
+        val current = questions.getOrNull(index) ?: return SendResult.None
+        val custom = customText.toMutableMap()
+        val trimmed = typed.trim()
+        if (trimmed.isNotEmpty() && acceptsTypedAnswer(current)) custom[current.key] = trimmed else custom.remove(current.key)
+        if (!isAnswered(current, selections, custom)) return SendResult.None
+        if (index < questions.lastIndex) return SendResult.Advance(index + 1, custom)
+        val firstUnanswered = questions.indexOfFirst { !isAnswered(it, selections, custom) }
+        if (firstUnanswered >= 0) return SendResult.Advance(firstUnanswered, custom)
+        val answers = PendingInputParser.questionAnswers(
+            questions = questions,
+            selections = selections,
+            customText = questions.associate { q ->
+                q.key to if (acceptsTypedAnswer(q)) custom[q.key].orEmpty() else ""
+            },
+        )
+        return if (answers.isEmpty()) SendResult.None else SendResult.Submit(answers)
+    }
+
+    /** Composer placeholder: question mode replaces the normal Steer/Queue/Message copy. */
+    fun placeholder(
+        activeQuestion: PendingQuestion?,
+        engineLabel: String,
+        canSteerOrQueue: Boolean,
+        busySendMode: ChatBusySendMode,
+    ): String = when {
+        activeQuestion != null && activeQuestion.options.isEmpty() -> "Type your answer…"
+        activeQuestion != null && acceptsTypedAnswer(activeQuestion) -> "Or type another answer…"
+        activeQuestion != null -> "Pick an option above…"
+        canSteerOrQueue && busySendMode == ChatBusySendMode.STEER -> "Steer $engineLabel…"
+        canSteerOrQueue -> "Queue follow-up for $engineLabel…"
+        else -> "Message $engineLabel"
+    }
 }
 
 object PendingRequestParser {

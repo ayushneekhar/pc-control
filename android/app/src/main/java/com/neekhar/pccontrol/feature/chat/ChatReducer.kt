@@ -141,6 +141,10 @@ data class ChatUiState(
     val visiblePendingQuestion: PendingUserRequest?
         get() = visiblePendingInputs.firstOrNull()?.takeIf { it.kind == PendingRequestKind.QUESTION }
 
+    /** A question hidden via `Later` / `×` that is still unanswered (drives the reopen pill). */
+    val dismissedPendingQuestion: PendingUserRequest?
+        get() = pendingRequests.firstOrNull { it.kind == PendingRequestKind.QUESTION && it.key in dismissedRequestIds }
+
     val displayQueuedRuns: List<QueuedRunItem> by lazy(LazyThreadSafetyMode.NONE) {
         if (t3QueuedRuns.isEmpty() && (!running || queuedIds.isEmpty())) {
             emptyList()
@@ -770,6 +774,16 @@ object ChatReducer {
             dismissedRequestIds = nextDismissed,
         )
     }
+
+    /** `Later` / `×` on a pending card: hide it locally (composer reverts to normal mode). */
+    fun dismissPendingRequest(state: ChatUiState, requestKey: String): ChatUiState =
+        if (requestKey.isBlank() || requestKey in state.dismissedRequestIds) state
+        else state.copy(dismissedRequestIds = state.dismissedRequestIds + requestKey)
+
+    /** Reopen a dismissed card that is still pending on the server. */
+    fun reopenPendingRequest(state: ChatUiState, requestKey: String): ChatUiState =
+        if (requestKey !in state.dismissedRequestIds) state
+        else state.copy(dismissedRequestIds = state.dismissedRequestIds - requestKey)
 
     fun onNewChatSuccess(
         state: ChatUiState,

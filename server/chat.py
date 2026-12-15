@@ -42,6 +42,7 @@ from t3client import (
     T3Client,
     get_shared_client,
 )
+from t3rpc import T3RpcError, get_shared_native_client
 
 HOME = os.path.expanduser("~")
 CONF_DIR = os.path.join(HOME, ".config", "pc-control")
@@ -5306,6 +5307,205 @@ def _extract_pending_background_tasks(items: list[dict[str, Any]]) -> list[dict[
     return out
 
 
+# ---------------------------------------------------------------- Pending input (questions & secrets)
+
+_TERMINAL_RUN_STATUSES = {"completed", "failed", "cancelled", "interrupted", "rolled_back", "superseded"}
+_SECRET_ITEM_PREFIX = "turn-item:secret-request:"
+_MAX_SECRET_VALUE_LEN = 16 * 1024
+
+
+def _first_line(text: Any, limit: int = 140) -> str:
+    if not isinstance(text, str):
+        return ""
+    for line in text.splitlines():
+        s = line.strip()
+        if s:
+            return _clip(s, limit)
+    return ""
+
+
+def _latest_activity_step(items: Any) -> str | None:
+    """1-line summary of a thread's newest activity item (for background agent rows)."""
+    if not isinstance(items, list):
+        return None
+    cands = [it for it in items if isinstance(it, dict)]
+    if not cands:
+        return None
+    cands.sort(key=lambda it: it.get("position") if isinstance(it.get("position"), int) else -1)
+    it = cands[-1]
+    itype = str(it.get("type") or "").strip().lower()
+    title = str(it.get("title") or "").strip()
+    text = it.get("text") if isinstance(it.get("text"), str) else ""
+    if itype == "secret_request":
+        return _clip(f"Waiting for secret: {title or 'value'}", 140)
+    if itype == "user_input_request":
+        return "Waiting for your answer"
+    if itype == "command_execution":
+        cmd = _first_line(it.get("input") if isinstance(it.get("input"), str) else text, 140)
+        if cmd.startswith("$ "):
+            cmd = cmd[2:].strip()
+        return _clip(f"$ {cmd}", 140) if cmd else (title or "Running command")
+    if itype in ("assistant_message", "reasoning"):
+        line = _first_line(text, 140)
+        return line or ("Thinking…" if itype == "reasoning" else None)
+    line = _first_line(text, 140)
+    if title and line and line.lower() != title.lower():
+        return _clip(f"{title}: {line}", 140)
+    return title or line or None
+
+
+def _question_input(detail: dict[str, Any], thread_id: str, request_id: str, *, thread_title: str | None,
+                    is_child: bool) -> dict[str, Any] | None:
+    raw_qs = detail.get("questions") if isinstance(detail.get("questions"), list) else []
+    questions: list[dict[str, Any]] = []
+    for idx, q in enumerate(raw_qs):
+        if not isinstance(q, dict):
+            continue
+        text = str(q.get("question") or q.get("prompt") or "").strip()
+        if not text:
+            continue
+        opts: list[dict[str, Any]] = []
+        for o in q.get("options") if isinstance(q.get("options"), list) else []:
+            if isinstance(o, dict) and str(o.get("label") or "").strip():
+                label = str(o["label"]).strip()
+                opt: dict[str, Any] = {"label": label}
+                if str(o.get("description") or "").strip():
+                    opt["description"] = str(o["description"]).strip()
+                if isinstance(o.get("value"), str) and o["value"].strip():
+                    opt["value"] = o["value"].strip()
+                opts.append(opt)
+            elif isinstance(o, str) and o.strip():
+                opts.append({"label": o.strip()})
+        entry: dict[str, Any] = {
+            "id": str(q.get("id") or idx),
+            "header": str(q.get("header") or "").strip() or None,
+            "question": text,
+            "options": opts,
+            "multiSelect": bool(q.get("multiSelect")),
+            "allowCustomAnswer": q.get("allowCustomAnswer") is not False,
+            "required": q.get("required") is not False,
+        }
+        if isinstance(q.get("minSelections"), int):
+            entry["minSelections"] = q["minSelections"]
+        questions.append(entry)
+    if not questions:
+        return None
+    return {
+        "id": f"question:{thread_id}:{request_id}",
+        "kind": "question",
+        "threadId": thread_id,
+        "requestId": request_id,
+        "threadTitle": thread_title,
+        "isChild": is_child,
+        "questions": questions,
+    }
+
+
+def _secret_input_from_item(item: dict[str, Any], thread_id: str, *, thread_title: str | None,
+                            is_child: bool) -> dict[str, Any] | None:
+    tid = str(item.get("id") or item.get("itemId") or "").strip()
+    if not tid:
+        return None
+    fields_out: list[dict[str, Any]] = []
+    for f in item.get("fields") if isinstance(item.get("fields"), list) else []:
+        if not isinstance(f, dict) or not str(f.get("name") or "").strip():
+            continue
+        fields_out.append(
+            {
+                "name": str(f["name"]).strip(),
+                "label": str(f.get("label") or f["name"]).strip(),
+                "placeholder": str(f.get("placeholder") or "").strip() or None,
+                "secret": f.get("secret") is not False,
+                "optional": f.get("optional") is True,
+            }
+        )
+    url = str(item.get("url") or "").strip()
+    if url and not re.match(r"^https?://\S+$", url):
+        url = ""
+    label = str(item.get("label") or item.get("title") or "").strip() or "Secret"
+    reason = item.get("reason")
+    if not isinstance(reason, str):
+        txt = str(item.get("text") or "")
+        reason = "" if txt.startswith("Asked the user for") else txt
+    return {
+        "id": f"secret:{thread_id}:{tid}",
+        "kind": "secret",
+        "threadId": thread_id,
+        "requestId": tid,
+        "threadTitle": thread_title,
+        "isChild": is_child,
+        "label": _clip(label, 200),
+        "reason": _clip(reason.strip(), 2000) if reason else "",
+        "url": url or None,
+        "placeholder": str(item.get("placeholder") or "").strip() or None,
+        "fields": fields_out,
+        "createdAt": _extract_epoch_seconds(item.get("startedAt") or item.get("updatedAt")),
+    }
+
+
+def _pending_secret_items(projection: dict[str, Any]) -> list[dict[str, Any]]:
+    """Secret cards still waiting on the user: pending + waiting + owning run not terminal."""
+    runs = projection.get("runs") if isinstance(projection.get("runs"), list) else []
+    run_status = {str(r.get("id")): str(r.get("status") or "") for r in runs if isinstance(r, dict)}
+    out: list[dict[str, Any]] = []
+    for it in projection.get("turnItems") if isinstance(projection.get("turnItems"), list) else []:
+        if not isinstance(it, dict) or it.get("type") != "secret_request":
+            continue
+        if it.get("secretStatus") != "pending" or it.get("status") != "waiting":
+            continue
+        rid = str(it.get("runId") or "")
+        if not rid or run_status.get(rid, "running") in _TERMINAL_RUN_STATUSES:
+            continue
+        out.append(it)
+    return out
+
+
+def _build_secret_answer(entry: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    """Validate a phone secret answer against the card and build T3's `SecretRequestAnswerInput.answer`.
+
+    Raises ValueError with a message that never includes the submitted values.
+    """
+    action = str(body.get("action") or body.get("type") or "save").strip().lower()
+    if action == "decline":
+        return {"type": "decline"}
+    if action != "save":
+        raise ValueError("action must be save or decline")
+    fields = entry.get("fields") if isinstance(entry.get("fields"), list) else []
+    if not fields:
+        secret = body.get("secret")
+        if not isinstance(secret, str) or not secret:
+            raise ValueError("secret is required")
+        if len(secret) > _MAX_SECRET_VALUE_LEN:
+            raise ValueError("secret is too long")
+        return {"type": "save", "secret": secret}
+    raw_values = body.get("values")
+    if not isinstance(raw_values, dict):
+        raise ValueError("values must be an object")
+    known = {str(f.get("name")): f for f in fields if isinstance(f, dict)}
+    for k in raw_values:
+        if k not in known:
+            raise ValueError("values has an unknown field")
+    values: dict[str, str] = {}
+    for name, f in known.items():
+        v = raw_values.get(name)
+        if v is None or v == "":
+            if not f.get("optional"):
+                raise ValueError(f"{f.get('label') or name} is required")
+            continue
+        if not isinstance(v, str):
+            raise ValueError(f"{f.get('label') or name} must be text")
+        if len(v) > _MAX_SECRET_VALUE_LEN:
+            raise ValueError(f"{f.get('label') or name} is too long")
+        values[name] = v
+    if not values:
+        raise ValueError("at least one value is required")
+    return {"type": "save", "values": values}
+
+
+def _pending_inputs_sig(inputs: list[dict[str, Any]]) -> tuple[str, ...]:
+    return tuple(sorted(str(i.get("id")) for i in inputs if isinstance(i, dict)))
+
+
 def _busy_emit_sig(info: dict[str, Any] | None) -> tuple[Any, ...]:
     if not isinstance(info, dict) or not info.get("busy"):
         return (False, None, None, ())
@@ -5399,7 +5599,8 @@ def _extract_t3_thread_busy_info(res: Any) -> dict[str, Any]:
     if active_run_id:
         busy_kind = "running"
         reason = "Agent is working…"
-        bg_tasks_out = []
+        # Keep background agents visible while the main agent is also streaming its own turn.
+        bg_tasks_out = bg_tasks
         active_run = _find_run(active_run_id)
         busy_since = (
             _first_ts(active_run, ("startedAt", "requestedAt", "createdAt"))
@@ -5940,6 +6141,7 @@ class ChatManager:
         t3_busy_cache_ttl: float = 2.0,
         external_activity_poll_interval: float = DEFAULT_EXTERNAL_ACTIVITY_POLL_INTERVAL_S,
         external_idle_probe_interval: float = DEFAULT_EXTERNAL_IDLE_PROBE_INTERVAL_S,
+        native_client_factory: Callable[[], Any] | None = None,
     ) -> None:
         self.store = store or ChatHistoryStore()
         self.engine_fn = engine_fn or active_engine
@@ -6000,6 +6202,21 @@ class ChatManager:
         self._ext_tail_wake = threading.Event()
         self._ext_tail_thread: threading.Thread | None = None
         self._event_watcher: T3RunEventWatcher | None = None
+        # Pending T3 input cards (questions / secret requests) for the active thread + child agents.
+        self.native_client_factory: Callable[[], Any] = native_client_factory or get_shared_native_client
+        self._pending_lock = threading.Lock()
+        self._pending_inputs: list[dict[str, Any]] = []
+        self._pending_inputs_tid: str | None = None
+        self._pending_bg_tasks: list[dict[str, Any]] = []
+        self._pending_checked_at = 0.0
+        self._pending_scan_ttl = 1.5
+        self._pending_notified: collections.OrderedDict[str, float] = collections.OrderedDict()
+        self._question_cache: dict[tuple[str, str], dict[str, Any] | None] = {}
+        self._projection_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        self._child_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._pending_poll_wake = threading.Event()
+        self._pending_poll_stop = threading.Event()
+        self._pending_poll_thread: threading.Thread | None = None
         self._worker = threading.Thread(target=self._worker_loop, name="pcapi-chat-worker", daemon=True)
         self._worker.start()
         if watch_t3_events:
@@ -6075,6 +6292,7 @@ class ChatManager:
             )
         self._event_watcher.start()
         self._start_external_tailer()
+        self._start_pending_input_poller()
         return self._event_watcher
 
     def _start_external_tailer(self) -> None:
@@ -6651,6 +6869,8 @@ class ChatManager:
         """Stop background worker, external activity tailer, and T3 event watcher threads cleanly."""
         self._ext_tail_stop.set()
         self._ext_tail_wake.set()
+        self._pending_poll_stop.set()
+        self._pending_poll_wake.set()
         with self._lock:
             self._stop = True
             self._cond.notify_all()
@@ -7184,6 +7404,8 @@ class ChatManager:
                         "work_state": "",
                         "busy_since": None,
                     }
+                elif info.get("background_tasks"):
+                    info = {**info, "background_tasks": self._enrich_background_tasks(client, info["background_tasks"])}
             except Exception:
                 info = {
                     "busy": False,
@@ -7403,6 +7625,12 @@ class ChatManager:
                     busy_since = probed.get("busy_since")
                     if probed.get("reason"):
                         busy_reason = probed["reason"]
+        if local_running and not background_tasks:
+            # Background agents stay visible while the main agent streams its own turn.
+            probed_bg = self._probe_t3_thread_busy(cur_engine, emit_on_change=False)
+            background_tasks = list(probed_bg.get("background_tasks") or [])
+        with self._pending_lock:
+            pending_inputs = [dict(x) for x in self._pending_inputs]
         return {
             "engine": cur_engine,
             "running": running,
@@ -7410,6 +7638,7 @@ class ChatManager:
             "busy_reason": busy_reason,
             "busy_since": busy_since,
             "background_tasks": background_tasks,
+            "pendingInputs": pending_inputs,
             "progress": prog,
             "streaming": streaming,
             "queued_ids": queued_ids,
@@ -8612,6 +8841,9 @@ class ChatManager:
                     busy_since = probed.get("busy_since")
                     if probed.get("reason"):
                         busy_reason = probed["reason"]
+        if local_running and not background_tasks:
+            probed_bg = self._probe_t3_thread_busy(cur_engine, emit_on_change=False)
+            background_tasks = list(probed_bg.get("background_tasks") or [])
         if compact and len(messages) > COMPACT_FULL_STEPS_TAIL:
             cutoff = len(messages) - COMPACT_FULL_STEPS_TAIL
             pub_messages = [
@@ -10107,6 +10339,350 @@ class ChatManager:
             "messages": messages[-8:],
             "ts": int(self.clock()),
         }
+
+    # ---------------------------------------------------------------- Pending input cards
+
+    def _start_pending_input_poller(self) -> None:
+        if self._pending_poll_thread is not None and self._pending_poll_thread.is_alive():
+            return
+        self._pending_poll_stop.clear()
+        self._pending_poll_thread = threading.Thread(
+            target=self._pending_input_loop, name="pcapi-pending-input", daemon=True
+        )
+        self._pending_poll_thread.start()
+
+    def _pending_input_loop(self) -> None:
+        while not self._pending_poll_stop.is_set():
+            interval = 15.0
+            try:
+                with self._pending_lock:
+                    has_inputs = bool(self._pending_inputs)
+                woke = self._pending_poll_wake.is_set()
+                self._pending_poll_wake.clear()
+                if woke or has_inputs or self.is_running():
+                    self.scan_pending_inputs(force=True)
+                    interval = 4.0
+            except Exception as exc:
+                print(f"chat pending-input scan failed: {type(exc).__name__}", file=sys.stderr, flush=True)
+            self._pending_poll_wake.wait(interval)
+
+    def _read_thread_activity(self, client: Any, thread_id: str, limit: int = 4) -> dict[str, Any] | None:
+        try:
+            res = client.call_tool("t3_thread_read", {"threadId": thread_id, "view": "activity", "limit": limit})
+        except Exception:
+            return None
+        return res if isinstance(res, dict) else None
+
+    def _child_activity(self, client: Any, thread_id: str, *, max_age: float = 3.0) -> dict[str, Any] | None:
+        now = time.monotonic()
+        with self._pending_lock:
+            hit = self._child_cache.get(thread_id)
+        if hit is not None and now - hit[0] < max_age:
+            return hit[1]
+        res = self._read_thread_activity(client, thread_id)
+        if res is None:
+            return hit[1] if hit is not None else None
+        with self._pending_lock:
+            self._child_cache[thread_id] = (now, res)
+            if len(self._child_cache) > 64:
+                oldest = sorted(self._child_cache.items(), key=lambda kv: kv[1][0])[:16]
+                for k, _ in oldest:
+                    self._child_cache.pop(k, None)
+        return res
+
+    def _enrich_background_tasks(self, client: Any, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Add `model`, `status`, `latest_step` from each child thread's newest activity (cached ~3s)."""
+        out: list[dict[str, Any]] = []
+        for idx, task in enumerate(tasks):
+            t = dict(task)
+            ctid = t.get("thread_id")
+            if isinstance(ctid, str) and ctid and idx < 8 and hasattr(client, "call_tool"):
+                res = self._child_activity(client, ctid)
+                if isinstance(res, dict):
+                    th = res.get("thread") if isinstance(res.get("thread"), dict) else {}
+                    if not t.get("model") and isinstance(th.get("model"), str) and th["model"].strip():
+                        t["model"] = th["model"].strip()
+                    st = str(th.get("status") or "").strip().lower()
+                    if st:
+                        t["status"] = st
+                    if int(th.get("pendingRequestCount") or 0) > 0:
+                        t["status"] = "needs_input"
+                    step = _latest_activity_step(res.get("items"))
+                    if step:
+                        t["latest_step"] = step
+                    if not t.get("link") and isinstance(th.get("link"), str):
+                        t["link"] = th["link"]
+            out.append(t)
+        return out
+
+    def _question_inputs_for(self, client: Any, thread_id: str, read: dict[str, Any], *,
+                             title: str | None, is_child: bool) -> list[dict[str, Any]]:
+        th = read.get("thread") if isinstance(read.get("thread"), dict) else {}
+        ids = th.get("pendingQuestionRequestIds") if isinstance(th.get("pendingQuestionRequestIds"), list) else None
+        if ids is None:
+            if int(th.get("pendingRequestCount") or 0) <= 0:
+                return []
+            try:
+                listed = client.call_tool("t3_pending_request", {"action": "list", "threadId": thread_id})
+            except Exception:
+                return []
+            ids = listed.get("requestIds") if isinstance(listed, dict) else None
+        out: list[dict[str, Any]] = []
+        for rid in (ids or [])[:6]:
+            if not isinstance(rid, str) or not rid.strip():
+                continue
+            key = (thread_id, rid)
+            with self._pending_lock:
+                cached = self._question_cache.get(key, False)
+            if cached is False:
+                try:
+                    detail = client.call_tool(
+                        "t3_pending_request", {"action": "read", "threadId": thread_id, "requestId": rid}
+                    )
+                except Exception:
+                    continue
+                cached = _question_input(
+                    detail if isinstance(detail, dict) else {}, thread_id, rid,
+                    thread_title=title, is_child=is_child,
+                )
+                with self._pending_lock:
+                    if len(self._question_cache) > 200:
+                        self._question_cache.clear()
+                    self._question_cache[key] = cached
+            if cached:
+                out.append(dict(cached))
+        return out
+
+    def _secret_inputs_for(self, thread_id: str, read: dict[str, Any], *, title: str | None,
+                           is_child: bool) -> list[dict[str, Any]]:
+        th = read.get("thread") if isinstance(read.get("thread"), dict) else {}
+        items = read.get("items") if isinstance(read.get("items"), list) else []
+        hinted = [
+            it for it in items
+            if isinstance(it, dict)
+            and (it.get("type") == "secret_request" or str(it.get("itemId") or "").startswith(_SECRET_ITEM_PREFIX))
+            and str(it.get("status") or "") == "waiting"
+        ]
+        maybe_blocked = bool(th.get("activeRunId")) and str(th.get("status") or "").lower() == "waiting"
+        if not hinted and not maybe_blocked:
+            with self._pending_lock:
+                self._projection_cache.pop(thread_id, None)
+            return []
+        now = time.monotonic()
+        with self._pending_lock:
+            hit = self._projection_cache.get(thread_id)
+        pending: list[dict[str, Any]] | None = None
+        if hit is not None and now - hit[0] < 5.0:
+            pending = hit[1]
+        else:
+            try:
+                proj = self.native_client_factory().get_thread_projection(thread_id)
+                pending = _pending_secret_items(proj)
+                with self._pending_lock:
+                    self._projection_cache[thread_id] = (now, pending)
+            except Exception as exc:
+                print(f"chat secret-request lookup failed: {type(exc).__name__}", file=sys.stderr, flush=True)
+                pending = None
+        if pending is None:
+            # Native API unavailable: show the card from the activity summary (single masked field).
+            pending = hinted
+        out = []
+        for it in pending:
+            entry = _secret_input_from_item(it, thread_id, thread_title=title, is_child=is_child)
+            if entry is not None:
+                out.append(entry)
+        return out
+
+    def scan_pending_inputs(self, engine: str | None = None, *, force: bool = False) -> dict[str, Any]:
+        """Discover pending T3 questions and secret prompts for the active chat thread and its child agents."""
+        client, tid, eng = self._resolve_t3_context(engine=engine)
+        now = time.monotonic()
+        with self._pending_lock:
+            if (
+                not force
+                and tid == self._pending_inputs_tid
+                and now - self._pending_checked_at < self._pending_scan_ttl
+            ):
+                return {
+                    "threadId": tid,
+                    "engine": eng,
+                    "pendingInputs": [dict(x) for x in self._pending_inputs],
+                    "backgroundTasks": [dict(x) for x in self._pending_bg_tasks],
+                }
+        inputs: list[dict[str, Any]] = []
+        bg_tasks: list[dict[str, Any]] = []
+        if tid and hasattr(client, "call_tool"):
+            read = self._read_thread_activity(client, tid)
+            if read is not None:
+                th = read.get("thread") if isinstance(read.get("thread"), dict) else {}
+                ptitle = str(th.get("title") or "").strip() or None
+                inputs.extend(self._question_inputs_for(client, tid, read, title=ptitle, is_child=False))
+                inputs.extend(self._secret_inputs_for(tid, read, title=ptitle, is_child=False))
+                raw_bg = th.get("pendingBackgroundTasks") if isinstance(th.get("pendingBackgroundTasks"), list) else []
+                bg_tasks = self._enrich_background_tasks(client, _extract_pending_background_tasks(raw_bg))
+                for task in bg_tasks:
+                    ctid = task.get("thread_id")
+                    if not isinstance(ctid, str) or not ctid:
+                        continue
+                    cread = self._child_activity(client, ctid)
+                    if cread is None:
+                        continue
+                    ctitle = task.get("title") or None
+                    inputs.extend(self._question_inputs_for(client, ctid, cread, title=ctitle, is_child=True))
+                    inputs.extend(self._secret_inputs_for(ctid, cread, title=ctitle, is_child=True))
+        with self._pending_lock:
+            old_sig = _pending_inputs_sig(self._pending_inputs)
+            old_bg = [(t.get("task_id"), t.get("status"), t.get("latest_step"), t.get("model")) for t in self._pending_bg_tasks]
+            prev_ids = set(old_sig)
+            self._pending_inputs = inputs
+            self._pending_inputs_tid = tid
+            self._pending_bg_tasks = bg_tasks
+            self._pending_checked_at = time.monotonic()
+            new_sig = _pending_inputs_sig(inputs)
+            new_bg = [(t.get("task_id"), t.get("status"), t.get("latest_step"), t.get("model")) for t in bg_tasks]
+            fresh = [i for i in inputs if i["id"] not in prev_ids and i["id"] not in self._pending_notified]
+            for i in fresh:
+                self._pending_notified[i["id"]] = time.time()
+            while len(self._pending_notified) > 200:
+                self._pending_notified.popitem(last=False)
+        if old_sig != new_sig or old_bg != new_bg:
+            self._emit(
+                "pending_inputs",
+                {
+                    "threadId": tid,
+                    "engine": eng,
+                    "pendingInputs": [dict(x) for x in inputs],
+                    "backgroundTasks": [dict(x) for x in bg_tasks],
+                    "ts": int(self.clock()),
+                },
+            )
+        for item in fresh:
+            self._push_pending_input(item)
+        return {
+            "threadId": tid,
+            "engine": eng,
+            "pendingInputs": [dict(x) for x in inputs],
+            "backgroundTasks": [dict(x) for x in bg_tasks],
+        }
+
+    def _push_pending_input(self, item: dict[str, Any]) -> None:
+        if self.notify is None:
+            return
+        who = f" · {item['threadTitle']}" if item.get("isChild") and item.get("threadTitle") else ""
+        if item.get("kind") == "secret":
+            title = f"🔒 Agent needs {item.get('label') or 'a secret'}{who}"
+            body = item.get("reason") or "Open PC Control to enter it securely."
+        else:
+            qs = item.get("questions") or [{}]
+            title = f"Agent asked a question{who}"
+            body = str(qs[0].get("question") or "Open PC Control to answer.")
+        try:
+            if hasattr(self.notify, "send_async"):
+                self.notify.send_async("chat", _clip(title, 120), _clip(body, 400), link="pccontrol://chat")
+            elif hasattr(self.notify, "send"):
+                self.notify.send("chat", _clip(title, 120), _clip(body, 400), link="pccontrol://chat")
+        except Exception as exc:
+            print(f"chat pending-input notify failed: {type(exc).__name__}", file=sys.stderr, flush=True)
+
+    def handle_get_pending_inputs(self, qs: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
+        """GET /pc/api/chat/pending-input — question & secret cards + live background agents."""
+        force = ((qs.get("refresh") or [""])[0] or "").strip().lower() in ("1", "true", "yes")
+        res = self.scan_pending_inputs(force=force)
+        return 200, {"ok": True, **res, "ts": int(self.clock())}
+
+    def _find_pending_input(self, kind: str, thread_id: str, request_id: str) -> dict[str, Any] | None:
+        key = f"{kind}:{thread_id}:{request_id}"
+        for attempt in range(2):
+            with self._pending_lock:
+                for item in self._pending_inputs:
+                    if item.get("id") == key:
+                        return dict(item)
+            if attempt == 0:
+                with self._pending_lock:
+                    self._projection_cache.pop(thread_id, None)
+                self.scan_pending_inputs(force=True)
+        return None
+
+    def handle_answer_pending_input(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """POST /pc/api/chat/pending-input/answer — answer a question or a secret card.
+
+        Secret values go straight to T3's `secrets.answerRequest`; they are never logged,
+        stored, emitted over SSE, or echoed in the response.
+        """
+        if not isinstance(body, dict):
+            return 400, {"error": "body must be a JSON object"}
+        kind = str(body.get("kind") or "").strip().lower()
+        if kind not in ("question", "secret"):
+            return 400, {"error": "kind must be question or secret"}
+        thread_id = body.get("threadId")
+        request_id = body.get("requestId")
+        if not isinstance(thread_id, str) or not thread_id.strip() or len(thread_id) > 600:
+            return 400, {"error": "threadId is required"}
+        if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 800:
+            return 400, {"error": "requestId is required"}
+        thread_id, request_id = thread_id.strip(), request_id.strip()
+        entry = self._find_pending_input(kind, thread_id, request_id)
+        if entry is None:
+            return 410, {"error": "This request is no longer pending", "reason": "not_pending"}
+
+        if kind == "question":
+            answers = body.get("answers")
+            if not isinstance(answers, dict) or not answers:
+                return 400, {"error": "answers must be a non-empty object"}
+            clean: dict[str, Any] = {}
+            for k, v in answers.items():
+                if isinstance(v, str):
+                    clean[str(k)] = v
+                elif isinstance(v, list) and all(isinstance(x, str) for x in v):
+                    clean[str(k)] = list(v)
+                else:
+                    return 400, {"error": "each answer must be a string or a list of strings"}
+            client, _, _ = self._resolve_t3_context(thread_id=thread_id)
+            try:
+                client.call_tool(
+                    "t3_pending_request",
+                    {"action": "respond", "threadId": thread_id, "requestId": request_id, "answers": clean},
+                )
+            except Exception as exc:
+                return 502, {"error": _clip(str(exc) or "Failed to answer the question", 240)}
+            result = {"ok": True, "kind": "question", "threadId": thread_id, "requestId": request_id}
+        else:
+            try:
+                answer = _build_secret_answer(entry, body)
+            except ValueError as exc:
+                return 400, {"error": str(exc)}
+            try:
+                self.native_client_factory().answer_secret_request(thread_id, request_id, answer)
+            except T3RpcError as exc:
+                reason = exc.reason or "failed"
+                code = 410 if reason in ("not_found", "already_answered", "agent_stopped") else 502
+                return code, {"error": f"T3 rejected the answer: {reason}", "reason": reason}
+            except Exception as exc:
+                return 502, {"error": f"T3 secret answer failed: {type(exc).__name__}"}
+            finally:
+                answer = None  # drop the only reference to the values
+            result = {
+                "ok": True,
+                "kind": "secret",
+                "threadId": thread_id,
+                "requestId": request_id,
+                "action": "decline" if str(body.get("action") or "").lower() == "decline" else "save",
+            }
+
+        with self._pending_lock:
+            self._projection_cache.pop(thread_id, None)
+            self._child_cache.pop(thread_id, None)
+            self._question_cache.pop((thread_id, request_id), None)
+            self._pending_inputs = [i for i in self._pending_inputs if i.get("id") != entry["id"]]
+            remaining = [dict(x) for x in self._pending_inputs]
+            bg = [dict(x) for x in self._pending_bg_tasks]
+        self._emit(
+            "pending_inputs",
+            {"threadId": self._pending_inputs_tid, "pendingInputs": remaining, "backgroundTasks": bg,
+             "ts": int(self.clock())},
+        )
+        self._pending_poll_wake.set()
+        return 200, {**result, "pendingInputs": remaining, "ts": int(self.clock())}
 
     def handle_get_pending_requests(self, qs: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
         """GET /pc/api/chat/pending-requests — list + read pending interactive user questions in T3."""

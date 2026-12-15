@@ -345,6 +345,7 @@ class ChatViewModel(
 
             is ChatSseEvent.Progress,
             is ChatSseEvent.Delta,
+            is ChatSseEvent.PendingInputs,
             -> Unit
         }
     }
@@ -1393,147 +1394,101 @@ class ChatViewModel(
     fun refreshPendingRequestsAndQueue() {
         viewModelScope.launch {
             coroutineScope {
-                val pendingDef = async { runCatching { repository.fetchPendingRequests() }.getOrNull() }
+                val pendingDef = async { runCatching { repository.fetchPendingInputs() }.getOrNull() }
                 val queueDef = async { runCatching { repository.fetchQueue() }.getOrNull() }
                 val pending = pendingDef.await()
                 val queue = queueDef.await()
                 _uiState.update { cur ->
-                    val nextPending = pending ?: cur.pendingRequests
-                    val nextQueue = queue ?: cur.t3QueuedRuns
-                    val activeIds = nextPending.mapTo(HashSet()) { it.requestId }
-                    val prunedDismissed = cur.dismissedRequestIds.filterTo(HashSet()) {
-                        it.startsWith(SecretPromptDetector.SYNTHETIC_PREFIX) || it in activeIds
-                    }
-                    if (nextPending == cur.pendingRequests &&
-                        nextQueue == cur.t3QueuedRuns &&
-                        prunedDismissed == cur.dismissedRequestIds
-                    ) {
-                        cur
+                    val withPending = if (pending != null) {
+                        ChatReducer.onPendingInputs(cur, pending.inputs, pending.backgroundTasks)
                     } else {
-                        cur.copy(
-                            pendingRequests = nextPending,
-                            t3QueuedRuns = nextQueue,
-                            dismissedRequestIds = prunedDismissed,
-                        )
+                        cur
                     }
+                    val nextQueue = queue ?: withPending.t3QueuedRuns
+                    if (nextQueue == withPending.t3QueuedRuns) withPending else withPending.copy(t3QueuedRuns = nextQueue)
                 }
                 updatePendingQueuePollingLoop()
             }
         }
     }
 
-    fun respondToPendingRequest(requestId: String, answers: JsonObject) {
-        if (requestId.isBlank() || requestId in _uiState.value.submittingRequestIds) return
-        val threadId = _uiState.value.pendingRequests.firstOrNull { it.requestId == requestId }?.threadId
-        _uiState.update { it.copy(submittingRequestIds = it.submittingRequestIds + requestId) }
+    fun respondToPendingRequest(request: PendingUserRequest, answers: JsonObject) {
+        val key = request.key
+        if (request.requestId.isBlank() || key in _uiState.value.submittingRequestIds) return
+        if (answers.isEmpty()) return
+        _uiState.update { it.copy(submittingRequestIds = it.submittingRequestIds + key) }
         viewModelScope.launch {
             try {
-                repository.respondPendingRequest(requestId = requestId, answers = answers, threadId = threadId)
+                val body = buildJsonObject {
+                    put("kind", "question")
+                    put("threadId", request.threadId.orEmpty())
+                    put("requestId", request.requestId)
+                    put("answers", answers)
+                }
+                val remaining = repository.answerPendingInput(body)
                 _uiState.update { state ->
-                    state.copy(
-                        pendingRequests = state.pendingRequests.filterNot { it.requestId == requestId },
-                        submittingRequestIds = state.submittingRequestIds - requestId,
+                    ChatReducer.onPendingInputs(
+                        state.copy(submittingRequestIds = state.submittingRequestIds - key),
+                        remaining,
+                        state.backgroundTasks,
                     )
                 }
-                _events.tryEmit(ChatUiEvent.ShowToast("Response submitted"))
+                _events.tryEmit(ChatUiEvent.ShowToast("Answer sent"))
                 refreshMessages(silent = true, preferDelta = true)
             } catch (e: CancellationException) {
-                _uiState.update { it.copy(submittingRequestIds = it.submittingRequestIds - requestId) }
+                _uiState.update { it.copy(submittingRequestIds = it.submittingRequestIds - key) }
                 throw e
             } catch (e: Exception) {
                 _uiState.update {
                     it.copy(
-                        submittingRequestIds = it.submittingRequestIds - requestId,
-                        error = e.message ?: "Failed to submit answer",
+                        submittingRequestIds = it.submittingRequestIds - key,
+                        error = e.message ?: "Failed to send answer",
                     )
                 }
+                refreshPendingRequestsAndQueue()
             }
         }
     }
 
-    fun submitSecretRequest(request: PendingUserRequest, fieldValues: Map<String, String>) {
-        val rid = request.requestId
-        if (rid.isBlank() || rid in _uiState.value.submittingRequestIds) return
-        if (fieldValues.values.all { it.isBlank() }) return
-
-        _uiState.update { it.copy(submittingRequestIds = it.submittingRequestIds + rid) }
+    /**
+     * Save (`fieldValues != null`) or decline a T3 secret request. Values only go into the one
+     * HTTPS request body: never into chat messages, drafts, the local cache, or logs.
+     */
+    fun submitSecretRequest(request: PendingUserRequest, fieldValues: Map<String, String>?) {
+        val key = request.key
+        if (request.requestId.isBlank() || key in _uiState.value.submittingRequestIds) return
+        if (fieldValues != null && !PendingInputParser.canSave(request.secretFields, fieldValues)) return
+        _uiState.update { it.copy(submittingRequestIds = it.submittingRequestIds + key) }
         viewModelScope.launch {
             try {
-                if (rid.startsWith(SecretPromptDetector.SYNTHETIC_PREFIX)) {
-                    // Send directly to backend without inserting plaintext secret into the chat list or draft.
-                    val payloadText = if (fieldValues.size == 1) {
-                        fieldValues.values.first().trim()
-                    } else {
-                        fieldValues.entries.joinToString("\n") { (k, v) -> "$k: ${v.trim()}" }
-                    }
-                    val clientId = ChatLogic.makeClientId()
-                    _uiState.update { state ->
-                        state.copy(
-                            redactedSecretClientIds = state.redactedSecretClientIds + clientId,
-                            dismissedRequestIds = state.dismissedRequestIds + rid,
-                        )
-                    }
-                    sendMutex.withLock {
-                        val res = repository.sendMessage(
-                            text = payloadText,
-                            clientId = clientId,
-                            attachments = emptyList(),
-                            replyToId = null,
-                        )
-                        val redactedUser = res.userMessage.copy(text = "•••••••• (submitted securely)")
-                        val redactedRes = res.copy(userMessage = redactedUser)
-                        val next = ChatReducer.onSendSuccess(
-                            state = _uiState.value,
-                            optUserId = "",
-                            response = redactedRes,
-                            optimisticSteeredIds = snapshotSteeredIds(),
-                        )
-                        _uiState.value = next.copy(
-                            submittingRequestIds = next.submittingRequestIds - rid,
-                        )
-                        schedulePersistChatState(next.messages, next.engine, next.hasMore)
-                    }
-                    _events.tryEmit(ChatUiEvent.ShowToast("Submitted securely"))
-                    updatePollingLoop()
-                    updatePendingQueuePollingLoop()
-                } else {
-                    val answersJson = buildJsonObject {
-                        for ((k, v) in fieldValues) {
-                            put(k, v)
-                        }
-                    }
-                    repository.respondPendingRequest(
-                        requestId = rid,
-                        answers = answersJson,
-                        threadId = request.threadId,
+                val remaining = repository.answerPendingInput(PendingInputParser.secretAnswerBody(request, fieldValues))
+                _uiState.update { state ->
+                    ChatReducer.onPendingInputs(
+                        state.copy(submittingRequestIds = state.submittingRequestIds - key),
+                        remaining,
+                        state.backgroundTasks,
                     )
-                    _uiState.update { state ->
-                        state.copy(
-                            pendingRequests = state.pendingRequests.filterNot { it.requestId == rid },
-                            submittingRequestIds = state.submittingRequestIds - rid,
-                        )
-                    }
-                    _events.tryEmit(ChatUiEvent.ShowToast("Submitted securely"))
-                    refreshMessages(silent = true, preferDelta = true)
                 }
+                _events.tryEmit(ChatUiEvent.ShowToast(if (fieldValues == null) "Declined" else "Saved securely"))
             } catch (e: CancellationException) {
-                _uiState.update { it.copy(submittingRequestIds = it.submittingRequestIds - rid) }
+                _uiState.update { it.copy(submittingRequestIds = it.submittingRequestIds - key) }
                 throw e
             } catch (e: Exception) {
                 _uiState.update {
                     it.copy(
-                        submittingRequestIds = it.submittingRequestIds - rid,
-                        error = e.message ?: "Failed to submit secret",
+                        submittingRequestIds = it.submittingRequestIds - key,
+                        error = e.message ?: "Failed to send secret",
                     )
                 }
+                refreshPendingRequestsAndQueue()
             }
         }
     }
 
-    fun dismissPendingRequest(requestId: String) {
-        if (requestId.isBlank()) return
+    fun dismissPendingRequest(requestKey: String) {
+        if (requestKey.isBlank()) return
         _uiState.update { state ->
-            state.copy(dismissedRequestIds = state.dismissedRequestIds + requestId)
+            state.copy(dismissedRequestIds = state.dismissedRequestIds + requestKey)
         }
     }
 

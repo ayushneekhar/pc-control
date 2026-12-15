@@ -10793,6 +10793,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(*_chat_manager().handle_t3_thread_peek(qs))
             if path == "/api/chat/pending-requests":
                 return self.send_json(*_chat_manager().handle_get_pending_requests(qs))
+            if path == "/api/chat/pending-input":
+                return self.send_json(*_chat_manager().handle_get_pending_inputs(qs))
             if path == "/api/chat/queue":
                 return self.send_json(*_chat_manager().handle_get_queue(qs))
             if path == "/api/chat/watch-thread":
@@ -10879,7 +10881,7 @@ class H(BaseHTTPRequestHandler):
             }.get(path, 64 * 1024)
             try: b = self.body(limit)
             except ValueError as e:
-                return self.send_json(400, {"error": "invalid request body" if path == "/api/keyring/unlock" else str(e)})
+                return self.send_json(400, {"error": "invalid request body" if path in ("/api/keyring/unlock", "/api/chat/pending-input/answer") else str(e)})
             if path == "/api/apex/ops":
                 try:
                     op = APEX_SYNC.ops.enqueue(
@@ -10998,6 +11000,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(*AGENT.switch(b.get("engine")))
             if path == "/api/chat/pending-requests/respond":
                 return self.send_json(*_chat_manager().handle_respond_pending_request(b))
+            if path == "/api/chat/pending-input/answer":
+                return self.send_json(*_chat_manager().handle_answer_pending_input(b))
             if path == "/api/chat/queue/action":
                 return self.send_json(*_chat_manager().handle_queue_action(b))
             if path == "/api/schedules":

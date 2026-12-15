@@ -476,29 +476,29 @@ class ChatRepository(
 
     // ---------------------------------------------------------------- Wave 2: Pending requests, T3 queue, usage & image download
 
-    suspend fun fetchPendingRequests(): List<PendingUserRequest> {
-        val raw = executeRequest("GET", "/pc/api/chat/pending-requests", timeoutMs = 10_000L)
-        val parsed = json.decodeFromString<PendingRequestsResponse>(raw)
-        return parsed.requests.mapNotNull { PendingRequestParser.parse(it, fallbackThreadId = parsed.threadId) }
+    /** Native T3 question + secret cards for the active thread and its background agents. */
+    suspend fun fetchPendingInputs(): PendingInputsSnapshot {
+        val raw = executeRequest("GET", "/pc/api/chat/pending-input", timeoutMs = 10_000L)
+        val parsed = json.decodeFromString<PendingInputsResponse>(raw)
+        return PendingInputsSnapshot(
+            inputs = PendingInputParser.parseAll(parsed.pendingInputs),
+            backgroundTasks = parsed.backgroundTasks.filter { it.title.isNotBlank() || !it.threadId.isNullOrBlank() },
+        )
     }
 
-    suspend fun respondPendingRequest(
-        requestId: String,
-        answers: JsonObject,
-        threadId: String? = null,
-    ): PendingRequestRespondResponse {
-        val body = PendingRequestRespondBody(
-            requestId = requestId,
-            answers = answers,
-            threadId = threadId?.takeIf { it.isNotBlank() },
-        )
+    /**
+     * POST `/pc/api/chat/pending-input/answer`. For secrets the body is the only place the
+     * values exist; it is never logged or kept, and the response never echoes them.
+     */
+    suspend fun answerPendingInput(body: JsonObject): List<PendingUserRequest> {
         val raw = executeRequest(
             method = "POST",
-            path = "/pc/api/chat/pending-requests/respond",
-            jsonBody = json.encodeToString(body),
-            timeoutMs = 15_000L,
+            path = "/pc/api/chat/pending-input/answer",
+            jsonBody = body.toString(),
+            timeoutMs = 20_000L,
         )
-        return json.decodeFromString(raw)
+        val parsed = json.decodeFromString<PendingInputsResponse>(raw)
+        return PendingInputParser.parseAll(parsed.pendingInputs)
     }
 
     suspend fun fetchQueue(): List<QueuedRunItem> {

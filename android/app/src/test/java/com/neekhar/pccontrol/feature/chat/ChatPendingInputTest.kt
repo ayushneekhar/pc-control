@@ -1,0 +1,205 @@
+package com.neekhar.pccontrol.feature.chat
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ChatPendingInputTest {
+
+    private val json = Json { ignoreUnknownKeys = true }
+
+    private fun obj(raw: String): JsonObject = json.parseToJsonElement(raw).jsonObject
+
+    private val questionRaw = """
+        {"id":"question:mcp:p1:req-1","kind":"question","threadId":"mcp:p1","requestId":"req-1",
+         "threadTitle":"PC Agent","isChild":false,
+         "questions":[
+           {"id":"deploy","header":"Deploy","question":"Ship now?","multiSelect":false,"allowCustomAnswer":false,
+            "options":[{"label":"Yes","description":"Ship it"},{"label":"No"}]},
+           {"id":"targets","question":"Which targets?","multiSelect":true,
+            "options":[{"label":"phone"},{"label":"tv","value":"tv-box"}]}
+         ]}
+    """.trimIndent()
+
+    private val multiSecretRaw = """
+        {"id":"secret:child:item-1","kind":"secret","threadId":"child","requestId":"item-1",
+         "threadTitle":"Build agent","isChild":true,"label":"GitHub login","reason":"Sign in to push",
+         "url":"https://github.com/login",
+         "fields":[{"name":"email","label":"Email","secret":false,"optional":false},
+                   {"name":"password","label":"Password","secret":true,"optional":false},
+                   {"name":"otp","label":"OTP","secret":true,"optional":true}]}
+    """.trimIndent()
+
+    private val singleSecretRaw = """
+        {"id":"secret:mcp:p1:item-2","kind":"secret","threadId":"mcp:p1","requestId":"item-2",
+         "label":"Sudo password","reason":"Restart the service","url":"javascript:alert(1)","fields":[]}
+    """.trimIndent()
+
+    @Test
+    fun parsesQuestionCardWithOptionsMultiSelectAndCustomAnswerFlag() {
+        val req = PendingInputParser.parse(obj(questionRaw))
+        assertNotNull(req)
+        req!!
+        assertEquals(PendingRequestKind.QUESTION, req.kind)
+        assertEquals("mcp:p1", req.threadId)
+        assertEquals("req-1", req.requestId)
+        assertEquals(2, req.questions.size)
+        assertFalse(req.questions[0].allowCustomAnswer)
+        assertEquals("Ship it", req.questions[0].options[0].description)
+        assertTrue(req.questions[1].multiSelect)
+        assertEquals("tv-box", req.questions[1].options[1].value)
+        assertEquals("QUESTION:mcp:p1:req-1", req.key)
+    }
+
+    @Test
+    fun parsesMultiFieldSecretCardWithPlainSecretAndOptionalFields() {
+        val req = PendingInputParser.parse(obj(multiSecretRaw))!!
+        assertEquals(PendingRequestKind.SECRET, req.kind)
+        assertEquals("GitHub login", req.title)
+        assertEquals("https://github.com/login", req.url)
+        assertTrue(req.isChild)
+        assertEquals(listOf("email", "password", "otp"), req.secretFields.map { it.name })
+        assertFalse(req.secretFields[0].isSecret)
+        assertTrue(req.secretFields[1].isSecret)
+        assertTrue(req.secretFields[2].optional)
+    }
+
+    @Test
+    fun singleSecretModeUsesOneMaskedFieldAndDropsNonHttpUrl() {
+        val req = PendingInputParser.parse(obj(singleSecretRaw))!!
+        assertNull(req.url)
+        assertEquals(1, req.secretFields.size)
+        assertEquals(PendingInputParser.SINGLE_SECRET_FIELD, req.secretFields[0].name)
+        assertTrue(req.secretFields[0].isSecret)
+    }
+
+    @Test
+    fun unknownKindsAndMissingIdsAreIgnored() {
+        assertNull(PendingInputParser.parse(obj("""{"kind":"approval","threadId":"t","requestId":"r"}""")))
+        assertNull(PendingInputParser.parse(obj("""{"kind":"secret","threadId":"t"}""")))
+        val all = PendingInputParser.parseAll(listOf(obj(questionRaw), obj(questionRaw), obj("""{"kind":"x"}""")))
+        assertEquals(1, all.size)
+    }
+
+    @Test
+    fun questionAnswersSendStringForSingleAndListForMulti() {
+        val req = PendingInputParser.parse(obj(questionRaw))!!
+        val answers = PendingInputParser.questionAnswers(
+            questions = req.questions,
+            selections = mapOf("deploy" to setOf("Yes"), "targets" to setOf("phone", "tv-box")),
+            customText = mapOf("targets" to "laptop"),
+        )
+        assertEquals("Yes", answers["deploy"]!!.jsonPrimitive.content)
+        assertEquals(
+            listOf("phone", "tv-box", "laptop"),
+            answers["targets"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+        val empty = PendingInputParser.questionAnswers(req.questions, emptyMap(), emptyMap())
+        assertTrue(empty.isEmpty())
+    }
+
+    @Test
+    fun secretAnswerBodiesForSingleMultiAndDecline() {
+        val single = PendingInputParser.parse(obj(singleSecretRaw))!!
+        val singleBody = PendingInputParser.secretAnswerBody(single, mapOf(PendingInputParser.SINGLE_SECRET_FIELD to "s3cr3t"))
+        assertEquals("secret", singleBody["kind"]!!.jsonPrimitive.content)
+        assertEquals("save", singleBody["action"]!!.jsonPrimitive.content)
+        assertEquals("s3cr3t", singleBody["secret"]!!.jsonPrimitive.content)
+        assertNull(singleBody["values"])
+
+        val multi = PendingInputParser.parse(obj(multiSecretRaw))!!
+        val multiBody = PendingInputParser.secretAnswerBody(
+            multi,
+            mapOf("email" to "a@b.c", "password" to "pw", "otp" to ""),
+        )
+        val values = multiBody["values"]!!.jsonObject
+        assertEquals(setOf("email", "password"), values.keys)
+        assertNull(multiBody["secret"])
+
+        val decline = PendingInputParser.secretAnswerBody(multi, null)
+        assertEquals("decline", decline["action"]!!.jsonPrimitive.content)
+        assertNull(decline["values"])
+        assertEquals("item-1", decline["requestId"]!!.jsonPrimitive.content)
+        assertEquals("child", decline["threadId"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun canSaveRequiresAllNonOptionalFields() {
+        val multi = PendingInputParser.parse(obj(multiSecretRaw))!!
+        assertFalse(PendingInputParser.canSave(multi.secretFields, mapOf("email" to "a@b.c")))
+        assertTrue(PendingInputParser.canSave(multi.secretFields, mapOf("email" to "a@b.c", "password" to "pw")))
+        assertFalse(PendingInputParser.canSave(emptyList(), emptyMap()))
+    }
+
+    @Test
+    fun visibleOrdersSecretsFirstAndHidesDismissed() {
+        val q = PendingInputParser.parse(obj(questionRaw))!!
+        val s = PendingInputParser.parse(obj(multiSecretRaw))!!
+        val state = ChatUiState(pendingRequests = listOf(q, s))
+        assertEquals(listOf(s.key, q.key), state.visiblePendingInputs.map { it.key })
+        assertEquals(s, state.visibleSecretRequest)
+        assertNull(state.visiblePendingQuestion)
+
+        val dismissed = state.copy(dismissedRequestIds = setOf(s.key))
+        assertNull(dismissed.visibleSecretRequest)
+        assertEquals(q, dismissed.visiblePendingQuestion)
+    }
+
+    @Test
+    fun onPendingInputsReplacesCardsPrunesDismissedAndKeepsBackgroundAgentsWhileRunning() {
+        val q = PendingInputParser.parse(obj(questionRaw))!!
+        val s = PendingInputParser.parse(obj(multiSecretRaw))!!
+        val bg = ChatBackgroundTask(taskId = "t1", title = "Build agent", threadId = "child", model = "opus", latestStep = "$ ls")
+        val running = ChatUiState(running = true, pendingRequests = listOf(q, s), dismissedRequestIds = setOf(q.key, "stale"))
+        val next = ChatReducer.onPendingInputs(running, listOf(q), listOf(bg))
+        assertEquals(listOf(q), next.pendingRequests)
+        assertEquals(setOf(q.key), next.dismissedRequestIds)
+        assertEquals(listOf(bg), next.backgroundTasks)
+
+        val idle = ChatReducer.onPendingInputs(ChatUiState(running = false), emptyList(), listOf(bg))
+        assertTrue(idle.backgroundTasks.isEmpty())
+
+        assertTrue(ChatReducer.onPendingInputs(next, listOf(q), listOf(bg)) === next)
+    }
+
+    @Test
+    fun sseParsesPendingInputsEventAndSnapshotField() {
+        val inputs = JsonArray(listOf(obj(multiSecretRaw)))
+        val bg = """[{"task_id":"t1","title":"Build agent","thread_id":"child","model":"opus","status":"running","latest_step":"$ ./gradlew test"}]"""
+        val payload = """{"threadId":"mcp:p1","pendingInputs":$inputs,"backgroundTasks":$bg,"ts":5}"""
+        val raw = "event: pending_inputs\ndata: $payload\n\n" +
+            "event: snapshot\ndata: {\"engine\":\"claude\",\"running\":true,\"pendingInputs\":$inputs}\n\n"
+        val parsed = ChatLogic.parseChatSseBlocks(raw)
+        val ev = parsed.events.filterIsInstance<ChatSseEvent.PendingInputs>().single()
+        assertEquals("item-1", ev.inputs.single().requestId)
+        assertEquals("$ ./gradlew test", ev.backgroundTasks.single().latestStep)
+        assertEquals("running", ev.backgroundTasks.single().status)
+        val snap = parsed.events.filterIsInstance<ChatSseEvent.Snapshot>().single()
+        assertEquals(1, snap.pendingInputs?.size)
+
+        val next = ChatReducer.onSseEvent(ChatUiState(running = true), ev, emptySet(), true)
+        assertEquals(PendingRequestKind.SECRET, next.visibleSecretRequest?.kind)
+        assertEquals("opus", next.backgroundTasks.single().model)
+    }
+
+    @Test
+    fun backgroundTaskSubtitlePrefersLiveStepAndFlagsNeedsInput() {
+        assertEquals("$ ls", ChatLogic.backgroundTaskSubtitle(ChatBackgroundTask(latestStep = "$ ls\nmore")))
+        assertEquals("Needs your input", ChatLogic.backgroundTaskSubtitle(ChatBackgroundTask(status = "needs_input", latestStep = "$ ls")))
+        assertEquals(
+            "Waiting for secret: API key",
+            ChatLogic.backgroundTaskSubtitle(ChatBackgroundTask(status = "needs_input", latestStep = "Waiting for secret: API key")),
+        )
+        assertNull(ChatLogic.backgroundTaskSubtitle(ChatBackgroundTask(status = "running")))
+        assertEquals("Waiting…", ChatLogic.backgroundTaskSubtitle(ChatBackgroundTask(status = "waiting")))
+    }
+}

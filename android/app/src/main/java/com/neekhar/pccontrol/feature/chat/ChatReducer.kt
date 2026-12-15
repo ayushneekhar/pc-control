@@ -127,23 +127,19 @@ data class ChatUiState(
             return q.isNearLimit && dismissedQuotaBannerKey != activeQuotaBannerKey
         }
 
-    val visibleSecretRequest: PendingUserRequest? by lazy(LazyThreadSafetyMode.NONE) {
-        val serverSecret = pendingRequests.firstOrNull {
-            it.kind == PendingRequestKind.SECRET && it.requestId !in dismissedRequestIds
-        }
-        serverSecret ?: SecretPromptDetector.detectFromLatestAssistant(
-            messages = messages,
-            running = running,
-            dismissedIds = dismissedRequestIds,
-            hasActiveServerSecretRequest = pendingRequests.any { it.kind == PendingRequestKind.SECRET },
-        )
+    /**
+     * Native T3 cards docked above the composer. Only server-reported requests are shown:
+     * secrets never travel as chat messages, so there is no text-heuristic secret card.
+     */
+    val visiblePendingInputs: List<PendingUserRequest> by lazy(LazyThreadSafetyMode.NONE) {
+        PendingInputParser.visible(pendingRequests, dismissedRequestIds)
     }
 
-    val visiblePendingQuestion: PendingUserRequest? by lazy(LazyThreadSafetyMode.NONE) {
-        pendingRequests.firstOrNull {
-            it.kind == PendingRequestKind.QUESTION && it.requestId !in dismissedRequestIds
-        }
-    }
+    val visibleSecretRequest: PendingUserRequest?
+        get() = visiblePendingInputs.firstOrNull()?.takeIf { it.kind == PendingRequestKind.SECRET }
+
+    val visiblePendingQuestion: PendingUserRequest?
+        get() = visiblePendingInputs.firstOrNull()?.takeIf { it.kind == PendingRequestKind.QUESTION }
 
     val displayQueuedRuns: List<QueuedRunItem> by lazy(LazyThreadSafetyMode.NONE) {
         if (t3QueuedRuns.isEmpty() && (!running || queuedIds.isEmpty())) {
@@ -597,8 +593,11 @@ object ChatReducer {
                 activeProgress = mergedProgress,
                 messages = reconciled,
                 queuedIds = if (event.running) event.queuedIds.toSet() else emptySet(),
+                pendingRequests = event.pendingInputs ?: state.pendingRequests,
             )
         }
+
+        is ChatSseEvent.PendingInputs -> onPendingInputs(state, event.inputs, event.backgroundTasks)
 
         is ChatSseEvent.Message -> {
             val existing = state.messages.firstOrNull { it.id == event.message.id }
@@ -748,6 +747,28 @@ object ChatReducer {
                 queuedIds = if (event.running) event.queuedIds.toSet() else emptySet(),
             )
         }
+    }
+
+    /**
+     * Apply an authoritative pending-input scan (REST poll or SSE). Background agents from the scan
+     * replace the list whenever the chat is busy, so they stay visible during the main agent's turn.
+     */
+    fun onPendingInputs(
+        state: ChatUiState,
+        inputs: List<PendingUserRequest>,
+        backgroundTasks: List<ChatBackgroundTask>,
+    ): ChatUiState {
+        val activeKeys = inputs.mapTo(HashSet()) { it.key }
+        val nextDismissed = state.dismissedRequestIds.filterTo(HashSet()) { it in activeKeys }
+        val nextBg = if (state.running) backgroundTasks else state.backgroundTasks
+        if (inputs == state.pendingRequests && nextBg == state.backgroundTasks && nextDismissed == state.dismissedRequestIds) {
+            return state
+        }
+        return state.copy(
+            pendingRequests = inputs,
+            backgroundTasks = nextBg,
+            dismissedRequestIds = nextDismissed,
+        )
     }
 
     fun onNewChatSuccess(

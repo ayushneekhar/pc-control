@@ -1483,6 +1483,7 @@ fun ChatScreen(
                 stashedDrafts = state.stashedDrafts,
                 pendingQuestion = state.visiblePendingQuestion,
                 pendingSecret = state.visibleSecretRequest,
+                pendingInputCount = state.visiblePendingInputs.size,
                 submittingRequestIds = state.submittingRequestIds,
                 queuedRuns = state.displayQueuedRuns,
                 queueBusyIds = state.queueBusyIds,

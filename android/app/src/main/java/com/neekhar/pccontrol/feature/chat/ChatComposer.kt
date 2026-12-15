@@ -198,6 +198,7 @@ fun ChatComposer(
     stashedDrafts: List<StashedDraft> = emptyList(),
     pendingQuestion: PendingUserRequest? = null,
     pendingSecret: PendingUserRequest? = null,
+    pendingInputCount: Int = 0,
     submittingRequestIds: Set<String> = emptySet(),
     queuedRuns: List<QueuedRunItem> = emptyList(),
     queueBusyIds: Set<String> = emptySet(),
@@ -208,8 +209,8 @@ fun ChatComposer(
     onRestoreStash: (StashedDraft) -> Unit = {},
     onDeleteStash: (String) -> Unit = {},
     onSelectSlashCommand: (SlashCommandSpec) -> Unit = {},
-    onSubmitPendingQuestion: (String, JsonObject) -> Unit = { _, _ -> },
-    onSubmitSecretRequest: (PendingUserRequest, Map<String, String>) -> Unit = { _, _ -> },
+    onSubmitPendingQuestion: (PendingUserRequest, JsonObject) -> Unit = { _, _ -> },
+    onSubmitSecretRequest: (PendingUserRequest, Map<String, String>?) -> Unit = { _, _ -> },
     onDismissPendingRequest: (String) -> Unit = {},
     onEditQueuedRun: (QueuedRunItem, String?) -> Unit = { _, _ -> },
     onCancelQueuedRun: (QueuedRunItem) -> Unit = {},
@@ -401,7 +402,8 @@ fun ChatComposer(
             lastPendingSecret?.let { secReq ->
                 SecretRequestCard(
                     request = secReq,
-                    submitting = secReq.requestId in submittingRequestIds,
+                    pendingCount = pendingInputCount,
+                    submitting = secReq.key in submittingRequestIds,
                     onSubmitSecret = onSubmitSecretRequest,
                     onDismiss = onDismissPendingRequest,
                 )
@@ -416,7 +418,8 @@ fun ChatComposer(
             lastPendingQuestion?.let { qReq ->
                 PendingQuestionCard(
                     request = qReq,
-                    submitting = qReq.requestId in submittingRequestIds,
+                    pendingCount = pendingInputCount,
+                    submitting = qReq.key in submittingRequestIds,
                     onSubmit = onSubmitPendingQuestion,
                     onDismiss = onDismissPendingRequest,
                 )

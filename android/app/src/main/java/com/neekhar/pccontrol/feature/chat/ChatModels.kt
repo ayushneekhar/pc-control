@@ -204,6 +204,10 @@ data class ChatBackgroundTask(
     val link: String? = null,
     val model: String? = null,
     @SerialName("started_at") val startedAt: Double? = null,
+    /** Child thread status from T3 (`running`, `waiting`, `needs_input` …). */
+    val status: String? = null,
+    /** Dim 1-line summary of the child's newest activity item. */
+    @SerialName("latest_step") val latestStep: String? = null,
 )
 
 @Serializable
@@ -308,6 +312,15 @@ sealed interface ChatSseEvent {
         val busyReason: String? = null,
         val busySince: Double? = null,
         val backgroundTasks: List<ChatBackgroundTask> = emptyList(),
+        /** `null` when the server predates pending-input cards (keep current state). */
+        val pendingInputs: List<PendingUserRequest>? = null,
+    ) : ChatSseEvent
+
+    /** `pending_inputs`: question / secret cards + live background agents changed. */
+    data class PendingInputs(
+        val inputs: List<PendingUserRequest>,
+        val backgroundTasks: List<ChatBackgroundTask>,
+        val ts: Long,
     ) : ChatSseEvent
 
     data class Message(
@@ -639,6 +652,7 @@ data class PendingQuestion(
     val question: String,
     val multiSelect: Boolean = false,
     val options: List<PendingQuestionOption> = emptyList(),
+    val allowCustomAnswer: Boolean = true,
 )
 
 @Immutable
@@ -647,6 +661,7 @@ data class PendingSecretField(
     val label: String,
     val placeholder: String? = null,
     val isSecret: Boolean = true,
+    val optional: Boolean = false,
 )
 
 @Immutable
@@ -658,7 +673,189 @@ data class PendingUserRequest(
     val reason: String? = null,
     val questions: List<PendingQuestion> = emptyList(),
     val secretFields: List<PendingSecretField> = emptyList(),
+    /** Sign-in / setup page the agent attached to a secret request. */
+    val url: String? = null,
+    /** True when the request comes from a delegated background agent, not the main thread. */
+    val isChild: Boolean = false,
+    val threadTitle: String? = null,
+) {
+    /** Stable UI key across threads (`requestId` alone is only unique within one thread). */
+    val key: String get() = "${kind.name}:${threadId.orEmpty()}:$requestId"
+}
+
+@Serializable
+data class PendingInputsResponse(
+    val ok: Boolean = true,
+    val threadId: String? = null,
+    val engine: String? = null,
+    val pendingInputs: List<JsonObject> = emptyList(),
+    val backgroundTasks: List<ChatBackgroundTask> = emptyList(),
+    val ts: Long = 0L,
 )
+
+data class PendingInputsSnapshot(
+    val inputs: List<PendingUserRequest>,
+    val backgroundTasks: List<ChatBackgroundTask>,
+)
+
+/**
+ * Parser for `/pc/api/chat/pending-input` cards (`kind` = `question` | `secret`), shared by the
+ * REST poll, the SSE `pending_inputs` event, and the SSE `snapshot.pendingInputs` field.
+ */
+object PendingInputParser {
+    private fun JsonObject.str(key: String): String? =
+        (this[key] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+
+    private fun JsonObject.bool(key: String): Boolean? = (this[key] as? JsonPrimitive)?.booleanOrNull
+
+    fun parse(raw: JsonObject): PendingUserRequest? {
+        val rid = raw.str("requestId") ?: return null
+        val tid = raw.str("threadId") ?: return null
+        val isChild = raw.bool("isChild") ?: false
+        val threadTitle = raw.str("threadTitle")
+        return when (raw.str("kind")) {
+            "question" -> {
+                val qs = (raw["questions"] as? JsonArray).orEmpty().mapIndexedNotNull { idx, el ->
+                    val q = el as? JsonObject ?: return@mapIndexedNotNull null
+                    val text = q.str("question") ?: return@mapIndexedNotNull null
+                    val opts = (q["options"] as? JsonArray).orEmpty().mapNotNull { o ->
+                        val obj = o as? JsonObject ?: return@mapNotNull null
+                        val label = obj.str("label") ?: return@mapNotNull null
+                        PendingQuestionOption(
+                            label = label,
+                            value = obj.str("value") ?: label,
+                            description = obj.str("description"),
+                        )
+                    }
+                    PendingQuestion(
+                        key = q.str("id") ?: idx.toString(),
+                        header = q.str("header"),
+                        question = text,
+                        multiSelect = q.bool("multiSelect") ?: false,
+                        options = opts,
+                        allowCustomAnswer = q.bool("allowCustomAnswer") ?: true,
+                    )
+                }
+                if (qs.isEmpty()) {
+                    null
+                } else {
+                    PendingUserRequest(
+                        requestId = rid,
+                        threadId = tid,
+                        kind = PendingRequestKind.QUESTION,
+                        title = if (isChild) threadTitle else null,
+                        questions = qs,
+                        isChild = isChild,
+                        threadTitle = threadTitle,
+                    )
+                }
+            }
+            "secret" -> {
+                val label = raw.str("label") ?: "Secret"
+                val fields = (raw["fields"] as? JsonArray).orEmpty().mapNotNull { el ->
+                    val f = el as? JsonObject ?: return@mapNotNull null
+                    val name = f.str("name") ?: return@mapNotNull null
+                    PendingSecretField(
+                        name = name,
+                        label = f.str("label") ?: name,
+                        placeholder = f.str("placeholder"),
+                        isSecret = f.bool("secret") ?: true,
+                        optional = f.bool("optional") ?: false,
+                    )
+                }
+                PendingUserRequest(
+                    requestId = rid,
+                    threadId = tid,
+                    kind = PendingRequestKind.SECRET,
+                    title = label,
+                    reason = raw.str("reason"),
+                    // Empty list = single-secret mode; the card renders one masked field.
+                    secretFields = fields,
+                    url = raw.str("url")?.takeIf { it.startsWith("https://") || it.startsWith("http://") },
+                    isChild = isChild,
+                    threadTitle = threadTitle,
+                ).let { req ->
+                    if (fields.isEmpty()) {
+                        req.copy(
+                            secretFields = listOf(
+                                PendingSecretField(
+                                    name = SINGLE_SECRET_FIELD,
+                                    label = label,
+                                    placeholder = raw.str("placeholder"),
+                                    isSecret = true,
+                                ),
+                            ),
+                        )
+                    } else {
+                        req
+                    }
+                }
+            }
+            else -> null
+        }
+    }
+
+    fun parseAll(arr: List<JsonObject>): List<PendingUserRequest> =
+        arr.mapNotNull { runCatching { parse(it) }.getOrNull() }.distinctBy { it.key }
+
+    /** Field name the card uses for single-secret mode (sent to the server as `secret`). */
+    const val SINGLE_SECRET_FIELD = "__secret__"
+
+    /** Secrets first (they block a tool call), then questions; drop locally dismissed cards. */
+    fun visible(inputs: List<PendingUserRequest>, dismissed: Set<String>): List<PendingUserRequest> =
+        inputs.filter { it.key !in dismissed }
+            .sortedBy { if (it.kind == PendingRequestKind.SECRET) 0 else 1 }
+
+    /** Build the `/pending-input/answer` question payload: single → string, multi → list. */
+    fun questionAnswers(
+        questions: List<PendingQuestion>,
+        selections: Map<String, Set<String>>,
+        customText: Map<String, String>,
+    ): JsonObject = buildJsonObject {
+        for (q in questions) {
+            val picked = q.options.filter { it.value in selections[q.key].orEmpty() }.map { it.value }.toMutableList()
+            val custom = customText[q.key]?.trim().orEmpty()
+            if (custom.isNotEmpty()) picked.add(custom)
+            val distinct = picked.distinct()
+            if (distinct.isEmpty()) continue
+            if (q.multiSelect) {
+                put(q.key, JsonArray(distinct.map { JsonPrimitive(it) }))
+            } else {
+                put(q.key, distinct.last())
+            }
+        }
+    }
+
+    /** Body for a secret answer. Values are only ever placed in this request body. */
+    fun secretAnswerBody(request: PendingUserRequest, values: Map<String, String>?): JsonObject = buildJsonObject {
+        put("kind", "secret")
+        put("threadId", request.threadId.orEmpty())
+        put("requestId", request.requestId)
+        if (values == null) {
+            put("action", "decline")
+            return@buildJsonObject
+        }
+        put("action", "save")
+        val single = request.secretFields.singleOrNull()?.takeIf { it.name == SINGLE_SECRET_FIELD }
+        if (single != null) {
+            put("secret", values[SINGLE_SECRET_FIELD].orEmpty())
+        } else {
+            put(
+                "values",
+                buildJsonObject {
+                    for (f in request.secretFields) {
+                        val v = values[f.name].orEmpty()
+                        if (v.isNotEmpty()) put(f.name, v)
+                    }
+                },
+            )
+        }
+    }
+
+    /** Required fields filled (optional fields may stay empty). */
+    fun canSave(fields: List<PendingSecretField>, values: Map<String, String>): Boolean =
+        fields.isNotEmpty() && fields.all { it.optional || !values[it.name].isNullOrEmpty() }
+}
 
 object PendingRequestParser {
     private fun JsonObject.str(vararg keys: String): String? {

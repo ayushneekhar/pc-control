@@ -357,7 +357,8 @@ fun LiveStreamingActivityCard(
             }
         }
 
-        if (steps.isEmpty() && backgroundTasks.isNotEmpty()) {
+        // Background agents stay listed while the main agent is also streaming its own steps.
+        if (backgroundTasks.isNotEmpty()) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -396,24 +397,39 @@ fun LiveStreamingActivityCard(
                             )
                             .padding(horizontal = 12.dp, vertical = 8.dp),
                     ) {
+                        val needsInput = task.status == "needs_input"
                         BreathingDot(
-                            color = colors.accent,
+                            color = if (needsInput) colors.warn else colors.accent,
                             size = 7.dp,
-                            breathing = true,
+                            breathing = !needsInput,
                         )
-                        Text(
-                            text = task.title.ifBlank { "Background agent" },
-                            color = colors.text,
-                            style = TextStyle(
-                                fontFamily = type.body.fontFamily,
-                                fontSize = 13.sp,
-                                lineHeight = 18.sp,
-                                fontWeight = FontWeight.Medium,
-                            ),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(1.dp),
                             modifier = Modifier.weight(1f),
-                        )
+                        ) {
+                            Text(
+                                text = task.title.ifBlank { "Background agent" },
+                                color = colors.text,
+                                style = TextStyle(
+                                    fontFamily = type.body.fontFamily,
+                                    fontSize = 13.sp,
+                                    lineHeight = 18.sp,
+                                    fontWeight = FontWeight.Medium,
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            val subtitle = ChatLogic.backgroundTaskSubtitle(task)
+                            if (subtitle != null) {
+                                Text(
+                                    text = subtitle,
+                                    color = if (needsInput) colors.warn else colors.textFaint,
+                                    style = type.micro,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
                         val modelLabel = task.model?.trim()?.takeIf { it.isNotEmpty() }
                         if (modelLabel != null) {
                             Text(

@@ -598,7 +598,11 @@ def test_pending_background_tasks_exposes_named_tasks_and_busy_kind(tmp_path):
         assert res["busy_kind"] == "waiting_for_children"
         assert res["busy_reason"] == "Waiting on 2 background agents · Stream live mid-turn assistant summaries in PC Control"
         assert len(res["background_tasks"]) == 2
-        assert res["background_tasks"][0] == {
+        first_task = dict(res["background_tasks"][0])
+        # Live child enrichment (status / latest_step) is additive; the base fields stay stable.
+        first_task.pop("status", None)
+        first_task.pop("latest_step", None)
+        assert first_task == {
             "task_id": "turn-item:delegated-task:1",
             "title": "Stream live mid-turn assistant summaries in PC Control",
             "kind": "subagent",
@@ -676,7 +680,8 @@ def test_active_run_with_pending_bg_tasks_reports_busy_kind_running(tmp_path):
         assert res["running"] is True
         assert res["busy_kind"] == "running"
         assert res["busy_reason"] == "Agent is working…"
-        assert res["background_tasks"] == []
+        # Background agents stay visible while the main agent is also running its own turn.
+        assert len(res["background_tasks"]) >= 1
     finally:
         mgr.stop()
 
@@ -762,13 +767,13 @@ def test_send_while_waiting_for_children_does_not_inherit_external_waiting_timer
         assert send_started.wait(timeout=3.0)
 
         # While the fresh turn is in-flight, snapshot_state must report busy_kind='running',
-        # empty background_tasks, and NOT inherit bg_started or the waiting busy_reason.
+        # keep the still-running background agents visible, and NOT inherit bg_started or the waiting busy_reason.
         snap = mgr.snapshot_state()
         assert snap["running"] is True
         assert snap["busy_kind"] == "running"
         assert snap["busy_reason"] is None
         assert snap["busy_since"] is None
-        assert snap["background_tasks"] == []
+        assert [t["task_id"] for t in snap["background_tasks"]] == ["bg-1"]
         assert snap["progress"] is not None
         assert abs(snap["progress"]["started"] - now_clock[0]) < 0.001
 

@@ -53,8 +53,6 @@ import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.tabular
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 
 /**
  * Interactive T3-style question card rendered above the composer when the active agent
@@ -65,9 +63,10 @@ import kotlinx.serialization.json.put
 fun PendingQuestionCard(
     request: PendingUserRequest,
     submitting: Boolean,
-    onSubmit: (requestId: String, answers: JsonObject) -> Unit,
-    onDismiss: (requestId: String) -> Unit,
+    onSubmit: (request: PendingUserRequest, answers: JsonObject) -> Unit,
+    onDismiss: (requestKey: String) -> Unit,
     modifier: Modifier = Modifier,
+    pendingCount: Int = 1,
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
@@ -82,11 +81,15 @@ fun PendingQuestionCard(
         request.questions.associate { it.key to TextFieldState() }
     }
 
+    fun customFor(q: PendingQuestion): String {
+        val useOther = otherActive[q.key] == true || q.options.isEmpty()
+        return if (useOther) otherStates[q.key]?.text?.toString()?.trim().orEmpty() else ""
+    }
+
     fun answerFor(q: PendingQuestion): String {
         val picked = selections[q.key].orEmpty().toMutableList()
-        val custom = otherStates[q.key]?.text?.toString()?.trim().orEmpty()
-        val useOther = otherActive[q.key] == true || q.options.isEmpty()
-        if (useOther && custom.isNotEmpty()) {
+        val custom = customFor(q)
+        if (custom.isNotEmpty()) {
             picked.add(custom)
         }
         return picked.distinct().joinToString(", ")
@@ -130,6 +133,17 @@ fun PendingQuestionCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            if (pendingCount > 1) {
+                Text(
+                    text = "+${pendingCount - 1} more",
+                    color = colors.textDim,
+                    style = type.micro.tabular(),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(colors.surfaceRaised)
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                )
+            }
             if (request.questions.size > 1) {
                 Text(
                     text = "$answeredCount / ${request.questions.size}",
@@ -147,7 +161,7 @@ fun PendingQuestionCard(
                     .size(30.dp)
                     .clip(CircleShape)
                     .pcHoverHighlight(enabled = !submitting)
-                    .clickable(enabled = !submitting) { onDismiss(request.requestId) },
+                    .clickable(enabled = !submitting) { onDismiss(request.key) },
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Close,
@@ -252,7 +266,7 @@ fun PendingQuestionCard(
 
                                 // Built-in "Other" pill toggle
                                 val isOtherOpen = otherActive[q.key] == true
-                                QuestionOptionPill(
+                                if (q.allowCustomAnswer) QuestionOptionPill(
                                     label = "Other",
                                     selected = isOtherOpen,
                                     enabled = !submitting,
@@ -269,7 +283,7 @@ fun PendingQuestionCard(
                             }
                         }
 
-                        if (hasDescriptions) {
+                        if (hasDescriptions && q.allowCustomAnswer) {
                             val isOtherOpen = otherActive[q.key] == true
                             QuestionOptionPill(
                                 label = "Other…",
@@ -354,7 +368,7 @@ fun PendingQuestionCard(
                     .clip(RoundedCornerShape(12.dp))
                     .background(colors.surfaceRaised)
                     .pcHoverHighlight(enabled = !submitting)
-                    .clickable(enabled = !submitting) { onDismiss(request.requestId) }
+                    .clickable(enabled = !submitting) { onDismiss(request.key) }
                     .padding(horizontal = 14.dp),
             ) {
                 Text(
@@ -373,15 +387,12 @@ fun PendingQuestionCard(
                     .background(if (canSubmit) colors.accent else colors.surfaceRaised)
                     .pcHoverHighlight(enabled = canSubmit)
                     .clickable(enabled = canSubmit) {
-                        val payload = buildJsonObject {
-                            for (q in request.questions) {
-                                val ans = answerFor(q)
-                                if (ans.isNotBlank()) {
-                                    put(q.key, ans)
-                                }
-                            }
-                        }
-                        onSubmit(request.requestId, payload)
+                        val payload = PendingInputParser.questionAnswers(
+                            questions = request.questions,
+                            selections = request.questions.associate { it.key to selections[it.key].orEmpty() },
+                            customText = request.questions.associate { it.key to customFor(it) },
+                        )
+                        onSubmit(request, payload)
                     }
                     .padding(horizontal = 16.dp),
             ) {

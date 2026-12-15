@@ -19,6 +19,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.CircularProgressIndicator
@@ -26,6 +27,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -33,7 +35,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -41,53 +45,51 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
+import com.neekhar.pccontrol.core.theme.tabular
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 
 /**
- * Private masked secret input card for pending T3 secret requests or detected credential prompts.
- * Values are masked by default with an explicit visibility toggle and submitted securely without
- * echoing the plaintext secret into the chat message list.
+ * Native card for a T3 `request_secret` prompt (password, email + password, OTP, PIN, API token …).
+ *
+ * Supports single-secret mode (one masked field) and multi-field mode where `secret=false`
+ * fields are plain text and `secret=true` fields are masked with a visibility toggle.
+ * Values live only in this card's local state until Save, then go straight to
+ * `/pc/api/chat/pending-input/answer`; they never enter the chat list, drafts or the cache.
  */
 @Composable
 fun SecretRequestCard(
     request: PendingUserRequest,
     submitting: Boolean,
-    onSubmitSecret: (request: PendingUserRequest, fieldValues: Map<String, String>) -> Unit,
-    onDismiss: (requestId: String) -> Unit,
+    onSubmitSecret: (request: PendingUserRequest, fieldValues: Map<String, String>?) -> Unit,
+    onDismiss: (requestKey: String) -> Unit,
     modifier: Modifier = Modifier,
+    pendingCount: Int = 1,
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val uriHandler = LocalUriHandler.current
 
-    val fields = remember(request.requestId, request.secretFields) {
-        if (request.secretFields.isNotEmpty()) {
-            request.secretFields
-        } else {
-            listOf(
-                PendingSecretField(
-                    name = "value",
-                    label = request.title ?: "Secret",
-                    placeholder = "Enter token or password",
-                    isSecret = true,
-                ),
-            )
+    val fields = request.secretFields
+    val fieldValues = remember(request.key) { mutableStateMapOf<String, String>() }
+    val revealedMap = remember(request.key) { mutableStateMapOf<String, Boolean>() }
+    // Drop typed values from memory when the card leaves composition (answered elsewhere, dismissed …).
+    DisposableEffect(request.key) {
+        onDispose {
+            fieldValues.clear()
+            revealedMap.clear()
         }
     }
 
-    val fieldValues = remember(request.requestId) { mutableStateMapOf<String, String>() }
-    val revealedMap = remember(request.requestId) { mutableStateMapOf<String, Boolean>() }
-
-    val allFilled = fields.all { !fieldValues[it.name].isNullOrBlank() }
-    val canSubmit = !submitting && allFilled
+    val canSave = !submitting && PendingInputParser.canSave(fields, fieldValues)
+    val singleMode = fields.singleOrNull()?.name == PendingInputParser.SINGLE_SECRET_FIELD
 
     Column(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
             .background(colors.surface)
-            .border(0.75.dp, colors.accent.copy(alpha = 0.45f), RoundedCornerShape(16.dp)),
+            .border(0.5.dp, colors.hairline, RoundedCornerShape(16.dp)),
     ) {
-        // Header
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -114,17 +116,33 @@ fun SecretRequestCard(
                 modifier = Modifier.weight(1f),
             ) {
                 Text(
-                    text = request.title?.takeIf { it.isNotBlank() } ?: "Private secret input",
+                    text = request.title?.takeIf { it.isNotBlank() } ?: "Secret",
                     color = colors.text,
                     style = type.cardTitle.copy(fontWeight = FontWeight.SemiBold),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = "Masked · Never echoed into chat",
+                    text = if (request.isChild && !request.threadTitle.isNullOrBlank()) {
+                        "${request.threadTitle} · not saved in chat"
+                    } else {
+                        "Goes to the agent only · not saved in chat"
+                    },
                     color = colors.textFaint,
                     style = type.micro,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (pendingCount > 1) {
+                Text(
+                    text = "+${pendingCount - 1} more",
+                    color = colors.textDim,
+                    style = type.micro.tabular(),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(colors.surfaceRaised)
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
                 )
             }
             Box(
@@ -133,11 +151,11 @@ fun SecretRequestCard(
                     .size(30.dp)
                     .clip(CircleShape)
                     .pcHoverHighlight(enabled = !submitting)
-                    .clickable(enabled = !submitting) { onDismiss(request.requestId) },
+                    .clickable(enabled = !submitting) { onDismiss(request.key) },
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Close,
-                    contentDescription = "Cancel secret input",
+                    contentDescription = "Hide for now",
                     tint = colors.textDim,
                     modifier = Modifier.size(16.dp),
                 )
@@ -157,23 +175,48 @@ fun SecretRequestCard(
                     text = request.reason,
                     color = colors.textDim,
                     style = type.caption,
-                    maxLines = 3,
+                    maxLines = 4,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
 
-            for (field in fields) {
+            val url = request.url
+            if (url != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.surfaceRaised)
+                        .pcHoverHighlight()
+                        .clickable { runCatching { uriHandler.openUri(url) } }
+                        .padding(horizontal = 12.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.OpenInNew,
+                        contentDescription = null,
+                        tint = colors.textDim,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(text = "Open page", color = colors.text, style = type.chip)
+                }
+            }
+
+            for ((idx, field) in fields.withIndex()) {
                 val value = fieldValues[field.name].orEmpty()
                 val revealed = revealedMap[field.name] == true
                 val maskInput = field.isSecret && !revealed
+                val isLast = idx == fields.lastIndex
 
                 Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                    if (fields.size > 1 || field.label.isNotBlank()) {
-                        Text(
-                            text = field.label,
-                            color = colors.textDim,
-                            style = type.label,
-                        )
+                    if (!singleMode) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(text = field.label, color = colors.textDim, style = type.label)
+                            if (field.optional) {
+                                Text(text = "Optional", color = colors.textFaint, style = type.micro)
+                            }
+                        }
                     }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -194,7 +237,7 @@ fun SecretRequestCard(
                             if (value.isEmpty()) {
                                 Text(
                                     text = field.placeholder?.takeIf { it.isNotBlank() }
-                                        ?: if (field.isSecret) "Enter secret value…" else "Enter value…",
+                                        ?: if (field.isSecret) "Enter ${field.label.lowercase()}…" else "Enter value…",
                                     color = colors.textFaint,
                                     style = type.body,
                                     maxLines = 1,
@@ -214,8 +257,10 @@ fun SecretRequestCard(
                                     VisualTransformation.None
                                 },
                                 keyboardOptions = KeyboardOptions(
-                                    keyboardType = if (field.isSecret) KeyboardType.Password else KeyboardType.Text,
+                                    // Password keyboards skip the IME dictionary and learning.
+                                    keyboardType = if (field.isSecret) KeyboardType.Password else KeyboardType.Email,
                                     autoCorrectEnabled = false,
+                                    imeAction = if (isLast) ImeAction.Done else ImeAction.Next,
                                 ),
                                 modifier = Modifier.fillMaxWidth(),
                             )
@@ -232,7 +277,7 @@ fun SecretRequestCard(
                             ) {
                                 Icon(
                                     imageVector = if (revealed) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                    contentDescription = if (revealed) "Hide secret" else "Show secret",
+                                    contentDescription = if (revealed) "Hide value" else "Show value",
                                     tint = colors.textDim,
                                     modifier = Modifier.size(17.dp),
                                 )
@@ -260,14 +305,14 @@ fun SecretRequestCard(
                     .clip(RoundedCornerShape(12.dp))
                     .background(colors.surfaceRaised)
                     .pcHoverHighlight(enabled = !submitting)
-                    .clickable(enabled = !submitting) { onDismiss(request.requestId) }
+                    .clickable(enabled = !submitting) {
+                        fieldValues.clear()
+                        revealedMap.clear()
+                        onSubmitSecret(request, null)
+                    }
                     .padding(horizontal = 14.dp),
             ) {
-                Text(
-                    text = "Cancel",
-                    color = colors.textDim,
-                    style = type.chip,
-                )
+                Text(text = "Decline", color = colors.textDim, style = type.chip)
             }
 
             Row(
@@ -275,18 +320,17 @@ fun SecretRequestCard(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
                     .height(38.dp)
-                    .alpha(if (canSubmit) 1f else 0.45f)
+                    .alpha(if (canSave || submitting) 1f else 0.45f)
                     .clip(RoundedCornerShape(12.dp))
-                    .background(if (canSubmit) colors.accent else colors.surfaceRaised)
-                    .pcHoverHighlight(enabled = canSubmit)
-                    .clickable(enabled = canSubmit) {
+                    .background(if (canSave || submitting) colors.accent else colors.surfaceRaised)
+                    .pcHoverHighlight(enabled = canSave)
+                    .clickable(enabled = canSave) {
                         val snapshot = fields.associate { it.name to fieldValues[it.name].orEmpty() }
-                        // Clear local field buffers immediately on submission
                         fieldValues.clear()
                         revealedMap.clear()
                         onSubmitSecret(request, snapshot)
                     }
-                    .padding(horizontal = 14.dp),
+                    .padding(horizontal = 16.dp),
             ) {
                 if (submitting) {
                     CircularProgressIndicator(
@@ -294,76 +338,13 @@ fun SecretRequestCard(
                         strokeWidth = 2.dp,
                         modifier = Modifier.size(15.dp),
                     )
-                } else {
-                    Icon(
-                        imageVector = Icons.Rounded.Lock,
-                        contentDescription = null,
-                        tint = if (canSubmit) colors.onAccent else colors.textFaint,
-                        modifier = Modifier.size(14.dp),
-                    )
                 }
                 Text(
-                    text = "Submit securely",
-                    color = if (canSubmit) colors.onAccent else colors.textFaint,
+                    text = "Save",
+                    color = if (canSave || submitting) colors.onAccent else colors.textFaint,
                     style = type.chip.copy(fontWeight = FontWeight.SemiBold),
                 )
             }
         }
-    }
-}
-
-/**
- * Builds a synthetic [PendingUserRequest] of kind [PendingRequestKind.SECRET] when the latest
- * completed assistant message explicitly prompts the user for a password, token, API key, or PIN.
- */
-object SecretPromptDetector {
-    const val SYNTHETIC_PREFIX = "detected-secret:"
-
-    fun detectFromLatestAssistant(
-        messages: List<ChatMessage>,
-        running: Boolean,
-        dismissedIds: Set<String>,
-        hasActiveServerSecretRequest: Boolean,
-    ): PendingUserRequest? {
-        if (running || hasActiveServerSecretRequest) return null
-        val last = messages.lastOrNull { !it.isSystem } ?: return null
-        if (!last.isAssistant || last.isPending || last.isStreaming || last.isError) return null
-        val syntheticId = "$SYNTHETIC_PREFIX${last.id}"
-        if (syntheticId in dismissedIds) return null
-        val text = last.text.trim()
-        if (!PendingRequestParser.isLikelySecretPromptText(text)) return null
-
-        val lower = text.lowercase()
-        val inferredLabel = when {
-            "sudo password" in lower -> "Sudo password"
-            "api key" in lower || "api_key" in lower -> "API key"
-            "access token" in lower || "bearer token" in lower || "auth token" in lower -> "Access token"
-            "pairing code" in lower -> "Pairing code"
-            "passphrase" in lower -> "Passphrase"
-            "password" in lower -> "Password"
-            "pin" in lower -> "PIN"
-            else -> "Secret value"
-        }
-
-        val excerpt = text.lines()
-            .map { it.trim() }
-            .firstOrNull { it.isNotEmpty() && PendingRequestParser.isLikelySecretPromptText(it) }
-            ?: text.take(180)
-
-        return PendingUserRequest(
-            requestId = syntheticId,
-            threadId = null,
-            kind = PendingRequestKind.SECRET,
-            title = inferredLabel,
-            reason = excerpt.take(220),
-            secretFields = listOf(
-                PendingSecretField(
-                    name = "value",
-                    label = inferredLabel,
-                    placeholder = "Enter ${inferredLabel.lowercase()}…",
-                    isSecret = true,
-                ),
-            ),
-        )
     }
 }

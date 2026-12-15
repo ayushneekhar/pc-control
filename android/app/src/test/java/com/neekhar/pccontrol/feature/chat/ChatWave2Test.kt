@@ -90,47 +90,17 @@ class ChatWave2Test {
     }
 
     @Test
-    fun secretPromptDetector_detectsCredentialPromptAndRespectsDismissal() {
+    fun assistantTextAskingForPassword_neverOpensAChatSecretCard() {
+        // Secrets must go through T3 request_secret, never as a chat message to the LLM.
         val askMsg = ChatMessage(
             id = "m-ask",
             role = ChatRoles.ASSISTANT,
             text = "Please enter your sudo password so I can restart the service.",
             status = ChatStatuses.DONE,
         )
-        val detected = SecretPromptDetector.detectFromLatestAssistant(
-            messages = listOf(askMsg),
-            running = false,
-            dismissedIds = emptySet(),
-            hasActiveServerSecretRequest = false,
-        )
-        assertNotNull(detected)
-        assertEquals(PendingRequestKind.SECRET, detected!!.kind)
-        assertEquals("Sudo password", detected.title)
-
-        // Dismissed ID suppresses detection
-        val suppressed = SecretPromptDetector.detectFromLatestAssistant(
-            messages = listOf(askMsg),
-            running = false,
-            dismissedIds = setOf(detected.requestId),
-            hasActiveServerSecretRequest = false,
-        )
-        assertNull(suppressed)
-
-        // Normal message does not trigger false positives
-        val normal = ChatMessage(
-            id = "m-ok",
-            role = ChatRoles.ASSISTANT,
-            text = "All tests passed and the APK build succeeded.",
-            status = ChatStatuses.DONE,
-        )
-        assertNull(
-            SecretPromptDetector.detectFromLatestAssistant(
-                messages = listOf(normal),
-                running = false,
-                dismissedIds = emptySet(),
-                hasActiveServerSecretRequest = false,
-            ),
-        )
+        val state = ChatUiState(messages = listOf(askMsg))
+        assertNull(state.visibleSecretRequest)
+        assertTrue(state.visiblePendingInputs.isEmpty())
     }
 
     @Test

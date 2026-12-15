@@ -628,6 +628,8 @@ object ChatLogic {
                         ?.filter { it.title.isNotBlank() || !it.threadId.isNullOrBlank() }
                         ?: emptyList()
                     val ts = (obj["ts"] as? JsonPrimitive)?.longOrNull ?: 0L
+                    val pendingInputs = (obj["pendingInputs"] as? JsonArray)
+                        ?.let { arr -> PendingInputParser.parseAll(arr.mapNotNull { it as? JsonObject }) }
                     events.add(
                         ChatSseEvent.Snapshot(
                             engine = engine,
@@ -642,7 +644,25 @@ object ChatLogic {
                             busyReason = busyReason,
                             busySince = busySince,
                             backgroundTasks = backgroundTasks,
+                            pendingInputs = pendingInputs,
                         )
+                    )
+                }
+
+                "pending_inputs" -> {
+                    val inputs = (obj["pendingInputs"] as? JsonArray)
+                        ?.let { arr -> PendingInputParser.parseAll(arr.mapNotNull { it as? JsonObject }) }
+                        ?: emptyList()
+                    val bg = (obj["backgroundTasks"] as? JsonArray)
+                        ?.mapNotNull { el -> runCatching { json.decodeFromJsonElement<ChatBackgroundTask>(el) }.getOrNull() }
+                        ?.filter { it.title.isNotBlank() || !it.threadId.isNullOrBlank() }
+                        ?: emptyList()
+                    events.add(
+                        ChatSseEvent.PendingInputs(
+                            inputs = inputs,
+                            backgroundTasks = bg,
+                            ts = (obj["ts"] as? JsonPrimitive)?.longOrNull ?: 0L,
+                        ),
                     )
                 }
 
@@ -1901,6 +1921,20 @@ object ChatLogic {
         if (startedEpochSec <= 0.0 || stepEpochSec < startedEpochSec) return null
         val delta = (stepEpochSec - startedEpochSec).roundToInt().coerceAtLeast(0)
         return "+${if (delta == 0) "0s" else formatProgressDuration(delta.toDouble())}"
+    }
+
+    /**
+     * Dim subtitle for a background agent row: its latest live step, or a status fallback.
+     * The model badge is rendered separately, so it is not repeated here.
+     */
+    fun backgroundTaskSubtitle(task: ChatBackgroundTask): String? {
+        val step = task.latestStep?.lineSequence()?.map { it.trim() }?.firstOrNull { it.isNotEmpty() }
+        return when {
+            task.status == "needs_input" -> step?.takeIf { it.startsWith("Waiting") } ?: "Needs your input"
+            step != null -> step
+            task.status == "waiting" -> "Waiting…"
+            else -> null
+        }
     }
 
     fun currentProgressStepText(progress: ChatProgress?): String {

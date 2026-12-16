@@ -48,6 +48,7 @@ import {
   type JobStatus,
   type JobSummary,
   type LawCity,
+  type LawEligibility,
   type LawJobsQuery,
   type OpportunityType,
   type OutreachRoleType,
@@ -104,6 +105,8 @@ const STATIC_PROFILES: Record<JobsProfileId, { label: string; kind: JobsProfileK
 
 const DEFAULT_LAW_QUERY: LawJobsQuery = {
   kind: 'law',
+  // Amrita is a 4th-year student: open on what she can apply to right now.
+  eligibility: 'my_year',
   sourceType: 'all',
   opportunityTypes: [],
   firmTiers: [],
@@ -113,6 +116,14 @@ const DEFAULT_LAW_QUERY: LawJobsQuery = {
   sort: 'score',
   search: '',
 };
+
+const LAW_ELIGIBILITY_FILTERS: { id: LawEligibility; label: string; title: string }[] = [
+  { id: 'my_year', label: 'My Year (4th Yr)', title: 'Internships and assessment portals a 4th-year student can apply to now' },
+  { id: 'internships', label: 'Internships', title: 'All student internships, including assessment / PPO' },
+  { id: 'assessment', label: 'Assessment / PPO', title: 'Assessment internships and PPO-track portals' },
+  { id: 'final_year', label: 'Final Yr & Freshers', title: 'Final-year-only internships and graduate / fresher jobs' },
+  { id: 'all', label: 'All', title: 'Every open posting' },
+];
 
 const LAW_SOURCES: { id: LawJobsQuery['sourceType']; label: string }[] = [
   { id: 'all', label: 'All' },
@@ -303,7 +314,22 @@ const StipendPill: React.FC<{ job: JobSummary }> = ({ job }) => {
   );
 };
 
-/** Firm tier · opportunity type · source · prior relationship · practice areas. */
+/** Year-of-study badge: "4th Yr · 2028 OK", "4th Yr → 2027 Assessment", "Final Yr Only (5th Yr)", "Graduates / Freshers". */
+const EligibilityBadge: React.FC<{ job: JobSummary }> = ({ job }) => {
+  const label = (job.eligibility_label || '').trim();
+  if (!label) return null;
+  const ok = job.eligible_for_current_year === 1;
+  return (
+    <span
+      className={`law-badge law-badge-elig ${ok ? 'law-badge-elig-ok' : ''}`}
+      title={ok ? 'You can apply in your current year' : 'Not open to your current year yet'}
+    >
+      {label}
+    </span>
+  );
+};
+
+/** Eligibility · firm tier · opportunity type · source · prior relationship · practice areas. */
 const LawTags: React.FC<{ job: JobSummary; practiceLimit?: number; className?: string }> = ({
   job,
   practiceLimit,
@@ -315,9 +341,10 @@ const LawTags: React.FC<{ job: JobSummary; practiceLimit?: number; className?: s
   const practice = job.practice_areas || [];
   const shown = practiceLimit != null ? practice.slice(0, practiceLimit) : practice;
   const more = practice.length - shown.length;
-  if (!tier && !opp && !src && !job.prior_relationship && !practice.length) return null;
+  if (!tier && !opp && !src && !job.prior_relationship && !practice.length && !job.eligibility_label) return null;
   return (
     <span className={`law-tags ${className}`}>
+      <EligibilityBadge job={job} />
       {tier && (
         <span className={`law-badge law-badge-${job.firm_tier}`} title="Firm tier">
           {tier}
@@ -1828,6 +1855,27 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify, whoami }) => {
                   <span className="stat-unit">·</span> {stats ? applied : '—'}
                 </div>
               </div>
+            </div>
+
+            <div className="chip-row jobs-elig-bar" role="radiogroup" aria-label="Year of study">
+              {LAW_ELIGIBILITY_FILTERS.map((e) => {
+                const on = lawQuery.eligibility === e.id;
+                const count = stats?.by_eligibility?.[e.id];
+                return (
+                  <button
+                    key={e.id}
+                    type="button"
+                    className={`chip ${on ? 'chip-selected' : ''}`}
+                    onClick={() => setLawQ({ eligibility: e.id })}
+                    aria-checked={on}
+                    role="radio"
+                    title={e.title}
+                  >
+                    {e.label}
+                    {count != null && <span className="chip-count tabular">{count}</span>}
+                  </button>
+                );
+              })}
             </div>
 
             <div className="jobs-filters jobs-filters-1">

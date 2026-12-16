@@ -267,14 +267,20 @@ class FakeLawBridge(FakeBridge):
     def __init__(self, root):
         super().__init__(root)
         self.jobs = {
-            101: _law_job(101, prior_relationship={"firm": "Trilegal", "when": "Oct 2026"}),
+            101: _law_job(101, prior_relationship={"firm": "Trilegal", "when": "Oct 2026"},
+                          eligibility_stage="current_year", eligible_for_current_year=1,
+                          eligibility_label="4th Yr · 2028 OK"),
             102: _law_job(102, company="SAM", domain="amsshardul.com", firm_tier="tier_1",
                           opportunity_type="assessment_internship", source_type="firm_portal",
                           source_name="Direct Portal", location="New Delhi", practice_areas="Disputes, Arbitration",
-                          contact_email="not-an-email", fit_score=90),
+                          contact_email="not-an-email", fit_score=90,
+                          eligibility_stage="penultimate_assessment", eligible_for_current_year=1,
+                          eligibility_label="4th Yr → 2027 Assessment"),
             103: _law_job(103, company="Khaitan Legal Boutique", domain="boutique.law", firm_tier="Boutique",
                           opportunity_type="Fresher (A0)", location="Bengaluru", practice_areas=["IP", "Tech"],
-                          stipend_display="A0 ₹12–15L", fit_score=70),
+                          stipend_display="A0 ₹12–15L", fit_score=70,
+                          eligibility_stage="fresher_pqe", eligible_for_current_year=0,
+                          eligibility_label="Graduates / Freshers"),
             104: _law_job(104, company="Infosys Legal", domain="infosys.com", firm_tier="in-house",
                           opportunity_type="inhouse", source_type="live", source_name="LawBhoomi",
                           location="Pune", practice_areas=[], matched_skills=["Contracts"], fit_score=60),
@@ -288,6 +294,7 @@ class FakeLawBridge(FakeBridge):
             "by_firm_tier": {"Tier 1": 2, "boutique": 1, "in-house": 1},
             "by_opportunity_type": {"internship": 1, "assessment_internship": 1, "fresher": 1, "inhouse": 1},
             "by_source_type": {"live_posting": 3, "firm_portal": 1},
+            "by_eligibility": {"my_year": 2, "internships": 2, "assessment": 1, "final_year": 2, "all": 4, "bogus": 9},
             "profile_meta": {"name": "Amrita Nandi", "subtitle": "Law · Tier 1/2 & Boutiques"},
         }
 
@@ -760,6 +767,49 @@ class JobsRegistryTests(unittest.TestCase):
         self.assertEqual(res["total"], 4)
         self.assertNotIn("firm_tier", self.swe.calls[-1][1])
 
+    def test_law_eligibility_fields_and_filter(self):
+        _, res = self.get("/api/jobs", profile="amrita")
+        self.assertEqual(res["eligibility"], "all")
+        by_id = {j["id"]: j for j in res["jobs"]}
+        self.assertEqual(
+            (by_id[101]["eligibility_stage"], by_id[101]["eligible_for_current_year"], by_id[101]["eligibility_label"]),
+            ("current_year", 1, "4th Yr · 2028 OK"),
+        )
+        self.assertEqual(by_id[102]["eligibility_label"], "4th Yr → 2027 Assessment")
+        self.assertEqual(by_id[103]["eligible_for_current_year"], 0)
+        # 104 comes from an engine row without year data: fields stay null.
+        self.assertIsNone(by_id[104]["eligibility_stage"])
+        self.assertIsNone(by_id[104]["eligible_for_current_year"])
+        self.assertIsNone(by_id[104]["eligibility_label"])
+        self.assertNotIn("eligibility", self.law.calls[-1][1])  # "all" is not forwarded
+
+        ids = lambda res: sorted(j["id"] for j in res[1]["jobs"])  # noqa: E731
+        r = self.get("/api/jobs", profile="amrita", eligibility="my_year")
+        self.assertEqual(ids(r), [101, 102])
+        self.assertEqual(r[1]["eligibility"], "my_year")
+        self.assertEqual(self.law.calls[-1][1]["eligibility"], "my_year")  # forwarded to the engine
+        self.assertEqual(ids(self.get("/api/jobs", profile="amrita", eligibility="internships")), [101, 102])
+        self.assertEqual(ids(self.get("/api/jobs", profile="amrita", eligibility="assessment")), [102])
+        # 104 (inhouse, no year data) falls back to opportunity_type and lands in final_year.
+        self.assertEqual(ids(self.get("/api/jobs", profile="amrita", eligibility="final_year")), [103, 104])
+        self.assertEqual(ids(self.get("/api/jobs", profile="amrita", eligibility="final-year")), [103, 104])
+        self.assertEqual(ids(self.get("/api/jobs", profile="amrita", eligibility="ALL")), [101, 102, 103, 104])
+        self.assertEqual(self.get("/api/jobs", profile="amrita", eligibility="sophomore")[0], 400)
+
+    def test_swe_ignores_eligibility(self):
+        code, res = self.get("/api/jobs", eligibility="my_year")
+        self.assertEqual(code, 200)
+        self.assertEqual(res["total"], 4)
+        self.assertNotIn("eligibility", res)
+        self.assertNotIn("eligibility", self.swe.calls[-1][1])
+        self.assertEqual(self.get("/api/jobs", eligibility="sophomore")[0], 200)  # never validated for SWE
+        j = res["jobs"][0]
+        self.assertIsNone(j["eligibility_stage"])
+        self.assertIsNone(j["eligible_for_current_year"])
+        self.assertIsNone(j["eligibility_label"])
+        _, st = self.get("/api/jobs/stats")
+        self.assertNotIn("by_eligibility", st)
+
     def test_law_stats_breakdowns(self):
         code, st = self.get("/api/jobs/stats", profile="amrita")
         self.assertEqual(code, 200)
@@ -770,6 +820,7 @@ class JobsRegistryTests(unittest.TestCase):
         self.assertEqual(st["by_source_type"], {"live_posting": 3, "firm_portal": 1})
         self.assertEqual(st["by_opportunity_type"]["assessment_internship"], 1)
         self.assertEqual(st["profile_meta"]["name"], "Amrita Nandi")
+        self.assertEqual(st["by_eligibility"], {"my_year": 2, "internships": 2, "assessment": 1, "final_year": 2, "all": 4})
         code, st = self.get("/api/jobs/stats")
         self.assertEqual((st["profile"], st["kind"]), ("ayush", "swe"))
         self.assertNotIn("by_firm_tier", st)

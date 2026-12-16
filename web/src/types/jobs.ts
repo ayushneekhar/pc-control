@@ -37,6 +37,12 @@ export type OpportunityType = 'assessment_internship' | 'internship' | 'fresher'
 export type LawSourceType = 'live_posting' | 'firm_portal';
 export type LawCity = 'bengaluru' | 'mumbai' | 'pune' | 'delhi ncr' | 'remote';
 
+/** Year-of-study eligibility stage the law engine assigns to each posting. */
+export type EligibilityStage = 'current_year' | 'penultimate_assessment' | 'final_year_only' | 'fresher_pqe';
+/** `?eligibility=` board filter (law profile only). */
+export type LawEligibility = 'my_year' | 'internships' | 'assessment' | 'final_year' | 'all';
+export const LAW_ELIGIBILITIES: LawEligibility[] = ['my_year', 'internships', 'assessment', 'final_year', 'all'];
+
 export const FIRM_TIERS: FirmTier[] = ['tier1', 'tier2', 'boutique', 'inhouse'];
 export const OPPORTUNITY_TYPES: OpportunityType[] = ['assessment_internship', 'internship', 'fresher', 'inhouse'];
 
@@ -93,6 +99,10 @@ export interface JobSummary {
   prior_relationship?: string | null;
   stipend_display?: string | null;
   target_months?: string[];
+  eligibility_stage?: EligibilityStage | null;
+  /** 1 when the candidate can apply in her current year of study. */
+  eligible_for_current_year?: 0 | 1 | null;
+  eligibility_label?: string | null;
 }
 
 export interface JobResume {
@@ -155,6 +165,8 @@ export interface JobsListResponse {
   limit: number;
   offset: number;
   sort: JobSort;
+  /** Law profile only: the eligibility filter that was applied. */
+  eligibility?: LawEligibility;
 }
 
 export interface PollState {
@@ -192,6 +204,8 @@ export interface JobsStats {
   by_firm_tier?: Partial<Record<FirmTier, number>>;
   by_opportunity_type?: Partial<Record<OpportunityType, number>>;
   by_source_type?: Partial<Record<LawSourceType, number>>;
+  /** Open-board counts per eligibility filter (absent on engines without year data). */
+  by_eligibility?: Partial<Record<LawEligibility, number>>;
   profile_meta?: { subtitle?: string; [k: string]: unknown };
 }
 
@@ -253,6 +267,7 @@ export interface JobsQuery {
 /** List filters for a law profile (kind == "law"). */
 export interface LawJobsQuery {
   kind: 'law';
+  eligibility: LawEligibility;
   sourceType: 'all' | LawSourceType;
   opportunityTypes: OpportunityType[];
   firmTiers: FirmTier[];

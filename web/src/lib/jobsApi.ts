@@ -37,6 +37,7 @@ export function buildJobsListPath(
     p.set('sort', q.sort);
     p.set('limit', String(limit));
     if (q.status !== 'open') p.set('status', q.status);
+    if (q.eligibility !== 'all') p.set('eligibility', q.eligibility);
     if (q.sourceType !== 'all') p.set('source_type', q.sourceType);
     if (q.opportunityTypes.length) p.set('opportunity_type', q.opportunityTypes.join(','));
     if (q.firmTiers.length) p.set('firm_tier', q.firmTiers.join(','));

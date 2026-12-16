@@ -380,6 +380,12 @@ fun JobsScreen(
         headerBottom = {
             Column(modifier = Modifier.fillMaxWidth()) {
                 if (isLaw) {
+                    LawEligibilityRow(
+                        selected = state.selectedEligibility ?: LawEligibility.MY_YEAR,
+                        counts = state.stats?.byEligibility.orEmpty(),
+                        onSelect = viewModel::setEligibility,
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
                     LawFilterRow(
                         filters = state.filters,
                         onSetSourceType = viewModel::setSourceType,
@@ -540,6 +546,53 @@ fun JobsScreen(
             onDismiss = { pendingBlock = null },
         )
     }
+}
+
+/**
+ * Law year-of-study strip (single select): My Year (4th Yr) · Internships · Assessment / PPO ·
+ * Final Yr & Freshers · All, with open-board counts from `/stats` when the server sends them.
+ */
+@Composable
+private fun LawEligibilityRow(
+    selected: String,
+    counts: Map<String, Int>,
+    onSelect: (String) -> Unit,
+) {
+    val rowState = rememberLazyListState()
+    LazyRow(
+        state = rowState,
+        modifier = Modifier
+            .fillMaxWidth()
+            .pcHorizontalWheelScroll(rowState),
+        contentPadding = PaddingValues(horizontal = PcDimens.ScreenPad - 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        items(count = LawEligibility.OPTIONS.size, key = { "elig_${LawEligibility.OPTIONS[it].first}" }) { idx ->
+            val (value, label) = LawEligibility.OPTIONS[idx]
+            PcFilterChip(
+                label = label,
+                selected = selected == value,
+                onClick = { onSelect(value) },
+                count = counts[value],
+            )
+        }
+    }
+}
+
+/**
+ * Year-of-study badge ("4th Yr · 2028 OK", "Final Yr Only (5th Yr)"...): neutral pill, mint text
+ * only when she can apply now (accent stays sparing, no fill).
+ */
+@Composable
+private fun EligibilityPill(job: JobSummary) {
+    val label = job.eligibilityBadge ?: return
+    val colors = PcTheme.colors
+    PcPill(
+        text = label,
+        color = if (job.isEligibleNow) colors.accent else colors.textDim,
+        backgroundColor = colors.surfaceRaised,
+    )
 }
 
 /** Law filters: Source (single) · Opportunity type · Firm tier · City (single) · Status. */
@@ -817,8 +870,8 @@ private fun JobCard(
         Spacer(modifier = Modifier.height(10.dp))
         if (law) {
             StipendRow(job = job, prominent = false)
-            val hasMeta = job.opportunityLabel != null || !job.location.isNullOrBlank() ||
-                job.deadline != null || job.priorRelation != null
+            val hasMeta = job.eligibilityBadge != null || job.opportunityLabel != null ||
+                !job.location.isNullOrBlank() || job.deadline != null || job.priorRelation != null
             if (hasMeta) {
                 Spacer(modifier = Modifier.height(8.dp))
                 LawMetaRow(job = job)
@@ -902,7 +955,7 @@ private fun DeadlinePill(raw: String?) {
     PcPill(label = info.label, tone = tone, icon = Icons.Rounded.CalendarToday)
 }
 
-/** Opportunity type, location, deadline and prior-relationship chips for a law role. */
+/** Eligibility, opportunity type, location, deadline and prior-relationship chips for a law role. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun LawMetaRow(job: JobSummary, showStatus: Boolean = false) {
@@ -914,6 +967,7 @@ private fun LawMetaRow(job: JobSummary, showStatus: Boolean = false) {
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         if (showStatus && job.jobStatus != JobStatus.New) JobStatusPill(status = job.jobStatus)
+        EligibilityPill(job = job)
         job.opportunityLabel?.let { PcPill(label = it, tone = PcTone.Dim) }
         if (location != null) {
             Text(

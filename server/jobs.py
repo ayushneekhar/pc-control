@@ -115,6 +115,11 @@ LAW_SCORE_LABELS = {
     "scope_penalty": "Scope",
 }
 
+# Year-of-study eligibility (law engine): board filter vocabulary and per-job stages.
+ELIGIBILITY_FILTERS = ("my_year", "internships", "assessment", "final_year", "all")
+ELIGIBILITY_STAGES = ("current_year", "penultimate_assessment", "final_year_only", "fresher_pqe")
+STUDENT_OPPORTUNITY_TYPES = ("internship", "assessment_internship")
+
 FIRM_TIERS = ("tier1", "tier2", "boutique", "inhouse")
 OPPORTUNITY_TYPES = ("assessment_internship", "internship", "fresher", "inhouse")
 SOURCE_TYPES = ("live_posting", "firm_portal")
@@ -293,7 +298,39 @@ def present_job(
     out["prior_relationship"] = _relationship(_law_field(job, bd, "prior_relationship"))
     out["stipend_display"] = _str_or_none(_law_field(job, bd, "stipend_display"), 120)
     out["target_months"] = _str_list(_law_field(job, bd, "target_months"), 12)
+    stage = _law_field(job, bd, "eligibility_stage")
+    out["eligibility_stage"] = stage if stage in ELIGIBILITY_STAGES else None
+    now_ok = _law_field(job, bd, "eligible_for_current_year")
+    out["eligible_for_current_year"] = None if now_ok is None else (1 if now_ok else 0)
+    out["eligibility_label"] = _str_or_none(_law_field(job, bd, "eligibility_label"), 60)
     return out
+
+
+def _eligibility_param(qs: dict[str, list[str]]) -> str:
+    raw = (_q(qs, "eligibility") or "all").strip().lower().replace("-", "_")
+    if raw not in ELIGIBILITY_FILTERS:
+        raise ValueError(f"eligibility must be one of {', '.join(ELIGIBILITY_FILTERS)}")
+    return raw
+
+
+def _matches_eligibility(pj: dict[str, Any], wanted: str) -> bool:
+    """Re-apply the engine's eligibility filter on presented fields (engines without year data fall
+    back to opportunity_type: internships count as "my year", fresher / in-house as "final year")."""
+    if wanted == "all":
+        return True
+    ot = pj.get("opportunity_type")
+    if wanted == "internships":
+        return ot in STUDENT_OPPORTUNITY_TYPES
+    if wanted == "assessment":
+        return ot == "assessment_internship"
+    stage = pj.get("eligibility_stage")
+    if wanted == "my_year":
+        if pj.get("eligible_for_current_year") is not None and stage is not None:
+            return pj["eligible_for_current_year"] == 1
+        return ot in STUDENT_OPPORTUNITY_TYPES
+    if stage is None:
+        return ot not in STUDENT_OPPORTUNITY_TYPES
+    return stage in ("final_year_only", "fresher_pqe")
 
 
 def _matches_remote(job: dict[str, Any], wanted: set[str]) -> bool:
@@ -685,7 +722,9 @@ class JobsService:
         opp_types: list[str] = []
         source_type: str | None = None
         practice: list[str] = []
+        eligibility = "all"
         if self.kind == "law":
+            eligibility = _eligibility_param(qs)
             firm_tiers = _law_csv(qs, "firm_tier", FIRM_TIERS)
             opp_types = _law_csv(qs, "opportunity_type", OPPORTUNITY_TYPES)
             raw_src = _q(qs, "source_type")
@@ -704,6 +743,8 @@ class JobsService:
                 filters["source_type"] = source_type
             if practice:
                 filters["practice"] = ",".join(practice)
+            if eligibility != "all":
+                filters["eligibility"] = eligibility
 
         res = b.list_jobs(filters)
         jobs = list(res.get("jobs") or [])
@@ -711,9 +752,11 @@ class JobsService:
             jobs = [j for j in jobs if _matches_remote(j, remote)]
         if city:
             jobs = [j for j in jobs if _matches_city(j, city)]
-        if self.kind == "law" and (firm_tiers or opp_types or source_type or practice):
+        if self.kind == "law" and (firm_tiers or opp_types or source_type or practice or eligibility != "all"):
             def keep(j: dict[str, Any]) -> bool:
                 pj = present_job(j, kind="law")
+                if not _matches_eligibility(pj, eligibility):
+                    return False
                 if firm_tiers and pj["firm_tier"] not in firm_tiers:
                     return False
                 if opp_types and pj["opportunity_type"] not in opp_types:
@@ -731,7 +774,7 @@ class JobsService:
         page = jobs[offset : offset + limit]
         tailored = self._tailored_job_ids()
         out = [self._present(j, tailored) for j in page]
-        return 200, {
+        body: dict[str, Any] = {
             "available": True,
             "profile": self.profile_id,
             "kind": self.kind,
@@ -742,6 +785,9 @@ class JobsService:
             "offset": offset,
             "sort": sort,
         }
+        if self.kind == "law":
+            body["eligibility"] = eligibility
+        return 200, body
 
     def _last_poll_at(self) -> str | None:
         try:
@@ -788,6 +834,8 @@ class JobsService:
         if self.kind == "law":
             for key in ("by_firm_tier", "by_opportunity_type", "by_source_type"):
                 out[key] = _int_map(st.get(key, jobs.get(key)), canon=True)
+            by_elig = _int_map(st.get("by_eligibility"))
+            out["by_eligibility"] = {k: by_elig[k] for k in ELIGIBILITY_FILTERS if k in by_elig}
             meta = st.get("profile_meta")
             out["profile_meta"] = meta if isinstance(meta, dict) else {}
         return 200, out

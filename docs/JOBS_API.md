@@ -65,7 +65,10 @@ Law fields (always present; `null` / `[]` on SWE jobs):
   "contact_email": "internships@firm.com" | null,          // only when it is a syntactically valid address
   "prior_relationship": "Trilegal · Oct 2026" | null,      // engine dicts are flattened to one display string
   "stipend_display": "₹25k / month" | "A0 ₹15–18L" | null,
-  "target_months": ["May 2027"]
+  "target_months": ["May 2027"],
+  "eligibility_stage": "current_year" | "penultimate_assessment" | "final_year_only" | "fresher_pqe" | null,
+  "eligible_for_current_year": 1 | 0 | null,                // 1 = the candidate can apply in her current year
+  "eligibility_label": "4th Yr · 2028 OK" | "4th Yr → 2027 Assessment" | "Final Yr Only (5th Yr)" | "Graduates / Freshers" | null
 ```
 Engine values are normalised (`"Tier 1"`/`"tier_1"` → `tier1`, `"in-house"` → `inhouse`, `"A0"` → `fresher`, `"live"` → `live_posting`, `"portal"` → `firm_portal`).
 
@@ -83,7 +86,10 @@ yoe_adjustment "Eligibility fit"; `min`/`max` widen to include the value.
   - `city` aliases: `bengaluru`/`bangalore`, `mumbai`/`bombay`, `delhi ncr` (= Delhi, Gurugram/Gurgaon, Noida), `remote`.
   - Law-only filters (ignored for `ayush`; 400 on unknown values): `firm_tier` CSV of `tier1,tier2,boutique,inhouse`;
     `opportunity_type` CSV of `assessment_internship,internship,fresher,inhouse`; `source_type` `live_posting|firm_portal|all`;
-    `practice` CSV of substrings matched against `practice_areas`, `matched_skills` and `title`.
+    `practice` CSV of substrings matched against `practice_areas`, `matched_skills` and `title`;
+    `eligibility` one of `my_year` (eligible_for_current_year = 1), `internships` (internship + assessment_internship),
+    `assessment` (assessment_internship), `final_year` (stage final_year_only / fresher_pqe), `all` (default).
+    Law responses echo `"eligibility": "<value>"`.
   - For `amrita`, `comp_aligned` defaults to `false` (no SWE comp floor hides law roles); pass `comp_aligned=true` to opt in.
   - Response: `{ "available": true, "profile": "ayush", "kind": "swe", "jobs": [JobSummary], "count": 25, "total": 107, "limit": 50, "offset": 0, "sort": "score" }`
 - `GET /pc/api/jobs/stats` →
@@ -97,7 +103,9 @@ yoe_adjustment "Eligibility fit"; `min`/`max` widen to include the value.
     "poll": PollState }
   ```
   Law adds `"by_firm_tier": {"tier1": 12, ...}`, `"by_opportunity_type": {"internship": 9, ...}`,
-  `"by_source_type": {"live_posting": 30, "firm_portal": 14}` (keys normalised as above) and `"profile_meta": {...}`.
+  `"by_source_type": {"live_posting": 30, "firm_portal": 14}` (keys normalised as above),
+  `"by_eligibility": {"my_year": 150, "internships": 165, "assessment": 19, "final_year": 84, "all": 234}`
+  (deduped open-board counts per `eligibility` filter; `{}` from engines without year data) and `"profile_meta": {...}`.
 - `GET /pc/api/jobs/{id}` → JobSummary fields + `"profile"`, `"kind"`, `"jd_text": "..."` (plain text, may contain newlines / bullet glyphs),
   `"similar_reqs": [{id,title,location,remote_type,apply_url,fit_score,status}]`,
   `"resumes": [{id, page_count, tailor_notes, created_at, pdf_url, pdf_name}]` (newest first),

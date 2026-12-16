@@ -150,6 +150,10 @@ data class JobSummary(
     @SerialName("prior_relationship") val priorRelationship: String? = null,
     @SerialName("stipend_display") val stipendDisplay: String? = null,
     @SerialName("target_months") val targetMonths: List<String>? = null,
+    // Year-of-study eligibility (law engine; null on SWE jobs and older servers).
+    @SerialName("eligibility_stage") val eligibilityStage: String? = null,
+    @SerialName("eligible_for_current_year") val eligibleForCurrentYear: Int? = null,
+    @SerialName("eligibility_label") val eligibilityLabel: String? = null,
 ) {
     val displayCompany: String
         get() = companyName?.takeIf { it.isNotBlank() } ?: companyDomain?.takeIf { it.isNotBlank() } ?: "Unknown company"
@@ -178,6 +182,12 @@ data class JobSummary(
     val priorRelation: String? get() = priorRelationship?.trim()?.takeIf { it.isNotEmpty() }
     val deadline: String? get() = applicationDeadline?.trim()?.takeIf { it.isNotEmpty() }
 
+    /** Badge text such as "4th Yr · 2028 OK" or "Graduates / Freshers"; null when the server sent none. */
+    val eligibilityBadge: String? get() = eligibilityLabel?.trim()?.takeIf { it.isNotEmpty() }
+
+    /** True when the candidate can apply in her current year of study. */
+    val isEligibleNow: Boolean get() = eligibleForCurrentYear == 1
+
     /** Stipend / A0 text for law roles, falling back to the generic salary line. */
     val stipendText: String?
         get() = stipendDisplay?.trim()?.takeIf { it.isNotEmpty() } ?: salaryDisplay?.trim()?.takeIf { it.isNotEmpty() }
@@ -195,6 +205,8 @@ data class JobsListResponse(
     val sort: String? = null,
     val profile: String? = null,
     val kind: String? = null,
+    /** Law profile only: the eligibility filter the server applied. */
+    val eligibility: String? = null,
 )
 
 @Immutable
@@ -228,6 +240,8 @@ data class JobsStats(
     @SerialName("by_firm_tier") val byFirmTier: Map<String, Int>? = null,
     @SerialName("by_opportunity_type") val byOpportunityType: Map<String, Int>? = null,
     @SerialName("by_source_type") val bySourceType: Map<String, Int>? = null,
+    /** Open-board counts keyed by [LawEligibility] wire value (law profile only). */
+    @SerialName("by_eligibility") val byEligibility: Map<String, Int>? = null,
     @SerialName("profile_meta") val profileMeta: JsonObject? = null,
 )
 
@@ -361,6 +375,24 @@ object LawSourceType {
     const val FIRM_PORTAL = "firm_portal"
 }
 
+/** `?eligibility=` year-of-study filter for the law board (Amrita is a 4th-year student). */
+object LawEligibility {
+    const val MY_YEAR = "my_year"
+    const val INTERNSHIPS = "internships"
+    const val ASSESSMENT = "assessment"
+    const val FINAL_YEAR = "final_year"
+    const val ALL = "all"
+
+    /** Wire value to chip label, in display order. */
+    val OPTIONS: List<Pair<String, String>> = listOf(
+        MY_YEAR to "My Year (4th Yr)",
+        INTERNSHIPS to "Internships",
+        ASSESSMENT to "Assessment / PPO",
+        FINAL_YEAR to "Final Yr & Freshers",
+        ALL to "All",
+    )
+}
+
 /** City filter values accepted by the server for the law profile. */
 object LawCity {
     val ALL: List<Pair<String, String>> = listOf(
@@ -375,7 +407,8 @@ object LawCity {
 /**
  * Filter chips on the Jobs list. [profile] is part of the filters so a response for another
  * profile is dropped like any other stale response. SWE-only: [compAligned], [remote],
- * [bengaluru]. Law-only: [sourceType] (null = all), [opportunityTypes], [firmTiers], [lawCity].
+ * [bengaluru]. Law-only: [eligibility] ([LawEligibility] wire value; null on SWE),
+ * [sourceType] (null = all), [opportunityTypes], [firmTiers], [lawCity].
  */
 @Immutable
 data class JobsFilters(
@@ -389,17 +422,26 @@ data class JobsFilters(
     val opportunityTypes: Set<String> = emptySet(),
     val firmTiers: Set<String> = emptySet(),
     val lawCity: String? = null,
+    val eligibility: String? = null,
 ) {
     val hasLawFilters: Boolean
-        get() = sourceType != null || opportunityTypes.isNotEmpty() || firmTiers.isNotEmpty() || lawCity != null
+        get() = sourceType != null || opportunityTypes.isNotEmpty() || firmTiers.isNotEmpty() || lawCity != null ||
+            (eligibility != null && eligibility != LawEligibility.MY_YEAR)
 
     /** True when any chip beyond the profile defaults narrows the list. */
     val isNarrowed: Boolean get() = remote || bengaluru || saved || applied || hasLawFilters
 
     companion object {
-        /** Default filters for a profile: SWE keeps the comp floor on; law turns it off. */
+        /**
+         * Default filters for a profile: SWE keeps the comp floor on and has no year filter; law turns
+         * the comp floor off and opens on [LawEligibility.MY_YEAR].
+         */
         fun defaultsFor(profile: String, isLaw: Boolean): JobsFilters =
-            if (isLaw) JobsFilters(compAligned = false, profile = profile) else JobsFilters(profile = profile)
+            if (isLaw) {
+                JobsFilters(compAligned = false, profile = profile, eligibility = LawEligibility.MY_YEAR)
+            } else {
+                JobsFilters(profile = profile)
+            }
     }
 }
 
@@ -425,6 +467,8 @@ fun buildJobsListPath(filters: JobsFilters, limit: Int = 100): String {
             if (filters.applied) add(JobStatus.Applied.wire)
         }
         if (statuses.isNotEmpty()) add("status=${statuses.joinToString(",")}")
+        val eligibility = filters.eligibility
+        if (eligibility != null && eligibility != LawEligibility.ALL) add("eligibility=$eligibility")
         filters.sourceType?.let { add("source_type=$it") }
         if (filters.opportunityTypes.isNotEmpty()) {
             add("opportunity_type=" + LawOpportunityType.ALL.filter { it in filters.opportunityTypes }.joinToString(","))

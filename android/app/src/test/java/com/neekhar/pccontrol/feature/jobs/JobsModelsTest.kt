@@ -133,8 +133,9 @@ class JobsModelsTest {
         val defaults = JobsFilters.defaultsFor(profile = JobsProfileIds.AMRITA, isLaw = true)
         assertFalse(defaults.compAligned)
         assertFalse(defaults.isNarrowed)
+        assertEquals(LawEligibility.MY_YEAR, defaults.eligibility)
         assertEquals(
-            "/pc/api/jobs?profile=amrita&comp_aligned=false&dedupe=true&sort=score&limit=100",
+            "/pc/api/jobs?profile=amrita&comp_aligned=false&dedupe=true&sort=score&limit=100&eligibility=my_year",
             buildJobsListPath(defaults),
         )
         val narrowed = defaults.copy(
@@ -147,10 +148,78 @@ class JobsModelsTest {
         assertTrue(narrowed.isNarrowed)
         assertEquals(
             "/pc/api/jobs?profile=amrita&comp_aligned=false&dedupe=true&sort=score&limit=100&status=saved" +
-                "&source_type=firm_portal&opportunity_type=assessment_internship,fresher&firm_tier=tier1,boutique&city=delhi%20ncr",
+                "&eligibility=my_year&source_type=firm_portal&opportunity_type=assessment_internship,fresher&firm_tier=tier1,boutique&city=delhi%20ncr",
             buildJobsListPath(narrowed),
         )
         assertTrue(JobsFilters.defaultsFor(profile = JobsProfileIds.AYUSH, isLaw = false).compAligned)
+    }
+
+    @Test
+    fun lawEligibilityFilterPath() {
+        val defaults = JobsFilters.defaultsFor(profile = JobsProfileIds.AMRITA, isLaw = true)
+        // "All" sends no eligibility param, but differs from the My Year default.
+        val all = defaults.copy(eligibility = LawEligibility.ALL)
+        assertEquals(
+            "/pc/api/jobs?profile=amrita&comp_aligned=false&dedupe=true&sort=score&limit=100",
+            buildJobsListPath(all),
+        )
+        assertTrue(all.isNarrowed)
+        val finalYear = defaults.copy(eligibility = LawEligibility.FINAL_YEAR)
+        assertTrue(buildJobsListPath(finalYear).endsWith("&eligibility=final_year"))
+        assertEquals(
+            listOf("my_year", "internships", "assessment", "final_year", "all"),
+            LawEligibility.OPTIONS.map { it.first },
+        )
+        assertEquals("My Year (4th Yr)", LawEligibility.OPTIONS.first().second)
+        // SWE never carries a year filter.
+        val swe = JobsFilters.defaultsFor(profile = JobsProfileIds.AYUSH, isLaw = false)
+        assertNull(swe.eligibility)
+        assertFalse(buildJobsListPath(swe).contains("eligibility"))
+    }
+
+    @Test
+    fun decodesEligibilityFieldsAndCounts() {
+        val body = sampleJob.trimEnd().removeSuffix("}") + """,
+          "eligibility_stage": "penultimate_assessment", "eligible_for_current_year": 1,
+          "eligibility_label": "4th Yr → 2027 Assessment"
+        }"""
+        val job = json.decodeFromString(JobSummary.serializer(), body)
+        assertEquals("penultimate_assessment", job.eligibilityStage)
+        assertTrue(job.isEligibleNow)
+        assertEquals("4th Yr → 2027 Assessment", job.eligibilityBadge)
+
+        val grad = json.decodeFromString(
+            JobSummary.serializer(),
+            sampleJob.trimEnd().removeSuffix("}") + """,
+              "eligibility_stage": "fresher_pqe", "eligible_for_current_year": 0, "eligibility_label": "Graduates / Freshers"
+            }""",
+        )
+        assertFalse(grad.isEligibleNow)
+
+        // Old payloads and SWE rows (absent or explicit nulls) decode with safe defaults.
+        val old = json.decodeFromString(JobSummary.serializer(), sampleJob)
+        assertNull(old.eligibilityStage)
+        assertNull(old.eligibilityBadge)
+        assertFalse(old.isEligibleNow)
+        val nulls = json.decodeFromString(
+            JobSummary.serializer(),
+            sampleJob.trimEnd().removeSuffix("}") + """,
+              "eligibility_stage": null, "eligible_for_current_year": null, "eligibility_label": "  "
+            }""",
+        )
+        assertNull(nulls.eligibilityBadge)
+        assertFalse(nulls.isEligibleNow)
+
+        val stats = json.decodeFromString(
+            JobsStats.serializer(),
+            """{"available": true, "by_eligibility": {"my_year": 150, "internships": 165, "assessment": 19, "final_year": 84, "all": 234}}""",
+        )
+        assertEquals(150, stats.byEligibility?.get(LawEligibility.MY_YEAR))
+        val list = json.decodeFromString(
+            JobsListResponse.serializer(),
+            """{"available": true, "jobs": [], "count": 0, "total": 0, "eligibility": "my_year"}""",
+        )
+        assertEquals("my_year", list.eligibility)
     }
 
     @Test

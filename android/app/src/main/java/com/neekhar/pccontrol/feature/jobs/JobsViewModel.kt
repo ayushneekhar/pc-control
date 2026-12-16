@@ -77,6 +77,9 @@ data class JobsUiState(
     /** True when the active profile is a law engine (Amrita). */
     val isLaw: Boolean get() = activeProfile.isLaw
 
+    /** Year-of-study filter: [LawEligibility.MY_YEAR] by default on the law board, null on SWE. */
+    val selectedEligibility: String? get() = if (isLaw) filters.eligibility else null
+
     /** Selected job: full detail when loaded, else the list row as an instant seed. */
     val selectedSummary: JobSummary?
         get() {
@@ -273,6 +276,14 @@ class JobsViewModel(
     }
     fun toggleFirmTier(tier: String) = updateFilters {
         it.copy(firmTiers = if (tier in it.firmTiers) it.firmTiers - tier else it.firmTiers + tier)
+    }
+
+    /** Law year-of-study filter (single select, one of [LawEligibility.OPTIONS]). Ignored on SWE. */
+    fun setEligibility(eligibility: String) {
+        if (!_uiState.value.isLaw) return
+        if (LawEligibility.OPTIONS.none { it.first == eligibility }) return
+        if (_uiState.value.filters.eligibility == eligibility) return
+        updateFilters { it.copy(eligibility = eligibility) }
     }
 
     /** Single-select law city: tapping the active city clears it. */

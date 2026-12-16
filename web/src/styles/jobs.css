@@ -1203,3 +1203,38 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* Law year-of-study filter + badge */
+.jobs-elig-bar {
+  margin-bottom: 10px;
+}
+
+.jobs-elig-bar .chip {
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.chip-count {
+  font-size: 11px;
+  color: var(--text-faint);
+  font-weight: 500;
+}
+
+.chip.chip-selected .chip-count {
+  color: var(--text-dim);
+}
+
+.law-badge-elig {
+  background: transparent;
+  color: var(--text-dim);
+  box-shadow: inset 0 0 0 1px var(--hairline);
+  font-variant-numeric: tabular-nums;
+}
+
+.law-badge-elig-ok {
+  color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent-soft);
+}

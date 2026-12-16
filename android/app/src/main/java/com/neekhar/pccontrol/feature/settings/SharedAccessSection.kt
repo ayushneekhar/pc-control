@@ -430,7 +430,7 @@ internal fun SharedAccessSection(
             onShare = { text ->
                 runCatching {
                     val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                        type = "text/plain"
+                        this.type = "text/plain"
                         putExtra(Intent.EXTRA_TEXT, text)
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }

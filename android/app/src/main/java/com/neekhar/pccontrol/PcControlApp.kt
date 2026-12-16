@@ -39,6 +39,7 @@ import com.neekhar.pccontrol.core.platform.RootDecision
 import com.neekhar.pccontrol.core.platform.RootSignOutcome
 import com.neekhar.pccontrol.core.storage.AppPrefs
 import com.neekhar.pccontrol.core.storage.LocalCache
+import com.neekhar.pccontrol.feature.auth.AuthSessionManager
 import com.neekhar.pccontrol.feature.cams.CamsRepository
 import com.neekhar.pccontrol.feature.cams.WebRtcRuntime
 import com.neekhar.pccontrol.feature.chat.ChatRepository
@@ -94,6 +95,12 @@ class AppContainer(
         transportManager = transportManager,
     )
     val cache: LocalCache = LocalCache(appContext, apiClient.json)
+    val authSessionManager: AuthSessionManager = AuthSessionManager(
+        api = apiClient,
+        prefs = prefs,
+        cache = cache,
+        appScope = appScope,
+    )
 
     // Platform services
     val biometricSigner: BiometricSigner = BiometricSigner
@@ -181,6 +188,7 @@ class AppContainer(
     init {
         installPlatformPrefHooks()
         syncPrefsToPlatformStorage()
+        authSessionManager.start()
         pushManager.onTokenRefreshed = { token ->
             appScope.launch(Dispatchers.IO) {
                 runCatching { prefs.setPushStatus(token, null) }
@@ -194,7 +202,7 @@ class AppContainer(
             apiClient.resolveApiTarget().let { it.baseUrl to it.headers }
         }
         PlatformPrefs.apiUrlProvider = { prefs.current.value.apiUrl }
-        PlatformPrefs.apiTokenProvider = { prefs.current.value.apiToken }
+        PlatformPrefs.apiTokenProvider = { prefs.current.value.activeBearerToken }
         PlatformPrefs.cfAccessClientIdProvider = { prefs.current.value.cfAccessClientId }
         PlatformPrefs.cfAccessClientSecretProvider = { prefs.current.value.cfAccessClientSecret }
         PlatformPrefs.chatBaseUrlProvider = { apiClient.apiBaseUrl }
@@ -214,7 +222,7 @@ class AppContainer(
                 PlatformPrefs.setPublicApiConfig(
                     ctx = appContext,
                     apiUrl = snap.apiUrl,
-                    apiToken = snap.apiToken,
+                    apiToken = snap.activeBearerToken,
                     cfAccessClientId = snap.cfAccessClientId,
                     cfAccessClientSecret = snap.cfAccessClientSecret,
                 )
@@ -247,14 +255,16 @@ class AppContainer(
         notifier.ensureChannels(appContext)
         appScope.launch(Dispatchers.IO) {
             runCatching {
-                prefs.awaitLoaded()
-                crashReporter.uploadPending(appContext, apiClient.okHttpClient)
+                val snap = prefs.awaitLoaded()
+                if (!snap.isMemberSession) {
+                    crashReporter.uploadPending(appContext, apiClient.okHttpClient)
+                }
             }
         }
         appScope.launch(Dispatchers.IO) {
             runCatching {
-                prefs.awaitLoaded()
-                if (pushManager.isFirebaseAvailable(appContext)) {
+                val snap = prefs.awaitLoaded()
+                if (!snap.isMemberSession && pushManager.isFirebaseAvailable(appContext)) {
                     val result = pushManager.register(appContext, apiClient.okHttpClient)
                     syncPushResultToPrefs(result)
                 }

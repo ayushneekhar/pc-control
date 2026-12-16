@@ -77,6 +77,7 @@ data class RootUiState(
 class RootViewModel(
     private val api: PcApiClient,
     private val signer: RootSignerBridge,
+    autoLoad: Boolean = true,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(RootUiState())
@@ -98,8 +99,10 @@ class RootViewModel(
     private var screenVisible: Boolean = false
 
     init {
-        viewModelScope.launch {
-            refreshEnrollmentStateAsync()
+        if (autoLoad) {
+            viewModelScope.launch {
+                refreshEnrollmentStateAsync()
+            }
         }
     }
 

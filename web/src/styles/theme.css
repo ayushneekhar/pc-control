@@ -182,11 +182,21 @@ input[type="range"] {
 }
 
 /* Mobile bottom navigation */
-.bottom-nav {
+.bottom-nav,
+.mobile-account-bar {
   display: none;
 }
 
 @media (max-width: 767px) {
+  .mobile-account-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 0 12px;
+    margin-bottom: 12px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
   .sidebar {
     display: none;
   }
@@ -210,7 +220,8 @@ input[type="range"] {
     background: var(--bg);
     border-top: 1px solid var(--border-subtle);
     display: grid;
-    grid-template-columns: repeat(5, 1fr);
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
     align-items: center;
     z-index: 50;
   }

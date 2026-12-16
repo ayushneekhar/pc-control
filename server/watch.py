@@ -9,6 +9,7 @@ slow or offline upstream never breaks the Watch experience.
 """
 
 import concurrent.futures
+import contextvars
 import ipaddress
 import socket
 import json
@@ -24,11 +25,22 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+try:
+    import auth_users as _auth_users_mod
+except ImportError:  # pragma: no cover
+    _auth_users_mod = None
+
 import http_pool as _http_pool
 import subsync as _subsync_mod
 
 _select_media_source = _subsync_mod.select_media_source
 _get_media_streams = _subsync_mod.get_media_streams
+
+
+def _submit_ctx(pool, fn, *args, **kwargs):
+    """Submit fn to a ThreadPoolExecutor while preserving the caller's contextvars.Context."""
+    ctx = contextvars.copy_context()
+    return pool.submit(ctx.run, fn, *args, **kwargs)
 
 
 TICKS_PER_SEC = 10_000_000
@@ -585,7 +597,13 @@ def _watchlist_key(media_type, tmdb_id):
 
 
 class WatchlistStore:
-    """Thread-safe JSON persistence for My List / Watchlist items."""
+    """Thread-safe per-user JSON persistence for My List / Watchlist items.
+
+    Schema: `{"users": {"ayush": [...], "amrita": [...]}}`.
+    Seamlessly migrates legacy flat `{"items": [...]}` payloads under `"ayush"`.
+    """
+
+    DEFAULT_USER = "ayush"
 
     def __init__(self, path=None):
         home = os.path.expanduser("~")
@@ -595,20 +613,49 @@ class WatchlistStore:
         )
         self._lock = threading.Lock()
 
-    def _read_locked(self):
+    @classmethod
+    def _resolve_user(cls, user=None):
+        if user is not None and str(user).strip():
+            return str(user).strip().lower()
+        if _auth_users_mod is not None:
+            return str(_auth_users_mod.get_active_jellyfin_user(cls.DEFAULT_USER) or cls.DEFAULT_USER).strip().lower() or cls.DEFAULT_USER
+        return cls.DEFAULT_USER
+
+    @staticmethod
+    def _clean_items(raw_items):
+        if not isinstance(raw_items, list):
+            return []
+        return [x for x in raw_items if isinstance(x, dict) and _safe_int(x.get("id"))]
+
+    def _read_all_locked(self):
         try:
             with open(self.path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            items = data.get("items") if isinstance(data, dict) else []
-            return [x for x in items if isinstance(x, dict) and _safe_int(x.get("id"))]
         except (FileNotFoundError, ValueError, OSError):
-            return []
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        if isinstance(data.get("users"), dict):
+            out = {}
+            for uname, raw_list in data["users"].items():
+                key = str(uname or "").strip().lower()
+                if key:
+                    out[key] = self._clean_items(raw_list)
+            return out
+        # Legacy flat schema migration: migrate top-level `items` under "ayush"
+        legacy_items = self._clean_items(data.get("items"))
+        return {self.DEFAULT_USER: legacy_items} if legacy_items else {}
 
-    def _write_locked(self, items):
+    def _read_locked(self, user=None):
+        ukey = self._resolve_user(user)
+        by_user = self._read_all_locked()
+        return list(by_user.get(ukey, ()))
+
+    def _write_all_locked(self, by_user):
         parent = os.path.dirname(self.path)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        payload = json.dumps({"items": items}, ensure_ascii=False, indent=2).encode("utf-8")
+        payload = json.dumps({"users": by_user}, ensure_ascii=False, indent=2).encode("utf-8")
         fd, tmp_path = tempfile.mkstemp(prefix=".watchlist.", suffix=".tmp", dir=parent or None)
         try:
             with os.fdopen(fd, "wb") as f:
@@ -623,31 +670,33 @@ class WatchlistStore:
                 pass
             raise
 
-    def list_items(self):
+    def list_items(self, user=None):
         with self._lock:
-            items = self._read_locked()
+            items = self._read_locked(user=user)
         items.sort(key=lambda x: int(x.get("addedAt") or 0), reverse=True)
         return items
 
-    def id_set(self):
+    def id_set(self, user=None):
         with self._lock:
-            items = self._read_locked()
+            items = self._read_locked(user=user)
         return {_watchlist_key(x.get("mediaType"), x["id"]) for x in items}
 
-    def contains(self, media_type, tmdb_id):
+    def contains(self, media_type, tmdb_id, user=None):
         mt = "tv" if str(media_type or "").strip().lower() == "tv" else "movie"
         tid = _safe_int(tmdb_id)
         if not tid or tid <= 0:
             return False
-        return _watchlist_key(mt, tid) in self.id_set()
+        return _watchlist_key(mt, tid) in self.id_set(user=user)
 
-    def mutate(self, tmdb_id, media_type, action="toggle", meta=None):
+    def mutate(self, tmdb_id, media_type, action="toggle", meta=None, user=None):
         mt = "tv" if str(media_type).strip().lower() == "tv" else "movie"
         key = _watchlist_key(mt, tmdb_id)
         meta = meta if isinstance(meta, dict) else {}
+        ukey = self._resolve_user(user)
 
         with self._lock:
-            items = self._read_locked()
+            by_user = self._read_all_locked()
+            items = list(by_user.get(ukey, ()))
             existing_idx = next(
                 (i for i, x in enumerate(items) if _watchlist_key(x.get("mediaType"), x["id"]) == key),
                 None,
@@ -657,7 +706,8 @@ class WatchlistStore:
             if action == "remove" or (action == "toggle" and in_list):
                 if existing_idx is not None:
                     items.pop(existing_idx)
-                    self._write_locked(items)
+                    by_user[ukey] = items
+                    self._write_all_locked(by_user)
                 new_state = False
             else:
                 entry = {
@@ -680,7 +730,8 @@ class WatchlistStore:
                     items[existing_idx] = entry
                 else:
                     items.insert(0, entry)
-                self._write_locked(items)
+                by_user[ukey] = items
+                self._write_all_locked(by_user)
                 new_state = True
 
             ids = sorted({_watchlist_key(x.get("mediaType"), x["id"]) for x in items})
@@ -744,27 +795,67 @@ class WatchService:
 
         self._lock = threading.Lock()
         self._syncplay_lock = threading.Lock()
-        self._user_id_cache = (0.0, None)
-        self._user_name_cache = None
+        self._user_id_cache: dict[str, tuple[float, str]] = {}
+        self._user_name_cache: dict[str, str] = {}
         self._transcoder_health_cache = (0.0, False)
-        self._home_cache = (0.0, None)
-        self._home_inflight_event = None
+        self._home_caches: dict[str, tuple[float, dict]] = {}
+        self._home_inflight_events: dict[str, threading.Event] = {}
         self._rails_cache = (0.0, None)  # (ts, raw_rails_list)
         self._rails_inflight_event = None
         self._rails_swr_running = False
-        self._library_index_cache = (0.0, None)
+        self._library_index_caches: dict[str, tuple[float, dict]] = {}
         self._genres_cache = {}  # "movie"|"tv" -> (ts, list)
         self._segments_cache = {}  # (jf_base_url, item_id) -> (ts, list)
         self._tv_meta_cache = {}  # (jf_base_url, item_id, series_id) -> (ts, dict)
         self._item_update_waiters = {}  # norm_item_id | "*" -> set[threading.Event]
-        self._userdata_last_write = {}  # item_id -> (ts, pos_ticks)
+        self._userdata_last_write = {}  # (user_key, item_id) -> (ts, pos_ticks)
 
-    def invalidate_caches(self, clear_library=False, clear_segments=False):
+    def _active_user_key(self):
+        return str(self._preferred_user_fn() or "ayush").strip().lower() or "ayush"
+
+    def _jf_user_name(self, user_key=None):
+        ukey = user_key or self._active_user_key()
         with self._lock:
-            self._home_cache = (0.0, None)
-            if clear_library:
-                self._library_index_cache = (0.0, None)
-                self._tv_meta_cache.clear()
+            cached = self._user_name_cache.get(ukey)
+        return cached or ukey
+
+    @property
+    def _home_cache(self):
+        return self._home_caches.get(self._active_user_key(), (0.0, None))
+
+    @_home_cache.setter
+    def _home_cache(self, val):
+        ukey = self._active_user_key()
+        if not val or (isinstance(val, tuple) and len(val) == 2 and val[1] is None):
+            self._home_caches.pop(ukey, None)
+        else:
+            self._home_caches[ukey] = val
+
+    @property
+    def _library_index_cache(self):
+        return self._library_index_caches.get(self._active_user_key(), (0.0, None))
+
+    @_library_index_cache.setter
+    def _library_index_cache(self, val):
+        ukey = self._active_user_key()
+        if not val or (isinstance(val, tuple) and len(val) == 2 and val[1] is None):
+            self._library_index_caches.pop(ukey, None)
+        else:
+            self._library_index_caches[ukey] = val
+
+    def invalidate_caches(self, clear_library=False, clear_segments=False, user=None):
+        with self._lock:
+            if user is not None:
+                ukey = str(user).strip().lower() or "ayush"
+                self._home_caches.pop(ukey, None)
+                if clear_library:
+                    self._library_index_caches.pop(ukey, None)
+                    self._tv_meta_cache.clear()
+            else:
+                self._home_caches.clear()
+                if clear_library:
+                    self._library_index_caches.clear()
+                    self._tv_meta_cache.clear()
             if clear_segments:
                 self._segments_cache.clear()
                 self._tv_meta_cache.clear()
@@ -1013,8 +1104,9 @@ class WatchService:
         eff_series_id = norm_series or normalize_jf_id(item.get("SeriesId"))
         tmdb_id = None
         if item_type == "episode" and eff_series_id:
+            ukey = self._active_user_key()
             with self._lock:
-                lib_ts, lib_idx = self._library_index_cache
+                lib_ts, lib_idx = self._library_index_caches.get(ukey, (0.0, None))
                 if lib_idx and isinstance(lib_idx.get("series_tmdb"), dict):
                     tmdb_id = lib_idx["series_tmdb"].get(eff_series_id)
             if not tmdb_id and eff_uid:
@@ -1081,15 +1173,17 @@ class WatchService:
         return self._jf_request("GET", path, timeout=timeout)
 
     def _jf_user_id(self, timeout=6):
+        pref = self._active_user_key()
         now = time.time()
         with self._lock:
-            ts, cached = self._user_id_cache
-            if cached and (now - ts) < USER_ID_CACHE_TTL_SEC:
-                return cached
+            entry = self._user_id_cache.get(pref)
+            if entry is not None:
+                ts, cached = entry
+                if cached and (now - ts) < USER_ID_CACHE_TTL_SEC:
+                    return cached
         users = self._jf_get("/Users", timeout=timeout)
         if not isinstance(users, list) or not users:
             raise ValueError("No Jellyfin users found")
-        pref = str(self._preferred_user_fn() or "ayush").strip().lower()
         chosen = None
         chosen_name = None
         for u in users:
@@ -1106,8 +1200,8 @@ class WatchService:
         if not chosen:
             raise ValueError("No valid Jellyfin user ID")
         with self._lock:
-            self._user_id_cache = (time.time(), chosen)
-            self._user_name_cache = chosen_name
+            self._user_id_cache[pref] = (time.time(), chosen)
+            self._user_name_cache[pref] = chosen_name
         return chosen
 
     def _seerr_get(self, path, timeout=8):
@@ -1115,10 +1209,11 @@ class WatchService:
 
     def _library_index(self, force_refresh=False):
         """Returns dict: by_tmdb {(mediaType, tmdbId): jfId}, series_tmdb {jfSeriesId: tmdbId}, has_logo set, total int."""
+        ukey = self._active_user_key()
         now = time.time()
         if not force_refresh:
             with self._lock:
-                ts, cached = self._library_index_cache
+                ts, cached = self._library_index_caches.get(ukey, (0.0, None))
                 if cached is not None and (now - ts) < LIBRARY_INDEX_TTL_SEC:
                     return cached
 
@@ -1160,7 +1255,7 @@ class WatchService:
             "total": int(data.get("TotalRecordCount") or len(items or [])),
         }
         with self._lock:
-            self._library_index_cache = (time.time(), index)
+            self._library_index_caches[ukey] = (time.time(), index)
         return index
 
     def _get_genres(self, media_type):
@@ -1950,8 +2045,8 @@ class WatchService:
                 return ep, True
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                f_series = pool.submit(_fetch_series_meta)
-                f_ep = pool.submit(_fetch_tv_episode)
+                f_series = _submit_ctx(pool, _fetch_series_meta)
+                f_ep = _submit_ctx(pool, _fetch_tv_episode)
                 series_meta = f_series.result()
                 try:
                     ep, is_resume_or_nextup = f_ep.result()
@@ -2002,34 +2097,36 @@ class WatchService:
 
     def home(self, force_refresh=False):
         """GET /pc/api/watch/home"""
+        user_key = self._active_user_key()
         now = time.time()
         wait_event = None
         my_event = None
         if not force_refresh:
             with self._lock:
-                ts, cached = self._home_cache
+                ts, cached = self._home_caches.get(user_key, (0.0, None))
                 if cached is not None and (now - ts) < HOME_CACHE_TTL_SEC:
                     return 200, cached
-                if self._home_inflight_event is not None:
-                    wait_event = self._home_inflight_event
+                existing_ev = self._home_inflight_events.get(user_key)
+                if existing_ev is not None:
+                    wait_event = existing_ev
                 else:
                     my_event = threading.Event()
-                    self._home_inflight_event = my_event
+                    self._home_inflight_events[user_key] = my_event
 
             if wait_event is not None:
                 wait_event.wait(timeout=12.0)
                 with self._lock:
-                    ts, cached = self._home_cache
+                    ts, cached = self._home_caches.get(user_key, (0.0, None))
                     if cached is not None and (time.time() - ts) < HOME_CACHE_TTL_SEC:
                         return 200, cached
                 # Leader failed or timed out; fall through and compute ourselves
                 with self._lock:
-                    if self._home_inflight_event is None:
+                    if user_key not in self._home_inflight_events:
                         my_event = threading.Event()
-                        self._home_inflight_event = my_event
+                        self._home_inflight_events[user_key] = my_event
 
         try:
-            watchlist_ids = self.watchlist.id_set()
+            watchlist_ids = self.watchlist.id_set(user=user_key)
             degraded = []
 
             # Step 1: fetch Jellyfin user + library index (fast, ~15-30ms) so rails & continueWatching can enrich accurately
@@ -2076,13 +2173,13 @@ class WatchService:
             rails_by_idx = {}
 
             pool = _http_pool.SHARED_EXECUTOR
-            f_cw = pool.submit(self._fetch_continue_watching, uid, lib_index["series_tmdb"]) if uid else None
-            f_latest = pool.submit(self._fetch_recently_added, uid, watchlist_ids) if uid else None
-            f_dl = pool.submit(self._fetch_active_downloads)
+            f_cw = _submit_ctx(pool, self._fetch_continue_watching, uid, lib_index["series_tmdb"]) if uid else None
+            f_latest = _submit_ctx(pool, self._fetch_recently_added, uid, watchlist_ids) if uid else None
+            f_dl = _submit_ctx(pool, self._fetch_active_downloads)
             rail_futures = None
             if need_sync_rails and rails_wait_event is None:
                 rail_futures = {
-                    idx: pool.submit(self._fetch_rail_raw, spec)
+                    idx: _submit_ctx(pool, self._fetch_rail_raw, spec)
                     for idx, spec in enumerate(HOME_RAIL_SPECS)
                 }
 
@@ -2144,13 +2241,13 @@ class WatchService:
                 "degraded": degraded,
             }
             with self._lock:
-                self._home_cache = (time.time(), payload)
+                self._home_caches[user_key] = (time.time(), payload)
             return 200, payload
         finally:
             if my_event is not None:
                 with self._lock:
-                    if self._home_inflight_event is my_event:
-                        self._home_inflight_event = None
+                    if self._home_inflight_events.get(user_key) is my_event:
+                        self._home_inflight_events.pop(user_key, None)
                     my_event.set()
 
     def discover(self, category="all", media_type=None, genre_id=None, network_id=None, page=1, sort=None):
@@ -2166,7 +2263,7 @@ class WatchService:
         nid = _safe_int(network_id)
         sort_key = str(sort or "").strip().lower()
 
-        watchlist_ids = self.watchlist.id_set()
+        watchlist_ids = self.watchlist.id_set(user=self._active_user_key())
         try:
             lib_index = self._library_index()
         except Exception:
@@ -2354,7 +2451,7 @@ class WatchService:
         }
 
     def _discover_watchlist(self, lib_index, watchlist_ids):
-        saved = self.watchlist.list_items()
+        saved = self.watchlist.list_items(user=self._active_user_key())
         items = []
         for entry in saved:
             tid = _safe_int(entry.get("id"))
@@ -2388,7 +2485,7 @@ class WatchService:
 
     def get_watchlist(self):
         """GET /pc/api/watch/watchlist"""
-        watchlist_ids = self.watchlist.id_set()
+        watchlist_ids = self.watchlist.id_set(user=self._active_user_key())
         try:
             lib_index = self._library_index()
         except Exception:
@@ -2436,8 +2533,8 @@ class WatchService:
             except Exception:
                 pass
 
-        in_list, count, ids = self.watchlist.mutate(tid, raw_mt, action=action, meta=meta)
-        self.invalidate_caches()
+        in_list, count, ids = self.watchlist.mutate(tid, raw_mt, action=action, meta=meta, user=self._active_user_key())
+        self.invalidate_caches(user=self._active_user_key())
         return 200, {"ok": True, "inWatchlist": in_list, "count": count, "ids": ids}
 
     def episodes(self, tmdb_id_raw, season_raw):
@@ -2486,8 +2583,8 @@ class WatchService:
         jf_eps_raw = []
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            f_seerr = pool.submit(_fetch_seerr_season)
-            f_jf = pool.submit(_fetch_jf_episodes)
+            f_seerr = _submit_ctx(pool, _fetch_seerr_season)
+            f_jf = _submit_ctx(pool, _fetch_jf_episodes)
             try:
                 seerr_data = f_seerr.result()
             except Exception as e:
@@ -2641,12 +2738,12 @@ class WatchService:
         except (OSError, ValueError) as e:
             return 502, {"error": _clip(f"Jellyfin watched update failed: {e}", 240)}
 
-        self.invalidate_caches()
+        self.invalidate_caches(user=self._active_user_key())
         return 200, {"ok": True, "jellyfinItemId": item_id, "played": played}
 
     def surprise_me(self):
         """GET /pc/api/watch/surprise"""
-        watchlist_ids = self.watchlist.id_set()
+        watchlist_ids = self.watchlist.id_set(user=self._active_user_key())
         try:
             uid = self._jf_user_id(timeout=5)
             qs = urllib.parse.urlencode({
@@ -2699,7 +2796,7 @@ class WatchService:
         box_id = normalize_jf_id(box_set_id_raw)
         if not box_id:
             return 400, {"error": "Valid collection ID is required"}
-        watchlist_ids = self.watchlist.id_set()
+        watchlist_ids = self.watchlist.id_set(user=self._active_user_key())
         try:
             uid = self._jf_user_id(timeout=5)
             qs_children = urllib.parse.urlencode({
@@ -3692,14 +3789,16 @@ class WatchService:
         marked_played = False
         is_complete = runtime_ticks > 0 and (pos_ticks / float(runtime_ticks)) >= 0.90
 
-        # Persist UserData directly for user `ayush` so Continue Watching & Resume timestamps
+        # Persist UserData directly for the active Jellyfin user so Continue Watching & Resume timestamps
         # always stick even if Jellyfin ignores /Sessions/Playing/* updates.
+        user_key = self._active_user_key()
+        ud_key = (user_key, item_id)
         userdata_ok = False
         should_write_userdata = event == "stop" or (event == "progress" and is_paused)
         if event == "progress" and not should_write_userdata:
             now_ts = time.time()
             with self._lock:
-                prev_ts, prev_pos = self._userdata_last_write.get(item_id, (0.0, -1))
+                prev_ts, prev_pos = self._userdata_last_write.get(ud_key, (0.0, -1))
                 if (now_ts - prev_ts) >= USERDATA_PROGRESS_THROTTLE_SEC or abs(pos_ticks - prev_pos) >= (5 * TICKS_PER_SEC):
                     should_write_userdata = True
 
@@ -3736,7 +3835,7 @@ class WatchService:
                     userdata_ok = True
                 if userdata_ok:
                     with self._lock:
-                        self._userdata_last_write[item_id] = (time.time(), 0 if is_complete else pos_ticks)
+                        self._userdata_last_write[ud_key] = (time.time(), 0 if is_complete else pos_ticks)
             except Exception:
                 pass
 
@@ -3750,11 +3849,10 @@ class WatchService:
                     self._jf_request("DELETE", f"/Videos/ActiveEncodings?{qs}", timeout=4, include_client_meta=True)
                 except Exception:
                     pass
-            self.invalidate_caches()
+            self.invalidate_caches(user=user_key)
         elif userdata_ok:
             # Ensure Watch home reflects fresh resume timestamps on return
-            with self._lock:
-                self._home_cache = (0.0, None)
+            self.invalidate_caches(user=user_key)
 
         if not session_ok and not userdata_ok and session_err is not None:
             return 502, {"error": _clip(f"Jellyfin progress report failed: {session_err}", 240)}
@@ -4120,8 +4218,7 @@ class WatchService:
 
         try:
             uid = self._jf_user_id(timeout=5)
-            with self._lock:
-                user_name = self._user_name_cache or str(self._preferred_user_fn() or "ayush")
+            user_name = self._jf_user_name()
             rec = self._get_or_mint_syncplay_token(
                 uid=uid,
                 user_name=user_name,
@@ -4152,8 +4249,7 @@ class WatchService:
         """GET /pc/api/watch/syncplay/groups — list open Jellyfin SyncPlay groups enriched with playing item, device, and voice peer metadata."""
         try:
             uid = self._jf_user_id(timeout=5)
-            with self._lock:
-                user_name = self._user_name_cache or str(self._preferred_user_fn() or "ayush")
+            user_name = self._jf_user_name()
         except (OSError, ValueError) as e:
             return 502, {"error": _clip(f"Jellyfin user lookup failed: {e}", 240)}
 
@@ -4405,8 +4501,7 @@ class WatchService:
     def get_user_access_token(self, force_refresh=False):
         """Return a cached/minted Jellyfin user access token for local service calls (e.g. transcoder)."""
         uid = self._jf_user_id(timeout=5)
-        with self._lock:
-            user_name = self._user_name_cache or str(self._preferred_user_fn() or "ayush")
+        user_name = self._jf_user_name()
         rec = self._get_or_mint_syncplay_token(
             uid=uid,
             user_name=user_name,

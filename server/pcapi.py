@@ -80,7 +80,7 @@ pc-api is NOT a security boundary for root: it runs as the agent's user, so it i
 by rootd. Only the phone's signature releases a command. The tailnet identity check below just keeps
 other tailnet nodes/users away from the service controls.
 """
-import base64, collections, concurrent.futures, datetime, fcntl, glob, gzip, hashlib, hmac, ipaddress, json, math, mimetypes, os, queue, secrets, re, select, signal, socket, sqlite3, stat, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, zlib
+import base64, collections, concurrent.futures, contextvars, datetime, fcntl, glob, gzip, hashlib, hmac, ipaddress, json, math, mimetypes, os, queue, secrets, re, select, signal, socket, sqlite3, stat, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, zlib
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -88,6 +88,7 @@ _SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SERVER_DIR not in sys.path:
     sys.path.insert(0, _SERVER_DIR)
 import apex_ops as apex_ops_mod  # noqa: E402
+import auth_users as auth_users_mod  # noqa: E402
 import chat as chat_mod  # noqa: E402
 import echo_bridge as echo_bridge_mod  # noqa: E402
 import event_bus as event_bus_mod  # noqa: E402
@@ -118,6 +119,7 @@ ECHO = None
 PRESENCE = None
 SCENES = None
 JOBS = None
+AUTH_USERS = None
 EVENT_BUS = event_bus_mod.TopicEventBus()
 DOWNLOADS_PUBLISHER = None
 SYNCPLAY_PUBLISHER = None
@@ -144,6 +146,13 @@ def _echo_bridge():
             presence_fn=lambda: _presence_engine().state(),
         )
     return ECHO
+
+
+def _auth_users():
+    global AUTH_USERS
+    if AUTH_USERS is None:
+        AUTH_USERS = auth_users_mod.AuthStore()
+    return AUTH_USERS
 
 
 def _jobs_service():
@@ -258,7 +267,7 @@ def _watch_service():
             jellyfin_key_fn=_jellyfin_api_key,
             arr_config_fn=lambda: ARR,
             downloads_fn=lambda: DOWNLOADS,
-            preferred_user_fn=lambda: str(CONFIG.get("jellyfin_user") or "ayush"),
+            preferred_user_fn=lambda: auth_users_mod.get_active_jellyfin_user(str(CONFIG.get("jellyfin_user") or "ayush")),
             jellyfin_public_url_fn=lambda: str(CONFIG.get("jellyfin_public_url") or "").strip(),
             subtitle_offset_fn=lambda item_id: _subtitle_offset_store().get_offset(item_id),
         )
@@ -6646,7 +6655,7 @@ JELLYFIN_GENERAL_COMMANDS = {
 
 
 def _jellyfin_preferred_user():
-    return str(CONFIG.get("jellyfin_user") or "ayush").strip()
+    return auth_users_mod.get_active_jellyfin_user(str(CONFIG.get("jellyfin_user") or "ayush")).strip()
 
 
 def _jellyfin_session_matches_preferred_user(session):
@@ -9987,6 +9996,9 @@ class SeerrClient:
                 return False
 
         def _safe_gdrive_archive(title_val, year_val):
+            p = auth_users_mod.get_current_principal()
+            if p is not None and not p.is_admin:
+                return None
             try:
                 return _gdrive_offload_manager().find_archived_for_media(
                     media_type,
@@ -10030,7 +10042,8 @@ class SeerrClient:
         f_detail = pool.submit(self._req, "GET", f"/{media_type}/{tid}")
         f_ratings = pool.submit(self._fetch_remote_ratings, media_type, tid)
         f_recs = pool.submit(self._fetch_recommendations, media_type, tid)
-        f_resume = pool.submit(_safe_resume)
+        _resume_ctx = contextvars.copy_context()
+        f_resume = pool.submit(_resume_ctx.run, _safe_resume)
         try:
             d = f_detail.result()
         except urllib.error.HTTPError as e:
@@ -11091,7 +11104,40 @@ class H(BaseHTTPRequestHandler):
             return True
         return local_token_authorized(self.headers)
 
-    def send_json(self, code, obj):
+    def _client_ip(self):
+        cf_ip = (self.headers.get("CF-Connecting-IP") or "").strip()
+        if cf_ip:
+            return cf_ip
+        xff = (self.headers.get("X-Forwarded-For") or "").strip()
+        if xff:
+            first = xff.split(",", 1)[0].strip()
+            if first:
+                return first
+        try:
+            return str(self.client_address[0])
+        except Exception:
+            return ""
+
+    def _clear_session_cookie_headers(self):
+        return [(
+            "Set-Cookie",
+            auth_users_mod.build_session_cookie_header(
+                None,
+                secure=auth_users_mod.is_https_request(self.headers),
+            ),
+        )]
+
+    def _set_session_cookie_headers(self, raw_token):
+        return [(
+            "Set-Cookie",
+            auth_users_mod.build_session_cookie_header(
+                raw_token,
+                max_age=_auth_users().session_ttl_sec,
+                secure=auth_users_mod.is_https_request(self.headers),
+            ),
+        )]
+
+    def send_json(self, code, obj, extra_headers=None):
         body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode()
         use_gzip = len(body) >= 1024 and _accepts_gzip(self.headers.get("Accept-Encoding") or "")
         if use_gzip:
@@ -11103,6 +11149,9 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers:
+                self.send_header(k, v)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -11489,6 +11538,65 @@ class H(BaseHTTPRequestHandler):
         # The shell is static; every /pc/api/jobs/* call it makes stays behind normal API auth.
         if method in ("GET", "HEAD") and raw_path in _jobs_service().spa_paths():
             return self.send_watch_web("/pc/watch/jobs", query=u.query, head_only=(method == "HEAD"))
+        # Login and 1-tap invite redemption SPA shells (/login, /pc/login, /invite/<code>, /pc/invite/<code>).
+        if method in ("GET", "HEAD") and not has_traversal and (
+            path in ("/login", "/pc/login", "/invite", "/pc/invite")
+            or raw_path.startswith("/invite/")
+            or raw_path.startswith("/pc/invite/")
+        ):
+            return self.send_watch_web("/pc/watch/", query=u.query, head_only=(method == "HEAD"))
+
+        # Pre-auth public auth endpoints (exempt from session auth; rate-limited in auth_users.py).
+        if not has_traversal:
+            if method == "POST" and path == "/pc/api/auth/login":
+                try:
+                    b = self.body(8 * 1024)
+                except ValueError:
+                    return self.send_json(400, {"error": "invalid request body"})
+                uname = b.get("username")
+                pw = b.get("password")
+                dev_label = b.get("device_label") or self.headers.get("User-Agent") or ""
+                b.clear()
+                code, res, raw_tok = _auth_users().login(
+                    uname,
+                    pw,
+                    device_label=dev_label,
+                    client_ip=self._client_ip(),
+                )
+                extra = []
+                if raw_tok:
+                    extra.extend(self._set_session_cookie_headers(raw_tok))
+                if code == 429 and res.get("retry_after"):
+                    extra.append(("Retry-After", str(res["retry_after"])))
+                return self.send_json(code, res, extra_headers=extra or None)
+            if method == "GET" and path == "/pc/api/auth/invite/info":
+                code, res = _auth_users().invite_info(
+                    (qs.get("code") or [""])[0],
+                    client_ip=self._client_ip(),
+                )
+                extra = [("Retry-After", str(res["retry_after"]))] if (code == 429 and res.get("retry_after")) else None
+                return self.send_json(code, res, extra_headers=extra)
+            if method == "POST" and path == "/pc/api/auth/invite/redeem":
+                try:
+                    b = self.body(8 * 1024)
+                except ValueError:
+                    return self.send_json(400, {"error": "invalid request body"})
+                inv_code = b.get("code")
+                pw = b.get("password")
+                dev_label = b.get("device_label") or self.headers.get("User-Agent") or ""
+                b.clear()
+                code, res, raw_tok = _auth_users().redeem_invite(
+                    inv_code,
+                    pw,
+                    device_label=dev_label,
+                    client_ip=self._client_ip(),
+                )
+                extra = []
+                if raw_tok:
+                    extra.extend(self._set_session_cookie_headers(raw_tok))
+                if code == 429 and res.get("retry_after"):
+                    extra.append(("Retry-After", str(res["retry_after"])))
+                return self.send_json(code, res, extra_headers=extra or None)
 
         is_hook = method == "POST" and bool(re.fullmatch(r"/pc/api/hook/(radarr|sonarr|seerr|jellyfin)", path))
         is_chat_push = method == "POST" and path == "/pc/api/chat/push"
@@ -11510,7 +11618,20 @@ class H(BaseHTTPRequestHandler):
         )
         is_watch_tailscale_only = _is_watch_tailscale_only_path(path)
 
+        bearer_tok = auth_users_mod.extract_bearer_token(self.headers)
+        cookie_tok = auth_users_mod.extract_session_cookie(self.headers)
+        query_tok = (
+            (qs.get("token") or [None])[0]
+            if (method == "GET" and path in ("/pc/api/stream", "/pc/api/jellyfin/tv/stream"))
+            else None
+        )
+        bearer_is_user = bool(bearer_tok and bearer_tok.startswith(auth_users_mod.SESSION_TOKEN_PREFIX))
+        query_is_user = bool(query_tok and str(query_tok).startswith(auth_users_mod.SESSION_TOKEN_PREFIX))
+
         auth_mode = None
+        principal = None
+        active_session_token = None
+
         if is_apex:
             if not apex_sync_token_authorized(self.headers):
                 if method == "POST":
@@ -11522,58 +11643,182 @@ class H(BaseHTTPRequestHandler):
                         self.rfile.read(n)
                     elif n > 256 * 1024:
                         self.close_connection = True
+                # If a valid non-admin user session called an apex endpoint, enforce RBAC 403.
+                cand_u = bearer_tok if bearer_is_user else cookie_tok
+                if cand_u:
+                    up = _auth_users().authenticate_token(cand_u)
+                    if up is not None and not up.is_admin:
+                        return self.send_json(403, {"error": "Forbidden: insufficient permissions for this endpoint"})
                 return self.send_json(401, {"error": "bad or missing apex sync token"})
             auth_mode = "apex_token"
+            principal = auth_users_mod.admin_principal("apex_token")
         elif is_chat_push or is_chat_local_ctrl or is_ota_trigger:
+            if bearer_is_user or cookie_tok:
+                return self.send_json(403, {"error": "local token required"})
             if not (self._is_plain_local() and local_token_authorized(self.headers)):
                 return self.send_json(403, {"error": "local token required"})
             auth_mode = "local"
+            principal = auth_users_mod.admin_principal("local")
         elif is_hook:
             if not self._is_plain_local():
                 return self.send_json(403, {"error": "localhost required for webhook"})
             auth_mode = "local"
+            principal = auth_users_mod.admin_principal("local")
         elif is_public_config:
+            if bearer_is_user or cookie_tok:
+                return self.send_json(403, {"error": "tailscale or local auth required"})
             login = self.headers.get("Tailscale-User-Login")
             if login and login in get_allowed_logins():
                 auth_mode = "tailscale"
+                principal = auth_users_mod.admin_principal("tailscale")
             elif self._is_plain_local() and local_token_authorized(self.headers):
                 auth_mode = "local"
+                principal = auth_users_mod.admin_principal("local")
             else:
                 return self.send_json(403, {"error": "tailscale or local auth required"})
         elif is_watch_tailscale_only:
             # Strict Tailscale-only enforcement: video bytes & streaming metadata never traverse Cloudflare Tunnel.
             if _is_public_api_request(self.headers):
                 return self.send_json(403, TAILSCALE_REQUIRED_ERROR)
-            login = self.headers.get("Tailscale-User-Login")
-            if login and login in get_allowed_logins():
-                auth_mode = "tailscale"
-            elif self._is_plain_local() and local_token_authorized(self.headers):
-                auth_mode = "local"
+            if bearer_is_user:
+                principal = _auth_users().authenticate_token(bearer_tok)
+                if principal is None:
+                    return self.send_json(401, {"error": "Invalid or expired session token"})
+                auth_mode = "user_session"
+                active_session_token = bearer_tok
+            elif cookie_tok and not bearer_tok and not self.headers.get("X-PC-Local-Token"):
+                principal = _auth_users().authenticate_token(cookie_tok)
+                if principal is None:
+                    return self.send_json(
+                        401,
+                        {"error": "Session expired or invalid"},
+                        extra_headers=self._clear_session_cookie_headers(),
+                    )
+                auth_mode = "user_session"
+                active_session_token = cookie_tok
             else:
-                return self.send_json(403, TAILSCALE_REQUIRED_ERROR)
-        else:
-            login = self.headers.get("Tailscale-User-Login")
-            if login:
-                if login in get_allowed_logins():
+                login = self.headers.get("Tailscale-User-Login")
+                if login and login in get_allowed_logins():
                     auth_mode = "tailscale"
-            elif self._is_plain_local() and local_token_authorized(self.headers):
-                auth_mode = "local"
+                    principal = auth_users_mod.admin_principal("tailscale")
+                elif self._is_plain_local() and local_token_authorized(self.headers):
+                    auth_mode = "local"
+                    principal = auth_users_mod.admin_principal("local")
+                else:
+                    return self.send_json(403, TAILSCALE_REQUIRED_ERROR)
+        else:
+            if bearer_is_user:
+                principal = _auth_users().authenticate_token(bearer_tok)
+                if principal is None:
+                    return self.send_json(401, {"error": "Invalid or expired session token"})
+                auth_mode = "user_session"
+                active_session_token = bearer_tok
+            elif query_is_user:
+                principal = _auth_users().authenticate_token(str(query_tok))
+                if principal is None:
+                    return self.send_json(401, {"error": "Invalid or expired session token"})
+                auth_mode = "user_session"
+                active_session_token = str(query_tok)
+            elif cookie_tok and not bearer_tok and not self.headers.get("X-PC-Local-Token"):
+                principal = _auth_users().authenticate_token(cookie_tok)
+                if principal is None:
+                    return self.send_json(
+                        401,
+                        {"error": "Session expired or invalid"},
+                        extra_headers=self._clear_session_cookie_headers(),
+                    )
+                auth_mode = "user_session"
+                active_session_token = cookie_tok
+            else:
+                login = self.headers.get("Tailscale-User-Login")
+                if login:
+                    if login in get_allowed_logins():
+                        auth_mode = "tailscale"
+                        principal = auth_users_mod.admin_principal("tailscale")
+                elif self._is_plain_local() and local_token_authorized(self.headers):
+                    auth_mode = "local"
+                    principal = auth_users_mod.admin_principal("local")
 
-            if auth_mode is None:
-                is_api_path = path == "/pc/api" or path.startswith("/pc/api/")
-                is_chat = (path == "/pc/api/chat" or path.startswith("/pc/api/chat/")) and not has_traversal
-                if not login and is_api_path and api_token_authorized(self.headers):
-                    auth_mode = "api_token"
-                elif not login and is_chat and chat_mod.chat_token_authorized(self.headers):
-                    auth_mode = "chat_token"
+                if auth_mode is None:
+                    is_api_path = path == "/pc/api" or path.startswith("/pc/api/")
+                    is_chat = (path == "/pc/api/chat" or path.startswith("/pc/api/chat/")) and not has_traversal
+                    if not login and is_api_path and api_token_authorized(self.headers):
+                        auth_mode = "api_token"
+                        principal = auth_users_mod.admin_principal("api_token")
+                    elif not login and is_chat and chat_mod.chat_token_authorized(self.headers):
+                        auth_mode = "chat_token"
+                        principal = auth_users_mod.admin_principal("chat_token")
 
-            if auth_mode is None:
-                return self.send_json(403, {"error": "not allowed for this tailnet identity"})
+                if auth_mode is None or principal is None:
+                    return self.send_json(403, {"error": "not allowed for this tailnet identity"})
 
         if not path.startswith("/pc"):
             return self.send_json(404, {"error": "not found"})
 
         path = path[3:]
+
+        # Strict default-deny RBAC check for non-admin principals
+        rbac_ok, rbac_err = auth_users_mod.check_rbac(principal, method, path)
+        if not rbac_ok:
+            return self.send_json(403, {"error": rbac_err or "forbidden"})
+        if path == "/api/jobs" or path.startswith("/api/jobs/"):
+            jp_ok, jp_err = auth_users_mod.check_jobs_profile_access(principal, qs=qs, path=path)
+            if not jp_ok:
+                return self.send_json(403, {"error": jp_err or "forbidden"})
+
+        ctx_token = auth_users_mod.set_current_principal(principal)
+        try:
+            return self._dispatch_authenticated(
+                method,
+                raw_path,
+                path,
+                u,
+                qs,
+                has_traversal,
+                auth_mode,
+                principal,
+                active_session_token,
+            )
+        finally:
+            auth_users_mod.reset_current_principal(ctx_token)
+
+    def _whoami_payload(self, auth_mode, principal):
+        if auth_mode == "api_token":
+            owner = next(iter(sorted(get_allowed_logins())), None) or "api-token"
+            who_login, who_name = owner, "API Token"
+        elif auth_mode == "chat_token":
+            who_login, who_name = "chat-token", "Chat Token"
+        elif auth_mode == "user_session":
+            who_login, who_name = principal.username, principal.display_name
+        else:
+            who_login = self.headers.get("Tailscale-User-Login")
+            who_name = self.headers.get("Tailscale-User-Name")
+        return {
+            "login": who_login,
+            "name": who_name,
+            "auth": auth_mode,
+            "proxied": bool(self.headers.get("X-Forwarded-For")),
+            "user_id": principal.user_id,
+            "username": principal.username,
+            "display_name": principal.display_name,
+            "role": principal.role,
+            "job_profile": principal.job_profile,
+            "jellyfin_user": principal.jellyfin_user,
+            "capabilities": auth_users_mod.capabilities_for_principal(principal),
+        }
+
+    def _dispatch_authenticated(
+        self,
+        method,
+        raw_path,
+        path,
+        u,
+        qs,
+        has_traversal,
+        auth_mode,
+        principal,
+        active_session_token,
+    ):
 
         # Tailscale-only Watch video streaming, offline file downloads, and subtitle delivery (GET & HEAD)
         if method in ("GET", "HEAD"):
@@ -11677,27 +11922,30 @@ class H(BaseHTTPRequestHandler):
                 if img is None: return self.send_json(404, {"error": "no such image"})
                 return self.send_bytes(img, image_type(img) or "application/octet-stream")
             if path == "/api/info":
-                return self.send_json(200, {"host": socket.gethostname(), "version": VERSION,
-                                            "rootd": rootd_state(), "apk": apk_info(), "push": PUSH.status()})
+                info_payload = {
+                    "host": socket.gethostname(),
+                    "version": VERSION,
+                    "rootd": rootd_state(),
+                    "apk": apk_info(),
+                    "push": PUSH.status(),
+                }
+                return self.send_json(200, auth_users_mod.sanitize_info_for_principal(principal, info_payload))
             if path == "/api/push/status":
                 return self.send_json(200, PUSH.status(qs.get("token", [""])[0]))
-            if path == "/api/whoami":
-                if auth_mode == "api_token":
-                    owner = next(iter(sorted(get_allowed_logins())), None) or "api-token"
-                    who_login, who_name = owner, "API Token"
-                elif auth_mode == "chat_token":
-                    who_login, who_name = "chat-token", "Chat Token"
-                else:
-                    who_login = self.headers.get("Tailscale-User-Login")
-                    who_name = self.headers.get("Tailscale-User-Name")
-                return self.send_json(200, {
-                    "login": who_login,
-                    "name": who_name,
-                    "auth": auth_mode,
-                    "proxied": bool(self.headers.get("X-Forwarded-For")),
-                })
+            if path in ("/api/whoami", "/api/auth/me"):
+                return self.send_json(200, self._whoami_payload(auth_mode, principal))
+            if path == "/api/auth/users":
+                if not principal.is_admin:
+                    return self.send_json(403, {"error": "Forbidden: admin only"})
+                return self.send_json(200, _auth_users().list_users())
+            if path == "/api/auth/invites":
+                if not principal.is_admin:
+                    return self.send_json(403, {"error": "Forbidden: admin only"})
+                return self.send_json(200, _auth_users().list_invites())
             if path == "/api/routes":
-                return self.send_json(200, {"routes": list_routes(qs.get("all", ["0"])[0] == "1")})
+                include_all = (qs.get("all", ["0"])[0] == "1") and principal.is_admin
+                routes = auth_users_mod.filter_routes_for_principal(principal, list_routes(include_all))
+                return self.send_json(200, {"routes": routes})
             if path == "/api/services": return self.send_json(200, {"services": list_services()})
             if path == "/api/health": return self.send_json(200, health_report())
             m = re.fullmatch(r"/api/services/([^/]+)/logs", path)
@@ -11715,7 +11963,7 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(*rootd_or_503({"op": "enroll_status",
                                                      "fingerprint": qs.get("fingerprint", [""])[0]}))
             if path == "/api/events": return self.sse()
-            if path == "/api/stream": return self.sse_stream(qs)
+            if path == "/api/stream": return self.sse_stream(qs, principal=principal)
             if path == "/api/space/jobs/stream": return self.sse_space_jobs()
             if path == "/api/jellyfin/tv/stream": return self.sse_tv_session(qs)
             if path == "/api/crash": return self.send_json(200, {"crashes": CRASHES.list()})
@@ -11892,7 +12140,50 @@ class H(BaseHTTPRequestHandler):
             }.get(path, 64 * 1024)
             try: b = self.body(limit)
             except ValueError as e:
-                return self.send_json(400, {"error": "invalid request body" if path in ("/api/keyring/unlock", "/api/chat/pending-input/answer") else str(e)})
+                return self.send_json(400, {"error": "invalid request body" if path in ("/api/keyring/unlock", "/api/chat/pending-input/answer", "/api/auth/change-password") else str(e)})
+            if path == "/api/jobs" or path.startswith("/api/jobs/"):
+                jp_ok, jp_err = auth_users_mod.check_jobs_profile_access(principal, qs=qs, body=b, path=path)
+                if not jp_ok:
+                    return self.send_json(403, {"error": jp_err or "forbidden"})
+            if path == "/api/auth/logout":
+                code, res = _auth_users().logout(raw_token=active_session_token, session_id=principal.session_id)
+                return self.send_json(code, res, extra_headers=self._clear_session_cookie_headers())
+            if path == "/api/auth/change-password":
+                cur_pw = b.get("current_password")
+                new_pw = b.get("new_password")
+                revoke_others = bool(b.get("revoke_other_sessions", False))
+                b.clear()
+                return self.send_json(
+                    *_auth_users().change_password(
+                        principal,
+                        current_password=cur_pw,
+                        new_password=new_pw,
+                        revoke_other_sessions=revoke_others,
+                    )
+                )
+            if path == "/api/auth/invites":
+                if not principal.is_admin:
+                    return self.send_json(403, {"error": "Forbidden: admin only"})
+                pub = public_config()
+                return self.send_json(
+                    *_auth_users().create_invite(
+                        b.get("username"),
+                        ttl_hours=b.get("ttl_hours", auth_users_mod.DEFAULT_INVITE_TTL_HOURS),
+                        public_api_url=pub.get("api_url") or DEFAULT_PUBLIC_API_URL,
+                        cf_access_client_id=pub.get("cf_access_client_id") or "",
+                        cf_access_client_secret=pub.get("cf_access_client_secret") or "",
+                    )
+                )
+            m = re.fullmatch(r"/api/auth/users/([a-zA-Z0-9_-]{1,32})/revoke-sessions", path)
+            if m:
+                if not principal.is_admin:
+                    return self.send_json(403, {"error": "Forbidden: admin only"})
+                return self.send_json(*_auth_users().revoke_user_sessions(m.group(1)))
+            m = re.fullmatch(r"/api/auth/users/([a-zA-Z0-9_-]{1,32})/enabled", path)
+            if m:
+                if not principal.is_admin:
+                    return self.send_json(403, {"error": "Forbidden: admin only"})
+                return self.send_json(*_auth_users().set_user_enabled(m.group(1), b.get("enabled")))
             if path == "/api/apex/ops":
                 try:
                     op = APEX_SYNC.ops.enqueue(
@@ -12026,19 +12317,29 @@ class H(BaseHTTPRequestHandler):
             r4 = route_round4_post(path, b, qs)
             if r4 is not None:
                 return self.send_json(*r4)
-        elif method == "PATCH":
+        elif method in ("PUT", "PATCH"):
             try:
                 b = self.body(64 * 1024)
             except ValueError as e:
                 return self.send_json(400, {"error": str(e)})
-            m = re.fullmatch(r"/api/schedules/([A-Za-z0-9_-]{1,64})", path)
-            if m:
-                try:
-                    sched = _scheduler().update_schedule(m.group(1), b)
-                    return self.send_json(200, {"ok": True, "schedule": sched})
-                except scheduler_mod.ScheduleError as e:
-                    return self.send_json(e.status, {"error": e.message})
+            if path == "/api/jobs" or path.startswith("/api/jobs/"):
+                jp_ok, jp_err = auth_users_mod.check_jobs_profile_access(principal, qs=qs, body=b, path=path)
+                if not jp_ok:
+                    return self.send_json(403, {"error": jp_err or "forbidden"})
+            if method == "PATCH":
+                m = re.fullmatch(r"/api/schedules/([A-Za-z0-9_-]{1,64})", path)
+                if m:
+                    try:
+                        sched = _scheduler().update_schedule(m.group(1), b)
+                        return self.send_json(200, {"ok": True, "schedule": sched})
+                    except scheduler_mod.ScheduleError as e:
+                        return self.send_json(e.status, {"error": e.message})
         if method == "DELETE":
+            m = re.fullmatch(r"/api/auth/invites/([A-Za-z0-9_-]{1,64})", path)
+            if m:
+                if not principal.is_admin:
+                    return self.send_json(403, {"error": "Forbidden: admin only"})
+                return self.send_json(*_auth_users().revoke_invite(m.group(1)))
             m = re.fullmatch(r"/api/schedules/([A-Za-z0-9_-]{1,64})", path)
             if m:
                 try:
@@ -12312,7 +12613,7 @@ class H(BaseHTTPRequestHandler):
         finally:
             HUB.unsubscribe(q)
 
-    def sse_stream(self, qs):
+    def sse_stream(self, qs, principal=None):
         """Unified multiplexed SSE endpoint: GET /pc/api/stream?topics=services,downloads,space_jobs,..."""
         _ensure_event_bus_wired()
         raw_topics = qs.get("topics") or []
@@ -12322,6 +12623,11 @@ class H(BaseHTTPRequestHandler):
             topics = ["vitals_procs" if t == "vitals" else t for t in topics]
         if not topics:
             return self.send_json(400, {"error": "at least one valid topic is required"})
+
+        if principal is not None and not principal.is_admin:
+            topics = auth_users_mod.filter_sse_topics_for_principal(principal, topics)
+            if not topics:
+                return self.send_json(403, {"error": "Forbidden: requested SSE topics are not permitted"})
 
         qparams = {k: (v[0] if isinstance(v, list) and v else v) for k, v in qs.items()}
         sub_id, q, resolved = EVENT_BUS.subscribe(topics, query_params=qparams)
@@ -12347,7 +12653,17 @@ class H(BaseHTTPRequestHandler):
                     continue
                 if msg is None:
                     break
-                self.write_event(*msg)
+                ev_name, ev_data = msg
+                if (
+                    principal is not None
+                    and not principal.is_admin
+                    and ev_name == "jobs"
+                    and isinstance(ev_data, dict)
+                    and ev_data.get("profile")
+                    and str(ev_data.get("profile")).strip().lower() != principal.job_profile.strip().lower()
+                ):
+                    continue
+                self.write_event(ev_name, ev_data)
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
         finally:
@@ -12556,6 +12872,10 @@ class H(BaseHTTPRequestHandler):
         try: self.route("POST")
         except Exception as e: self.fail(e)
 
+    def do_PUT(self):
+        try: self.route("PUT")
+        except Exception as e: self.fail(e)
+
     def do_PATCH(self):
         try: self.route("PATCH")
         except Exception as e: self.fail(e)
@@ -12565,8 +12885,14 @@ class H(BaseHTTPRequestHandler):
         except Exception as e: self.fail(e)
 
     def fail(self, e):
-        if self.path.rstrip("/") == "/pc/api/keyring/unlock":
-            print(f"pc-api error on {self.command} /pc/api/keyring/unlock: {type(e).__name__}", file=sys.stderr)
+        clean_path = self.path.split("?", 1)[0].rstrip("/")
+        if clean_path in (
+            "/pc/api/keyring/unlock",
+            "/pc/api/auth/login",
+            "/pc/api/auth/invite/redeem",
+            "/pc/api/auth/change-password",
+        ):
+            print(f"pc-api error on {self.command} {clean_path}: {type(e).__name__}", file=sys.stderr)
         else:
             print(f"pc-api error on {self.command} {self.path}: {type(e).__name__}: {e}", file=sys.stderr)
         try: self.send_json(500, {"error": f"internal: {type(e).__name__}"})
@@ -12735,6 +13061,7 @@ def main():
     hook_secret()
     local_token()
     apex_sync_token()
+    _auth_users().ensure_initialized()
     HUB = Hub()
     WATCHER = ServiceWatcher(NOTIFY).start()
     _scheduler().start()

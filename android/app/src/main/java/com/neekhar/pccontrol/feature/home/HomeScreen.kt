@@ -165,8 +165,13 @@ fun HomeScreen(
     tvRemoteViewModel: TvRemoteViewModel? = null,
     onOpenTvRemote: () -> Unit = {},
     voiceChatManager: VoiceChatManager? = null,
+    isMember: Boolean = false,
+    displayName: String = "",
     modifier: Modifier = Modifier,
-    viewModel: HomeViewModel = viewModel(factory = HomeViewModel.factory(api, cache)),
+    viewModel: HomeViewModel = viewModel(
+        key = if (isMember) "home_vm_member" else "home_vm_admin",
+        factory = HomeViewModel.factory(api, cache, isMember = isMember),
+    ),
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val activeTransport by api.activeTransport.collectAsStateWithLifecycle()
@@ -239,6 +244,8 @@ fun HomeScreen(
         onOpenAgentView = onOpenAgentView,
         onOpenSettings = onOpenSettings,
         onUnlockKeyring = onUnlockKeyring,
+        isMember = isMember,
+        displayName = displayName,
         modifier = modifier,
     )
 }
@@ -275,6 +282,8 @@ fun HomeScreenContent(
     onOpenTvRemote: () -> Unit = {},
     voiceState: VoiceCallUiState? = null,
     onToggleTvVoice: ((SyncPlayOpenGroup) -> Unit)? = null,
+    isMember: Boolean = false,
+    displayName: String = "",
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
@@ -289,7 +298,8 @@ fun HomeScreenContent(
             visible.any { it.key == "cameras" || it.key == "desktop_bento" }
         }
     }
-    val snapshotsEnabled = isTailscale &&
+    val snapshotsEnabled = !isMember &&
+        isTailscale &&
         isResumed &&
         isCamerasVisible &&
         state.catCamEnabled &&
@@ -303,26 +313,35 @@ fun HomeScreenContent(
         }
     }
 
-    val homeTitle = remember(state.info?.host, state.baseUrl) {
+    val hostTitle = remember(state.info?.host, state.baseUrl) {
         formatHomeTitle(state.info?.host, fallbackUrl = state.baseUrl)
     }
+    val homeTitle = if (isMember && displayName.isNotBlank()) "Hi, $displayName" else hostTitle
     val uptimeSubtitle = remember(state.vitals?.uptime) { formatHomeUptimeSubtitle(state.vitals?.uptime) }
-    val attention = remember(state.keyring, state.health) {
-        buildHomeAttentionSummary(
-            keyring = state.keyring,
-            vpn = state.health?.vpn,
-            problems = state.health?.problems.orEmpty(),
-        )
+    val attention = remember(state.keyring, state.health, isMember) {
+        if (isMember) {
+            null
+        } else {
+            buildHomeAttentionSummary(
+                keyring = state.keyring,
+                vpn = state.health?.vpn,
+                problems = state.health?.problems.orEmpty(),
+            )
+        }
     }
 
-    val headerStatusText = if (state.isOffline) "Offline" else uptimeSubtitle
+    val headerStatusText = when {
+        state.isOffline -> "Offline"
+        isMember -> hostTitle.takeIf { it.isNotBlank() && it != homeTitle }
+        else -> uptimeSubtitle
+    }
     val headerStatusTone = if (state.isOffline) PcTone.Bad else PcTone.Ok
 
     PcScaffold(
         title = homeTitle,
         statusText = headerStatusText,
         statusTone = headerStatusTone,
-        showStatusDot = state.isOffline || uptimeSubtitle != null,
+        showStatusDot = state.isOffline || (!isMember && uptimeSubtitle != null),
         listState = listState,
         applyNavigationBarPadding = false,
         modifier = modifier,
@@ -360,7 +379,8 @@ fun HomeScreenContent(
                 ),
                 verticalArrangement = Arrangement.spacedBy(0.dp),
             ) {
-                // Vitals Stat Strip (soft crossfade from loading placeholder to live metrics)
+                // Vitals Stat Strip (admin only)
+                if (!isMember) {
                 item(key = "vitals_strip") {
                     val v = state.vitals
                     val stripPhase = when {
@@ -448,16 +468,17 @@ fun HomeScreenContent(
                         }
                     }
                 }
+                }
 
                 if (state.isOffline) {
                     item(key = "offline_banner") {
                         PcListCard(Modifier.padding(horizontal = PcDimens.ScreenPad).padding(top = 12.dp)) {
                             PcListRow(
-                                title = "Can't reach the laptop",
-                                subtitle = "Check connection",
+                                title = "Can't reach the server",
+                                subtitle = if (isMember) "Pull down to retry" else "Check connection",
                                 danger = true,
                                 icon = Icons.Rounded.WifiOff,
-                                onClick = onOpenConnection,
+                                onClick = if (isMember) onRefresh else onOpenConnection,
                                 showDivider = false,
                             )
                         }
@@ -533,8 +554,8 @@ fun HomeScreenContent(
                                         }
                                     }
 
-                                    // Cameras mosaic card
-                                    if (state.catCamEnabled) {
+                                    // Cameras mosaic card (admin only)
+                                    if (!isMember && state.catCamEnabled) {
                                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                             Row(
                                                 modifier = Modifier.fillMaxWidth(),
@@ -573,6 +594,7 @@ fun HomeScreenContent(
                                         state = state,
                                         tvState = tvState,
                                         desktopBento = true,
+                                        isMember = isMember,
                                         onOpenSeerr = onOpenSeerr,
                                         onOpenTvRemote = onOpenTvRemote,
                                         onOpenSpace = onOpenSpace,
@@ -637,6 +659,7 @@ fun HomeScreenContent(
                     HomeRoutes(
                         state = state,
                         tvState = tvState,
+                        isMember = isMember,
                         onOpenSeerr = onOpenSeerr,
                         onOpenTvRemote = onOpenTvRemote,
                         onOpenSpace = onOpenSpace,
@@ -650,8 +673,8 @@ fun HomeScreenContent(
                     )
                 }
 
-                // Cameras section: rendered only when Cat Cams are enabled in Settings
-                if (state.catCamEnabled) {
+                // Cameras section: rendered only for admin when Cat Cams are enabled in Settings
+                if (!isMember && state.catCamEnabled) {
                     item(key = "cameras") {
                         Column(
                             modifier = Modifier.padding(horizontal = PcDimens.ScreenPad),
@@ -1309,6 +1332,7 @@ private data class HomeRoute(
 )
 
 private val defaultShortcuts = listOf("remote", "downloads", "space", "services")
+private val defaultMemberShortcuts = listOf("jobs", "watch", "remote", "downloads")
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -1316,6 +1340,7 @@ private fun HomeRoutes(
     state: HomeUiState,
     tvState: TvRemoteUiState?,
     desktopBento: Boolean = false,
+    isMember: Boolean = false,
     onOpenSeerr: () -> Unit,
     onOpenTvRemote: () -> Unit,
     onOpenSpace: () -> Unit,
@@ -1329,8 +1354,10 @@ private fun HomeRoutes(
 ) {
     val context = LocalContext.current
     val preferences = remember(context) { context.getSharedPreferences("home", Context.MODE_PRIVATE) }
-    var pinned by remember(preferences) {
-        mutableStateOf(preferences.getString("shortcuts", null)?.split('|') ?: defaultShortcuts)
+    val prefKey = if (isMember) "shortcuts_member" else "shortcuts"
+    val fallbackShortcuts = if (isMember) defaultMemberShortcuts else defaultShortcuts
+    var pinned by remember(preferences, prefKey) {
+        mutableStateOf(preferences.getString(prefKey, null)?.split('|') ?: fallbackShortcuts)
     }
     var editing by remember { mutableStateOf(false) }
     val transfers = state.transfersSummary
@@ -1338,17 +1365,29 @@ private fun HomeRoutes(
         add(HomeRoute("watch", "Watch", Icons.Rounded.Movie, "Movies & TV", onOpenSeerr))
         val remoteStatus = if (tvState?.connected == true) "${tvState.deviceName} · Connected" else "Jellyfin remote"
         add(HomeRoute("remote", "TV Remote", Icons.Rounded.Tv, remoteStatus, onOpenTvRemote))
-        val downloadStatus = transfers.subtitle ?: "qBittorrent & Drive transfers"
+        val downloadStatus = transfers.subtitle ?: if (isMember) "Download status" else "qBittorrent & Drive transfers"
         add(HomeRoute("downloads", "Downloads", Icons.Rounded.Download, downloadStatus, onOpenDownloads))
-        val diskStatus = state.hddFreeBytes?.let { "${PcFormatters.formatBytes(it, digits = 1)} free" }
-        add(HomeRoute("space", "Space", Icons.Rounded.Storage, diskStatus, onOpenSpace))
-        if (state.catCamEnabled) {
-            add(HomeRoute("cameras", "Cameras", Icons.Rounded.Videocam, "Live, replay & music") { onOpenCams(null) })
+        if (!isMember) {
+            val diskStatus = state.hddFreeBytes?.let { "${PcFormatters.formatBytes(it, digits = 1)} free" }
+            add(HomeRoute("space", "Space", Icons.Rounded.Storage, diskStatus, onOpenSpace))
+            if (state.catCamEnabled) {
+                add(HomeRoute("cameras", "Cameras", Icons.Rounded.Videocam, "Live, replay & music") { onOpenCams(null) })
+            }
         }
-        add(HomeRoute("jobs", "Jobs", Icons.Rounded.Work, "SWE & Law roles · tailored CVs", onOpenJobs))
-        add(HomeRoute("capture", "Capture rules", Icons.Rounded.Visibility, "Proxy capture & website rewrites", onOpenAgentView))
-        add(HomeRoute("vitals", "Vitals", Icons.Rounded.Speed, "CPU, memory & temperatures", onOpenVitals))
-        add(HomeRoute("services", "Services", Icons.Rounded.Dns, "Status & logs", onOpenServices))
+        add(
+            HomeRoute(
+                "jobs",
+                "Jobs",
+                Icons.Rounded.Work,
+                if (isMember) "Law internships & fresher roles" else "SWE roles & tailored CVs",
+                onOpenJobs,
+            ),
+        )
+        if (!isMember) {
+            add(HomeRoute("capture", "Capture rules", Icons.Rounded.Visibility, "Proxy capture & website rewrites", onOpenAgentView))
+            add(HomeRoute("vitals", "Vitals", Icons.Rounded.Speed, "CPU, memory & temperatures", onOpenVitals))
+            add(HomeRoute("services", "Services", Icons.Rounded.Dns, "Status & logs", onOpenServices))
+        }
         add(HomeRoute("settings", "Settings", Icons.Rounded.Settings, null, onOpenSettings))
         state.routes.sortedBy { it.name.lowercase() }.forEach { route ->
             val name = route.name.lowercase().replace(" ", "")
@@ -1491,7 +1530,7 @@ private fun HomeRoutes(
                 modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
                 onClick = {
                     pinned = selected
-                    preferences.edit().putString("shortcuts", selected.joinToString("|")).apply()
+                    preferences.edit().putString(prefKey, selected.joinToString("|")).apply()
                     editing = false
                 },
             )

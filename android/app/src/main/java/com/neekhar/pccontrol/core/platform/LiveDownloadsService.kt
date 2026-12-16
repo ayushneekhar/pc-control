@@ -390,7 +390,8 @@ object LiveDownloadsController {
       )
     }
 
-    val driveTransfers = fetchDriveTransfersBestEffort(ctx, client)
+    val isMember = (ctx.applicationContext as? PcControlApp)?.prefs?.current?.value?.isMemberSession == true
+    val driveTransfers = if (isMember) emptyList() else fetchDriveTransfersBestEffort(ctx, client)
     val combined = downloads + driveTransfers
     val totalProgress = when {
       driveTransfers.isEmpty() -> dlResp.total?.progress
@@ -682,14 +683,20 @@ class LiveDownloadsService : Service() {
 
   private fun startSseStream() {
     if (finished || sseJob?.isActive == true) return
-    val api = (application as? PcControlApp)?.container?.apiClient
+    val app = application as? PcControlApp
+    val api = app?.container?.apiClient
     if (api == null) {
       runOneShotBackgroundSync()
       return
     }
+    val streamUrl = if (app.prefs.current.value.isMemberSession) {
+      "/pc/api/stream?topics=downloads"
+    } else {
+      "/pc/api/stream?topics=downloads,space_jobs"
+    }
     sseJob = serviceScope.launch {
       api.sseStatusFlow(
-        url = "/pc/api/stream?topics=downloads,space_jobs",
+        url = streamUrl,
         initialRetryMs = 1_500L,
         maxRetryMs = 20_000L,
       ).catch { e ->

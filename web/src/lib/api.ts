@@ -1,5 +1,7 @@
 import type {
+  AuthLoginResponse,
   DriveStatusResponse,
+  InviteInfoResponse,
   PlayOnTvRequest,
   PlayOnTvResponse,
   ProjectorPowerResponse,
@@ -129,7 +131,7 @@ export async function apiFetchJson<T>(
       headers,
       body: options?.body !== undefined ? JSON.stringify(options.body) : undefined,
       signal: controller.signal,
-      credentials: 'same-origin',
+      credentials: 'include',
     });
 
     const text = await res.text();
@@ -144,14 +146,16 @@ export async function apiFetchJson<T>(
 
     if (!res.ok) {
       const tailscaleRequired = Boolean(parsed && parsed.tailscaleRequired);
-      const authRequired =
-        res.status === 401 || (res.status === 403 && !tailscaleRequired);
-      if (authRequired && !options?.suppressAuthEvent) {
-        notifyAuthRequired();
-      }
       const errMsg =
         (parsed && typeof parsed.error === 'string' && parsed.error) ||
         `HTTP ${res.status} ${res.statusText}`;
+      const isRbacForbidden =
+        res.status === 403 && errMsg.toLowerCase().startsWith('forbidden');
+      const authRequired =
+        res.status === 401 || (res.status === 403 && !tailscaleRequired && !isRbacForbidden);
+      if (authRequired && !options?.suppressAuthEvent) {
+        notifyAuthRequired();
+      }
       throw new ApiError(errMsg, res.status, {
         tailscaleRequired,
         authRequired,
@@ -176,7 +180,7 @@ export async function apiFetchText(path: string, signal?: AbortSignal): Promise<
     method: 'GET',
     headers: authHeaders(),
     signal,
-    credentials: 'same-origin',
+    credentials: 'include',
   });
   if (!res.ok) {
     throw new ApiError(`HTTP ${res.status}`, res.status, {
@@ -211,12 +215,16 @@ export function connectSse(
         method: 'GET',
         headers: authHeaders({ Accept: 'text/event-stream' }),
         signal: controller.signal,
-        credentials: 'same-origin',
+        credentials: 'include',
         cache: 'no-store',
       });
       if (!res.ok || !res.body) {
-        if (res.status === 401 || res.status === 403) {
+        if (res.status === 401) {
           notifyAuthRequired();
+          return;
+        }
+        if (res.status === 403) {
+          // Don't kick logged-in members out on topic RBAC 403; only stop retrying this stream
           return;
         }
         throw new Error(`SSE HTTP ${res.status}`);
@@ -288,6 +296,52 @@ export const api = {
     apiFetchJson<WhoAmIResponse>('/pc/api/whoami', {
       suppressAuthEvent,
       timeoutMs: 8000,
+    }),
+
+  login: (username: string, password: string, deviceLabel?: string) =>
+    apiFetchJson<AuthLoginResponse>('/pc/api/auth/login', {
+      method: 'POST',
+      body: {
+        username: username.trim(),
+        password,
+        device_label: deviceLabel || 'Web Browser',
+      },
+      suppressAuthEvent: true,
+      timeoutMs: 12_000,
+    }),
+
+  logout: () =>
+    apiFetchJson<{ ok: boolean }>('/pc/api/auth/logout', {
+      method: 'POST',
+      body: {},
+      suppressAuthEvent: true,
+      timeoutMs: 8000,
+    }),
+
+  getInviteInfo: (code: string) =>
+    apiFetchJson<InviteInfoResponse>(
+      `/pc/api/auth/invite/info?code=${encodeURIComponent(code.trim())}`,
+      { suppressAuthEvent: true, timeoutMs: 8000 },
+    ),
+
+  redeemInvite: (code: string, password: string, deviceLabel?: string) =>
+    apiFetchJson<AuthLoginResponse>('/pc/api/auth/invite/redeem', {
+      method: 'POST',
+      body: {
+        code: code.trim(),
+        password,
+        device_label: deviceLabel || 'Web Browser',
+      },
+      suppressAuthEvent: true,
+      timeoutMs: 12_000,
+    }),
+
+  changePassword: (currentPassword: string, newPassword: string) =>
+    apiFetchJson<{ ok: boolean }>('/pc/api/auth/change-password', {
+      method: 'POST',
+      body: { current_password: currentPassword, new_password: newPassword },
+      suppressAuthEvent: true,
+      timeoutMs: 12_000,
     }),
 
   // Watch & Library

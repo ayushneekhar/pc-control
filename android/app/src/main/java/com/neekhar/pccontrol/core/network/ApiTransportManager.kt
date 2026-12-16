@@ -393,13 +393,16 @@ class ApiTransportManager(
 
     private fun probeTailscaleOnce(serverUrl: String): Boolean {
         return try {
-            val req = Request.Builder()
+            val reqBuilder = Request.Builder()
                 .url("$serverUrl/pc/api/info")
                 .get()
                 .header("Accept", "application/json")
                 .header("User-Agent", PcApiClient.USER_AGENT)
-                .build()
-            configuredProbeClient.newCall(req).execute().use { resp ->
+            val userTok = prefs.current.value.userToken.trim()
+            if (userTok.isNotEmpty()) {
+                reqBuilder.header("Authorization", "Bearer $userTok")
+            }
+            configuredProbeClient.newCall(reqBuilder.build()).execute().use { resp ->
                 resp.code == 200
             }
         } catch (e: CancellationException) {

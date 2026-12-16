@@ -209,7 +209,7 @@ class SettingsViewModel(
                     )
                 }
 
-                if (pushChanged && !pushCheckInFlight) {
+                if (pushChanged && !pushCheckInFlight && !snap.isMemberSession) {
                     val token = mergedFcm.token
                     if (mergedFcm.notificationsEnabled &&
                         !token.isNullOrBlank() &&
@@ -257,27 +257,37 @@ class SettingsViewModel(
                 _uiState.update { it.copy(isRefreshing = true) }
             }
             try {
-                coroutineScope {
-                    launch { testConnectionSuspend() }
-                    launch { loadAgentSummary() }
-                    launch { loadVpn() }
-                    launch { loadKbdLock() }
-                    launch { loadCatCam() }
-                    launch { loadKeyring() }
-                    launch { loadNotifSettings() }
-                    launch { loadPushDiagnostics(allowAutoRegister = true) }
-                    launch { checkForApkUpdateSuspend() }
+                val isMember = prefs.awaitLoaded().isMemberSession
+                if (isMember) {
+                    testConnectionSuspend()
+                } else {
+                    coroutineScope {
+                        launch { testConnectionSuspend() }
+                        launch { loadAgentSummary() }
+                        launch { loadVpn() }
+                        launch { loadKbdLock() }
+                        launch { loadCatCam() }
+                        launch { loadKeyring() }
+                        launch { loadNotifSettings() }
+                        launch { loadPushDiagnostics(allowAutoRegister = true) }
+                        launch { checkForApkUpdateSuspend() }
+                    }
                 }
             } finally {
-                val (crashes, hasSaved) = withContext(Dispatchers.IO) {
-                    platform.loadCrashReports() to platform.keyringHasSaved()
-                }
-                _uiState.update {
-                    it.copy(
-                        crashReports = crashes,
-                        keyringHasSaved = hasSaved,
-                        isRefreshing = false,
-                    )
+                val isMember = prefs.current.value.isMemberSession
+                if (isMember) {
+                    _uiState.update { it.copy(isRefreshing = false) }
+                } else {
+                    val (crashes, hasSaved) = withContext(Dispatchers.IO) {
+                        platform.loadCrashReports() to platform.keyringHasSaved()
+                    }
+                    _uiState.update {
+                        it.copy(
+                            crashReports = crashes,
+                            keyringHasSaved = hasSaved,
+                            isRefreshing = false,
+                        )
+                    }
                 }
             }
         }

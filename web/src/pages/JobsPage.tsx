@@ -31,10 +31,10 @@ import {
   stipendText,
   stripEstPrefix,
 } from '../lib/jobsApi';
-import { isJobsPath, jobsUrlForProfile, profileFromLocation } from '../lib/jobsRoute';
+import { isJobsPath, isJobsProfileId, jobsUrlForProfile, profileFromLocation } from '../lib/jobsRoute';
+import type { WhoAmIResponse } from '../types/api';
 import {
   JOB_STATUSES,
-  JOBS_PROFILE_IDS,
   type AnyJobsQuery,
   type DraftOutreachResponse,
   type FirmTier,
@@ -58,6 +58,7 @@ import '../styles/jobs.css';
 
 interface JobsPageProps {
   onNotify: (msg: string) => void;
+  whoami?: WhoAmIResponse | null;
 }
 
 type InspectorTab = 'jd' | 'pdf' | 'outreach';
@@ -100,8 +101,6 @@ const STATIC_PROFILES: Record<JobsProfileId, { label: string; kind: JobsProfileK
   ayush: { label: 'Ayush', kind: 'swe' },
   amrita: { label: 'Amrita', kind: 'law' },
 };
-
-const KIND_TAG: Record<JobsProfileKind, string> = { swe: 'SWE', law: 'Law' };
 
 const DEFAULT_LAW_QUERY: LawJobsQuery = {
   kind: 'law',
@@ -266,51 +265,6 @@ function stretchShort(flag: string | null): string | null {
   if (!flag) return null;
   return flag.replace(/^Stretch:\s*/i, '').replace(/\s*req$/i, '');
 }
-
-// ---------------------------------------------------------------- profile switcher
-
-const ProfileSwitcher: React.FC<{
-  active: JobsProfileId;
-  profiles: JobsProfileInfo[] | null;
-  onSelect: (id: JobsProfileId) => void;
-}> = ({ active, profiles, onSelect }) => (
-  <div className="segmented segmented-sm profile-switch" role="radiogroup" aria-label="Jobs profile">
-    {JOBS_PROFILE_IDS.map((id) => {
-      const info = profiles?.find((p) => p.id === id);
-      const label = info?.label || STATIC_PROFILES[id].label;
-      const kind = info?.kind || STATIC_PROFILES[id].kind;
-      const on = id === active;
-      const running = Boolean(info?.available && info.poll?.running);
-      const offline = info ? !info.available : false;
-      const title = info
-        ? [info.subtitle, offline ? 'Engine not running yet' : `${info.total} roles · ${info.top_matches} top matches`]
-            .filter(Boolean)
-            .join(' · ')
-        : undefined;
-      return (
-        <button
-          key={id}
-          type="button"
-          role="radio"
-          aria-checked={on}
-          className={`segmented-btn profile-switch-btn ${on ? 'active' : ''}`}
-          onClick={() => onSelect(id)}
-          title={title}
-        >
-          <span>{label}</span>
-          <span className="profile-switch-kind">· {KIND_TAG[kind]}</span>
-          {running ? (
-            <span className="dot dot-warn" aria-label="Polling" />
-          ) : offline ? (
-            <span className="dot dot-faint" aria-label="Not running" />
-          ) : info && info.total > 0 ? (
-            <span className="profile-switch-count tabular">{info.total}</span>
-          ) : null}
-        </button>
-      );
-    })}
-  </div>
-);
 
 // ---------------------------------------------------------------- law pieces
 
@@ -1202,10 +1156,21 @@ const Inspector: React.FC<InspectorProps> = ({
 
 // ---------------------------------------------------------------- page
 
-export const JobsPage: React.FC<JobsPageProps> = ({ onNotify }) => {
-  const [profile, setProfile] = useState<JobsProfileId>(() =>
-    profileFromLocation(window.location.pathname, window.location.search),
-  );
+export const JobsPage: React.FC<JobsPageProps> = ({ onNotify, whoami }) => {
+  const canSwitchProfiles =
+    whoami?.role !== 'member' && (whoami?.capabilities?.jobsAllProfiles ?? true);
+  const userDefaultProfile: JobsProfileId = isJobsProfileId(whoami?.job_profile)
+    ? whoami.job_profile
+    : 'ayush';
+
+  const [profile, setProfile] = useState<JobsProfileId>(() => {
+    if (!canSwitchProfiles) return userDefaultProfile;
+    const urlProf = profileFromLocation(window.location.pathname, window.location.search);
+    const hasExplicit =
+      /\/jobs\/([a-z0-9_-]+)\/?$/i.test(window.location.pathname) ||
+      new URLSearchParams(window.location.search).has('profile');
+    return hasExplicit ? urlProf : userDefaultProfile;
+  });
   const [profiles, setProfiles] = useState<JobsProfileInfo[] | null>(null);
   const [sweQuery, setSweQuery] = useState<JobsQuery>(DEFAULT_QUERY);
   const [lawQuery, setLawQuery] = useState<LawJobsQuery>(DEFAULT_LAW_QUERY);
@@ -1387,6 +1352,7 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify }) => {
 
   const switchProfile = useCallback(
     (next: JobsProfileId) => {
+      if (!canSwitchProfiles && next !== userDefaultProfile) return;
       if (next === profileRef.current) return;
       const { pathname, search } = window.location;
       const url = jobsUrlForProfile(pathname, search, next);
@@ -1394,14 +1360,20 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify }) => {
       applyProfile(next);
       void loadProfiles();
     },
-    [applyProfile, loadProfiles],
+    [canSwitchProfiles, userDefaultProfile, applyProfile, loadProfiles],
   );
 
-  // URL → profile: canonicalise on mount (?profile=amrita → /jobs/amrita) and follow back/forward.
+  // URL → profile: enforce member confinement, canonicalise admin deep links, and follow back/forward.
   useEffect(() => {
+    if (!canSwitchProfiles) {
+      if (profileRef.current !== userDefaultProfile) {
+        applyProfile(userDefaultProfile);
+      }
+      return;
+    }
     const { pathname, search } = window.location;
     if (isJobsPath(pathname)) {
-      const url = jobsUrlForProfile(pathname, search, profileFromLocation(pathname, search));
+      const url = jobsUrlForProfile(pathname, search, profileRef.current);
       if (`${pathname}${search}` !== url) window.history.replaceState(window.history.state, '', url);
     }
     const onPop = () => {
@@ -1410,7 +1382,7 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify }) => {
     };
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
-  }, [applyProfile]);
+  }, [canSwitchProfiles, userDefaultProfile, applyProfile]);
 
   useEffect(() => {
     if (selectedId == null) {
@@ -1772,10 +1744,26 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify }) => {
             </div>
             <div className="jobs-title-row">
               <h1 className="page-title">Jobs</h1>
-              <ProfileSwitcher active={profile} profiles={profiles} onSelect={switchProfile} />
+              {canSwitchProfiles && profile !== userDefaultProfile && (
+                <span className="pill" style={{ background: 'var(--surface-raised)', color: 'var(--text-dim)' }}>
+                  {profileLabel} · Law
+                </span>
+              )}
             </div>
           </div>
           <div className="row" style={{ gap: 8 }}>
+            {canSwitchProfiles && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                style={{ color: 'var(--text-dim)' }}
+                onClick={() => switchProfile(profile === 'ayush' ? 'amrita' : 'ayush')}
+                title={profile === 'ayush' ? "Inspect Amrita's Law board" : 'Return to Ayush SWE board'}
+              >
+                <Scale size={14} />
+                <span>{profile === 'ayush' ? 'View: Amrita (Law)' : 'Back to SWE'}</span>
+              </button>
+            )}
             <button
               type="button"
               className="btn btn-ghost btn-sm"
@@ -2096,7 +2084,7 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify }) => {
               <Scale size={22} className="text-faint" />
               <div className="fs-15 fw-500 mt-8">{profileLabel}'s law engine isn't running yet</div>
               <div className="fs-13 text-faint mt-8">
-                Roles, stats and CV tailoring show up here once it's online. The profile switcher keeps working.
+                Roles, stats and CV tailoring show up here once it's online.
               </div>
               <button type="button" className="btn btn-subtle btn-sm mt-16" onClick={retryProfile}>
                 Check again

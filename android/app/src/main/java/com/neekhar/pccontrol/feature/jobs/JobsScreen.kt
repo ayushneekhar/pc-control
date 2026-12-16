@@ -41,9 +41,11 @@ import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Error
 import androidx.compose.material.icons.rounded.Group
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material.icons.rounded.Work
 import androidx.compose.material3.CircularProgressIndicator
@@ -92,6 +94,8 @@ import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcCard
 import com.neekhar.pccontrol.core.ui.PcConfirmDialog
+import com.neekhar.pccontrol.core.ui.PcContextDropdownMenu
+import com.neekhar.pccontrol.core.ui.PcContextMenuItem
 import com.neekhar.pccontrol.core.ui.PcEmptyState
 import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcFilterChip
@@ -100,11 +104,8 @@ import com.neekhar.pccontrol.core.ui.PcMeter
 import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcScaffold
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
-import com.neekhar.pccontrol.core.ui.PcSegmentOption
-import com.neekhar.pccontrol.core.ui.PcSegmentedControl
 import com.neekhar.pccontrol.core.ui.PcTone
 import com.neekhar.pccontrol.core.ui.PcTwoPaneLayout
-import com.neekhar.pccontrol.core.ui.pcDesktopSegmentedWidth
 import com.neekhar.pccontrol.core.ui.pcHorizontalWheelScroll
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 import com.neekhar.pccontrol.feature.home.PcFormatters
@@ -121,10 +122,12 @@ private const val LEADING_LIST_ITEMS = 1
 @Composable
 fun JobsScreen(
     viewModel: JobsViewModel,
-    onBack: () -> Unit,
+    onBack: (() -> Unit)?,
     onOpenExternalUrl: (String) -> Unit,
     modifier: Modifier = Modifier,
     initialProfile: String? = null,
+    defaultProfile: String = JobsProfileIds.DEFAULT,
+    canSwitchProfiles: Boolean = true,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val colors = PcTheme.colors
@@ -134,8 +137,16 @@ fun JobsScreen(
     val listState = rememberLazyListState()
     val pullState = rememberPullToRefreshState()
     var pendingBlock by remember { mutableStateOf<JobSummary?>(null) }
+    var overflowExpanded by remember { mutableStateOf(false) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     val focusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(viewModel, defaultProfile, canSwitchProfiles) {
+        viewModel.configureUserScope(
+            defaultProfile = defaultProfile,
+            canSwitchProfiles = canSwitchProfiles,
+        )
+    }
 
     LifecycleResumeEffect(viewModel) {
         viewModel.onResume()
@@ -144,10 +155,10 @@ fun JobsScreen(
 
     // Apply the route / deep-link profile once per route value; a later manual switch survives
     // configuration changes because this flag is saved with the back-stack entry.
-    var initialProfileApplied by rememberSaveable(initialProfile) { mutableStateOf(false) }
-    LaunchedEffect(viewModel, initialProfile) {
+    var initialProfileApplied by rememberSaveable(initialProfile, defaultProfile, canSwitchProfiles) { mutableStateOf(false) }
+    LaunchedEffect(viewModel, initialProfile, defaultProfile, canSwitchProfiles) {
         if (!initialProfileApplied) {
-            viewModel.applyInitialProfile(initialProfile)
+            viewModel.applyInitialProfile(if (canSwitchProfiles) initialProfile else defaultProfile)
             initialProfileApplied = true
         }
     }
@@ -192,8 +203,9 @@ fun JobsScreen(
 
     val stats = state.stats
     val isLaw = state.isLaw
+    val isAdminPeekingOther = state.canSwitchProfiles && state.profileId != state.defaultProfileId
     val lastPollSec = parseIsoEpochSeconds(stats?.lastPollAt)
-    val statusText = when {
+    val baseStatusText = when {
         state.isPolling -> if (isLaw) "Polling law sources…" else "Polling ATS…"
         state.unavailable -> if (isLaw) "Law engine not running" else "Job engine unavailable"
         state.listError != null && state.jobs.isEmpty() -> "Offline"
@@ -210,6 +222,11 @@ fun JobsScreen(
             }
         }
         else -> "Loading…"
+    }
+    val statusText = if (isAdminPeekingOther) {
+        "${state.activeProfile.displayLabel} (Law) · $baseStatusText"
+    } else {
+        baseStatusText
     }
     val statusTone = when {
         state.isPolling -> PcTone.Accent
@@ -296,6 +313,7 @@ fun JobsScreen(
         statusTone = statusTone,
         showStatusDot = true,
         onBack = onBack,
+        applyNavigationBarPadding = onBack != null,
         listState = listState,
         actions = {
             if (state.isPolling) {
@@ -323,14 +341,44 @@ fun JobsScreen(
                     onClick = { viewModel.refresh() },
                 )
             }
+            if (state.canSwitchProfiles) {
+                Box {
+                    PcIconButton(
+                        icon = Icons.Rounded.MoreVert,
+                        contentDescription = "Jobs options",
+                        tint = if (isAdminPeekingOther) colors.accent else colors.textDim,
+                        onClick = { overflowExpanded = true },
+                    )
+                    PcContextDropdownMenu(
+                        expanded = overflowExpanded,
+                        onDismissRequest = { overflowExpanded = false },
+                        headerTitle = "Jobs board",
+                        headerSubtitle = if (isLaw) "Viewing Amrita (Law)" else "Viewing Ayush (SWE)",
+                    ) {
+                        val targetId = if (state.profileId == JobsProfileIds.AMRITA) {
+                            JobsProfileIds.AYUSH
+                        } else {
+                            JobsProfileIds.AMRITA
+                        }
+                        val toggleLabel = if (targetId == JobsProfileIds.AMRITA) {
+                            "View: Amrita (Law)"
+                        } else {
+                            "Back to Ayush (SWE)"
+                        }
+                        PcContextMenuItem(
+                            label = toggleLabel,
+                            icon = Icons.Rounded.SwapHoriz,
+                            onClick = {
+                                overflowExpanded = false
+                                viewModel.selectProfile(targetId)
+                            },
+                        )
+                    }
+                }
+            }
         },
         headerBottom = {
             Column(modifier = Modifier.fillMaxWidth()) {
-                JobsProfileSwitcher(
-                    profiles = state.profiles,
-                    selected = state.profileId,
-                    onSelect = viewModel::selectProfile,
-                )
                 if (isLaw) {
                     LawFilterRow(
                         filters = state.filters,
@@ -492,30 +540,6 @@ fun JobsScreen(
             onDismiss = { pendingBlock = null },
         )
     }
-}
-
-@Composable
-private fun JobsProfileSwitcher(
-    profiles: List<JobsProfile>,
-    selected: String,
-    onSelect: (String) -> Unit,
-) {
-    val options = remember(profiles) {
-        profiles.map { PcSegmentOption(id = it.id, label = it.displayLabel) }
-    }
-    PcSegmentedControl(
-        options = options,
-        selected = selected,
-        onSelect = onSelect,
-        modifier = Modifier
-            .padding(
-                start = PcDimens.ScreenPad,
-                end = PcDimens.ScreenPad,
-                top = 8.dp,
-                bottom = 2.dp,
-            )
-            .pcDesktopSegmentedWidth(480.dp),
-    )
 }
 
 /** Law filters: Source (single) · Opportunity type · Firm tier · City (single) · Status. */

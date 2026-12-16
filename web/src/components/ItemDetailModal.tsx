@@ -49,6 +49,7 @@ interface ItemDetailModalProps {
   target: DetailTarget;
   projector: ProjectorState;
   space: SpaceState;
+  canSpace?: boolean;
   onClose: () => void;
   onNavigateItem: (next: DetailTarget) => void;
   onPlayHere: (playerTarget: WebPlayerTarget) => void;
@@ -59,6 +60,7 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
   target,
   projector,
   space,
+  canSpace = true,
   onClose,
   onNavigateItem,
   onPlayHere,
@@ -155,30 +157,33 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
 
-  // Storage matching (Local HDD vs Google Drive Archive)
+  // Storage matching (Local HDD vs Google Drive Archive — admin only)
   const localCandidates = useMemo(
-    () => space.findLocalForItem(target.id, target.mediaType),
-    [space, target.id, target.mediaType],
+    () => (canSpace ? space.findLocalForItem(target.id, target.mediaType) : []),
+    [canSpace, space, target.id, target.mediaType],
   );
   const driveItems = useMemo(
-    () => space.findDriveForItem(target.id, target.mediaType),
-    [space, target.id, target.mediaType],
+    () => (canSpace ? space.findDriveForItem(target.id, target.mediaType) : []),
+    [canSpace, space, target.id, target.mediaType],
   );
   const archiveRelPaths = useMemo(() => {
+    if (!canSpace) return [];
     const fromDetail = (item?.gdriveArchive?.items || []).map((i) => i.relPath).filter(Boolean);
     const fromSpace = driveItems.map((d) => d.rel_path).filter(Boolean);
     return Array.from(new Set([...fromDetail, ...fromSpace]));
-  }, [item?.gdriveArchive?.items, driveItems]);
+  }, [canSpace, item?.gdriveArchive?.items, driveItems]);
 
   const activeTransferJob = useMemo(
     () =>
-      space.findActiveJobForCandidates(localCandidates, driveItems) ||
-      item?.gdriveArchive?.activeJobs?.[0] ||
-      null,
-    [space, localCandidates, driveItems, item?.gdriveArchive?.activeJobs],
+      canSpace
+        ? space.findActiveJobForCandidates(localCandidates, driveItems) ||
+          item?.gdriveArchive?.activeJobs?.[0] ||
+          null
+        : null,
+    [canSpace, space, localCandidates, driveItems, item?.gdriveArchive?.activeJobs],
   );
 
-  const isArchived = Boolean(item?.gdriveArchive?.archived || archiveRelPaths.length > 0);
+  const isArchived = Boolean(canSpace && (item?.gdriveArchive?.archived || archiveRelPaths.length > 0));
   const isAvailable = item?.status === 'available' || item?.status === 'partial';
   const resumeTicks = item?.resumePositionTicks || 0;
   const hasResume = resumeTicks > RESUME_THRESHOLD_TICKS;

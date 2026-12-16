@@ -40,6 +40,22 @@ type AppTab = 'watch' | 'remote' | 'discover' | 'space' | 'jobs';
 
 const BASE_PATH = '/pc/watch';
 
+function inviteCodeFromPath(pathname: string): string | null {
+  const clean = pathname.replace(/\/+$/, '');
+  const m = /(?:^|\/pc|\/pc\/watch)\/invite\/([^/]+)$/.exec(clean);
+  if (!m?.[1]) return null;
+  try {
+    return decodeURIComponent(m[1]).trim() || null;
+  } catch {
+    return m[1].trim() || null;
+  }
+}
+
+function isLoginPath(pathname: string): boolean {
+  const clean = pathname.replace(/\/+$/, '');
+  return clean === '/login' || clean === '/pc/login' || clean === '/pc/watch/login';
+}
+
 function tabFromPath(pathname: string): AppTab {
   const clean = pathname.replace(/\/+$/, '');
   if (clean.endsWith('/remote')) return 'remote';
@@ -74,7 +90,14 @@ const NAV_ITEMS: { id: AppTab; label: string; icon: LucideIcon }[] = [
 ];
 
 export const App: React.FC = () => {
-  const [authState, setAuthState] = useState<'checking' | 'ready' | 'needs_token'>('checking');
+  const [inviteCode, setInviteCode] = useState<string | null>(() =>
+    inviteCodeFromPath(window.location.pathname),
+  );
+  const [authState, setAuthState] = useState<'checking' | 'ready' | 'needs_token'>(() =>
+    inviteCodeFromPath(window.location.pathname) || isLoginPath(window.location.pathname)
+      ? 'needs_token'
+      : 'checking',
+  );
   const [authMsg, setAuthMsg] = useState<string | null>(null);
   const [whoami, setWhoami] = useState<WhoAmIResponse | null>(null);
 
@@ -97,6 +120,11 @@ export const App: React.FC = () => {
       const me = await api.whoami(true);
       setWhoami(me);
       setAuthState('ready');
+      if (isLoginPath(window.location.pathname) || inviteCodeFromPath(window.location.pathname)) {
+        const dest = me.role === 'member' ? `${BASE_PATH}/jobs` : `${BASE_PATH}/`;
+        window.history.replaceState({ tab: me.role === 'member' ? 'jobs' : 'watch' }, '', dest);
+        setTab(me.role === 'member' ? 'jobs' : 'watch');
+      }
     } catch (err) {
       if (err instanceof ApiError && (err.authRequired || err.status === 401 || err.status === 403)) {
         setAuthState('needs_token');
@@ -108,15 +136,30 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    void checkAuth();
+    if (!inviteCode && !isLoginPath(window.location.pathname)) {
+      void checkAuth();
+    }
     return subscribeAuthRequired(() => {
-      setAuthMsg('Session unauthorized — enter API Bearer token.');
+      setAuthMsg('Session expired — please sign in.');
       setAuthState('needs_token');
     });
-  }, [checkAuth]);
+  }, [checkAuth, inviteCode]);
+
+  const isAdmin = whoami?.role !== 'member' && (whoami?.capabilities?.admin ?? true);
+  const canSpace = Boolean(whoami?.capabilities?.space ?? isAdmin);
+  const navItems = NAV_ITEMS.filter((item) => item.id !== 'space' || canSpace);
+
+  // Ensure a member cannot stay on the Space tab (e.g. via deep link)
+  useEffect(() => {
+    if (authState === 'ready' && !canSpace && tab === 'space') {
+      setTab('watch');
+      window.history.replaceState({ tab: 'watch' }, '', `${BASE_PATH}/`);
+    }
+  }, [authState, canSpace, tab]);
 
   // Sync URL with tab state
   const navigateTab = useCallback((next: AppTab) => {
+    if (next === 'space' && !canSpace) return;
     const { pathname, search } = window.location;
     if (next !== 'jobs' && isJobsPath(pathname)) {
       lastJobsUrl = jobsUrlForProfile(pathname, search, profileFromLocation(pathname, search));
@@ -128,17 +171,38 @@ export const App: React.FC = () => {
       window.history.pushState({ tab: next }, '', targetPath);
     }
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
-  }, []);
+  }, [canSpace]);
 
   useEffect(() => {
-    const onPop = () => setTab(tabFromPath(window.location.pathname));
+    const onPop = () => {
+      const code = inviteCodeFromPath(window.location.pathname);
+      setInviteCode(code);
+      if (code || isLoginPath(window.location.pathname)) {
+        setAuthState('needs_token');
+        return;
+      }
+      setTab(tabFromPath(window.location.pathname));
+    };
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
   }, []);
 
+  const handleSignOut = useCallback(async () => {
+    try {
+      await api.logout();
+    } catch {
+      // Clear local credentials even if server logout fails
+    }
+    setStoredToken('');
+    setWhoami(null);
+    setInviteCode(null);
+    setAuthMsg(null);
+    setAuthState('needs_token');
+  }, []);
+
   const isReady = authState === 'ready';
   const projector = useProjector(isReady, tab === 'remote');
-  const space = useSpace(isReady);
+  const space = useSpace(isReady && canSpace);
 
   if (authState === 'checking') {
     return (
@@ -155,7 +219,15 @@ export const App: React.FC = () => {
     return (
       <AuthGate
         initialMessage={authMsg}
+        inviteCode={inviteCode}
+        onClearInvite={() => {
+          setInviteCode(null);
+          if (inviteCodeFromPath(window.location.pathname)) {
+            window.history.replaceState({}, '', `${BASE_PATH}/`);
+          }
+        }}
         onAuthenticated={() => {
+          setInviteCode(null);
           void checkAuth();
         }}
       />
@@ -168,6 +240,9 @@ export const App: React.FC = () => {
 
   const activeToast = toast || space.toast;
   const hasStoredToken = Boolean(getStoredToken());
+  const isUserSession = whoami?.auth === 'user_session';
+  const accountLabel = whoami?.display_name || whoami?.name || whoami?.login || 'Connected';
+  const accountRoleLabel = whoami?.role === 'member' ? 'Member' : isAdmin ? 'Admin' : '';
 
   return (
     <div className="app-shell">
@@ -182,7 +257,7 @@ export const App: React.FC = () => {
         </div>
 
         <nav className="sidebar-nav">
-          {NAV_ITEMS.map((item) => {
+          {navItems.map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
             return (
@@ -204,20 +279,18 @@ export const App: React.FC = () => {
 
         <div className="sidebar-footer">
           <div className="fs-12 text-faint truncate" style={{ padding: '0 8px' }}>
-            {whoami?.name || whoami?.login || 'Connected'}
+            {accountLabel}
+            {accountRoleLabel ? ` · ${accountRoleLabel}` : ''}
           </div>
-          {hasStoredToken ? (
+          {isUserSession || hasStoredToken ? (
             <button
               type="button"
               className="sidebar-item"
               style={{ height: 36, fontSize: 13 }}
-              onClick={() => {
-                setStoredToken('');
-                setAuthState('needs_token');
-              }}
+              onClick={() => void handleSignOut()}
             >
               <LogOut size={16} />
-              <span>Clear token</span>
+              <span>Sign out</span>
             </button>
           ) : (
             <button
@@ -227,7 +300,7 @@ export const App: React.FC = () => {
               onClick={() => setAuthState('needs_token')}
             >
               <KeyRound size={16} />
-              <span>API token</span>
+              <span>Sign in / Token</span>
             </button>
           )}
         </div>
@@ -235,6 +308,26 @@ export const App: React.FC = () => {
 
       {/* Main Content */}
       <main className={`main-area ${showMiniBar ? 'has-mini-bar' : ''} ${tab === 'jobs' ? 'main-area-jobs' : ''}`}>
+        {isUserSession && (
+          <div className="mobile-account-bar">
+            <span className="row" style={{ gap: 6 }}>
+              <span className="dot dot-ok" />
+              <span className="fs-12 text-dim">
+                {accountLabel}
+                {accountRoleLabel ? ` · ${accountRoleLabel}` : ''}
+              </span>
+            </span>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              style={{ height: 28, padding: '0 8px', fontSize: 12, color: 'var(--text-dim)' }}
+              onClick={() => void handleSignOut()}
+            >
+              <LogOut size={13} />
+              <span>Sign out</span>
+            </button>
+          </div>
+        )}
         {tab === 'watch' && (
           <WatchPage
             projector={projector}
@@ -257,7 +350,7 @@ export const App: React.FC = () => {
             onNotify={notify}
           />
         )}
-        {tab === 'space' && (
+        {tab === 'space' && canSpace && (
           <SpacePage
             space={space}
             onOpenDetail={setDetailTarget}
@@ -272,7 +365,7 @@ export const App: React.FC = () => {
               </div>
             }
           >
-            <JobsPage onNotify={notify} />
+            <JobsPage onNotify={notify} whoami={whoami} />
           </Suspense>
         )}
       </main>
@@ -287,7 +380,7 @@ export const App: React.FC = () => {
 
       {/* Mobile Bottom Navigation */}
       <nav className="bottom-nav" aria-label="Bottom navigation">
-        {NAV_ITEMS.map((item) => {
+        {navItems.map((item) => {
           const Icon = item.icon;
           const active = tab === item.id;
           return (
@@ -312,6 +405,7 @@ export const App: React.FC = () => {
           target={detailTarget}
           projector={projector}
           space={space}
+          canSpace={canSpace}
           onClose={() => setDetailTarget(null)}
           onNavigateItem={(next) => setDetailTarget(next)}
           onPlayHere={(pt) => {

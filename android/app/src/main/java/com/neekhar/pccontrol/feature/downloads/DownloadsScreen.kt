@@ -98,8 +98,13 @@ fun DownloadsScreen(
     api: PcApiClient,
     cache: LocalCache,
     onBack: () -> Unit,
+    canWrite: Boolean = true,
+    canSpace: Boolean = true,
     modifier: Modifier = Modifier,
-    viewModel: DownloadsViewModel = viewModel(factory = DownloadsViewModel.factory(api, cache)),
+    viewModel: DownloadsViewModel = viewModel(
+        key = "downloads_vm_${canWrite}_${canSpace}",
+        factory = DownloadsViewModel.factory(api, cache, canWrite = canWrite, canSpace = canSpace),
+    ),
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
 
@@ -117,6 +122,8 @@ fun DownloadsScreen(
         onCancelDriveJob = viewModel::cancelDriveJob,
         onRetryArr = viewModel::retryArrImport,
         onRefreshJellyfin = viewModel::refreshJellyfinLibrary,
+        canWrite = canWrite,
+        canSpace = canSpace,
         modifier = modifier,
     )
 }
@@ -132,6 +139,8 @@ fun DownloadsScreenContent(
     onCancelDriveJob: (String) -> Unit,
     onRetryArr: (String) -> Unit,
     onRefreshJellyfin: () -> Unit,
+    canWrite: Boolean = true,
+    canSpace: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalPcColors.current
@@ -240,9 +249,9 @@ fun DownloadsScreenContent(
                     }
                 }
 
-                // Needs Attention (Radarr / Sonarr stuck imports)
+                // Needs Attention (Radarr / Sonarr stuck imports — admin only)
                 val data = state.data
-                if (state.hasStuckArr && data != null) {
+                if (canWrite && state.hasStuckArr && data != null) {
                     item(key = "stuck_header") {
                         Spacer(modifier = Modifier.height(4.dp))
                         PcSectionLabel(label = "Needs attention")
@@ -304,8 +313,8 @@ fun DownloadsScreenContent(
                     }
                 }
 
-                // Active / Recent Space / Google Drive Transfer Jobs
-                if (visibleDriveJobs.isNotEmpty()) {
+                // Active / Recent Space / Google Drive Transfer Jobs (admin only)
+                if (canSpace && visibleDriveJobs.isNotEmpty()) {
                     item(key = "drive_header") {
                         Spacer(modifier = Modifier.height(4.dp))
                         PcSectionLabel(
@@ -406,8 +415,9 @@ fun DownloadsScreenContent(
                             DesktopTorrentTableCard(
                                 torrents = state.torrents,
                                 busyHash = state.busyTorrentHash,
+                                canWrite = canWrite,
                                 onTogglePause = onTogglePause,
-                                onDeleteClick = { pendingDeleteTorrent = it },
+                                onDeleteClick = { if (canWrite) pendingDeleteTorrent = it },
                             )
                         }
                     }
@@ -416,8 +426,9 @@ fun DownloadsScreenContent(
                             TorrentCard(
                                 item = item,
                                 busy = state.busyTorrentHash == item.hash,
+                                canWrite = canWrite,
                                 onTogglePause = { onTogglePause(item) },
-                                onDeleteClick = { pendingDeleteTorrent = item },
+                                onDeleteClick = { if (canWrite) pendingDeleteTorrent = item },
                             )
                         }
                     }
@@ -462,6 +473,7 @@ private fun driveJobTone(job: TransferJob): PcTone = when (job.status) {
 private fun TorrentCard(
     item: TorrentItem,
     busy: Boolean,
+    canWrite: Boolean = true,
     onTogglePause: () -> Unit,
     onDeleteClick: () -> Unit,
 ) {
@@ -544,67 +556,71 @@ private fun TorrentCard(
             }
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            if (item.category.isNotBlank()) {
-                PcPill(label = item.category, tone = PcTone.Faint)
-            }
-            Spacer(modifier = Modifier.weight(1f))
+        if (item.category.isNotBlank() || canWrite) {
+            Spacer(modifier = Modifier.height(10.dp))
 
             Row(
-                modifier = Modifier
-                    .height(32.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(colors.surfaceRaised)
-                    .alpha(if (busy) 0.5f else 1f)
-                    .clickable(enabled = !busy, onClick = onTogglePause)
-                    .padding(horizontal = 10.dp),
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (busy) {
-                    CircularProgressIndicator(
-                        color = colors.text,
-                        strokeWidth = 1.8.dp,
-                        modifier = Modifier.size(14.dp),
-                    )
-                } else {
-                    Icon(
-                        imageVector = if (item.paused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
-                        contentDescription = null,
-                        tint = colors.text,
-                        modifier = Modifier.size(16.dp),
-                    )
+                if (item.category.isNotBlank()) {
+                    PcPill(label = item.category, tone = PcTone.Faint)
                 }
-                Text(
-                    text = if (item.paused) "Resume" else "Pause",
-                    color = colors.text,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-            }
+                Spacer(modifier = Modifier.weight(1f))
 
-            Box(
-                modifier = Modifier
-                    .height(32.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(colors.badSoft)
-                    .alpha(if (busy) 0.5f else 1f)
-                    .clickable(enabled = !busy, onClick = onDeleteClick)
-                    .padding(horizontal = 10.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Delete,
-                    contentDescription = "Delete ${item.name}",
-                    tint = colors.bad,
-                    modifier = Modifier.size(16.dp),
-                )
+                if (canWrite) {
+                    Row(
+                        modifier = Modifier
+                            .height(32.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.surfaceRaised)
+                            .alpha(if (busy) 0.5f else 1f)
+                            .clickable(enabled = !busy, onClick = onTogglePause)
+                            .padding(horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        if (busy) {
+                            CircularProgressIndicator(
+                                color = colors.text,
+                                strokeWidth = 1.8.dp,
+                                modifier = Modifier.size(14.dp),
+                            )
+                        } else {
+                            Icon(
+                                imageVector = if (item.paused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
+                                contentDescription = null,
+                                tint = colors.text,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                        Text(
+                            text = if (item.paused) "Resume" else "Pause",
+                            color = colors.text,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .height(32.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.badSoft)
+                            .alpha(if (busy) 0.5f else 1f)
+                            .clickable(enabled = !busy, onClick = onDeleteClick)
+                            .padding(horizontal = 10.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Delete,
+                            contentDescription = "Delete ${item.name}",
+                            tint = colors.bad,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
             }
         }
     }
@@ -889,6 +905,7 @@ private fun TorrentSkeletonCard() {
 private fun DesktopTorrentTableCard(
     torrents: List<TorrentItem>,
     busyHash: String?,
+    canWrite: Boolean = true,
     onTogglePause: (TorrentItem) -> Unit,
     onDeleteClick: (TorrentItem) -> Unit,
 ) {
@@ -940,14 +957,16 @@ private fun DesktopTorrentTableCard(
                 textAlign = TextAlign.End,
                 modifier = Modifier.width(146.dp),
             )
-            Text(
-                text = "Actions",
-                color = colors.textDim,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-                textAlign = TextAlign.End,
-                modifier = Modifier.width(76.dp),
-            )
+            if (canWrite) {
+                Text(
+                    text = "Actions",
+                    color = colors.textDim,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    textAlign = TextAlign.End,
+                    modifier = Modifier.width(76.dp),
+                )
+            }
         }
 
         torrents.forEachIndexed { idx, item ->
@@ -987,10 +1006,16 @@ private fun DesktopTorrentTableCard(
                     modifier = Modifier
                         .fillMaxWidth()
                         .pcHoverHighlight(handCursor = false)
-                        .onSecondaryClick { offset ->
-                            menuAnchor = offset
-                            menuExpanded = true
-                        }
+                        .then(
+                            if (canWrite) {
+                                Modifier.onSecondaryClick { offset ->
+                                    menuAnchor = offset
+                                    menuExpanded = true
+                                }
+                            } else {
+                                Modifier
+                            },
+                        )
                         .padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1061,82 +1086,86 @@ private fun DesktopTorrentTableCard(
                         modifier = Modifier.width(146.dp),
                     )
 
-                    Row(
-                        modifier = Modifier.width(76.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(32.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(colors.surfaceRaised)
-                                .alpha(if (busy) 0.5f else 1f)
-                                .pcHoverHighlight(enabled = !busy)
-                                .clickable(enabled = !busy) { onTogglePause(item) },
-                            contentAlignment = Alignment.Center,
+                    if (canWrite) {
+                        Row(
+                            modifier = Modifier.width(76.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            if (busy) {
-                                CircularProgressIndicator(
-                                    color = colors.text,
-                                    strokeWidth = 1.8.dp,
-                                    modifier = Modifier.size(14.dp),
-                                )
-                            } else {
+                            Box(
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(colors.surfaceRaised)
+                                    .alpha(if (busy) 0.5f else 1f)
+                                    .pcHoverHighlight(enabled = !busy)
+                                    .clickable(enabled = !busy) { onTogglePause(item) },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (busy) {
+                                    CircularProgressIndicator(
+                                        color = colors.text,
+                                        strokeWidth = 1.8.dp,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = if (item.paused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
+                                        contentDescription = if (item.paused) "Resume" else "Pause",
+                                        tint = colors.text,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(colors.badSoft)
+                                    .alpha(if (busy) 0.5f else 1f)
+                                    .pcHoverHighlight(enabled = !busy)
+                                    .clickable(enabled = !busy) { onDeleteClick(item) },
+                                contentAlignment = Alignment.Center,
+                            ) {
                                 Icon(
-                                    imageVector = if (item.paused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
-                                    contentDescription = if (item.paused) "Resume" else "Pause",
-                                    tint = colors.text,
+                                    imageVector = Icons.Filled.Delete,
+                                    contentDescription = "Delete torrent",
+                                    tint = colors.bad,
                                     modifier = Modifier.size(16.dp),
                                 )
                             }
                         }
-                        Box(
-                            modifier = Modifier
-                                .size(32.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(colors.badSoft)
-                                .alpha(if (busy) 0.5f else 1f)
-                                .pcHoverHighlight(enabled = !busy)
-                                .clickable(enabled = !busy) { onDeleteClick(item) },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Delete,
-                                contentDescription = "Delete torrent",
-                                tint = colors.bad,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
                     }
                 }
 
-                PcContextDropdownMenu(
-                    expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false },
-                    anchorOffset = menuAnchor,
-                    headerTitle = item.name,
-                    headerSubtitle = "$pct% · $sizeLabel",
-                ) {
-                    PcContextMenuItem(
-                        label = if (item.paused) "Resume torrent" else "Pause torrent",
-                        icon = if (item.paused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
-                        enabled = !busy,
-                        onClick = {
-                            menuExpanded = false
-                            onTogglePause(item)
-                        },
-                    )
-                    PcContextMenuItem(
-                        label = "Delete torrent…",
-                        icon = Icons.Filled.Delete,
-                        danger = true,
-                        enabled = !busy,
-                        onClick = {
-                            menuExpanded = false
-                            onDeleteClick(item)
-                        },
-                    )
+                if (canWrite) {
+                    PcContextDropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false },
+                        anchorOffset = menuAnchor,
+                        headerTitle = item.name,
+                        headerSubtitle = "$pct% · $sizeLabel",
+                    ) {
+                        PcContextMenuItem(
+                            label = if (item.paused) "Resume torrent" else "Pause torrent",
+                            icon = if (item.paused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
+                            enabled = !busy,
+                            onClick = {
+                                menuExpanded = false
+                                onTogglePause(item)
+                            },
+                        )
+                        PcContextMenuItem(
+                            label = "Delete torrent…",
+                            icon = Icons.Filled.Delete,
+                            danger = true,
+                            enabled = !busy,
+                            onClick = {
+                                menuExpanded = false
+                                onDeleteClick(item)
+                            },
+                        )
+                    }
                 }
             }
         }

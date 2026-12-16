@@ -54,6 +54,8 @@ data class DownloadsUiState(
 class DownloadsViewModel(
     private val api: PcApiClient,
     private val cache: LocalCache,
+    private val canWrite: Boolean = true,
+    private val canSpace: Boolean = true,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(loadCachedInitialState())
@@ -64,9 +66,13 @@ class DownloadsViewModel(
 
     private fun loadCachedInitialState(): DownloadsUiState {
         val cachedDownloads = cache.get<DownloadsAllResponse>(CACHE_DOWNLOADS_ALL)
-        val cachedDriveJobs = cache.get<DriveStatusResponse>(CACHE_SPACE_DRIVE)?.jobs
-            ?: cache.get<List<TransferJob>>(CACHE_DRIVE_JOBS)
-            ?: emptyList()
+        val cachedDriveJobs = if (canSpace) {
+            cache.get<DriveStatusResponse>(CACHE_SPACE_DRIVE)?.jobs
+                ?: cache.get<List<TransferJob>>(CACHE_DRIVE_JOBS)
+                ?: emptyList()
+        } else {
+            emptyList()
+        }
         return DownloadsUiState(
             baseUrl = api.baseUrl,
             data = cachedDownloads,
@@ -90,9 +96,9 @@ class DownloadsViewModel(
             try {
                 coroutineScope {
                     val d = async { fetchDownloadsAll() }
-                    val j = async { fetchDriveJobs() }
+                    val j = if (canSpace) async { fetchDriveJobs() } else null
                     d.await()
-                    j.await()
+                    j?.await()
                 }
             } finally {
                 _uiState.update { it.copy(isRefreshing = false) }
@@ -101,7 +107,7 @@ class DownloadsViewModel(
     }
 
     fun togglePause(item: TorrentItem) {
-        if (_uiState.value.busyTorrentHash != null) return
+        if (!canWrite || _uiState.value.busyTorrentHash != null) return
         viewModelScope.launch {
             _uiState.update { it.copy(busyTorrentHash = item.hash) }
             val path = if (item.paused) "/pc/api/downloads/resume" else "/pc/api/downloads/pause"
@@ -119,7 +125,7 @@ class DownloadsViewModel(
     }
 
     fun deleteTorrent(hash: String, deleteFiles: Boolean) {
-        if (_uiState.value.busyTorrentHash != null) return
+        if (!canWrite || _uiState.value.busyTorrentHash != null) return
         viewModelScope.launch {
             _uiState.update { it.copy(busyTorrentHash = hash) }
             when (
@@ -136,7 +142,7 @@ class DownloadsViewModel(
     }
 
     fun cancelDriveJob(jobId: String) {
-        if (_uiState.value.cancellingJobId != null) return
+        if (!canSpace || _uiState.value.cancellingJobId != null) return
         viewModelScope.launch {
             _uiState.update { it.copy(cancellingJobId = jobId) }
             val encoded = URLEncoder.encode(jobId, "UTF-8")
@@ -166,7 +172,7 @@ class DownloadsViewModel(
     }
 
     fun retryArrImport(app: String) {
-        if (_uiState.value.retryingArrApp != null) return
+        if (!canWrite || _uiState.value.retryingArrApp != null) return
         viewModelScope.launch {
             _uiState.update { it.copy(retryingArrApp = app) }
             when (
@@ -206,9 +212,14 @@ class DownloadsViewModel(
 
     private fun startUnifiedStream() {
         if (sseJob?.isActive == true) return
+        val streamUrl = if (canSpace) {
+            "/pc/api/stream?topics=downloads,space_jobs"
+        } else {
+            "/pc/api/stream?topics=downloads"
+        }
         sseJob = viewModelScope.launch {
             api.sseStatusFlow(
-                url = "/pc/api/stream?topics=downloads,space_jobs",
+                url = streamUrl,
                 initialRetryMs = 1_500L,
                 maxRetryMs = 20_000L,
             )
@@ -284,11 +295,16 @@ class DownloadsViewModel(
         private const val CACHE_SPACE_DRIVE = "space:drive"
         private const val CACHE_DRIVE_JOBS = "home:driveJobs"
 
-        fun factory(api: PcApiClient, cache: LocalCache): ViewModelProvider.Factory =
+        fun factory(
+            api: PcApiClient,
+            cache: LocalCache,
+            canWrite: Boolean = true,
+            canSpace: Boolean = true,
+        ): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                    return DownloadsViewModel(api, cache) as T
+                    return DownloadsViewModel(api, cache, canWrite = canWrite, canSpace = canSpace) as T
                 }
             }
     }

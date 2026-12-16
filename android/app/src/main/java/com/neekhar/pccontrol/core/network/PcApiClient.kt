@@ -161,11 +161,16 @@ class PcApiClient(
         snapshot: AppPrefsSnapshot = prefs.current.value,
         forceTailscale: Boolean = false,
     ): ResolvedApiTarget {
+        val tailscaleHeaders = if (snapshot.userToken.isNotBlank()) {
+            mapOf("Authorization" to "Bearer ${snapshot.userToken.trim()}")
+        } else {
+            emptyMap()
+        }
         if (forceTailscale || !snapshot.isPublicApiConfigured) {
             return ResolvedApiTarget(
                 transport = ApiTransport.TAILSCALE,
                 baseUrl = snapshot.serverUrl.trim().trimEnd('/'),
-                headers = emptyMap(),
+                headers = tailscaleHeaders,
             )
         }
         return when (transportManager.resolveTransport(snapshot)) {
@@ -177,7 +182,7 @@ class PcApiClient(
             ApiTransport.TAILSCALE -> ResolvedApiTarget(
                 transport = ApiTransport.TAILSCALE,
                 baseUrl = snapshot.serverUrl.trim().trimEnd('/'),
-                headers = emptyMap(),
+                headers = tailscaleHeaders,
             )
         }
     }
@@ -1070,11 +1075,16 @@ class PcApiClient(
                         reqBuilder.header("User-Agent", USER_AGENT)
                     }
                     val snap = prefs.current.value
-                    if (snap.isPublicApiConfigured && isSameOrigin(original.url.toString(), snap.apiUrl)) {
+                    val urlStr = original.url.toString()
+                    if (snap.apiUrl.isNotBlank() && isSameOrigin(urlStr, snap.apiUrl)) {
                         buildCloudflareAuthHeaders(snap).forEach { (k, v) ->
                             if (original.header(k) == null) {
                                 reqBuilder.header(k, v)
                             }
+                        }
+                    } else if (snap.userToken.isNotBlank() && snap.serverUrl.isNotBlank() && isSameOrigin(urlStr, snap.serverUrl)) {
+                        if (original.header("Authorization") == null) {
+                            reqBuilder.header("Authorization", "Bearer ${snap.userToken.trim()}")
                         }
                     }
                     chain.proceed(reqBuilder.build())
@@ -1149,7 +1159,7 @@ class PcApiClient(
 
         fun buildCloudflareAuthHeaders(snapshot: AppPrefsSnapshot): Map<String, String> =
             buildCloudflareAuthHeaders(
-                apiToken = snapshot.apiToken,
+                apiToken = snapshot.activeBearerToken,
                 cfAccessClientId = snapshot.cfAccessClientId,
                 cfAccessClientSecret = snapshot.cfAccessClientSecret,
             )

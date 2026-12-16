@@ -46,6 +46,8 @@ object JobsBusy {
 @Immutable
 data class JobsUiState(
     val profileId: String = JobsProfileIds.DEFAULT,
+    val defaultProfileId: String = JobsProfileIds.DEFAULT,
+    val canSwitchProfiles: Boolean = true,
     val profiles: List<JobsProfile> = FallbackJobsProfiles,
     val filters: JobsFilters = JobsFilters(),
     val jobs: List<JobSummary> = emptyList(),
@@ -107,6 +109,61 @@ class JobsViewModel(
     private var pendingDetailRefresh = false
 
     private var profilesJob: Job? = null
+    private var lastConfiguredScope: Pair<String, Boolean>? = null
+
+    /**
+     * Binds the board to the active authenticated user's scope.
+     * - For `member` (`canSwitchProfiles = false`): locks strictly to [defaultProfile] (e.g. `amrita`).
+     * - For `admin` (`canSwitchProfiles = true`): defaults to [defaultProfile] (`ayush`) on scope change
+     *   without clobbering an explicit manual peek during the same session.
+     */
+    fun configureUserScope(defaultProfile: String, canSwitchProfiles: Boolean) {
+        val target = JobsProfileIds.normalize(defaultProfile) ?: JobsProfileIds.DEFAULT
+        val scopeKey = target to canSwitchProfiles
+        val cur = _uiState.value
+        val scopeChanged = lastConfiguredScope != scopeKey
+        lastConfiguredScope = scopeKey
+
+        if (!scopeChanged && (canSwitchProfiles || cur.profileId == target)) {
+            return
+        }
+
+        val nextProfile = if (!canSwitchProfiles || scopeChanged) target else cur.profileId
+        val nextProfiles = if (canSwitchProfiles) {
+            cur.profiles
+        } else {
+            cur.profiles.filter { it.id == target }.ifEmpty {
+                FallbackJobsProfiles.filter { it.id == target }
+            }
+        }
+        val profileChanged = cur.profileId != nextProfile
+        if (profileChanged) {
+            listJob?.cancel()
+            detailJob?.cancel()
+            debounceJob?.cancel()
+            pollWatchJob?.cancel()
+            pollWatchJob = null
+            pendingDetailRefresh = false
+            _uiState.update {
+                val base = JobsUiState(
+                    profileId = nextProfile,
+                    defaultProfileId = target,
+                    canSwitchProfiles = canSwitchProfiles,
+                    profiles = nextProfiles,
+                )
+                base.copy(filters = JobsFilters.defaultsFor(profile = nextProfile, isLaw = base.isLaw))
+            }
+            refresh(userInitiated = false)
+        } else {
+            _uiState.update {
+                it.copy(
+                    defaultProfileId = target,
+                    canSwitchProfiles = canSwitchProfiles,
+                    profiles = nextProfiles,
+                )
+            }
+        }
+    }
 
     fun onResume() {
         startStream()
@@ -116,9 +173,12 @@ class JobsViewModel(
 
     /**
      * Applies a deep-link / route profile. `null` or an unknown id keeps the current profile.
+     * Non-admin members are strictly locked to [JobsUiState.defaultProfileId].
      */
     fun applyInitialProfile(profile: String?) {
         val id = JobsProfileIds.normalize(profile) ?: return
+        val cur = _uiState.value
+        if (!cur.canSwitchProfiles && id != cur.defaultProfileId) return
         selectProfile(id)
     }
 
@@ -128,7 +188,9 @@ class JobsViewModel(
      */
     fun selectProfile(profileId: String) {
         val id = JobsProfileIds.normalize(profileId) ?: return
-        if (_uiState.value.profileId == id) return
+        val curState = _uiState.value
+        if (!curState.canSwitchProfiles && id != curState.defaultProfileId) return
+        if (curState.profileId == id) return
         listJob?.cancel()
         detailJob?.cancel()
         debounceJob?.cancel()
@@ -136,7 +198,12 @@ class JobsViewModel(
         pollWatchJob = null
         pendingDetailRefresh = false
         _uiState.update { cur ->
-            val next = JobsUiState(profileId = id, profiles = cur.profiles)
+            val next = JobsUiState(
+                profileId = id,
+                defaultProfileId = cur.defaultProfileId,
+                canSwitchProfiles = cur.canSwitchProfiles,
+                profiles = cur.profiles,
+            )
             next.copy(filters = JobsFilters.defaultsFor(profile = id, isLaw = next.isLaw))
         }
         refresh(userInitiated = false)
@@ -150,8 +217,14 @@ class JobsViewModel(
             if (res is ApiResult.Success) {
                 val known = res.data.profiles.orEmpty().filter { it.id in JobsProfileIds.KNOWN }
                 if (known.isNotEmpty()) {
-                    val merged = FallbackJobsProfiles.map { fb -> known.firstOrNull { it.id == fb.id } ?: fb }
                     _uiState.update { cur ->
+                        val merged = if (cur.canSwitchProfiles) {
+                            FallbackJobsProfiles.map { fb -> known.firstOrNull { it.id == fb.id } ?: fb }
+                        } else {
+                            known.filter { it.id == cur.defaultProfileId }.ifEmpty {
+                                FallbackJobsProfiles.filter { it.id == cur.defaultProfileId }
+                            }
+                        }
                         val next = cur.copy(profiles = merged)
                         // Kind can only change if the server disagrees with the fallback: realign the comp floor default.
                         if (next.isLaw != cur.isLaw && !cur.filters.isNarrowed) {

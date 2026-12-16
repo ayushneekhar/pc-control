@@ -81,10 +81,33 @@ data class AppPrefsSnapshot(
     val chatStashedDraftsJson: String = "",
     val chatBusySendMode: ChatBusySendMode = ChatBusySendMode.QUEUE,
     val watchSearchHistoryJson: String = "",
+    val userToken: String = "",
+    val userRole: String = "",
+    val username: String = "",
+    val displayName: String = "",
+    val jobProfile: String = "",
+    val jellyfinUser: String = "",
+    val capabilitiesJson: String = "",
 ) {
+    /**
+     * Effective Bearer credential for Cloudflare Public API:
+     * - Member user session (`pcc_u_...`) always takes precedence when active so RBAC isolation holds.
+     * - Admin legacy `apiToken` preserves 100% seamless backward compatibility.
+     */
+    val activeBearerToken: String
+        get() = when {
+            userToken.isNotBlank() && userRole.equals("member", ignoreCase = true) -> userToken
+            apiToken.isNotBlank() -> apiToken
+            else -> userToken
+        }
+
     /** True when the unified off-Tailscale Cloudflare Public API has both URL and Bearer token set. */
     val isPublicApiConfigured: Boolean
-        get() = apiUrl.isNotBlank() && apiToken.isNotBlank()
+        get() = apiUrl.isNotBlank() && activeBearerToken.isNotBlank()
+
+    /** True when authenticated as a restricted `member` user. */
+    val isMemberSession: Boolean
+        get() = userToken.isNotBlank() && userRole.equals("member", ignoreCase = true)
 }
 
 /**
@@ -129,6 +152,13 @@ class AppPrefs internal constructor(
         val CHAT_STASHED_DRAFTS = stringPreferencesKey("chat_stashed_drafts")
         val CHAT_BUSY_SEND_MODE = stringPreferencesKey("chat_busy_send_mode")
         val WATCH_SEARCH_HISTORY = stringPreferencesKey("watch_search_history")
+        val USER_TOKEN = stringPreferencesKey("auth_user_token")
+        val USER_ROLE = stringPreferencesKey("auth_user_role")
+        val USERNAME = stringPreferencesKey("auth_username")
+        val DISPLAY_NAME = stringPreferencesKey("auth_display_name")
+        val JOB_PROFILE = stringPreferencesKey("auth_job_profile")
+        val JELLYFIN_USER = stringPreferencesKey("auth_jellyfin_user")
+        val CAPABILITIES_JSON = stringPreferencesKey("auth_capabilities_json")
     }
 
     private val _current = MutableStateFlow(AppPrefsSnapshot())
@@ -407,6 +437,115 @@ class AppPrefs internal constructor(
         }
     }
 
+    suspend fun setCloudflareTransportConfig(
+        rawUrl: String,
+        rawCfClientId: String,
+        rawCfClientSecret: String,
+    ) {
+        val cleanUrl = normalizeApiUrl(rawUrl)
+        val cleanCfId = rawCfClientId.trim()
+        val cleanCfSecret = rawCfClientSecret.trim()
+        _current.value = _current.value.copy(
+            apiUrl = cleanUrl,
+            cfAccessClientId = cleanCfId,
+            cfAccessClientSecret = cleanCfSecret,
+        )
+        dataStore.edit { prefs ->
+            prefs[Keys.API_URL] = cleanUrl
+            if (cleanCfId.isEmpty()) prefs.remove(Keys.CF_ACCESS_CLIENT_ID) else prefs[Keys.CF_ACCESS_CLIENT_ID] = cleanCfId
+            if (cleanCfSecret.isEmpty()) prefs.remove(Keys.CF_ACCESS_CLIENT_SECRET) else prefs[Keys.CF_ACCESS_CLIENT_SECRET] = cleanCfSecret
+        }
+    }
+
+    suspend fun setUserSession(
+        token: String,
+        role: String,
+        username: String,
+        displayName: String,
+        jobProfile: String,
+        jellyfinUser: String,
+        capabilitiesJson: String,
+    ) {
+        val cleanToken = token.trim()
+        val cleanRole = role.trim()
+        val cleanUsername = username.trim()
+        val cleanDisplayName = displayName.trim()
+        val cleanJobProfile = jobProfile.trim()
+        val cleanJfUser = jellyfinUser.trim()
+        val cleanCaps = capabilitiesJson.trim()
+        _current.value = _current.value.copy(
+            userToken = cleanToken,
+            userRole = cleanRole,
+            username = cleanUsername,
+            displayName = cleanDisplayName,
+            jobProfile = cleanJobProfile,
+            jellyfinUser = cleanJfUser,
+            capabilitiesJson = cleanCaps,
+        )
+        dataStore.edit { prefs ->
+            if (cleanToken.isEmpty()) prefs.remove(Keys.USER_TOKEN) else prefs[Keys.USER_TOKEN] = cleanToken
+            if (cleanRole.isEmpty()) prefs.remove(Keys.USER_ROLE) else prefs[Keys.USER_ROLE] = cleanRole
+            if (cleanUsername.isEmpty()) prefs.remove(Keys.USERNAME) else prefs[Keys.USERNAME] = cleanUsername
+            if (cleanDisplayName.isEmpty()) prefs.remove(Keys.DISPLAY_NAME) else prefs[Keys.DISPLAY_NAME] = cleanDisplayName
+            if (cleanJobProfile.isEmpty()) prefs.remove(Keys.JOB_PROFILE) else prefs[Keys.JOB_PROFILE] = cleanJobProfile
+            if (cleanJfUser.isEmpty()) prefs.remove(Keys.JELLYFIN_USER) else prefs[Keys.JELLYFIN_USER] = cleanJfUser
+            if (cleanCaps.isEmpty()) prefs.remove(Keys.CAPABILITIES_JSON) else prefs[Keys.CAPABILITIES_JSON] = cleanCaps
+        }
+    }
+
+    suspend fun updateUserIdentity(
+        role: String,
+        username: String,
+        displayName: String,
+        jobProfile: String,
+        jellyfinUser: String,
+        capabilitiesJson: String,
+    ) {
+        val cleanRole = role.trim()
+        val cleanUsername = username.trim()
+        val cleanDisplayName = displayName.trim()
+        val cleanJobProfile = jobProfile.trim()
+        val cleanJfUser = jellyfinUser.trim()
+        val cleanCaps = capabilitiesJson.trim()
+        _current.value = _current.value.copy(
+            userRole = cleanRole,
+            username = cleanUsername,
+            displayName = cleanDisplayName,
+            jobProfile = cleanJobProfile,
+            jellyfinUser = cleanJfUser,
+            capabilitiesJson = cleanCaps,
+        )
+        dataStore.edit { prefs ->
+            if (cleanRole.isEmpty()) prefs.remove(Keys.USER_ROLE) else prefs[Keys.USER_ROLE] = cleanRole
+            if (cleanUsername.isEmpty()) prefs.remove(Keys.USERNAME) else prefs[Keys.USERNAME] = cleanUsername
+            if (cleanDisplayName.isEmpty()) prefs.remove(Keys.DISPLAY_NAME) else prefs[Keys.DISPLAY_NAME] = cleanDisplayName
+            if (cleanJobProfile.isEmpty()) prefs.remove(Keys.JOB_PROFILE) else prefs[Keys.JOB_PROFILE] = cleanJobProfile
+            if (cleanJfUser.isEmpty()) prefs.remove(Keys.JELLYFIN_USER) else prefs[Keys.JELLYFIN_USER] = cleanJfUser
+            if (cleanCaps.isEmpty()) prefs.remove(Keys.CAPABILITIES_JSON) else prefs[Keys.CAPABILITIES_JSON] = cleanCaps
+        }
+    }
+
+    suspend fun clearUserSession() {
+        _current.value = _current.value.copy(
+            userToken = "",
+            userRole = "",
+            username = "",
+            displayName = "",
+            jobProfile = "",
+            jellyfinUser = "",
+            capabilitiesJson = "",
+        )
+        dataStore.edit { prefs ->
+            prefs.remove(Keys.USER_TOKEN)
+            prefs.remove(Keys.USER_ROLE)
+            prefs.remove(Keys.USERNAME)
+            prefs.remove(Keys.DISPLAY_NAME)
+            prefs.remove(Keys.JOB_PROFILE)
+            prefs.remove(Keys.JELLYFIN_USER)
+            prefs.remove(Keys.CAPABILITIES_JSON)
+        }
+    }
+
     private fun Preferences.toSnapshot(): AppPrefsSnapshot = AppPrefsSnapshot(
         serverUrl = normalizeServerUrl(this[Keys.SERVER_URL] ?: DEFAULT_SERVER_URL),
         apiUrl = normalizeApiUrl(this[Keys.API_URL] ?: DEFAULT_API_URL),
@@ -439,6 +578,13 @@ class AppPrefs internal constructor(
         chatStashedDraftsJson = this[Keys.CHAT_STASHED_DRAFTS] ?: "",
         chatBusySendMode = ChatBusySendMode.fromStorage(this[Keys.CHAT_BUSY_SEND_MODE]),
         watchSearchHistoryJson = this[Keys.WATCH_SEARCH_HISTORY] ?: "",
+        userToken = (this[Keys.USER_TOKEN] ?: "").trim(),
+        userRole = (this[Keys.USER_ROLE] ?: "").trim(),
+        username = (this[Keys.USERNAME] ?: "").trim(),
+        displayName = (this[Keys.DISPLAY_NAME] ?: "").trim(),
+        jobProfile = (this[Keys.JOB_PROFILE] ?: "").trim(),
+        jellyfinUser = (this[Keys.JELLYFIN_USER] ?: "").trim(),
+        capabilitiesJson = (this[Keys.CAPABILITIES_JSON] ?: "").trim(),
     )
 
     companion object {

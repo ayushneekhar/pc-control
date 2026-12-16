@@ -50,13 +50,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.WorkOutline
 import androidx.compose.material.icons.rounded.ChatBubble
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Work
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -145,6 +149,9 @@ import com.neekhar.pccontrol.feature.agent.AgentViewScreen
 import com.neekhar.pccontrol.feature.agent.AgentViewViewModel
 import com.neekhar.pccontrol.feature.agent.UsageAccountDetailScreen
 import com.neekhar.pccontrol.feature.agent.UsageWindowKey
+import com.neekhar.pccontrol.feature.auth.AuthCheckingScreen
+import com.neekhar.pccontrol.feature.auth.AuthScreen
+import com.neekhar.pccontrol.feature.auth.AuthStatus
 import com.neekhar.pccontrol.feature.cams.CamsScreen
 import com.neekhar.pccontrol.feature.chat.ChatScreen
 import com.neekhar.pccontrol.feature.chat.ChatViewModel
@@ -186,8 +193,9 @@ import kotlinx.serialization.Serializable
 import kotlin.reflect.KClass
 
 /**
- * 5-tab Material 3 Expressive bottom navigation destinations.
- * Chat sits in the center slot between System and Root.
+ * Material 3 Expressive bottom navigation / rail destinations.
+ * - Admin (`ayush`): Home, System, Chat, Root, Settings
+ * - Member (`amrita`): Home, Jobs, Watch, Settings
  */
 enum class PcBottomTab(
     val label: String,
@@ -200,7 +208,15 @@ enum class PcBottomTab(
     System("System", Icons.Outlined.GridView, Icons.Rounded.GridView, PcRoute.System(), PcRoute.System::class),
     Chat("Chat", Icons.Outlined.ChatBubbleOutline, Icons.Rounded.ChatBubble, PcRoute.Chat, PcRoute.Chat::class),
     Root("Root", Icons.Outlined.Shield, Icons.Rounded.Shield, PcRoute.Root(), PcRoute.Root::class),
+    Jobs("Jobs", Icons.Outlined.WorkOutline, Icons.Rounded.Work, PcRoute.Jobs(), PcRoute.Jobs::class),
+    Watch("Watch", Icons.Outlined.Movie, Icons.Rounded.Movie, PcRoute.Seerr, PcRoute.Seerr::class),
     Settings("Settings", Icons.Outlined.Settings, Icons.Rounded.Settings, PcRoute.Settings, PcRoute.Settings::class),
+    ;
+
+    companion object {
+        val ADMIN_TABS: List<PcBottomTab> = listOf(Home, System, Chat, Root, Settings)
+        val MEMBER_TABS: List<PcBottomTab> = listOf(Home, Jobs, Watch, Settings)
+    }
 }
 
 /**
@@ -306,7 +322,7 @@ fun PcAppShell(
     )
     val rootViewModel: RootViewModel = viewModel(
         key = "pc_root_vm",
-        factory = simpleViewModelFactory { RootViewModel(container.apiClient, rootSignerBridge) },
+        factory = simpleViewModelFactory { RootViewModel(container.apiClient, rootSignerBridge, autoLoad = false) },
     )
     val settingsViewModel: SettingsViewModel = viewModel(
         key = "pc_settings_vm",
@@ -372,13 +388,48 @@ fun PcAppShell(
         },
     )
 
+    val authSession by container.authSessionManager.session.collectAsStateWithLifecycle()
+    var pendingInviteInput by remember { mutableStateOf<String?>(null) }
+    var showAuthOverlay by remember { mutableStateOf(false) }
+    var showPreAuthConnection by remember { mutableStateOf(false) }
+
     var reducedMotion by remember(context) { mutableStateOf(context.isSystemReducedMotion()) }
 
-    LifecycleStartEffect(rootViewModel, context) {
+    LifecycleStartEffect(rootViewModel, context, authSession.isAdmin, container.authSessionManager) {
         reducedMotion = context.isSystemReducedMotion()
-        rootViewModel.setAppForeground(true)
+        scope.launch { container.authSessionManager.refreshSession() }
+        if (authSession.isAdmin) {
+            rootViewModel.refreshEnrollmentState()
+            rootViewModel.setAppForeground(true)
+        } else {
+            rootViewModel.setAppForeground(false)
+        }
         onStopOrDispose {
             rootViewModel.setAppForeground(false)
+        }
+    }
+
+    LaunchedEffect(
+        authSession.isAuthenticated,
+        authSession.effectiveJobProfile,
+        authSession.capabilities.jobsAllProfiles,
+    ) {
+        if (authSession.isAuthenticated) {
+            jobsViewModel.configureUserScope(
+                defaultProfile = authSession.effectiveJobProfile,
+                canSwitchProfiles = authSession.capabilities.jobsAllProfiles,
+            )
+        }
+    }
+
+    // Intercept invite deep links before auth gating so 1-tap onboarding always works
+    LaunchedEffect(pendingDeepLink) {
+        val target = pendingDeepLink
+        if (target is DeepLinkTarget.Invite) {
+            pendingInviteInput = target.rawInput
+            showAuthOverlay = true
+            showPreAuthConnection = false
+            onDeepLinkConsumed()
         }
     }
 
@@ -404,6 +455,7 @@ fun PcAppShell(
         jobsViewModel,
         tvRemoteViewModel,
         onOpenExternalUrl,
+        authSession,
     ) {
         PcScreenRegistry(
             home = { nav ->
@@ -432,10 +484,22 @@ fun PcAppShell(
                     onOpenVitals = { nav.navigateToTopTab(PcRoute.System(initialTab = "vitals")) },
                     onOpenServices = { nav.navigateToTopTab(PcRoute.System(initialTab = "services")) },
                     onOpenCams = { tab -> nav.navigate(PcRoute.Cams(initialTab = tab)) { launchSingleTop = true } },
-                    onOpenSeerr = { nav.navigate(PcRoute.Seerr) { launchSingleTop = true } },
+                    onOpenSeerr = {
+                        if (authSession.isMember) {
+                            nav.navigateToTopTab(PcRoute.Seerr)
+                        } else {
+                            nav.navigate(PcRoute.Seerr) { launchSingleTop = true }
+                        }
+                    },
                     onOpenSpace = { nav.navigate(PcRoute.Space) { launchSingleTop = true } },
                     onOpenDownloads = { nav.navigate(PcRoute.Downloads) { launchSingleTop = true } },
-                    onOpenJobs = { nav.navigate(PcRoute.Jobs()) { launchSingleTop = true } },
+                    onOpenJobs = {
+                        if (authSession.isMember) {
+                            nav.navigateToTopTab(PcRoute.Jobs(initialProfile = authSession.effectiveJobProfile))
+                        } else {
+                            nav.navigate(PcRoute.Jobs()) { launchSingleTop = true }
+                        }
+                    },
                     onOpenAgentView = { nav.navigate(PcRoute.AgentView) { launchSingleTop = true } },
                     onOpenSettings = { nav.navigateToTopTab(PcRoute.Settings) },
                     onUnlockKeyring = {
@@ -446,6 +510,8 @@ fun PcAppShell(
                     tvRemoteViewModel = tvRemoteViewModel,
                     onOpenTvRemote = { nav.navigate(PcRoute.TvRemote) { launchSingleTop = true } },
                     voiceChatManager = container.voiceChatManager,
+                    isMember = authSession.isMember,
+                    displayName = authSession.displayName,
                 )
             },
             system = { nav, route ->
@@ -500,7 +566,9 @@ fun PcAppShell(
             },
             settings = { nav ->
                 val mcpState by mcpServersViewModel.uiState.collectAsStateWithLifecycle()
-                LaunchedEffect(Unit) { mcpServersViewModel.load() }
+                LaunchedEffect(authSession.isAdmin) {
+                    if (authSession.isAdmin) mcpServersViewModel.load()
+                }
                 SettingsScreen(
                     viewModel = settingsViewModel,
                     rootViewModel = rootViewModel,
@@ -512,6 +580,12 @@ fun PcAppShell(
                     onOpenConnectionSettings = { nav.navigate(PcRoute.ConnectionSettings) { launchSingleTop = true } },
                     mcpSummary = mcpState.summary,
                     onOpenMcpServers = { nav.navigate(PcRoute.McpServers) { launchSingleTop = true } },
+                    authSession = authSession,
+                    authSessionManager = container.authSessionManager,
+                    onOpenSignIn = {
+                        pendingInviteInput = null
+                        showAuthOverlay = true
+                    },
                 )
             },
             cams = { nav, route ->
@@ -530,7 +604,7 @@ fun PcAppShell(
             seerr = { nav ->
                 SeerrScreen(
                     viewModel = seerrViewModel,
-                    onBack = { nav.popBackStack() },
+                    onBack = if (authSession.isMember) null else ({ nav.popBackStack() }),
                     onOpenDetail = { mediaType, id, seed ->
                         if (seed != null) seerrItemSeeds["$mediaType:$id"] = seed
                         nav.navigate(PcRoute.SeerrDetail(mediaType = mediaType, id = id))
@@ -770,14 +844,22 @@ fun PcAppShell(
                     api = container.apiClient,
                     cache = container.cache,
                     onBack = { nav.popBackStack() },
+                    canWrite = authSession.capabilities.downloadsWrite,
+                    canSpace = authSession.capabilities.space,
                 )
             },
             jobs = { nav, route ->
                 JobsScreen(
                     viewModel = jobsViewModel,
-                    onBack = { nav.popBackStack() },
+                    onBack = if (authSession.isMember) null else ({ nav.popBackStack() }),
                     onOpenExternalUrl = onOpenExternalUrl,
-                    initialProfile = route.initialProfile,
+                    initialProfile = if (authSession.capabilities.jobsAllProfiles) {
+                        route.initialProfile
+                    } else {
+                        authSession.effectiveJobProfile
+                    },
+                    defaultProfile = authSession.effectiveJobProfile,
+                    canSwitchProfiles = authSession.capabilities.jobsAllProfiles,
                 )
             },
             agentSettings = { nav ->
@@ -887,12 +969,15 @@ fun PcAppShell(
     }
 
     val windowInfo = rememberPcWindowInfo()
+    val visibleTabs = if (authSession.isMember) PcBottomTab.MEMBER_TABS else PcBottomTab.ADMIN_TABS
     var lastSelectedTab by remember { mutableStateOf(PcBottomTab.Home) }
-    val activeTab = PcBottomTab.entries.firstOrNull { tab ->
+    val activeTab = visibleTabs.firstOrNull { tab ->
         currentDestination?.hierarchy?.any { it.hasRoute(tab.routeClass) } == true
     }
     if (activeTab != null) {
         lastSelectedTab = activeTab
+    } else if (lastSelectedTab !in visibleTabs) {
+        lastSelectedTab = PcBottomTab.Home
     }
 
     val isOnChat = activeTab == PcBottomTab.Chat
@@ -905,25 +990,40 @@ fun PcAppShell(
     var pendingMagnet by remember { mutableStateOf<SharedTarget.Magnet?>(null) }
     var magnetBusy by remember { mutableStateOf(false) }
 
-    LaunchedEffect(pendingDeepLink) {
+    LaunchedEffect(pendingDeepLink, authSession.isAuthenticated, authSession.isMember) {
+        if (!authSession.isAuthenticated) return@LaunchedEffect
         val target = pendingDeepLink ?: return@LaunchedEffect
         when (target) {
+            is DeepLinkTarget.Invite -> {
+                // Already handled by pre-auth invite LaunchedEffect above
+                return@LaunchedEffect
+            }
             is DeepLinkTarget.Route -> {
-                if (target.route is PcRoute.Chat) {
+                val resolvedRoute = if (authSession.isMember) {
+                    coerceMemberRoute(target.route, authSession.effectiveJobProfile)
+                } else {
+                    target.route
+                }
+                if (resolvedRoute is PcRoute.Chat) {
                     chatViewModel.onNotificationTapped()
                 }
-                navController.navigateToDeepLink(target.route)
+                navController.navigateToDeepLink(resolvedRoute, visibleTabs)
             }
             is DeepLinkTarget.T3Thread -> {
-                onOpenExternalUrl(target.originalUrl)
-                chatViewModel.onNotificationTapped()
-                navController.navigateToDeepLink(PcRoute.Chat)
+                if (authSession.isAdmin) {
+                    onOpenExternalUrl(target.originalUrl)
+                    chatViewModel.onNotificationTapped()
+                    navController.navigateToDeepLink(PcRoute.Chat, visibleTabs)
+                } else {
+                    navController.navigateToTopTab(PcRoute.Home)
+                }
             }
         }
         onDeepLinkConsumed()
     }
 
-    LaunchedEffect(pendingShare) {
+    LaunchedEffect(pendingShare, authSession.isAuthenticated, authSession.isMember) {
+        if (!authSession.isAuthenticated) return@LaunchedEffect
         val payload = pendingShare ?: return@LaunchedEffect
         if (payload.isEmpty) {
             onShareConsumed()
@@ -931,10 +1031,12 @@ fun PcAppShell(
         }
         when (payload.suggestedDestination) {
             ShareDestination.YOUTUBE -> {
-                val ytUrl = (payload.target as? SharedTarget.YouTube)?.url
-                if (!ytUrl.isNullOrBlank()) {
-                    navController.navigate(PcRoute.Cams(initialTab = "music", sharedYoutubeUrl = ytUrl)) {
-                        launchSingleTop = true
+                if (authSession.isAdmin) {
+                    val ytUrl = (payload.target as? SharedTarget.YouTube)?.url
+                    if (!ytUrl.isNullOrBlank()) {
+                        navController.navigate(PcRoute.Cams(initialTab = "music", sharedYoutubeUrl = ytUrl)) {
+                            launchSingleTop = true
+                        }
                     }
                 }
                 onShareConsumed()
@@ -954,25 +1056,34 @@ fun PcAppShell(
                         }
                         is ApiResult.Error -> {
                             seerrViewModel.onQueryChange(mediaUrl)
-                            navController.navigate(PcRoute.Seerr) { launchSingleTop = true }
+                            if (authSession.isMember) {
+                                navController.navigateToTopTab(PcRoute.Seerr)
+                            } else {
+                                navController.navigate(PcRoute.Seerr) { launchSingleTop = true }
+                            }
                         }
                     }
                 } else {
-                    navController.navigate(PcRoute.Seerr) { launchSingleTop = true }
+                    if (authSession.isMember) {
+                        navController.navigateToTopTab(PcRoute.Seerr)
+                    } else {
+                        navController.navigate(PcRoute.Seerr) { launchSingleTop = true }
+                    }
                 }
             }
 
             ShareDestination.MAGNET -> {
                 val magnet = payload.target as? SharedTarget.Magnet
                 onShareConsumed()
-                if (magnet != null) {
+                if (authSession.capabilities.downloadsWrite && magnet != null) {
                     pendingMagnet = magnet
                 }
             }
 
             ShareDestination.CHAT -> {
                 onShareConsumed()
-                navController.navigateToDeepLink(PcRoute.Chat)
+                if (!authSession.capabilities.chat) return@LaunchedEffect
+                navController.navigateToDeepLink(PcRoute.Chat, visibleTabs)
                 val sharedText = buildString {
                     val existing = chatViewModel.draftState.text.toString().trim()
                     if (existing.isNotEmpty()) append(existing).append("\n")
@@ -1003,7 +1114,55 @@ fun PcAppShell(
         LocalPcWindowInfo provides windowInfo,
         LocalPcReducedMotion provides reducedMotion,
     ) {
-        Row(
+        when {
+            !showAuthOverlay && authSession.status == AuthStatus.CHECKING -> {
+                AuthCheckingScreen(modifier = modifier)
+            }
+            showAuthOverlay || authSession.status == AuthStatus.UNAUTHENTICATED -> {
+                if (showPreAuthConnection) {
+                    ConnectionSettingsScreen(
+                        viewModel = settingsViewModel,
+                        onBack = { showPreAuthConnection = false },
+                    )
+                } else {
+                    AuthScreen(
+                        authSessionManager = container.authSessionManager,
+                        initialInviteInput = pendingInviteInput,
+                        notice = authSession.notice,
+                        onAuthenticated = { next ->
+                            showAuthOverlay = false
+                            showPreAuthConnection = false
+                            pendingInviteInput = null
+                            container.authSessionManager.clearNotice()
+                            jobsViewModel.configureUserScope(
+                                defaultProfile = next.effectiveJobProfile,
+                                canSwitchProfiles = next.capabilities.jobsAllProfiles,
+                            )
+                            seerrViewModel.refreshHomeQuietly()
+                            if (navController.currentDestination != null) {
+                                runCatching {
+                                    navController.navigate(PcRoute.Home) {
+                                        popUpTo(navController.graph.findStartDestination().id) { inclusive = false }
+                                        launchSingleTop = true
+                                    }
+                                }
+                            }
+                        },
+                        onOpenConnectionSettings = if (authSession.isMember) null else ({ showPreAuthConnection = true }),
+                        onCancel = if (showAuthOverlay && authSession.isAuthenticated) {
+                            {
+                                showAuthOverlay = false
+                                pendingInviteInput = null
+                            }
+                        } else {
+                            null
+                        },
+                        modifier = modifier,
+                    )
+                }
+            }
+            else -> {
+                Row(
             modifier = modifier
                 .fillMaxSize()
                 .background(colors.bg)
@@ -1021,7 +1180,7 @@ fun PcAppShell(
                                         Key.Five -> 4
                                         else -> null
                                     }
-                                    val tab = tabIndex?.let { PcBottomTab.entries.getOrNull(it) }
+                                    val tab = tabIndex?.let { visibleTabs.getOrNull(it) }
                                     if (tab != null) {
                                         navController.navigateToTopTab(tab.route)
                                         true
@@ -1030,7 +1189,7 @@ fun PcAppShell(
                                     }
                                 }
                                 event.isAltPressed && !event.isCtrlPressed && event.key == Key.DirectionLeft -> {
-                                    if (currentDestination.isDrillInDestination()) {
+                                    if (currentDestination.isDrillInDestination(visibleTabs)) {
                                         navController.popBackStack()
                                     } else {
                                         false
@@ -1046,10 +1205,10 @@ fun PcAppShell(
         ) {
             if (showNavRail) {
                 PcNavigationRail(
-                    tabs = PcBottomTab.entries,
+                    tabs = visibleTabs,
                     isSelected = { tab -> tab == (activeTab ?: lastSelectedTab) },
                     badgeFor = { tab ->
-                        if (tab == PcBottomTab.Root && rootPendingCount > 0) rootPendingCount else null
+                        if (authSession.isAdmin && tab == PcBottomTab.Root && rootPendingCount > 0) rootPendingCount else null
                     },
                     onSelect = { tab ->
                         navController.navigateToTopTab(tab.route)
@@ -1090,6 +1249,8 @@ fun PcAppShell(
                                 val tvGroupId = tvRemoteViewModel.uiState.value.activeSyncPlayGroup?.groupId
                                 if (!voiceState.roomId.isNullOrBlank() && tvGroupId == voiceState.roomId) {
                                     navController.navigate(PcRoute.TvRemote) { launchSingleTop = true }
+                                } else if (authSession.isMember) {
+                                    navController.navigateToTopTab(PcRoute.Seerr)
                                 } else {
                                     navController.navigate(PcRoute.Seerr) { launchSingleTop = true }
                                 }
@@ -1114,10 +1275,10 @@ fun PcAppShell(
                         ),
                     ) {
                         PcBottomNavBar(
-                            tabs = PcBottomTab.entries,
+                            tabs = visibleTabs,
                             isSelected = { tab -> tab == (activeTab ?: lastSelectedTab) },
                             badgeFor = { tab ->
-                                if (tab == PcBottomTab.Root && rootPendingCount > 0) rootPendingCount else null
+                                if (authSession.isAdmin && tab == PcBottomTab.Root && rootPendingCount > 0) rootPendingCount else null
                             },
                             onSelect = { tab ->
                                 navController.navigateToTopTab(tab.route)
@@ -1135,6 +1296,7 @@ fun PcAppShell(
                     AppNavHost(
                         navController = navController,
                         screens = screens,
+                        visibleTabs = visibleTabs,
                         modifier = Modifier.fillMaxSize(),
                     )
                     // Seamless flipped bottom fade scrim right above the nav bar on scrollable tabs
@@ -1163,6 +1325,8 @@ fun PcAppShell(
                         )
                     }
                 }
+            }
+        }
             }
         }
     }
@@ -1225,12 +1389,25 @@ private fun <K, V> createBoundedSeedMap(maxEntries: Int): MutableMap<K, V> =
             size > maxEntries
     }
 
-private fun NavHostController.navigateToDeepLink(route: PcRoute) {
-    val isTopTab = route is PcRoute.Home ||
-        route is PcRoute.System ||
-        route is PcRoute.Chat ||
-        route is PcRoute.Root ||
-        route is PcRoute.Settings
+private fun coerceMemberRoute(route: PcRoute, jobProfile: String): PcRoute = when (route) {
+    is PcRoute.Home,
+    is PcRoute.Seerr,
+    is PcRoute.SeerrDetail,
+    is PcRoute.SeerrPerson,
+    is PcRoute.Downloads,
+    is PcRoute.TvRemote,
+    is PcRoute.WatchPlayer,
+    is PcRoute.Settings,
+    -> route
+    is PcRoute.Jobs -> PcRoute.Jobs(initialProfile = jobProfile)
+    else -> PcRoute.Home
+}
+
+private fun NavHostController.navigateToDeepLink(
+    route: PcRoute,
+    visibleTabs: List<PcBottomTab> = PcBottomTab.ADMIN_TABS,
+) {
+    val isTopTab = visibleTabs.any { it.routeClass == route::class }
 
     if (isTopTab) {
         navigateToTopTab(route)
@@ -1241,26 +1418,31 @@ private fun NavHostController.navigateToDeepLink(route: PcRoute) {
     }
 }
 
-private fun NavDestination?.isTopTabDestination(): Boolean =
-    this != null && PcBottomTab.entries.any { tab ->
+private fun NavDestination?.isTopTabDestination(
+    visibleTabs: List<PcBottomTab> = PcBottomTab.ADMIN_TABS,
+): Boolean =
+    this != null && visibleTabs.any { tab ->
         hierarchy.any { it.hasRoute(tab.routeClass) }
     }
 
-private fun NavDestination?.isDrillInDestination(): Boolean =
-    this != null && !isTopTabDestination()
+private fun NavDestination?.isDrillInDestination(
+    visibleTabs: List<PcBottomTab> = PcBottomTab.ADMIN_TABS,
+): Boolean =
+    this != null && !isTopTabDestination(visibleTabs)
 
 @Composable
 fun AppNavHost(
     navController: NavHostController,
     screens: PcScreenRegistry,
     modifier: Modifier = Modifier,
+    visibleTabs: List<PcBottomTab> = PcBottomTab.ADMIN_TABS,
 ) {
     NavHost(
         navController = navController,
         startDestination = PcRoute.Home,
         modifier = modifier,
         enterTransition = {
-            if (targetState.destination.isDrillInDestination()) {
+            if (targetState.destination.isDrillInDestination(visibleTabs)) {
                 slideInHorizontally(
                     initialOffsetX = { (it * 0.22f).toInt() },
                     animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
@@ -1277,7 +1459,7 @@ fun AppNavHost(
             }
         },
         exitTransition = {
-            if (targetState.destination.isDrillInDestination()) {
+            if (targetState.destination.isDrillInDestination(visibleTabs)) {
                 slideOutHorizontally(
                     targetOffsetX = { -(it * 0.14f).toInt() },
                     animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
@@ -1291,7 +1473,7 @@ fun AppNavHost(
             }
         },
         popEnterTransition = {
-            if (initialState.destination.isDrillInDestination()) {
+            if (initialState.destination.isDrillInDestination(visibleTabs)) {
                 slideInHorizontally(
                     initialOffsetX = { -(it * 0.14f).toInt() },
                     animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
@@ -1308,7 +1490,7 @@ fun AppNavHost(
             }
         },
         popExitTransition = {
-            if (initialState.destination.isDrillInDestination()) {
+            if (initialState.destination.isDrillInDestination(visibleTabs)) {
                 slideOutHorizontally(
                     targetOffsetX = { (it * 0.22f).toInt() },
                     animationSpec = tween(durationMillis = 250, easing = FastOutSlowInEasing),

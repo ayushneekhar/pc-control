@@ -112,6 +112,7 @@ sealed interface PcRoute {
  */
 sealed interface DeepLinkTarget {
     data class Route(val route: PcRoute) : DeepLinkTarget
+    data class Invite(val rawInput: String) : DeepLinkTarget
     data class T3Thread(
         val environmentId: String,
         val threadId: String,
@@ -158,7 +159,15 @@ object DeepLinkParser {
         val scheme = uri.scheme?.lowercase() ?: return null
 
         return when (scheme) {
-            "pccontrol" -> parsePcControlUri(uri)?.let { DeepLinkTarget.Route(it) }
+            "pccontrol" -> {
+                if (uri.host.equals("invite", ignoreCase = true) ||
+                    pathSegments(uri.rawPath).firstOrNull().equals("invite", ignoreCase = true)
+                ) {
+                    DeepLinkTarget.Invite(trimmed)
+                } else {
+                    parsePcControlUri(uri)?.let { DeepLinkTarget.Route(it) }
+                }
+            }
             "https", "http" -> parseHttpUri(uri, trimmed)
             else -> null
         }
@@ -166,8 +175,12 @@ object DeepLinkParser {
 
     private fun parseHttpUri(uri: URI, raw: String): DeepLinkTarget? {
         val host = uri.host?.lowercase() ?: return null
-        if (host != "app.t3.codes") return null
         val segments = pathSegments(uri.rawPath)
+        val inviteIdx = segments.indexOfFirst { it.equals("invite", ignoreCase = true) }
+        if (inviteIdx >= 0 && inviteIdx + 1 < segments.size && (inviteIdx == 0 || (inviteIdx == 1 && segments[0].equals("pc", ignoreCase = true)))) {
+            return DeepLinkTarget.Invite(raw)
+        }
+        if (host != "app.t3.codes") return null
         if (segments.size >= 3 && segments[0].equals("threads", ignoreCase = true)) {
             val envId = decodeSegment(segments[1])
             val threadId = decodeSegment(segments[2])

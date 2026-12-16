@@ -55,6 +55,7 @@ data class HomeUiState(
 class HomeViewModel(
     private val api: PcApiClient,
     private val cache: LocalCache,
+    private val isMember: Boolean = false,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(HomeUiState(baseUrl = api.baseUrl))
@@ -72,26 +73,36 @@ class HomeViewModel(
     private suspend fun hydrateFromCache() {
         val cached = withContext(Dispatchers.IO) {
             val cachedInfo = cache.get<InfoResponse>(CACHE_INFO)
-            val cachedVitals = cache.get<VitalsResponse>(CACHE_VITALS)
-            val cachedHealth = cache.get<HealthResponse>(CACHE_HEALTH)
             val cachedRoutes = cache.get<List<RouteItem>>(CACHE_ROUTES).orEmpty()
-            val cachedDet = cache.get<DetectState>(CACHE_DET)
             val cachedDownloads = cache.get<DownloadsReply>(CACHE_DOWNLOADS)
-            val cachedCatCam = cache.get<CatCamState>(CACHE_CATCAM) ?: CatCamState(enabled = false)
-            val cachedJobs = cache.get<List<TransferJob>>(CACHE_DRIVE_JOBS)
-                ?: cache.get<DriveStatusResponse>(CACHE_SPACE_DRIVE)?.jobs
-                ?: emptyList()
-            HomeUiState(
-                baseUrl = api.baseUrl,
-                info = cachedInfo,
-                vitals = cachedVitals,
-                health = cachedHealth,
-                routes = cachedRoutes,
-                detectState = cachedDet,
-                downloads = cachedDownloads,
-                driveJobs = cachedJobs,
-                catCam = cachedCatCam,
-            )
+            if (isMember) {
+                HomeUiState(
+                    baseUrl = api.baseUrl,
+                    info = cachedInfo,
+                    routes = cachedRoutes,
+                    downloads = cachedDownloads,
+                    catCam = CatCamState(enabled = false),
+                )
+            } else {
+                val cachedVitals = cache.get<VitalsResponse>(CACHE_VITALS)
+                val cachedHealth = cache.get<HealthResponse>(CACHE_HEALTH)
+                val cachedDet = cache.get<DetectState>(CACHE_DET)
+                val cachedCatCam = cache.get<CatCamState>(CACHE_CATCAM) ?: CatCamState(enabled = false)
+                val cachedJobs = cache.get<List<TransferJob>>(CACHE_DRIVE_JOBS)
+                    ?: cache.get<DriveStatusResponse>(CACHE_SPACE_DRIVE)?.jobs
+                    ?: emptyList()
+                HomeUiState(
+                    baseUrl = api.baseUrl,
+                    info = cachedInfo,
+                    vitals = cachedVitals,
+                    health = cachedHealth,
+                    routes = cachedRoutes,
+                    detectState = cachedDet,
+                    downloads = cachedDownloads,
+                    driveJobs = cachedJobs,
+                    catCam = cachedCatCam,
+                )
+            }
         }
         _uiState.update { cur ->
             if (cur.loaded) {
@@ -113,15 +124,19 @@ class HomeViewModel(
 
     fun onResume() {
         _uiState.update { it.copy(baseUrl = api.baseUrl) }
-        // Immediately reflect any Cat Cams toggle changed in Settings before network fetch finishes
-        viewModelScope.launch {
-            val cachedCam = withContext(Dispatchers.IO) { cache.get<CatCamState>(CACHE_CATCAM) }
-            if (cachedCam != null) {
-                _uiState.update { it.copy(catCam = cachedCam) }
+        if (!isMember) {
+            // Immediately reflect any Cat Cams toggle changed in Settings before network fetch finishes
+            viewModelScope.launch {
+                val cachedCam = withContext(Dispatchers.IO) { cache.get<CatCamState>(CACHE_CATCAM) }
+                if (cachedCam != null) {
+                    _uiState.update { it.copy(catCam = cachedCam) }
+                }
             }
         }
         refresh(isPullToRefresh = false)
-        startSpaceJobsStream()
+        if (!isMember) {
+            startSpaceJobsStream()
+        }
     }
 
     fun onPause() {
@@ -147,6 +162,40 @@ class HomeViewModel(
     }
 
     private suspend fun fetchAll() = coroutineScope {
+        if (isMember) {
+            val infoDef = async { api.getJson<InfoResponse>("/pc/api/info").getOrNull() }
+            val routesDef = async { api.getJson<RoutesResponse>("/pc/api/routes").getOrNull() }
+            val downloadsDef = async { api.getJson<DownloadsReply>("/pc/api/downloads").getOrNull() }
+
+            val info = infoDef.await()
+            val routesResp = routesDef.await()
+            val downloads = downloadsDef.await()
+            val visibleRoutes = routesResp?.routes?.filter { !it.hidden }
+
+            if (info != null) cache.putAsync(CACHE_INFO, info)
+            if (visibleRoutes != null) cache.putAsync(CACHE_ROUTES, visibleRoutes)
+            if (downloads != null) cache.putAsync(CACHE_DOWNLOADS, downloads)
+
+            val offline = info == null && routesResp == null && downloads == null
+            _uiState.update { cur ->
+                cur.copy(
+                    baseUrl = api.baseUrl,
+                    info = info ?: cur.info,
+                    vitals = null,
+                    health = null,
+                    routes = visibleRoutes ?: cur.routes,
+                    detectState = null,
+                    downloads = downloads ?: cur.downloads,
+                    driveJobs = emptyList(),
+                    catCam = CatCamState(enabled = false),
+                    keyring = null,
+                    loaded = true,
+                    offlineError = offline,
+                )
+            }
+            return@coroutineScope
+        }
+
         val wasCamEnabled = _uiState.value.catCamEnabled
 
         val infoDef = async { api.getJson<InfoResponse>("/pc/api/info").getOrNull() }
@@ -232,11 +281,15 @@ class HomeViewModel(
         private const val CACHE_DRIVE_JOBS = "home:driveJobs"
         private const val CACHE_SPACE_DRIVE = "space:drive"
 
-        fun factory(api: PcApiClient, cache: LocalCache): ViewModelProvider.Factory =
+        fun factory(
+            api: PcApiClient,
+            cache: LocalCache,
+            isMember: Boolean = false,
+        ): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                    return HomeViewModel(api, cache) as T
+                    return HomeViewModel(api, cache, isMember = isMember) as T
                 }
             }
     }

@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Fingerprint
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Notifications
@@ -55,6 +56,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -89,6 +91,8 @@ import com.neekhar.pccontrol.core.ui.PcSectionLabel
 import com.neekhar.pccontrol.core.ui.PcSwitch
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
+import com.neekhar.pccontrol.feature.auth.AuthSessionManager
+import com.neekhar.pccontrol.feature.auth.AuthSessionState
 import com.neekhar.pccontrol.feature.root.RootViewModel
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -104,20 +108,29 @@ fun SettingsScreen(
     onOpenConnectionSettings: (() -> Unit)? = null,
     mcpSummary: String? = null,
     onOpenMcpServers: (() -> Unit)? = null,
+    authSession: AuthSessionState? = null,
+    authSessionManager: AuthSessionManager? = null,
+    onOpenSignIn: () -> Unit = {},
 ) {
     val state by viewModel.uiState.collectAsState()
     val colors = LocalPcColors.current
+    val isMember = authSession?.isMember == true
+    val isAdmin = authSession == null || authSession.isAdmin
     var showForgetConfirm by remember { mutableStateOf(false) }
     var showThemeSheet by remember { mutableStateOf(false) }
     var showInlineConnectionScreen by remember { mutableStateOf(false) }
+    var sharedAccessRefreshNonce by remember { mutableIntStateOf(0) }
 
-    LifecycleResumeEffect(viewModel) {
+    LifecycleResumeEffect(viewModel, isMember) {
         viewModel.onScreenResume()
-        rootViewModel.refreshEnrollmentState()
+        if (!isMember) {
+            rootViewModel.refreshEnrollmentState()
+            sharedAccessRefreshNonce += 1
+        }
         onPauseOrDispose {}
     }
 
-    if (showInlineConnectionScreen && onOpenConnectionSettings == null) {
+    if (!isMember && showInlineConnectionScreen && onOpenConnectionSettings == null) {
         BackHandler { showInlineConnectionScreen = false }
         ConnectionSettingsScreen(
             viewModel = viewModel,
@@ -345,11 +358,84 @@ fun SettingsScreen(
             }
         }
 
+        val accountSection: (@Composable () -> Unit)? = if (authSession != null && authSessionManager != null) {
+            {
+                AccountSection(
+                    authSession = authSession,
+                    authSessionManager = authSessionManager,
+                    onOpenSignIn = onOpenSignIn,
+                )
+            }
+        } else {
+            null
+        }
+
+        val sharedAccessSection: (@Composable () -> Unit)? = if (isAdmin && authSessionManager != null) {
+            {
+                SharedAccessSection(
+                    authSessionManager = authSessionManager,
+                    refreshNonce = sharedAccessRefreshNonce,
+                )
+            }
+        } else {
+            null
+        }
+
+        val memberServerSection: @Composable () -> Unit = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                PcSectionLabel(label = "Server")
+                PcListCard {
+                    PcListRow(
+                        icon = Icons.Rounded.Dns,
+                        title = state.serverInfo?.host?.takeIf { it.isNotBlank() }
+                            ?: connectionHostSummary(state.serverInfo, state.savedApiUrl),
+                        subtitle = if (state.connectionError.isNullOrBlank()) {
+                            "Connected · ${state.activeTransport.label}"
+                        } else {
+                            "Offline · ${state.connectionError}"
+                        },
+                        showChevron = false,
+                        showDivider = false,
+                    )
+                }
+            }
+        }
+
+        val memberAppSection: @Composable () -> Unit = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                PcSectionLabel(label = "App")
+                PcListCard {
+                    PcListRow(
+                        icon = Icons.Rounded.DarkMode,
+                        title = "Theme",
+                        trailing = state.themeMode.label,
+                        showChevron = true,
+                        showDivider = true,
+                        onClick = { showThemeSheet = true },
+                    )
+                    PcListRow(
+                        icon = Icons.Rounded.Info,
+                        title = "Version",
+                        trailing = if (state.currentVersionName.isNotBlank()) {
+                            "v${state.currentVersionName}"
+                        } else {
+                            "—"
+                        },
+                        showChevron = false,
+                        showDivider = false,
+                    )
+                }
+            }
+        }
+
         PullToRefreshBox(
             isRefreshing = state.isRefreshing,
             onRefresh = {
                 viewModel.refreshAll()
-                rootViewModel.refreshEnrollmentState()
+                if (!isMember) {
+                    rootViewModel.refreshEnrollmentState()
+                    sharedAccessRefreshNonce += 1
+                }
             },
             state = pullState,
             indicator = {
@@ -371,17 +457,41 @@ fun SettingsScreen(
                 contentPadding = PaddingValues(start = sidePad, end = sidePad, top = topPad, bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(24.dp),
             ) {
-                if (isDesktop) {
+                if (isMember) {
+                    if (isDesktop) {
+                        item(key = "desktop_member_settings_grid") {
+                            PcDesktopTwoColumnRow(
+                                horizontalGap = 24.dp,
+                                verticalGap = 24.dp,
+                                left = {
+                                    accountSection?.invoke()
+                                    memberServerSection()
+                                },
+                                right = {
+                                    memberAppSection()
+                                },
+                            )
+                        }
+                    } else {
+                        if (accountSection != null) {
+                            item(key = "section_account") { accountSection() }
+                        }
+                        item(key = "section_member_server") { memberServerSection() }
+                        item(key = "section_member_app") { memberAppSection() }
+                    }
+                } else if (isDesktop) {
                     item(key = "desktop_settings_grid") {
                         PcDesktopTwoColumnRow(
                             horizontalGap = 24.dp,
                             verticalGap = 24.dp,
                             left = {
                                 connectionSection()
+                                sharedAccessSection?.invoke()
                                 agentSection()
                                 pcControlsSection()
                             },
                             right = {
+                                accountSection?.invoke()
                                 appSection()
                                 notificationsSection()
                                 diagnosticsSection()
@@ -390,8 +500,14 @@ fun SettingsScreen(
                     }
                 } else {
                     item(key = "section_connection") { connectionSection() }
+                    if (sharedAccessSection != null) {
+                        item(key = "section_shared_access") { sharedAccessSection() }
+                    }
                     item(key = "section_agent") { agentSection() }
                     item(key = "section_pc_controls") { pcControlsSection() }
+                    if (accountSection != null) {
+                        item(key = "section_account") { accountSection() }
+                    }
                     item(key = "section_app") { appSection() }
                     item(key = "section_notifications") { notificationsSection() }
                     item(key = "section_diagnostics") { diagnosticsSection() }

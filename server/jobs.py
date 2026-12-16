@@ -37,6 +37,11 @@ from contextlib import closing
 from dataclasses import dataclass
 from typing import Any, Callable
 
+try:
+    import auth_users as _auth_users_mod
+except ImportError:  # pragma: no cover
+    _auth_users_mod = None  # type: ignore[assignment]
+
 DEFAULT_JOB_SEARCH_DIR = os.path.join(os.path.expanduser("~"), "agent", "job-search")
 DEFAULT_LAW_JOB_SEARCH_DIR = os.path.join(os.path.expanduser("~"), "agent", "law-job-search")
 
@@ -1166,15 +1171,49 @@ class JobsRegistry:
             if other.resumes_dir() == resumes:
                 raise JobsUnavailable(f"profile {svc.profile_id} shares its resumes dir with {other.profile_id}")
 
+    def _active_principal(self) -> Any:
+        if _auth_users_mod is None:
+            return None
+        return _auth_users_mod.get_current_principal()
+
+    def _effective_default(self) -> str:
+        p = self._active_principal()
+        if p is not None and getattr(p, "job_profile", None):
+            jp = str(p.job_profile).strip().lower()
+            if jp in self.services:
+                return jp
+        return self.default
+
+    def _check_principal_profile(
+        self,
+        qs: dict[str, list[str]] | None,
+        body: dict[str, Any] | None = None,
+        path: str | None = None,
+    ) -> tuple[int, Any] | None:
+        p = self._active_principal()
+        if p is None or getattr(p, "is_admin", True):
+            return None
+        if _auth_users_mod is not None:
+            ok, err = _auth_users_mod.check_jobs_profile_access(
+                p,
+                qs=qs,
+                body=body,
+                path=path,
+                known_profiles=frozenset(self.services.keys()),
+            )
+            if not ok:
+                return 403, {"error": err or "forbidden"}
+        return None
+
     def service(self, profile_id: str | None = None) -> JobsService:
-        return self.services[profile_id or self.default]
+        return self.services[profile_id or self._effective_default()]
 
     def resolve(self, qs: dict[str, list[str]] | None, body: dict[str, Any] | None = None) -> JobsService | None:
         """Pick the service for a request; None means the profile id is unknown."""
         raw = _q(qs or {}, "profile")
         if raw is None and isinstance(body, dict) and body.get("profile") is not None:
             raw = str(body.get("profile")).strip() or None
-        pid = (raw or self.default).strip().lower()
+        pid = (raw or self._effective_default()).strip().lower()
         if not _PROFILE_RE.fullmatch(pid):
             return None
         return self.services.get(pid)
@@ -1186,6 +1225,9 @@ class JobsRegistry:
     def route_get(self, path: str, qs: dict[str, list[str]]) -> tuple[int, Any] | None:
         if not self._is_jobs_path(path):
             return None
+        denied = self._check_principal_profile(qs, path=path)
+        if denied is not None:
+            return denied
         if path == "/api/jobs/profiles":
             return 200, self.profiles()
         svc = self.resolve(qs)
@@ -1198,6 +1240,9 @@ class JobsRegistry:
     ) -> tuple[int, Any] | None:
         if not path.startswith("/api/jobs/"):
             return None
+        denied = self._check_principal_profile(qs, body=body, path=path)
+        if denied is not None:
+            return denied
         svc = self.resolve(qs, body)
         if svc is None:
             return 400, {"error": "unknown profile"}
@@ -1208,15 +1253,33 @@ class JobsRegistry:
     def pdf_file(
         self, job_id: int, resume_id: str | None, qs: dict[str, list[str]] | None = None
     ) -> tuple[int, Any]:
+        denied = self._check_principal_profile(qs)
+        if denied is not None:
+            return denied
         svc = self.resolve(qs)
         if svc is None:
             return 400, {"error": "unknown profile"}
         return svc.pdf_file(job_id, resume_id)
 
     def profiles(self) -> dict[str, Any]:
-        return {"default": self.default, "profiles": [svc.profile_summary() for svc in self.services.values()]}
+        p = self._active_principal()
+        if p is not None and not getattr(p, "is_admin", True):
+            jp = self._effective_default()
+            svc = self.services.get(jp)
+            return {
+                "default": jp,
+                "profiles": [svc.profile_summary()] if svc is not None else [],
+            }
+        return {"default": self._effective_default(), "profiles": [svc.profile_summary() for svc in self.services.values()]}
 
     def sse_snapshot(self, qparams: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
+        p = self._active_principal()
+        if p is not None and not getattr(p, "is_admin", True):
+            jp = self._effective_default()
+            svc = self.service(jp)
+            name, payload = svc.sse_snapshot(qparams)
+            payload["polls"] = {jp: svc.poll_state()}
+            return name, payload
         name, payload = self.service().sse_snapshot(qparams)
         payload["polls"] = {pid: svc.poll_state() for pid, svc in self.services.items()}
         return name, payload

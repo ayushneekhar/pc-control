@@ -188,7 +188,7 @@ import kotlinx.coroutines.flow.first
 @Composable
 fun SeerrScreen(
     viewModel: SeerrViewModel,
-    onBack: () -> Unit,
+    onBack: (() -> Unit)?,
     onOpenDetail: (mediaType: String, id: Int, seed: SeerrItem?) -> Unit,
     onPlayOnPhone: (jellyfinItemId: String?, tmdbId: Int?, mediaType: String?, season: Int?, episode: Int?, preferOffline: Boolean) -> Unit = { _, _, _, _, _, _ -> },
     onJoinSyncPlayOnPhone: (groupId: String, jellyfinItemId: String?, mediaType: String?) -> Unit = { _, _, _ -> },
@@ -462,12 +462,11 @@ fun SeerrScreen(
                 statusText = statusText,
                 statusTone = statusTone,
                 showStatusDot = statusText != null,
-                onBack = {
-                    if (isSearchActive) {
-                        exitSearch()
-                    } else {
-                        onBack()
-                    }
+                applyNavigationBarPadding = onBack != null,
+                onBack = when {
+                    isSearchActive -> ({ exitSearch() })
+                    onBack != null -> onBack
+                    else -> null
                 },
                 actions = {
                     if (isDesktopInlineSearch) {

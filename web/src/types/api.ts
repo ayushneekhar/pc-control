@@ -755,7 +755,66 @@ export interface SpaceJobEnqueueResponse {
   error?: string;
 }
 
+export interface AuthCapabilities {
+  admin: boolean;
+  jobs: boolean;
+  jobsAllProfiles: boolean;
+  watch: boolean;
+  seerr: boolean;
+  downloadsRead: boolean;
+  downloadsWrite: boolean;
+  tvRemote: boolean;
+  chat: boolean;
+  system: boolean;
+  root: boolean;
+  space: boolean;
+  cams: boolean;
+  agent: boolean;
+  vpn: boolean;
+  keyring: boolean;
+  echo: boolean;
+  scenes: boolean;
+  notifications: boolean;
+  usersManage: boolean;
+}
+
 export interface WhoAmIResponse {
   login?: string | null;
   name?: string | null;
+  auth?: string | null;
+  proxied?: boolean;
+  user_id?: string;
+  username?: string;
+  display_name?: string;
+  role?: 'admin' | 'member' | string;
+  job_profile?: string;
+  jellyfin_user?: string;
+  capabilities?: Partial<AuthCapabilities>;
+}
+
+export interface AuthUserSummary {
+  user_id: string;
+  username: string;
+  display_name: string;
+  role: 'admin' | 'member' | string;
+  job_profile: string;
+  jellyfin_user: string;
+}
+
+export interface AuthLoginResponse {
+  ok: boolean;
+  token: string;
+  session_id?: string;
+  expires_at?: number;
+  user: AuthUserSummary;
+  capabilities: AuthCapabilities;
+}
+
+export interface InviteInfoResponse {
+  valid: boolean;
+  username?: string;
+  display_name?: string;
+  expires_at?: number;
+  reason?: string;
+  error?: string;
 }

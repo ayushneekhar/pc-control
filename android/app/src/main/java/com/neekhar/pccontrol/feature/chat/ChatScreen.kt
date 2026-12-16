@@ -180,7 +180,16 @@ fun ChatScreen(
     remember(listItems, state.loadingInitial) {
         entranceTracker.sync(listItems, loadingInitial = state.loadingInitial)
     }
-    val listState = rememberLazyListState()
+    val initialBottomIndex = remember {
+        val initial = viewModel.uiState.value
+        val items = initial.listItems
+        if (items.isNotEmpty()) {
+            (items.size + (if (initial.hasMore) 1 else 0)).coerceAtLeast(0)
+        } else {
+            0
+        }
+    }
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = initialBottomIndex)
     val useTwoPane = windowInfo.useTwoPane
     val sessions = remember(listItems, useTwoPane) {
         if (useTwoPane) ChatLogic.extractChatSessions(listItems) else emptyList()
@@ -269,13 +278,17 @@ fun ChatScreen(
 
     // Foreground push suppression + live SSE lifecycle management
     DisposableEffect(lifecycleOwner, viewModel) {
-        val pushCallback: (String, String, String) -> Unit = { id, _, _ ->
-            viewModel.onPushReceived(id)
+        val pushCallback: (ChatPushPayload) -> Unit = { payload ->
+            viewModel.onPushReceived(
+                pushId = payload.pushId,
+                chatMsgId = payload.messageId,
+                isPendingInput = payload.isPendingInput,
+            )
         }
 
         fun setVisible(visible: Boolean) {
             ChatForegroundState.setForeground(context, visible)
-            ChatForegroundState.onPush = if (visible) pushCallback else null
+            ChatForegroundState.onPushPayload = if (visible) pushCallback else null
             viewModel.setForeground(visible)
         }
 
@@ -293,8 +306,8 @@ fun ChatScreen(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            if (ChatForegroundState.onPush === pushCallback) {
-                ChatForegroundState.onPush = null
+            if (ChatForegroundState.onPushPayload === pushCallback) {
+                ChatForegroundState.onPushPayload = null
             }
             ChatForegroundState.visible = false
             viewModel.setForeground(false)
@@ -396,8 +409,10 @@ fun ChatScreen(
         }
     }
 
-    // Initial jump to bottom as soon as cached or loaded messages appear
-    LaunchedEffect(listItems.size, state.hasMore) {
+    // Initial jump to bottom as soon as cached or loaded messages appear, and keep pinned when
+    // new messages arrive (including when a thinking indicator is replaced in-place by a reply).
+    val lastListItemId = listItems.lastOrNull()?.id
+    LaunchedEffect(listItems.size, lastListItemId, state.hasMore) {
         if (listItems.isNotEmpty() && !hasInitialScrolled) {
             hasInitialScrolled = true
             scrollToAbsoluteBottom(animated = false)

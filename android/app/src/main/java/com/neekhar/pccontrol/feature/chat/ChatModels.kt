@@ -163,6 +163,7 @@ data class ChatMessage(
     val optimistic: Boolean = false,
     val queued: Boolean = false,
     val steered: Boolean = false,
+    @SerialName("push_seeded") val pushSeeded: Boolean = false,
 ) {
     val isUser: Boolean get() = role == ChatRoles.USER
     val isAssistant: Boolean get() = role == ChatRoles.ASSISTANT
@@ -392,6 +393,183 @@ data class ChatCacheState(
     val messages: List<ChatMessage> = emptyList(),
     val engine: String = ChatEngines.CLAUDE,
     @SerialName("has_more") val hasMore: Boolean = false,
+)
+
+/**
+ * Short-TTL disk cache for non-secret pending question/secret *request prompts* (never secret values)
+ * so cold-start taps on a pending-input push notification hydrate the interactive card at frame 0.
+ */
+@Serializable
+data class ChatPendingInputsCache(
+    val pendingInputs: List<JsonObject> = emptyList(),
+    val backgroundTasks: List<ChatBackgroundTask> = emptyList(),
+)
+
+/**
+ * Structured metadata extracted from a `cat="chat"` FCM data-only push payload.
+ * Backwards-compatible with older servers that only send `id`, `title`, and `body`.
+ */
+data class ChatPushPayload(
+    val pushId: String,
+    val title: String,
+    val body: String,
+    val event: String? = null, // "message" | "pending_input"
+    val messageId: String? = null,
+    val role: String? = null,
+    val engine: String? = null,
+    val status: String? = null,
+    val createdAt: Double? = null,
+    val replyTo: String? = null,
+    val running: Boolean? = null,
+    val hasAttachments: Boolean = false,
+    val error: String? = null,
+    val text: String? = null,
+    val textTruncated: Boolean = false,
+    val pendingKind: String? = null,
+    val requestId: String? = null,
+    val threadId: String? = null,
+) {
+    val isPendingInput: Boolean
+        get() = event.equals("pending_input", ignoreCase = true)
+
+    val isOtaTrigger: Boolean
+        get() = pushId.startsWith("ota-trigger-")
+
+    /**
+     * Converts structured message metadata into a temporary [ChatMessage] (`pushSeeded = true`)
+     * carrying the authoritative server message ID so frame-0 rendering is instant even before
+     * the background HTTP sync finishes, and the subsequent sync reconciles in-place with zero
+     * duplicate bubbles or ID mismatch.
+     */
+    fun toSeedMessage(fallbackCreatedAtSec: Double): ChatMessage? {
+        if (isPendingInput || isOtaTrigger) return null
+        val msgId = messageId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val resolvedRole = when (role?.trim()?.lowercase()) {
+            ChatRoles.USER -> ChatRoles.USER
+            ChatRoles.SYSTEM -> ChatRoles.SYSTEM
+            else -> ChatRoles.ASSISTANT
+        }
+        val resolvedStatus = when (status?.trim()?.lowercase()) {
+            ChatStatuses.ERROR -> ChatStatuses.ERROR
+            ChatStatuses.PENDING -> ChatStatuses.PENDING
+            ChatStatuses.STREAMING -> ChatStatuses.STREAMING
+            else -> ChatStatuses.DONE
+        }
+        val resolvedError = if (resolvedStatus == ChatStatuses.ERROR) {
+            error?.trim()?.takeIf { it.isNotEmpty() } ?: body.trim().takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+        val resolvedText = if (resolvedStatus == ChatStatuses.ERROR) {
+            text.orEmpty()
+        } else {
+            when {
+                text != null -> text
+                !hasAttachments -> body
+                else -> ""
+            }
+        }
+        if (resolvedStatus != ChatStatuses.ERROR && resolvedText.isBlank()) {
+            // Attachment-only message without text: skip seeding a blank bubble and let background sync hydrate it.
+            return null
+        }
+        if (resolvedStatus == ChatStatuses.ERROR && resolvedError.isNullOrBlank()) {
+            return null
+        }
+        val resolvedCreatedAt = createdAt?.takeIf { it > 0.0 && !it.isNaN() && !it.isInfinite() }
+            ?: fallbackCreatedAtSec
+        return ChatMessage(
+            id = msgId,
+            role = resolvedRole,
+            engine = ChatEngines.normalize(engine),
+            text = resolvedText,
+            createdAt = resolvedCreatedAt,
+            status = resolvedStatus,
+            error = resolvedError,
+            replyTo = replyTo?.trim()?.takeIf { it.isNotEmpty() }?.let { JsonPrimitive(it) },
+            optimistic = false,
+            pushSeeded = true,
+        )
+    }
+
+    companion object {
+        fun fromFcmData(data: Map<String, String>): ChatPushPayload {
+            val id = data["id"].orEmpty()
+            val title = data["title"].orEmpty()
+            val body = data["body"].orEmpty()
+            val runningRaw = data["chat_running"]?.trim()?.lowercase()
+            val running = when (runningRaw) {
+                "1", "true" -> true
+                "0", "false" -> false
+                else -> null
+            }
+            val hasAttsRaw = data["chat_has_attachments"]?.trim()?.lowercase()
+            val truncatedRaw = data["chat_text_truncated"]?.trim()?.lowercase()
+            return ChatPushPayload(
+                pushId = id,
+                title = title,
+                body = body,
+                event = data["chat_event"]?.trim()?.takeIf { it.isNotEmpty() },
+                messageId = data["chat_msg_id"]?.trim()?.takeIf { it.isNotEmpty() },
+                role = data["chat_role"]?.trim()?.takeIf { it.isNotEmpty() },
+                engine = data["chat_engine"]?.trim()?.takeIf { it.isNotEmpty() },
+                status = data["chat_status"]?.trim()?.takeIf { it.isNotEmpty() },
+                createdAt = data["chat_created_at"]?.trim()?.toDoubleOrNull()?.takeIf { it > 0.0 },
+                replyTo = data["chat_reply_to"]?.trim()?.takeIf { it.isNotEmpty() },
+                running = running,
+                hasAttachments = hasAttsRaw == "1" || hasAttsRaw == "true",
+                error = data["chat_error"]?.trim()?.takeIf { it.isNotEmpty() },
+                text = data["chat_text"],
+                textTruncated = truncatedRaw == "1" || truncatedRaw == "true",
+                pendingKind = data["chat_pending_kind"]?.trim()?.takeIf { it.isNotEmpty() },
+                requestId = data["chat_request_id"]?.trim()?.takeIf { it.isNotEmpty() },
+                threadId = data["chat_thread_id"]?.trim()?.takeIf { it.isNotEmpty() },
+            )
+        }
+    }
+}
+
+/**
+ * Process-wide live chat sync events emitted by [ChatRepository] during FCM background pre-sync
+ * or inline notification replies so any live [ChatViewModel] updates immediately while backgrounded.
+ */
+sealed interface ChatBackgroundSyncEvent {
+    val syncedAtMs: Long
+
+    data class PushSeed(
+        val message: ChatMessage,
+        val running: Boolean?,
+        override val syncedAtMs: Long,
+    ) : ChatBackgroundSyncEvent
+
+    data class AuthoritativeSync(
+        val response: ChatMessagesResponse,
+        val pendingInputs: PendingInputsSnapshot? = null,
+        override val syncedAtMs: Long,
+    ) : ChatBackgroundSyncEvent
+
+    data class PendingInputsSync(
+        val pendingInputs: PendingInputsSnapshot,
+        override val syncedAtMs: Long,
+    ) : ChatBackgroundSyncEvent
+}
+
+/**
+ * Latest in-memory background sync snapshot kept in [ChatRepository] so a [ChatViewModel]
+ * created right after an FCM wakeup hydrates `running`, `busyKind`, `activeProgress`,
+ * `backgroundTasks`, and `pendingInputs` synchronously on frame 0.
+ */
+data class ChatBackgroundSyncSnapshot(
+    val engine: String,
+    val running: Boolean,
+    val busyKind: String? = null,
+    val busyReason: String? = null,
+    val busySince: Double? = null,
+    val backgroundTasks: List<ChatBackgroundTask> = emptyList(),
+    val activeProgress: ChatProgress? = null,
+    val queuedIds: Set<String> = emptySet(),
+    val pendingInputs: List<PendingUserRequest>? = null,
+    val syncedAtMs: Long = System.currentTimeMillis(),
 )
 
 @Immutable

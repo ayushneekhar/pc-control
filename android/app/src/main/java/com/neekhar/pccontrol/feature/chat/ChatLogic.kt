@@ -319,7 +319,7 @@ object ChatLogic {
         for (m in incoming) {
             if (!seenIds.add(m.id)) continue
             m.clientId?.takeIf { it.isNotEmpty() }?.let { seenClientIds.add(it) }
-            merged.add(m.copy(optimistic = false))
+            merged.add(m.copy(optimistic = false, pushSeeded = false))
         }
 
         for (m in current) {
@@ -381,6 +381,50 @@ object ChatLogic {
         running && msg.role == ChatRoles.USER && msg.queued && !msg.optimistic
 
     /**
+     * Returns the ID of the most recent authoritative (non-optimistic, non-streaming, non-queued,
+     * non-push-seeded) message, suitable as an `?after=<id>` delta-sync cursor.
+     *
+     * Skipping `pushSeeded` messages ensures a delta sync always pulls the full authoritative
+     * server copy (attachments, progress work-log, full markdown) to reconcile any push seed.
+     */
+    fun latestAuthoritativeMessageId(messages: List<ChatMessage>): String? =
+        messages.lastOrNull {
+            !it.optimistic && !it.isPending && !it.isStreaming && !it.queued && !it.pushSeeded
+        }?.id
+
+    /**
+     * Upsert a push-seeded message (`pushSeeded = true`) from an FCM data payload without ever
+     * downgrading an already-authoritative message with the same ID.
+     */
+    fun upsertPushSeedMessage(
+        current: List<ChatMessage>,
+        seed: ChatMessage,
+    ): List<ChatMessage> {
+        val existing = current.firstOrNull { it.id == seed.id }
+        if (existing != null && !existing.optimistic && !existing.isStreaming && !existing.pushSeeded) {
+            return current
+        }
+        val normalized = seed.copy(optimistic = false, pushSeeded = true)
+        var replaced = false
+        val next = ArrayList<ChatMessage>(current.size + 1)
+        for (m in current) {
+            if (m.id == normalized.id) {
+                if (!replaced) {
+                    next.add(normalized)
+                    replaced = true
+                }
+                continue
+            }
+            next.add(m)
+        }
+        if (!replaced) {
+            next.add(normalized)
+        }
+        next.sortBy { it.createdAt }
+        return next
+    }
+
+    /**
      * Apply a single incoming server message (new or updated) to the local chat list,
      * deduplicating by ID or user `client_id` and removing any superseded placeholder.
      */
@@ -389,7 +433,7 @@ object ChatLogic {
         incoming: ChatMessage,
         removedId: String? = null,
     ): List<ChatMessage> {
-        val normalized = incoming.copy(optimistic = false)
+        val normalized = incoming.copy(optimistic = false, pushSeeded = false)
         var replaced = false
         val next = ArrayList<ChatMessage>(current.size + 1)
 

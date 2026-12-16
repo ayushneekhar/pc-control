@@ -71,6 +71,9 @@ class ChatViewModel(
     @Volatile
     private var isNearBottom: Boolean = true
 
+    @Volatile
+    private var pendingScrollToBottomOnResume: Boolean = false
+
     private var sseJob: Job? = null
     private var pauseGraceJob: Job? = null
     private var pollJob: Job? = null
@@ -94,6 +97,11 @@ class ChatViewModel(
     private var pendingVisitLastSeenId: String? = repository.loadLastSeenMessageId()
 
     init {
+        viewModelScope.launch {
+            repository.backgroundSyncEvents.collect { event ->
+                onBackgroundSyncEvent(event)
+            }
+        }
         appPrefs?.let { prefs ->
             viewModelScope.launch {
                 prefs.chatStashedDraftsJson.collect { raw ->
@@ -136,20 +144,119 @@ class ChatViewModel(
 
     private fun buildInitialState(): ChatUiState {
         val cached = repository.loadCachedChatState()
+        val bgSnap = repository.freshBackgroundSnapshot()
+        val cachedPending = if (bgSnap?.pendingInputs == null) repository.loadCachedPendingInputs() else null
         val cachedSettings = repository.loadCachedAgentSettings()
         val cachedUsage = repository.loadCachedAgentUsage()
         val initialStash = appPrefs?.current?.value?.chatStashedDraftsJson?.let { decodeStashedDrafts(it) }.orEmpty()
         val initialBusySendMode = appPrefs?.current?.value?.chatBusySendMode ?: ChatBusySendMode.QUEUE
+        val initialMessages = cached?.messages.orEmpty()
+        val initialEngine = ChatEngines.normalize(bgSnap?.engine ?: cached?.engine)
+        val initialRunning = bgSnap?.running ?: false
+        val initialPendingInputs = bgSnap?.pendingInputs ?: cachedPending?.inputs.orEmpty()
+        val initialBgTasks = when {
+            !initialRunning -> emptyList()
+            bgSnap != null -> bgSnap.backgroundTasks
+            else -> cachedPending?.backgroundTasks.orEmpty()
+        }
+        val initialDivider = computeNewDividerAnchor(initialMessages, repository.loadLastSeenMessageId())
         return ChatUiState(
-            messages = cached?.messages.orEmpty(),
-            engine = ChatEngines.normalize(cached?.engine),
+            messages = initialMessages,
+            queuedIds = if (initialRunning) bgSnap?.queuedIds.orEmpty() else emptySet(),
+            engine = initialEngine,
             hasMore = cached?.hasMore ?: false,
+            running = initialRunning,
+            busyKind = if (initialRunning) bgSnap?.busyKind else null,
+            busyReason = if (initialRunning) bgSnap?.busyReason else null,
+            busySince = if (initialRunning) bgSnap?.busySince else null,
+            backgroundTasks = initialBgTasks,
+            activeProgress = if (initialRunning) bgSnap?.activeProgress else null,
             loadingInitial = cached == null,
             agentSettings = cachedSettings,
             agentUsage = cachedUsage,
+            newDividerAfterMessageId = initialDivider,
+            pendingRequests = initialPendingInputs,
             stashedDrafts = initialStash,
             busySendMode = initialBusySendMode,
         )
+    }
+
+    private fun onBackgroundSyncEvent(event: ChatBackgroundSyncEvent) {
+        // Repository already persisted the fresher snapshot to LocalCache; cancel any stale debounced write.
+        persistJob?.cancel()
+        persistJob = null
+        cancelPendingDeltaFlush()
+
+        val prev = _uiState.value
+        val prevLastId = prev.messages.lastOrNull()?.id
+        val prevCount = prev.messages.size
+
+        val updated = when (event) {
+            is ChatBackgroundSyncEvent.PushSeed -> {
+                ChatReducer.onPushSeed(
+                    state = prev,
+                    seed = event.message,
+                    running = event.running,
+                )
+            }
+
+            is ChatBackgroundSyncEvent.AuthoritativeSync -> {
+                val loaded = ChatReducer.onMessagesLoaded(
+                    state = prev,
+                    response = event.response,
+                    optimisticSteeredIds = snapshotSteeredIds(),
+                )
+                val pending = event.pendingInputs
+                if (pending != null) {
+                    ChatReducer.onPendingInputs(loaded, pending.inputs, pending.backgroundTasks)
+                } else {
+                    loaded
+                }
+            }
+
+            is ChatBackgroundSyncEvent.PendingInputsSync -> {
+                ChatReducer.onPendingInputs(
+                    prev,
+                    event.pendingInputs.inputs,
+                    event.pendingInputs.backgroundTasks,
+                )
+            }
+        }
+
+        val dividerAnchor = updated.newDividerAfterMessageId
+            ?: computeNewDividerAnchor(updated.messages, pendingVisitLastSeenId)
+        val next = if (dividerAnchor != updated.newDividerAfterMessageId) {
+            updated.copy(newDividerAfterMessageId = dividerAnchor)
+        } else {
+            updated
+        }
+        if (isForeground) {
+            if (dividerAnchor != null) {
+                pendingVisitLastSeenId = null
+            } else {
+                latestSettledMessageId(next.messages)?.let { id ->
+                    viewModelScope.launch { repository.saveLastSeenMessageIdAsync(id) }
+                }
+            }
+        }
+
+        _uiState.value = next
+
+        val tailAdvanced = next.messages.size > prevCount ||
+            (next.messages.isNotEmpty() && next.messages.last().id != prevLastId)
+        if (tailAdvanced) {
+            if (isForeground) {
+                if (isNearBottom) {
+                    _events.tryEmit(ChatUiEvent.ScrollToBottom(animated = true))
+                }
+            } else if (isNearBottom) {
+                pendingScrollToBottomOnResume = true
+            }
+        }
+        if (isForeground) {
+            updatePollingLoop()
+            updatePendingQueuePollingLoop()
+        }
     }
 
     // ---------------------------------------------------------------- Foreground & lifecycle
@@ -161,9 +268,15 @@ class ChatViewModel(
             pauseGraceJob?.cancel()
             pauseGraceJob = null
             pendingVisitLastSeenId = repository.loadLastSeenMessageId()
+            if (pendingScrollToBottomOnResume) {
+                pendingScrollToBottomOnResume = false
+                if (_uiState.value.messages.isNotEmpty()) {
+                    _events.tryEmit(ChatUiEvent.ScrollToBottom(animated = false))
+                }
+            }
             triggerPrewarm()
-            val hasWarmMessages = _uiState.value.messages.any { !it.optimistic && !it.isStreaming }
-            refreshMessages(silent = true, preferDelta = hasWarmMessages)
+            val hasAuthoritativeMessages = ChatLogic.latestAuthoritativeMessageId(_uiState.value.messages) != null
+            refreshMessages(silent = true, preferDelta = hasAuthoritativeMessages)
             refreshAgentSettings(force = false)
             refreshAgentUsage(force = false)
             refreshPendingRequestsAndQueue()
@@ -205,9 +318,39 @@ class ChatViewModel(
         }
     }
 
-    fun onPushReceived(pushId: String) {
+    /**
+     * Called when the user explicitly taps a PC Control Chat push notification (`pccontrol://chat`).
+     * Ensures the list snaps cleanly to the latest message and kicks a silent reconciliation sync
+     * without blanking or flashing the already-hydrated timeline.
+     */
+    fun onNotificationTapped() {
+        if (isForeground) {
+            if (_uiState.value.messages.isNotEmpty()) {
+                _events.tryEmit(ChatUiEvent.ScrollToBottom(animated = false))
+            }
+            val hasAuthoritativeMessages = ChatLogic.latestAuthoritativeMessageId(_uiState.value.messages) != null
+            refreshMessages(silent = true, preferDelta = hasAuthoritativeMessages)
+            refreshPendingRequestsAndQueue()
+        } else {
+            pendingScrollToBottomOnResume = true
+        }
+    }
+
+    fun onPushReceived(
+        pushId: String,
+        chatMsgId: String? = null,
+        isPendingInput: Boolean = false,
+    ) {
         if (pushId.startsWith("ota-trigger-")) return
-        refreshMessages(silent = true, preferDelta = true)
+        if (isPendingInput) {
+            refreshPendingRequestsAndQueue()
+        }
+        val alreadyAuthoritative = !chatMsgId.isNullOrBlank() && _uiState.value.messages.any {
+            it.id == chatMsgId && !it.optimistic && !it.isStreaming && !it.pushSeeded
+        }
+        if (!alreadyAuthoritative) {
+            refreshMessages(silent = true, preferDelta = true)
+        }
     }
 
     fun onNearBottomChanged(nearBottom: Boolean) {
@@ -390,9 +533,7 @@ class ChatViewModel(
             }
             try {
                 val afterId = if (preferDelta) {
-                    _uiState.value.messages
-                        .lastOrNull { !it.optimistic && !it.isPending && !it.isStreaming && !it.queued }
-                        ?.id
+                    ChatLogic.latestAuthoritativeMessageId(_uiState.value.messages)
                 } else {
                     null
                 }

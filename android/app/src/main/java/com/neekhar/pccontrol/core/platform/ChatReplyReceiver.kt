@@ -4,6 +4,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import androidx.core.app.RemoteInput
+import com.neekhar.pccontrol.PcControlApp
+import com.neekhar.pccontrol.feature.chat.ChatSendResponse
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -71,7 +73,14 @@ class ChatReplyReceiver : BroadcastReceiver() {
 
         client.newCall(reqBuilder.build()).execute().use { resp ->
           if (resp.isSuccessful) {
+            val rawBody = runCatching { resp.body?.string() }.getOrNull()
             PcNotifier.clearChatNotifications(appCtx)
+            if (!rawBody.isNullOrBlank()) {
+              runCatching {
+                val parsed = PlatformHttp.json.decodeFromString(ChatSendResponse.serializer(), rawBody)
+                (appCtx as? PcControlApp)?.container?.chatRepository?.recordInlineReplySent(parsed)
+              }
+            }
             ChatForegroundState.notifyPush("reply", "You", replyText)
           } else {
             PcNotifier.showChatReplyError(

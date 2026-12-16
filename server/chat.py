@@ -6953,7 +6953,13 @@ class ChatManager:
         label = _engine_label(engine)
         push_preview = clean_text or _attachment_summary(media_attachments)
         pushed = (
-            self._push_reply(label, push_preview, is_error=False)
+            self._push_reply(
+                label,
+                push_preview,
+                is_error=False,
+                message=pub,
+                running=running_val,
+            )
             if push
             else False
         )
@@ -7765,7 +7771,13 @@ class ChatManager:
                     except Exception as exc:
                         print(f"chat store persist error: {exc}", file=sys.stderr, flush=True)
                     if should_push:
-                        self._push_reply(push_title, push_body, is_error=push_err)
+                        self._push_reply(
+                            push_title,
+                            push_body,
+                            is_error=push_err,
+                            message=_public_message(rec_to_save),
+                            running=still_running,
+                        )
                 with self._lock:
                     if self._active_job is job:
                         self._active_job = None
@@ -8393,7 +8405,13 @@ class ChatManager:
                 )
                 if push_fcm:
                     push_preview = clean_txt or _attachment_summary(bubble_atts)
-                    self._push_reply(label, push_preview, is_error=False)
+                    self._push_reply(
+                        label,
+                        push_preview,
+                        is_error=False,
+                        message=_public_message(saved),
+                        running=True,
+                    )
                 return True
 
         def on_final_item(it: dict[str, Any]) -> None:
@@ -8549,17 +8567,78 @@ class ChatManager:
                 )
         return msg_rec
 
-    def _push_reply(self, title: str, body: str, *, is_error: bool = False) -> bool:
+    @staticmethod
+    def _build_chat_push_extra(
+        message: dict[str, Any] | None,
+        *,
+        running: bool | None = None,
+        is_error: bool = False,
+    ) -> dict[str, str]:
+        """Build compact, backwards-compatible FCM data metadata for instant Android cache hydration.
+        Never includes secrets; exact byte budget is enforced downstream by `Notify.send`."""
+        if not isinstance(message, dict):
+            return {}
+        msg_id = str(message.get("id") or "").strip()
+        if not msg_id:
+            return {}
+        extra: dict[str, str] = {
+            "chat_event": "message",
+            "chat_msg_id": msg_id,
+            "chat_role": str(message.get("role") or "assistant"),
+            "chat_engine": str(message.get("engine") or "claude"),
+            "chat_status": str(message.get("status") or ("error" if is_error else "done")),
+        }
+        created_at = message.get("created_at")
+        if isinstance(created_at, (int, float)) and created_at > 0:
+            extra["chat_created_at"] = f"{float(created_at):.6f}"
+        reply_to = message.get("reply_to")
+        if isinstance(reply_to, str) and reply_to.strip():
+            extra["chat_reply_to"] = reply_to.strip()
+        if running is not None:
+            extra["chat_running"] = "1" if running else "0"
+        if message.get("attachments"):
+            extra["chat_has_attachments"] = "1"
+        err_val = message.get("error")
+        if isinstance(err_val, str) and err_val.strip():
+            extra["chat_error"] = _clip(err_val, 300)
+        raw_text = message.get("text")
+        if isinstance(raw_text, str):
+            # Cap pre-trimming so huge replies stay fast to serialize; Notify.send enforces exact UTF-8 byte cap.
+            max_chars = 2400
+            if len(raw_text) > max_chars:
+                extra["chat_text"] = raw_text[:max_chars]
+                extra["chat_text_truncated"] = "1"
+            else:
+                extra["chat_text"] = raw_text
+        return extra
+
+    def _send_notify(self, cat: str, title: str, body: str, *, extra: dict[str, str] | None = None) -> bool:
+        if self.notify is None:
+            return False
+        fn = getattr(self.notify, "send_async", None) or getattr(self.notify, "send", None)
+        if fn is None:
+            return False
+        kwargs: dict[str, Any] = {"link": "pccontrol://chat"}
+        if extra and self._callable_accepts_param(fn, "extra"):
+            kwargs["extra"] = extra
+        fn(cat, title, body, **kwargs)
+        return True
+
+    def _push_reply(
+        self,
+        title: str,
+        body: str,
+        *,
+        is_error: bool = False,
+        message: dict[str, Any] | None = None,
+        running: bool | None = None,
+    ) -> bool:
         if self.notify is None:
             return False
         preview = _clip(body, 240)
+        extra = self._build_chat_push_extra(message, running=running, is_error=is_error)
         try:
-            if hasattr(self.notify, "send_async"):
-                self.notify.send_async("chat", title, preview, link="pccontrol://chat")
-                return True
-            if hasattr(self.notify, "send"):
-                self.notify.send("chat", title, preview, link="pccontrol://chat")
-                return True
+            return self._send_notify("chat", title, preview, extra=extra or None)
         except Exception as exc:
             print(f"chat notify failed: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
         return False
@@ -10576,11 +10655,18 @@ class ChatManager:
             qs = item.get("questions") or [{}]
             title = f"Agent asked a question{who}"
             body = str(qs[0].get("question") or "Open PC Control to answer.")
+        extra: dict[str, str] = {
+            "chat_event": "pending_input",
+            "chat_pending_kind": str(item.get("kind") or "question"),
+        }
+        req_id = str(item.get("requestId") or "").strip()
+        if req_id:
+            extra["chat_request_id"] = req_id
+        tid = str(item.get("threadId") or "").strip()
+        if tid:
+            extra["chat_thread_id"] = tid
         try:
-            if hasattr(self.notify, "send_async"):
-                self.notify.send_async("chat", _clip(title, 120), _clip(body, 400), link="pccontrol://chat")
-            elif hasattr(self.notify, "send"):
-                self.notify.send("chat", _clip(title, 120), _clip(body, 400), link="pccontrol://chat")
+            self._send_notify("chat", _clip(title, 120), _clip(body, 400), extra=extra)
         except Exception as exc:
             print(f"chat pending-input notify failed: {type(exc).__name__}", file=sys.stderr, flush=True)
 

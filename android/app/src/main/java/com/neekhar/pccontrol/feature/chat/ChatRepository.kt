@@ -9,9 +9,14 @@ import com.neekhar.pccontrol.feature.agent.AgentUsageResponse
 import com.neekhar.pccontrol.feature.agent.UsageSummary
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.flowOn
@@ -56,11 +61,19 @@ sealed interface ChatEventStreamItem {
 class ChatRepository(
     private val apiClient: PcApiClient,
     private val localCache: LocalCache? = null,
+    private val clockMs: () -> Long = System::currentTimeMillis,
 ) {
     private val json: Json get() = apiClient.json
     private val baseHttpClient: OkHttpClient get() = apiClient.okHttpClient
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val cacheLock = Any()
+
+    private val _backgroundSyncEvents = MutableSharedFlow<ChatBackgroundSyncEvent>(extraBufferCapacity = 32)
+    val backgroundSyncEvents: SharedFlow<ChatBackgroundSyncEvent> = _backgroundSyncEvents.asSharedFlow()
+
+    @Volatile
+    private var latestBackgroundSnapshot: ChatBackgroundSyncSnapshot? = null
 
     private data class CachedPreview(
         val preview: LinkPreview?,
@@ -99,25 +112,283 @@ class ChatRepository(
 
     // ---------------------------------------------------------------- LocalCache persistence
 
-    fun loadCachedChatState(): ChatCacheState? =
+    fun loadCachedChatState(): ChatCacheState? = synchronized(cacheLock) {
         localCache?.get<ChatCacheState>(CHAT_STATE_CACHE_KEY)
+    }
 
     fun saveCachedChatState(messages: List<ChatMessage>, engine: String, hasMore: Boolean) {
         val cache = localCache ?: return
         val clean = messages.filterNot { it.optimistic || it.isStreaming }.takeLast(MAX_CACHED_MESSAGES)
-        cache.put(
-            CHAT_STATE_CACHE_KEY,
-            ChatCacheState(messages = clean, engine = engine, hasMore = hasMore),
-        )
+        synchronized(cacheLock) {
+            cache.put(
+                CHAT_STATE_CACHE_KEY,
+                ChatCacheState(messages = clean, engine = engine, hasMore = hasMore),
+            )
+        }
     }
 
     suspend fun saveCachedChatStateAsync(messages: List<ChatMessage>, engine: String, hasMore: Boolean) {
-        val cache = localCache ?: return
-        val clean = messages.filterNot { it.optimistic || it.isStreaming }.takeLast(MAX_CACHED_MESSAGES)
-        cache.putAsync(
-            CHAT_STATE_CACHE_KEY,
-            ChatCacheState(messages = clean, engine = engine, hasMore = hasMore),
+        if (localCache == null) return
+        withContext(Dispatchers.IO) {
+            saveCachedChatState(messages, engine, hasMore)
+        }
+    }
+
+    fun loadCachedPendingInputs(maxAgeMs: Long = PENDING_INPUTS_CACHE_MAX_AGE_MS): PendingInputsSnapshot? {
+        val cached = localCache?.get<ChatPendingInputsCache>(PENDING_INPUTS_CACHE_KEY, maxAgeMs = maxAgeMs)
+            ?: return null
+        return PendingInputsSnapshot(
+            inputs = PendingInputParser.parseAll(cached.pendingInputs),
+            backgroundTasks = cached.backgroundTasks.filter {
+                it.title.isNotBlank() || !it.threadId.isNullOrBlank()
+            },
         )
+    }
+
+    fun saveCachedPendingInputs(
+        rawInputs: List<JsonObject>,
+        backgroundTasks: List<ChatBackgroundTask>,
+    ) {
+        val cache = localCache ?: return
+        if (rawInputs.isEmpty() && backgroundTasks.isEmpty()) {
+            cache.remove(PENDING_INPUTS_CACHE_KEY)
+        } else {
+            cache.put(
+                PENDING_INPUTS_CACHE_KEY,
+                ChatPendingInputsCache(
+                    pendingInputs = rawInputs,
+                    backgroundTasks = backgroundTasks,
+                ),
+            )
+        }
+    }
+
+    fun freshBackgroundSnapshot(maxAgeMs: Long = BACKGROUND_SNAPSHOT_MAX_AGE_MS): ChatBackgroundSyncSnapshot? {
+        val snap = latestBackgroundSnapshot ?: return null
+        val age = clockMs() - snap.syncedAtMs
+        return if (age in 0L..maxAgeMs) snap else null
+    }
+
+    /**
+     * Stage A of FCM instant hydration (synchronous, zero network wait):
+     * Immediately seeds/upserts the incoming push message (`pushSeeded = true`) into both
+     * [LocalCache] (memory + disk) and [backgroundSyncEvents] so tapping the notification even
+     * 100 ms later renders the reply at frame 0 before the network prefetch completes.
+     *
+     * Never downgrades an already-authoritative message with the same server ID.
+     */
+    fun seedFromPush(payload: ChatPushPayload): ChatMessage? {
+        if (payload.isOtaTrigger || payload.isPendingInput) return null
+        val nowMs = clockMs()
+        val seed = synchronized(cacheLock) {
+            val cached = localCache?.get<ChatCacheState>(CHAT_STATE_CACHE_KEY)
+            val existingMessages = cached?.messages.orEmpty()
+            val maxExistingTs = existingMessages.maxOfOrNull { it.createdAt } ?: 0.0
+            val fallbackTs = maxOf(nowMs / 1000.0, maxExistingTs + 0.001)
+            val candidate = payload.toSeedMessage(fallbackCreatedAtSec = fallbackTs) ?: return@synchronized null
+
+            val merged = ChatLogic.upsertPushSeedMessage(existingMessages, candidate)
+            val nextEngine = if (candidate.isAssistant) {
+                ChatEngines.normalize(candidate.engine)
+            } else {
+                ChatEngines.normalize(cached?.engine)
+            }
+            val nextHasMore = cached?.hasMore ?: false
+            val clean = merged.filterNot { it.optimistic || it.isStreaming }.takeLast(MAX_CACHED_MESSAGES)
+            localCache?.put(
+                CHAT_STATE_CACHE_KEY,
+                ChatCacheState(messages = clean, engine = nextEngine, hasMore = nextHasMore),
+            )
+
+            val prev = latestBackgroundSnapshot
+            val nextRunning = payload.running ?: prev?.running ?: false
+            latestBackgroundSnapshot = ChatBackgroundSyncSnapshot(
+                engine = nextEngine,
+                running = nextRunning,
+                busyKind = if (nextRunning) prev?.busyKind else null,
+                busyReason = if (nextRunning) prev?.busyReason else null,
+                busySince = if (nextRunning) prev?.busySince else null,
+                backgroundTasks = if (nextRunning) prev?.backgroundTasks.orEmpty() else emptyList(),
+                activeProgress = if (nextRunning) prev?.activeProgress else null,
+                queuedIds = if (nextRunning) prev?.queuedIds.orEmpty() else emptySet(),
+                pendingInputs = prev?.pendingInputs,
+                syncedAtMs = nowMs,
+            )
+            candidate
+        } ?: return null
+        _backgroundSyncEvents.tryEmit(
+            ChatBackgroundSyncEvent.PushSeed(
+                message = seed,
+                running = payload.running,
+                syncedAtMs = nowMs,
+            ),
+        )
+        return seed
+    }
+
+    /**
+     * Stage C of FCM instant hydration (fast bounded background sync):
+     * Fetches the authoritative chat delta (or tail) from `/pc/api/chat/messages` — and
+     * `/pc/api/chat/pending-input` when relevant — merges into [LocalCache] (replacing any
+     * `pushSeeded` message in-place by exact ID), and emits into [backgroundSyncEvents] so any
+     * live [ChatViewModel] updates while backgrounded.
+     */
+    suspend fun syncFromPush(
+        payload: ChatPushPayload? = null,
+        timeoutMs: Long = PUSH_PREFETCH_TIMEOUT_MS,
+        firstTailscaleTimeoutMs: Long? = PUSH_PREFETCH_TAILSCALE_TIMEOUT_MS,
+    ): ChatBackgroundSyncEvent.AuthoritativeSync? {
+        if (payload?.isOtaTrigger == true) return null
+        return try {
+            val afterId = loadCachedChatState()?.messages?.let { ChatLogic.latestAuthoritativeMessageId(it) }
+            val wantPendingUpfront = payload?.isPendingInput == true
+            val (messagesRes, initialPending) = coroutineScope {
+                val msgDef = async {
+                    runCatching {
+                        fetchMessages(
+                            before = null,
+                            limit = 50,
+                            after = afterId,
+                            compact = afterId == null,
+                            timeoutMs = timeoutMs,
+                            firstTailscaleTimeoutMs = firstTailscaleTimeoutMs,
+                        )
+                    }.getOrNull()
+                }
+                val pendingDef = if (wantPendingUpfront) {
+                    async {
+                        runCatching {
+                            fetchPendingInputs(
+                                timeoutMs = timeoutMs,
+                                firstTailscaleTimeoutMs = firstTailscaleTimeoutMs,
+                            )
+                        }.getOrNull()
+                    }
+                } else {
+                    null
+                }
+                msgDef.await() to pendingDef?.await()
+            }
+
+            if (messagesRes == null) {
+                if (initialPending != null) {
+                    val nowMs = clockMs()
+                    val prev = latestBackgroundSnapshot
+                    latestBackgroundSnapshot = (prev ?: ChatBackgroundSyncSnapshot(
+                        engine = loadCachedChatState()?.engine ?: ChatEngines.CLAUDE,
+                        running = false,
+                    )).copy(
+                        pendingInputs = initialPending.inputs,
+                        backgroundTasks = if (prev?.running == true) initialPending.backgroundTasks else prev?.backgroundTasks.orEmpty(),
+                        syncedAtMs = nowMs,
+                    )
+                    _backgroundSyncEvents.tryEmit(
+                        ChatBackgroundSyncEvent.PendingInputsSync(
+                            pendingInputs = initialPending,
+                            syncedAtMs = nowMs,
+                        ),
+                    )
+                }
+                return null
+            }
+
+            val pendingSnap = initialPending ?: if (messagesRes.busyKind == ChatBusyKinds.WAITING_FOR_INPUT) {
+                runCatching {
+                    fetchPendingInputs(
+                        timeoutMs = timeoutMs,
+                        firstTailscaleTimeoutMs = firstTailscaleTimeoutMs,
+                    )
+                }.getOrNull()
+            } else {
+                null
+            }
+
+            applyAuthoritativeBackgroundSync(messagesRes, pendingSnap)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Merges an authoritative [ChatMessagesResponse] (and optional [PendingInputsSnapshot]) into
+     * [LocalCache] and emits [ChatBackgroundSyncEvent.AuthoritativeSync] process-wide.
+     */
+    internal fun applyAuthoritativeBackgroundSync(
+        response: ChatMessagesResponse,
+        pendingInputs: PendingInputsSnapshot? = null,
+    ): ChatBackgroundSyncEvent.AuthoritativeSync {
+        val nowMs = clockMs()
+        synchronized(cacheLock) {
+            val cached = localCache?.get<ChatCacheState>(CHAT_STATE_CACHE_KEY)
+            val currentMessages = cached?.messages.orEmpty()
+            val merged = if (response.delta && response.afterFound == true) {
+                ChatLogic.mergeDeltaMessages(currentMessages, response.messages)
+            } else {
+                ChatLogic.mergeChatMessages(currentMessages, response.messages)
+            }
+            val cleaned = merged.filterNot { it.optimistic || it.isStreaming }.takeLast(MAX_CACHED_MESSAGES)
+            val nextEngine = ChatEngines.normalize(response.engine)
+            val nextHasMore = if (response.delta && response.afterFound == true) {
+                (cached?.hasMore == true) || response.hasMore
+            } else {
+                response.hasMore
+            }
+            localCache?.put(
+                CHAT_STATE_CACHE_KEY,
+                ChatCacheState(
+                    messages = cleaned,
+                    engine = nextEngine,
+                    hasMore = nextHasMore,
+                ),
+            )
+            val prev = latestBackgroundSnapshot
+            val resolvedBg = when {
+                !response.running -> emptyList()
+                pendingInputs != null -> pendingInputs.backgroundTasks
+                else -> response.backgroundTasks
+            }
+            latestBackgroundSnapshot = ChatBackgroundSyncSnapshot(
+                engine = nextEngine,
+                running = response.running,
+                busyKind = if (response.running) response.busyKind else null,
+                busyReason = if (response.running) response.busyReason else null,
+                busySince = if (response.running) response.busySince else null,
+                backgroundTasks = resolvedBg,
+                activeProgress = if (response.running) response.progress else null,
+                queuedIds = if (response.running) response.queuedIds.toSet() else emptySet(),
+                pendingInputs = pendingInputs?.inputs ?: prev?.pendingInputs,
+                syncedAtMs = nowMs,
+            )
+        }
+        val event = ChatBackgroundSyncEvent.AuthoritativeSync(
+            response = response,
+            pendingInputs = pendingInputs,
+            syncedAtMs = nowMs,
+        )
+        _backgroundSyncEvents.tryEmit(event)
+        return event
+    }
+
+    /**
+     * Persists a message sent via Android's inline notification reply (`ChatReplyReceiver`)
+     * into [LocalCache] and emits a live update so opening the app right after replying shows it.
+     */
+    fun recordInlineReplySent(response: ChatSendResponse) {
+        val confirmed = buildList {
+            add(response.userMessage)
+            response.assistantMessage?.let { add(it) }
+        }
+        val synthetic = ChatMessagesResponse(
+            messages = confirmed,
+            engine = response.engine,
+            running = response.running,
+            busyKind = if (response.running) ChatBusyKinds.RUNNING else null,
+            delta = true,
+            afterFound = true,
+        )
+        applyAuthoritativeBackgroundSync(synthetic, pendingInputs = null)
     }
 
     fun loadCachedAgentSettings(): ChatAgentSettings? =
@@ -168,6 +439,7 @@ class ChatRepository(
         path: String,
         jsonBody: String? = null,
         timeoutMs: Long = DEFAULT_TIMEOUT_MS,
+        firstTailscaleTimeoutMs: Long? = null,
     ): String {
         val reqBody = when (method) {
             "POST", "PUT" -> (jsonBody ?: "{}").toRequestBody(jsonMediaType)
@@ -178,6 +450,7 @@ class ChatRepository(
             pathOrUrl = path,
             requestBody = reqBody,
             timeoutMs = timeoutMs,
+            firstTailscaleTimeoutMs = firstTailscaleTimeoutMs,
         )) {
             is ApiResult.Success -> res.data
             is ApiResult.Error -> {
@@ -202,6 +475,8 @@ class ChatRepository(
         includeId: String? = null,
         after: String? = null,
         compact: Boolean = false,
+        timeoutMs: Long = DEFAULT_TIMEOUT_MS,
+        firstTailscaleTimeoutMs: Long? = null,
     ): ChatMessagesResponse {
         val params = buildString {
             append("?limit=").append(limit)
@@ -218,7 +493,12 @@ class ChatRepository(
                 append("&compact=1")
             }
         }
-        val text = executeRequest("GET", "/pc/api/chat/messages$params")
+        val text = executeRequest(
+            method = "GET",
+            path = "/pc/api/chat/messages$params",
+            timeoutMs = timeoutMs,
+            firstTailscaleTimeoutMs = firstTailscaleTimeoutMs,
+        )
         return json.decodeFromString(text)
     }
 
@@ -477,12 +757,22 @@ class ChatRepository(
     // ---------------------------------------------------------------- Wave 2: Pending requests, T3 queue, usage & image download
 
     /** Native T3 question + secret cards for the active thread and its background agents. */
-    suspend fun fetchPendingInputs(): PendingInputsSnapshot {
-        val raw = executeRequest("GET", "/pc/api/chat/pending-input", timeoutMs = 10_000L)
+    suspend fun fetchPendingInputs(
+        timeoutMs: Long = 10_000L,
+        firstTailscaleTimeoutMs: Long? = null,
+    ): PendingInputsSnapshot {
+        val raw = executeRequest(
+            method = "GET",
+            path = "/pc/api/chat/pending-input",
+            timeoutMs = timeoutMs,
+            firstTailscaleTimeoutMs = firstTailscaleTimeoutMs,
+        )
         val parsed = json.decodeFromString<PendingInputsResponse>(raw)
+        val cleanBg = parsed.backgroundTasks.filter { it.title.isNotBlank() || !it.threadId.isNullOrBlank() }
+        saveCachedPendingInputs(parsed.pendingInputs, cleanBg)
         return PendingInputsSnapshot(
             inputs = PendingInputParser.parseAll(parsed.pendingInputs),
-            backgroundTasks = parsed.backgroundTasks.filter { it.title.isNotBlank() || !it.threadId.isNullOrBlank() },
+            backgroundTasks = cleanBg,
         )
     }
 
@@ -498,7 +788,14 @@ class ChatRepository(
             timeoutMs = 20_000L,
         )
         val parsed = json.decodeFromString<PendingInputsResponse>(raw)
-        return PendingInputParser.parseAll(parsed.pendingInputs)
+        val remaining = PendingInputParser.parseAll(parsed.pendingInputs)
+        val cleanBg = parsed.backgroundTasks.filter { it.title.isNotBlank() || !it.threadId.isNullOrBlank() }
+        saveCachedPendingInputs(parsed.pendingInputs, cleanBg)
+        latestBackgroundSnapshot = latestBackgroundSnapshot?.copy(
+            pendingInputs = remaining,
+            syncedAtMs = clockMs(),
+        )
+        return remaining
     }
 
     suspend fun fetchQueue(): List<QueuedRunItem> {
@@ -716,10 +1013,15 @@ class ChatRepository(
 
     companion object {
         private const val CHAT_STATE_CACHE_KEY = "chat:state"
+        private const val PENDING_INPUTS_CACHE_KEY = "chat:pending_inputs"
         private const val AGENT_SETTINGS_CACHE_KEY = "agent:settings"
         private const val LAST_SEEN_MSG_ID_CACHE_KEY = "chat:last_seen_msg_id"
         private const val MAX_CACHED_MESSAGES = 80
         private const val DEFAULT_TIMEOUT_MS = 15_000L
+        private const val PUSH_PREFETCH_TIMEOUT_MS = 4_500L
+        private const val PUSH_PREFETCH_TAILSCALE_TIMEOUT_MS = 1_500L
+        private const val BACKGROUND_SNAPSHOT_MAX_AGE_MS = 5L * 60L * 1000L
+        private const val PENDING_INPUTS_CACHE_MAX_AGE_MS = 3L * 60L * 1000L
         private const val PREWARM_TIMEOUT_MS = 3_000L
         private const val UPLOAD_TIMEOUT_MS = 60_000L
         private const val LINK_PREVIEW_TIMEOUT_MS = 8_000L

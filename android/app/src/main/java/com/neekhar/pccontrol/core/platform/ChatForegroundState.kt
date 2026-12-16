@@ -1,6 +1,7 @@
 package com.neekhar.pccontrol.core.platform
 
 import android.content.Context
+import com.neekhar.pccontrol.feature.chat.ChatPushPayload
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -13,12 +14,13 @@ data class ChatPushEvent(
   val title: String,
   val body: String,
   val receivedAtMs: Long = System.currentTimeMillis(),
+  val payload: ChatPushPayload? = null,
 )
 
 /**
  * In-process thread-safe tracker for whether the Chat screen is currently visible in the foreground,
  * enabling WhatsApp-style notification suppression when the user is actively reading Chat while
- * still immediately waking the Chat UI via [pushEvents] (or [onPush]).
+ * still immediately waking the Chat UI via [pushEvents] (or [onPush] / [onPushPayload]).
  */
 object ChatForegroundState {
   private val _visible = MutableStateFlow(false)
@@ -48,8 +50,16 @@ object ChatForegroundState {
   @Volatile
   var onPush: ((id: String, title: String, body: String) -> Unit)? = null
 
-  fun notifyPush(id: String, title: String, body: String) {
-    _pushEvents.tryEmit(ChatPushEvent(id = id, title = title, body = body))
+  @Volatile
+  var onPushPayload: ((ChatPushPayload) -> Unit)? = null
+
+  fun notifyPush(id: String, title: String, body: String, payload: ChatPushPayload? = null) {
+    val resolvedPayload = payload ?: ChatPushPayload(pushId = id, title = title, body = body)
+    _pushEvents.tryEmit(ChatPushEvent(id = id, title = title, body = body, payload = resolvedPayload))
+    try {
+      onPushPayload?.invoke(resolvedPayload)
+    } catch (_: Exception) {
+    }
     try {
       onPush?.invoke(id, title, body)
     } catch (_: Exception) {

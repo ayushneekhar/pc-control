@@ -255,6 +255,39 @@ object ChatReducer {
         return messages.filterNot { it.isStreaming && it.id != keepId }
     }
 
+    /**
+     * Apply an immediate FCM push-seeded message (`pushSeeded = true`) to live UI state so the
+     * reply is visible at frame 0 even before the background HTTP sync completes. Never downgrades
+     * an already-authoritative message with the same ID.
+     */
+    fun onPushSeed(
+        state: ChatUiState,
+        seed: ChatMessage,
+        running: Boolean?,
+    ): ChatUiState {
+        val base = if (running == false) {
+            stripStaleStreaming(state.messages, keepId = seed.id)
+        } else {
+            state.messages
+        }
+        val nextMessages = ChatLogic.upsertPushSeedMessage(base, seed)
+        val nextEngine = if (seed.isAssistant) ChatEngines.normalize(seed.engine) else state.engine
+        val nextRunning = running ?: state.running
+        return state.copy(
+            messages = nextMessages,
+            engine = nextEngine,
+            running = nextRunning,
+            busyKind = if (nextRunning) state.busyKind else null,
+            busyReason = if (nextRunning) state.busyReason else null,
+            busySince = if (nextRunning) state.busySince else null,
+            backgroundTasks = if (nextRunning) state.backgroundTasks else emptyList(),
+            activeProgress = if (nextRunning) state.activeProgress else null,
+            queuedIds = deriveQueuedIds(nextMessages, nextRunning),
+            loadingInitial = false,
+            error = null,
+        )
+    }
+
     fun onMessagesLoaded(
         state: ChatUiState,
         response: ChatMessagesResponse,

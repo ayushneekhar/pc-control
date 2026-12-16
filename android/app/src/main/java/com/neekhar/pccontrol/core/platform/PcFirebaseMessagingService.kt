@@ -2,14 +2,21 @@ package com.neekhar.pccontrol.core.platform
 
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
+import com.neekhar.pccontrol.PcControlApp
+import com.neekhar.pccontrol.feature.chat.ChatPushPayload
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * FCM entry point for PC Control.
  *
  * `pc-api` sends data-only messages (`kind`, `id`, `title`, `body`, and optional metadata such as
- * `expires`, `cat`, `image`, `link`, `cam`, `ts`), so this service runs in the background as well
- * as the foreground and selects the appropriate notification channel and deep-link action.
- * Payloads never contain commands or secrets.
+ * `expires`, `cat`, `image`, `link`, `cam`, `ts`, `chat_*`), so this service runs in the background
+ * as well as the foreground and selects the appropriate notification channel and deep-link action.
+ * For `cat="chat"`, it also seeds the local chat cache immediately from structured metadata and
+ * runs a bounded background sync before returning so tapping the notification renders the new
+ * message at frame 0 (warm resume and cold start alike). Payloads never contain commands or secrets.
  */
 class PcFirebaseMessagingService : FirebaseMessagingService() {
 
@@ -75,9 +82,44 @@ class PcFirebaseMessagingService : FirebaseMessagingService() {
         )
 
         if (cat == "chat") {
-          ChatForegroundState.notifyPush(id, title, body)
+          val chatPayload = ChatPushPayload.fromFcmData(d)
+          ChatForegroundState.notifyPush(id, title, body, chatPayload)
           // WhatsApp-style foreground suppression while the Chat screen is actively visible.
           if (ChatForegroundState.visible) return
+
+          val chatRepo = (applicationContext as? PcControlApp)?.container?.chatRepository
+          // Stage A (synchronous, zero network wait): seed LocalCache + live ChatRepository flow
+          // with the exact server message ID so even an instant tap renders the reply at frame 0.
+          if (!chatPayload.isOtaTrigger && chatRepo != null) {
+            runCatching { chatRepo.seedFromPush(chatPayload) }
+          }
+
+          // Stage B: post the Android notification immediately with zero added latency.
+          PcNotifier.showMessage(
+            ctx = this,
+            id = id,
+            title = resolvedTitle,
+            body = body,
+            category = cat,
+            imagePath = image,
+            link = link,
+            cam = cam,
+            ts = ts,
+          )
+
+          // Stage C (bounded background pre-sync on FCM's worker thread): fetch the authoritative
+          // chat delta + pending inputs while Android keeps the process awake so full markdown,
+          // attachments, work-log progress, busy state, and cards are persisted before the tap.
+          if (!chatPayload.isOtaTrigger && chatRepo != null) {
+            runCatching {
+              runBlocking(Dispatchers.IO) {
+                withTimeoutOrNull(CHAT_PUSH_PREFETCH_TIMEOUT_MS) {
+                  chatRepo.syncFromPush(chatPayload)
+                }
+              }
+            }
+          }
+          return
         }
 
         PcNotifier.showMessage(
@@ -93,5 +135,9 @@ class PcFirebaseMessagingService : FirebaseMessagingService() {
         )
       }
     }
+  }
+
+  companion object {
+    private const val CHAT_PUSH_PREFETCH_TIMEOUT_MS = 5_000L
   }
 }

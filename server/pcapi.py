@@ -917,6 +917,77 @@ MAX_IMAGES = 40
 POSTER_HOSTS = ("image.tmdb.org",)          # remote images pc-api may fetch for a webhook (Seerr posters)
 
 
+# Reserved FCM / notification core keys that callers' `extra` dict may never overwrite.
+_FCM_RESERVED_EXTRA_KEYS = frozenset({
+    "kind", "id", "title", "body", "cat", "image", "link", "cam", "ts",
+    "from", "notification", "message_type", "collapse_key",
+})
+_FCM_EXTRA_KEY_RE = re.compile(r"^[A-Za-z0-9_]{1,48}$")
+FCM_DATA_MAX_BYTES = 3400  # Ample headroom below FCM's 4096-byte data payload cap.
+
+
+def _fcm_data_size(payload: dict) -> int:
+    return len(json.dumps({k: str(v) for k, v in payload.items()}, ensure_ascii=False).encode("utf-8"))
+
+
+def _fit_fcm_extra(base_payload: dict, extra: dict | None, max_bytes: int = FCM_DATA_MAX_BYTES) -> dict:
+    """Return a copy of safe extra fields that fits together with `base_payload` under `max_bytes` UTF-8 bytes.
+    Large `chat_text` is trimmed cleanly on character boundaries (setting `chat_text_truncated="1"`)."""
+    if not isinstance(extra, dict) or not extra:
+        return {}
+    merged = {k: str(v) for k, v in base_payload.items()}
+    fitted: dict[str, str] = {}
+    deferred_text: str | None = None
+
+    for raw_k, raw_v in extra.items():
+        if raw_v is None or not isinstance(raw_k, str):
+            continue
+        k = raw_k.strip()
+        if not k or k in _FCM_RESERVED_EXTRA_KEYS or not _FCM_EXTRA_KEY_RE.fullmatch(k):
+            continue
+        val = str(raw_v)
+        if k == "chat_text":
+            deferred_text = val
+            continue
+        candidate = dict(merged)
+        candidate[k] = val
+        if _fcm_data_size(candidate) <= max_bytes:
+            merged[k] = val
+            fitted[k] = val
+
+    if deferred_text is not None:
+        candidate = dict(merged)
+        candidate["chat_text"] = deferred_text
+        if _fcm_data_size(candidate) <= max_bytes:
+            merged["chat_text"] = deferred_text
+            fitted["chat_text"] = deferred_text
+        else:
+            # Binary-search the longest prefix that fits together with `chat_text_truncated="1"`.
+            probe = dict(merged)
+            probe["chat_text_truncated"] = "1"
+            lo, hi = 0, len(deferred_text)
+            best = 0
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                probe["chat_text"] = deferred_text[:mid]
+                if _fcm_data_size(probe) <= max_bytes:
+                    best = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            if best > 0:
+                fitted["chat_text"] = deferred_text[:best]
+                fitted["chat_text_truncated"] = "1"
+            else:
+                # Even an empty prefix didn't fit; signal truncation if room allows.
+                probe_only = dict(merged)
+                probe_only["chat_text_truncated"] = "1"
+                if _fcm_data_size(probe_only) <= max_bytes:
+                    fitted["chat_text_truncated"] = "1"
+
+    return fitted
+
+
 def image_type(b):
     if b[:3] == b"\xff\xd8\xff": return "image/jpeg"
     if b[:8] == b"\x89PNG\r\n\x1a\n": return "image/png"
@@ -1001,9 +1072,10 @@ class Notify:
             return None
 
     # ---- send
-    def send(self, cat, title, body="", image=None, link=None, cam=None, ts=None):
+    def send(self, cat, title, body="", image=None, link=None, cam=None, ts=None, extra=None):
         """-> (http code, result).
-        cam/ts are optional app-push extras (a sighting's camera key and epoch ms); invalid ones are dropped."""
+        cam/ts are optional app-push extras (a sighting's camera key and epoch ms); invalid ones are dropped.
+        `extra` is an optional dict of additional scalar FCM data keys (size-capped well under 4 KB)."""
         if cat not in CAT_IDS or cat in NON_NOTIFY_CATS:
             return 400, {"error": f"unknown category (one of: {', '.join(c for c in CAT_IDS if c not in NON_NOTIFY_CATS)})"}
         title, body = clip(title, 120), str(body or "").strip()[:3000]
@@ -1018,17 +1090,21 @@ class Notify:
             if not self.push.configured(): res["app"] = "not configured"
             elif not self.push.tokens: res["app"] = "no phones registered"
             else:
-                extra = {"cat": cat, **({"link": link} if link else {})}
+                clipped_body = clip(body, 500)
+                fcm_extra = {"cat": cat, **({"link": link} if link else {})}
                 if cam is not None and re.fullmatch(r"[A-Za-z0-9_-]{1,32}", str(cam)):
-                    extra["cam"] = str(cam)
+                    fcm_extra["cam"] = str(cam)
                 if ts is not None:
                     try: ts_ms = int(float(ts))
                     except (TypeError, ValueError): ts_ms = None
-                    if ts_ms is not None and 0 < ts_ms < 4102444800000: extra["ts"] = ts_ms
+                    if ts_ms is not None and 0 < ts_ms < 4102444800000: fcm_extra["ts"] = ts_ms
                 if image:
                     self.store_image(nid, image)
-                    extra["image"] = f"/pc/api/notify/image/{nid}"
-                self.push.notify(nid, title, clip(body, 500), extra)
+                    fcm_extra["image"] = f"/pc/api/notify/image/{nid}"
+                if isinstance(extra, dict) and extra:
+                    base_data = {"kind": "notify", "id": nid, "title": title, "body": clipped_body, **fcm_extra}
+                    fcm_extra.update(_fit_fcm_extra(base_data, extra))
+                self.push.notify(nid, title, clipped_body, fcm_extra)
                 res["app"] = "queued"
         else: res["app"] = "off"
         return 200, res

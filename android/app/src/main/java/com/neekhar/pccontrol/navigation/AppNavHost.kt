@@ -888,9 +888,15 @@ fun PcAppShell(
     LaunchedEffect(pendingDeepLink) {
         val target = pendingDeepLink ?: return@LaunchedEffect
         when (target) {
-            is DeepLinkTarget.Route -> navController.navigateToDeepLink(target.route)
+            is DeepLinkTarget.Route -> {
+                if (target.route is PcRoute.Chat) {
+                    chatViewModel.onNotificationTapped()
+                }
+                navController.navigateToDeepLink(target.route)
+            }
             is DeepLinkTarget.T3Thread -> {
                 onOpenExternalUrl(target.originalUrl)
+                chatViewModel.onNotificationTapped()
                 navController.navigateToDeepLink(PcRoute.Chat)
             }
         }

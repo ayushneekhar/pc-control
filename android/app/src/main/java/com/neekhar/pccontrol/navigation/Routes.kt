@@ -60,6 +60,9 @@ sealed interface PcRoute {
     data object Downloads : PcRoute
 
     @Serializable
+    data object Jobs : PcRoute
+
+    @Serializable
     data object AgentSettings : PcRoute
 
     @Serializable
@@ -226,6 +229,7 @@ object DeepLinkParser {
             }
             "space" -> PcRoute.Space
             "downloads" -> PcRoute.Downloads
+            "jobs" -> PcRoute.Jobs
             "agent-settings" -> PcRoute.AgentSettings
             "agent-usage" -> {
                 val accountId = segments.getOrNull(1) ?: query["accountId"]

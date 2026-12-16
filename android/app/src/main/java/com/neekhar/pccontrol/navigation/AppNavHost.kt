@@ -150,6 +150,9 @@ import com.neekhar.pccontrol.feature.chat.ChatScreen
 import com.neekhar.pccontrol.feature.chat.ChatViewModel
 import com.neekhar.pccontrol.feature.chat.PickedLocalFile
 import com.neekhar.pccontrol.feature.downloads.DownloadsScreen
+import com.neekhar.pccontrol.feature.jobs.JobsRepository
+import com.neekhar.pccontrol.feature.jobs.JobsScreen
+import com.neekhar.pccontrol.feature.jobs.JobsViewModel
 import com.neekhar.pccontrol.feature.home.HomeScreen
 import com.neekhar.pccontrol.feature.root.RootApprovalsScreen
 import com.neekhar.pccontrol.feature.root.RootScreen
@@ -218,6 +221,7 @@ class PcScreenRegistry(
     val seerrPerson: @Composable (NavHostController, PcRoute.SeerrPerson) -> Unit,
     val space: @Composable (NavHostController) -> Unit,
     val downloads: @Composable (NavHostController) -> Unit,
+    val jobs: @Composable (NavHostController) -> Unit,
     val agentSettings: @Composable (NavHostController) -> Unit,
     val mcpServers: @Composable (NavHostController) -> Unit,
     val usageAccountDetail: @Composable (NavHostController, PcRoute.UsageAccountDetail) -> Unit,
@@ -350,6 +354,12 @@ fun PcAppShell(
         key = "pc_space_vm",
         factory = simpleViewModelFactory { SpaceViewModel(container.spaceRepository, autoLoad = false) },
     )
+    val jobsViewModel: JobsViewModel = viewModel(
+        key = "pc_jobs_vm",
+        factory = simpleViewModelFactory {
+            JobsViewModel(JobsRepository(container.apiClient, context.applicationContext.cacheDir))
+        },
+    )
     val tvRemoteViewModel: TvRemoteViewModel = viewModel(
         key = "pc_tv_remote_vm",
         factory = simpleViewModelFactory {
@@ -391,6 +401,7 @@ fun PcAppShell(
         agentViewViewModel,
         seerrViewModel,
         spaceViewModel,
+        jobsViewModel,
         tvRemoteViewModel,
         onOpenExternalUrl,
     ) {
@@ -424,6 +435,7 @@ fun PcAppShell(
                     onOpenSeerr = { nav.navigate(PcRoute.Seerr) { launchSingleTop = true } },
                     onOpenSpace = { nav.navigate(PcRoute.Space) { launchSingleTop = true } },
                     onOpenDownloads = { nav.navigate(PcRoute.Downloads) { launchSingleTop = true } },
+                    onOpenJobs = { nav.navigate(PcRoute.Jobs) { launchSingleTop = true } },
                     onOpenAgentView = { nav.navigate(PcRoute.AgentView) { launchSingleTop = true } },
                     onOpenSettings = { nav.navigateToTopTab(PcRoute.Settings) },
                     onUnlockKeyring = {
@@ -758,6 +770,13 @@ fun PcAppShell(
                     api = container.apiClient,
                     cache = container.cache,
                     onBack = { nav.popBackStack() },
+                )
+            },
+            jobs = { nav ->
+                JobsScreen(
+                    viewModel = jobsViewModel,
+                    onBack = { nav.popBackStack() },
+                    onOpenExternalUrl = onOpenExternalUrl,
                 )
             },
             agentSettings = { nav ->
@@ -1316,6 +1335,7 @@ fun AppNavHost(
         composable<PcRoute.SeerrPerson> { entry -> screens.seerrPerson(navController, entry.toRoute()) }
         composable<PcRoute.Space> { screens.space(navController) }
         composable<PcRoute.Downloads> { screens.downloads(navController) }
+        composable<PcRoute.Jobs> { screens.jobs(navController) }
         composable<PcRoute.AgentSettings> { screens.agentSettings(navController) }
         composable<PcRoute.McpServers> { screens.mcpServers(navController) }
         composable<PcRoute.UsageAccountDetail> { entry -> screens.usageAccountDetail(navController, entry.toRoute()) }

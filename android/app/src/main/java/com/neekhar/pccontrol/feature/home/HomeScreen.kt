@@ -49,6 +49,7 @@ import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material.icons.rounded.VideocamOff
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material.icons.rounded.WifiOff
+import androidx.compose.material.icons.rounded.Work
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -160,6 +161,7 @@ fun HomeScreen(
     onOpenAgentView: () -> Unit,
     onOpenSettings: () -> Unit,
     onUnlockKeyring: () -> Unit = onOpenSettings,
+    onOpenJobs: () -> Unit = {},
     tvRemoteViewModel: TvRemoteViewModel? = null,
     onOpenTvRemote: () -> Unit = {},
     voiceChatManager: VoiceChatManager? = null,
@@ -233,6 +235,7 @@ fun HomeScreen(
         onOpenSeerr = onOpenSeerr,
         onOpenSpace = onOpenSpace,
         onOpenDownloads = onOpenDownloads,
+        onOpenJobs = onOpenJobs,
         onOpenAgentView = onOpenAgentView,
         onOpenSettings = onOpenSettings,
         onUnlockKeyring = onUnlockKeyring,
@@ -260,6 +263,7 @@ fun HomeScreenContent(
     onOpenSettings: () -> Unit,
     onUnlockKeyring: () -> Unit,
     modifier: Modifier = Modifier,
+    onOpenJobs: () -> Unit = {},
     okHttpClient: OkHttpClient? = null,
     isResumed: Boolean = false,
     isTailscale: Boolean = true,
@@ -573,6 +577,7 @@ fun HomeScreenContent(
                                         onOpenTvRemote = onOpenTvRemote,
                                         onOpenSpace = onOpenSpace,
                                         onOpenDownloads = onOpenDownloads,
+                                        onOpenJobs = onOpenJobs,
                                         onOpenAgentView = onOpenAgentView,
                                         onOpenCams = onOpenCams,
                                         onOpenServices = onOpenServices,
@@ -636,6 +641,7 @@ fun HomeScreenContent(
                         onOpenTvRemote = onOpenTvRemote,
                         onOpenSpace = onOpenSpace,
                         onOpenDownloads = onOpenDownloads,
+                        onOpenJobs = onOpenJobs,
                         onOpenAgentView = onOpenAgentView,
                         onOpenCams = onOpenCams,
                         onOpenServices = onOpenServices,
@@ -1314,6 +1320,7 @@ private fun HomeRoutes(
     onOpenTvRemote: () -> Unit,
     onOpenSpace: () -> Unit,
     onOpenDownloads: () -> Unit,
+    onOpenJobs: () -> Unit,
     onOpenAgentView: () -> Unit,
     onOpenCams: (String?) -> Unit,
     onOpenServices: () -> Unit,
@@ -1338,14 +1345,15 @@ private fun HomeRoutes(
         if (state.catCamEnabled) {
             add(HomeRoute("cameras", "Cameras", Icons.Rounded.Videocam, "Live, replay & music") { onOpenCams(null) })
         }
+        add(HomeRoute("jobs", "Jobs", Icons.Rounded.Work, "Comp-aligned roles & tailored CVs", onOpenJobs))
         add(HomeRoute("capture", "Capture rules", Icons.Rounded.Visibility, "Proxy capture & website rewrites", onOpenAgentView))
         add(HomeRoute("vitals", "Vitals", Icons.Rounded.Speed, "CPU, memory & temperatures", onOpenVitals))
         add(HomeRoute("services", "Services", Icons.Rounded.Dns, "Status & logs", onOpenServices))
         add(HomeRoute("settings", "Settings", Icons.Rounded.Settings, null, onOpenSettings))
         state.routes.sortedBy { it.name.lowercase() }.forEach { route ->
             val name = route.name.lowercase().replace(" ", "")
-            if (name in setOf("catcams", "agentview", "capturerules", "seerr", "jellyseerr", "downloads", "space", "spacemanager") ||
-                route.path.trimEnd('/') in setOf("/cams", "/agentview")
+            if (name in setOf("catcams", "agentview", "capturerules", "seerr", "jellyseerr", "downloads", "space", "spacemanager", "jobs") ||
+                route.path.trimEnd('/') in setOf("/cams", "/agentview", "/jobs", "/pc/jobs")
             ) return@forEach
             val key = route.id.ifBlank { route.url.ifBlank { route.name } }
             add(

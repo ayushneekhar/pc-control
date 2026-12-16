@@ -606,6 +606,7 @@ class SystemdDbusWatcher:
         self._loop_lock = threading.Lock()
         self._glib_loop: Any = None
         self._last_error: str | None = None
+        self._last_states: dict[str, tuple[str | None, str | None]] = {}
 
     @property
     def is_connected(self) -> bool:
@@ -721,30 +722,25 @@ class SystemdDbusWatcher:
                     if "ActiveState" not in changed and "SubState" not in changed:
                         return
                     unit = decode_systemd_unit_path(obj_path)
+                    if not unit or not unit.endswith(".service"):
+                        return
                     active_state = changed.get("ActiveState")
                     sub_state = changed.get("SubState")
-                    self._emit_if_watched(
-                        unit,
+                    state_pair = (
                         str(active_state) if active_state is not None else None,
                         str(sub_state) if sub_state is not None else None,
                     )
-
-                def _on_unit_lifecycle(
-                    _conn: Any,
-                    _sender: Any,
-                    _obj_path: str,
-                    _iface: str,
-                    _signal: str,
-                    params: Any,
-                ) -> None:
-                    try:
-                        unpacked = params.unpack()
-                    except Exception:
+                    if state_pair == (None, None):
                         return
-                    if isinstance(unpacked, tuple) and unpacked:
-                        unit = str(unpacked[0])
-                        self._emit_if_watched(unit, None, None)
+                    prev = self._last_states.get(unit)
+                    if prev == state_pair:
+                        return
+                    self._last_states[unit] = state_pair
+                    self._emit_if_watched(unit, state_pair[0], state_pair[1])
 
+                # Only subscribe to PropertiesChanged on org.freedesktop.systemd1.Unit.
+                # Subscribing to UnitNew/UnitRemoved causes an infinite feedback storm because
+                # `systemctl --user show` transiently loads/unloads inactive units on systemd --user!
                 sub_ids.append(
                     conn.signal_subscribe(
                         "org.freedesktop.systemd1",
@@ -754,28 +750,6 @@ class SystemdDbusWatcher:
                         "org.freedesktop.systemd1.Unit",
                         Gio.DBusSignalFlags.NONE,
                         _on_props_changed,
-                    )
-                )
-                sub_ids.append(
-                    conn.signal_subscribe(
-                        "org.freedesktop.systemd1",
-                        "org.freedesktop.systemd1.Manager",
-                        "UnitNew",
-                        "/org/freedesktop/systemd1",
-                        None,
-                        Gio.DBusSignalFlags.NONE,
-                        _on_unit_lifecycle,
-                    )
-                )
-                sub_ids.append(
-                    conn.signal_subscribe(
-                        "org.freedesktop.systemd1",
-                        "org.freedesktop.systemd1.Manager",
-                        "UnitRemoved",
-                        "/org/freedesktop/systemd1",
-                        None,
-                        Gio.DBusSignalFlags.NONE,
-                        _on_unit_lifecycle,
                     )
                 )
 

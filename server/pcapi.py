@@ -6191,13 +6191,22 @@ class ServiceWatcher:
         self.lock = threading.Lock()
         self.stop = threading.Event()
         self._wake = threading.Event()
+        self._own_units_cache = (0.0, set())
+
+    def _is_own_unit(self, unit):
+        now = time.monotonic()
+        ts, units = self._own_units_cache
+        if now - ts > 30.0 or not units:
+            units = set(own_units())
+            self._own_units_cache = (now, units)
+        return unit in units
 
     def start(self):
         if self._dbus_watcher is None:
             factory = self._dbus_factory or (
                 lambda cb: event_bus_mod.SystemdDbusWatcher(
                     cb,
-                    unit_filter=lambda u: u in set(own_units()),
+                    unit_filter=self._is_own_unit,
                 )
             )
             try:
@@ -6283,17 +6292,10 @@ class ServiceWatcher:
             )
 
     def on_dbus_unit_event(self, unit, active_state, sub_state):
-        """Handle real-time systemd session D-Bus PropertiesChanged / UnitNew / UnitRemoved signal."""
-        if not unit:
+        """Handle real-time systemd session D-Bus PropertiesChanged signal (never forks systemctl)."""
+        if not unit or active_state is None:
             return
         self._emit_change(unit=unit)
-        if active_state is None:
-            # UnitNew / UnitRemoved without ActiveState -> refresh state once
-            try:
-                self.check()
-            except Exception:
-                pass
-            return
 
         name = service_name(unit)
         with self.lock:

@@ -38,6 +38,26 @@ class JobsRepository(
             retryOnTransportError = true,
         )
 
+    /** Lightweight searchable query used by the Chat "Attach Job" picker. */
+    suspend fun search(
+        profile: String = JobsProfileIds.DEFAULT,
+        query: String = "",
+        savedOnly: Boolean = false,
+        compAligned: Boolean = false,
+        limit: Int = 30,
+    ): ApiResult<JobsListResponse> =
+        api.getJson<JobsListResponse>(
+            pathOrUrl = buildJobsSearchPath(
+                profile = profile,
+                query = query,
+                savedOnly = savedOnly,
+                compAligned = compAligned,
+                limit = limit,
+            ),
+            timeoutMs = LIST_TIMEOUT_MS,
+            retryOnTransportError = true,
+        )
+
     suspend fun profiles(): ApiResult<JobsProfilesResponse> =
         api.getJson<JobsProfilesResponse>(
             pathOrUrl = "/pc/api/jobs/profiles",

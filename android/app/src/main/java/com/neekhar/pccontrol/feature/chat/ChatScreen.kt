@@ -140,6 +140,8 @@ import com.neekhar.pccontrol.core.ui.onSecondaryClick
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import com.neekhar.pccontrol.core.ui.pcPressScale
 import com.neekhar.pccontrol.core.ui.rememberReducedMotion
+import com.neekhar.pccontrol.feature.jobs.JobsProfileIds
+import com.neekhar.pccontrol.feature.jobs.JobsRepository
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -158,6 +160,10 @@ fun ChatScreen(
     viewModel: ChatViewModel,
     onOpenExternalUrl: ((String) -> Unit)? = null,
     onOpenAgentSettings: (() -> Unit)? = null,
+    onOpenJob: ((ChatJobAttachment) -> Unit)? = null,
+    jobsRepository: JobsRepository? = null,
+    canSwitchJobProfiles: Boolean = true,
+    defaultJobProfile: String = JobsProfileIds.DEFAULT,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalPcColors.current
@@ -209,6 +215,7 @@ fun ChatScreen(
     var selectedSessionId by rememberSaveable { mutableStateOf<String?>(null) }
 
     var showModelPicker by remember { mutableStateOf(false) }
+    var showJobPicker by remember { mutableStateOf(false) }
     var showNewChatDialog by remember { mutableStateOf(false) }
     var showMinimap by remember { mutableStateOf(false) }
     var peekTarget by remember { mutableStateOf<T3ThreadPeekTarget?>(null) }
@@ -481,6 +488,16 @@ fun ChatScreen(
                     focusTrigger += 1
                 }
             }
+        }
+    }
+
+    // Reliable composer focus handoff when arriving from Jobs ("Ask in Chat")
+    LaunchedEffect(state.pendingFocusComposer) {
+        if (state.pendingFocusComposer) {
+            withFrameNanos { }
+            focusTrigger += 1
+            keyboard?.show()
+            viewModel.consumePendingComposerFocus()
         }
     }
 
@@ -900,7 +917,7 @@ fun ChatScreen(
                                 state.running,
                             )
                             val canOpenActions = !item.isSystem && !item.isPending && !item.isStreaming &&
-                                (item.isUser || item.isError || item.text.isNotBlank() || !item.attachments.isNullOrEmpty())
+                                (item.isUser || item.isError || item.text.isNotBlank() || !item.attachments.isNullOrEmpty() || !item.jobAttachments.isNullOrEmpty())
                             val itemPreviewUrl = remember(item.role, item.status, item.text) {
                                 if (!item.isSystem && !item.isPending && !item.isStreaming && !item.isError) {
                                     ChatMarkdownCache.previewUrl(item.text)
@@ -976,6 +993,7 @@ fun ChatScreen(
                                         onSteer = onItemSteer,
                                         onPressReplyQuote = onItemPressReplyQuote,
                                         onPressImage = onItemPressImage,
+                                        onOpenJob = onOpenJob,
                                         onToggleActivityExpand = onItemToggleActivityExpand,
                                         onStreamingRevealGrow = if (item.isAssistant && !item.isPending && !item.isError) {
                                             onItemStreamingRevealGrow
@@ -1487,6 +1505,7 @@ fun ChatScreen(
                 busySendMode = state.busySendMode,
                 sending = state.sending,
                 pendingAttachmentsCount = state.pendingAttachments.size,
+                pendingJobAttachments = state.pendingJobAttachments,
                 uploadingCount = state.uploadingCount,
                 replyTo = state.replyTo,
                 quotedCitations = state.quotedCitations,
@@ -1498,6 +1517,16 @@ fun ChatScreen(
                 onOpenModelPicker = onComposerOpenModelPicker,
                 onPrewarm = viewModel::triggerPrewarm,
                 onPickFiles = viewModel::uploadFiles,
+                onRemoveJobAttachment = viewModel::removeJobAttachment,
+                onOpenJobAttachment = onOpenJob,
+                onOpenJobPicker = if (jobsRepository != null) {
+                    {
+                        keyboard?.hide()
+                        showJobPicker = true
+                    }
+                } else {
+                    null
+                },
                 onCancelReply = viewModel::cancelReply,
                 onRemoveCitation = viewModel::removeQuotedCitation,
                 onCancelEdit = viewModel::cancelEdit,
@@ -1843,6 +1872,25 @@ fun ChatScreen(
                 viewModel.replacePendingAttachment(att.id, annotatedFile)
             },
             onDismiss = { annotatingAttachment = null },
+        )
+    }
+
+    // Searchable "Attach Job" picker bottom sheet
+    if (showJobPicker && jobsRepository != null) {
+        val attachedKeys = remember(state.pendingJobAttachments) {
+            state.pendingJobAttachments.mapTo(HashSet()) { it.key }
+        }
+        ChatJobPickerSheet(
+            jobsRepository = jobsRepository,
+            defaultProfile = defaultJobProfile,
+            canSwitchProfiles = canSwitchJobProfiles,
+            attachedJobKeys = attachedKeys,
+            onAttachJob = { job ->
+                viewModel.attachJob(job)
+                viewModel.notifyCopied("Attached ${job.displayCompany}")
+            },
+            onRemoveJob = viewModel::removeJobAttachment,
+            onDismiss = { showJobPicker = false },
         )
     }
 }

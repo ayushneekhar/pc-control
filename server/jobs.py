@@ -138,6 +138,7 @@ _LAW_ALIASES = {
 DEFAULT_LIST_LIMIT = 50
 MAX_LIST_LIMIT = 500
 MAX_PDF_BYTES = 25 * 1024 * 1024
+MAX_ATTACHED_JD_CHARS = 12_000
 TAILOR_LOCK_TIMEOUT_SEC = 150
 BRIDGE_RETRY_SEC = 30.0
 
@@ -1340,3 +1341,341 @@ class JobsRegistry:
             for pid in self.services:
                 out.update((f"{base}/{pid}", f"{base}/{pid}/"))
         return frozenset(out)
+
+    def known_profiles(self) -> frozenset[str]:
+        return frozenset(self.services.keys())
+
+    def resolve_job_for_chat(self, profile: str, job_id: int) -> dict[str, Any] | None:
+        """Resolve the full authoritative job detail for chat prompt injection.
+
+        Raises PermissionError if the current principal may not access `profile`.
+        Raises ValueError if `profile` is unknown.
+        Returns None if the job does not exist or the profile's engine is unavailable.
+        """
+        pid = str(profile or "").strip().lower()
+        if not _PROFILE_RE.fullmatch(pid) or pid not in self.services:
+            raise ValueError(f"unknown profile: {profile!r}")
+        denied = self._check_principal_profile(None, body={"profile": pid})
+        if denied is not None:
+            _, err_body = denied
+            msg = err_body.get("error") if isinstance(err_body, dict) else "forbidden"
+            raise PermissionError(str(msg or "forbidden"))
+        svc = self.services[pid]
+        try:
+            code, payload = svc.job_detail(int(job_id))
+        except (JobsUnavailable, sqlite3.Error, OSError, RuntimeError, ValueError):
+            return None
+        if code == 200 and isinstance(payload, dict):
+            return payload
+        return None
+
+
+# ------------------------------------------------------------ Chat context helpers
+
+_ATTACHED_JOB_CLOSE_RE = re.compile(r"</\s*attached_job\b", re.IGNORECASE)
+
+
+def _xml_escape_attr(value: Any) -> str:
+    s = str(value or "").replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+    return " ".join(s.split())
+
+
+def _safe_http_url(raw: Any, limit: int = 500) -> str:
+    if not isinstance(raw, str):
+        return ""
+    s = raw.strip()
+    if s.startswith(("http://", "https://")):
+        return s[:limit]
+    return ""
+
+
+def _sanitize_job_score(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if val != val:  # NaN
+        return None
+    return max(0, min(100, int(round(val))))
+
+
+def job_attachment_snapshot(
+    detail: dict[str, Any] | None,
+    *,
+    profile: str,
+    job_id: int,
+    fallback: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build compact display metadata for a chat job attachment, preferring live job detail."""
+    fb = fallback if isinstance(fallback, dict) else {}
+    d = detail if isinstance(detail, dict) else {}
+
+    title = (
+        _str_or_none(d.get("title"), 240)
+        or _str_or_none(fb.get("title"), 240)
+        or f"Job #{int(job_id)}"
+    )
+    company = (
+        _str_or_none(d.get("company_name"), 160)
+        or _str_or_none(d.get("company_domain"), 160)
+        or _str_or_none(fb.get("company"), 160)
+        or ""
+    )
+    location = (
+        _str_or_none(d.get("location"), 160)
+        or _str_or_none(fb.get("location"), 160)
+        or ""
+    )
+    remote_type = (
+        _str_or_none(d.get("remote_type"), 32)
+        or _str_or_none(fb.get("remote_type"), 32)
+    )
+    if remote_type and remote_type.lower() == "unknown":
+        remote_type = None
+    salary = (
+        _str_or_none(d.get("stipend_display"), 160)
+        or _str_or_none(d.get("salary_display"), 160)
+        or _str_or_none(fb.get("salary"), 160)
+        or ""
+    )
+    score = _sanitize_job_score(d.get("fit_score"))
+    if score is None:
+        score = _sanitize_job_score(fb.get("score"))
+    raw_status = _str_or_none(d.get("status"), 32) or _str_or_none(fb.get("status"), 32) or ""
+    status = DB_TO_API_STATUS.get(raw_status.lower(), raw_status.lower()) if raw_status else ""
+    url = _safe_http_url(d.get("apply_url")) or _safe_http_url(fb.get("url"))
+
+    snap: dict[str, Any] = {
+        "profile": str(profile).strip().lower(),
+        "job_id": int(job_id),
+        "title": title,
+        "company": company,
+        "location": location,
+        "salary": salary,
+        "status": status,
+        "url": url,
+    }
+    if remote_type:
+        snap["remote_type"] = remote_type
+    if score is not None:
+        snap["score"] = score
+    return snap
+
+
+def format_attached_job_prompt(
+    snapshot: dict[str, Any],
+    detail: dict[str, Any] | None = None,
+    *,
+    max_jd_chars: int = MAX_ATTACHED_JD_CHARS,
+) -> str:
+    """Format an attached job as a clean `<attached_job ...>...</attached_job>` prompt context block."""
+    profile = str(snapshot.get("profile") or DEFAULT_PROFILE).strip().lower()
+    job_id = int(snapshot.get("job_id") or 0)
+    is_live = isinstance(detail, dict) and bool(detail)
+    kind = str((detail or {}).get("kind") or (PROFILES_BY_ID[profile].kind if profile in PROFILES_BY_ID else "swe"))
+
+    attrs = [
+        f'profile="{_xml_escape_attr(profile)}"',
+        f'job_id="{job_id}"',
+        f'kind="{_xml_escape_attr(kind)}"',
+        f'source="{"live" if is_live else "snapshot"}"',
+    ]
+    lines: list[str] = []
+
+    if not is_live:
+        lines.append(
+            "Note: Live job record was unavailable or pruned from the jobs database; "
+            "using the snapshot attached from the client."
+        )
+        if snapshot.get("company"):
+            lines.append(f"Company: {snapshot['company']}")
+        if snapshot.get("title"):
+            lines.append(f"Title: {snapshot['title']}")
+        loc_parts = [p for p in (snapshot.get("location"), snapshot.get("remote_type")) if p]
+        if loc_parts:
+            lines.append("Location: " + " · ".join(str(p) for p in loc_parts))
+        if snapshot.get("salary"):
+            lines.append(f"Compensation: {snapshot['salary']}")
+        if snapshot.get("score") is not None:
+            lines.append(f"Match Score: {snapshot['score']}/100")
+        if snapshot.get("status"):
+            lines.append(f"Status: {snapshot['status']}")
+        if snapshot.get("url"):
+            lines.append(f"Apply URL: {snapshot['url']}")
+    else:
+        d = detail
+        comp_bits = [str(d.get("company_name") or snapshot.get("company") or "").strip()]
+        domain = str(d.get("company_domain") or "").strip()
+        extra_comp = []
+        if domain and domain.lower() != comp_bits[0].lower():
+            extra_comp.append(domain)
+        if kind == "law" and d.get("firm_tier"):
+            extra_comp.append(f"Firm tier: {d['firm_tier']}")
+        elif d.get("company_tier") is not None:
+            extra_comp.append(f"Tier {d['company_tier']}")
+        comp_line = comp_bits[0] or domain
+        if extra_comp and comp_line:
+            comp_line = f"{comp_line} ({', '.join(extra_comp)})"
+        if comp_line:
+            lines.append(f"Company: {comp_line}")
+        title = str(d.get("title") or snapshot.get("title") or "").strip()
+        if title:
+            lines.append(f"Title: {title}")
+        dept = str(d.get("department") or "").strip()
+        if dept:
+            lines.append(f"Department: {dept}")
+
+        loc_bits = []
+        if d.get("location"):
+            loc_bits.append(str(d["location"]).strip())
+        rt = str(d.get("remote_type") or "").strip()
+        if rt and rt != "unknown":
+            loc_bits.append(f"work_mode={rt}")
+        if kind != "law" and d.get("india_eligible") is not None:
+            loc_bits.append(f"india_eligible={'yes' if d.get('india_eligible') else 'no'}")
+        if loc_bits:
+            lines.append("Location: " + " · ".join(loc_bits))
+
+        comp_val = str(d.get("stipend_display") or d.get("salary_display") or snapshot.get("salary") or "").strip()
+        comp_meta = []
+        if d.get("salary_source"):
+            comp_meta.append(str(d["salary_source"]))
+        if kind != "law":
+            if d.get("comp_tier"):
+                comp_meta.append(f"Tier {d['comp_tier']}")
+            if d.get("meets_comp_floor") is not None:
+                comp_meta.append(f"meets_comp_floor={'yes' if d.get('meets_comp_floor') else 'no'}")
+            if d.get("salary_min_lpa") is not None or d.get("salary_max_lpa") is not None:
+                comp_meta.append(f"lpa={d.get('salary_min_lpa')}-{d.get('salary_max_lpa')}")
+        if comp_val or comp_meta:
+            label = "Stipend / Comp" if kind == "law" else "Compensation"
+            suffix = f" ({', '.join(comp_meta)})" if comp_meta else ""
+            lines.append(f"{label}: {comp_val or 'unspecified'}{suffix}")
+
+        score = _sanitize_job_score(d.get("fit_score"))
+        if score is not None:
+            lines.append(f"Match Score: {score}/100")
+        api_status = str(d.get("status") or snapshot.get("status") or "").strip()
+        db_status = str(d.get("db_status") or "").strip()
+        if api_status:
+            st_line = f"{api_status} (db: {db_status})" if db_status and db_status != api_status else api_status
+            lines.append(f"Status: {st_line}")
+
+        src_bits = [
+            str(x).strip()
+            for x in (d.get("source_name"), d.get("source_type"), d.get("ats_type"), d.get("source"))
+            if x and str(x).strip() and str(x).strip().lower() != "unknown"
+        ]
+        # Deduplicate while preserving order
+        dedup_src = list(dict.fromkeys(src_bits))
+        if dedup_src:
+            lines.append("Source: " + " / ".join(dedup_src))
+
+        apply_url = _safe_http_url(d.get("apply_url")) or _safe_http_url(snapshot.get("url"))
+        if apply_url:
+            lines.append(f"Apply URL: {apply_url}")
+
+        # Law-specific metadata when present
+        if d.get("opportunity_type"):
+            lines.append(f"Opportunity Type: {d['opportunity_type']}")
+        if d.get("eligibility_label"):
+            elig_now = d.get("eligible_for_current_year")
+            elig_suffix = "" if elig_now is None else f" (eligible_now={'yes' if elig_now == 1 else 'no'})"
+            lines.append(f"Eligibility: {d['eligibility_label']}{elig_suffix}")
+        if d.get("application_deadline"):
+            lines.append(f"Application Deadline: {d['application_deadline']}")
+        if d.get("target_months"):
+            lines.append("Target Months: " + ", ".join(str(m) for m in d["target_months"]))
+        if d.get("practice_areas"):
+            lines.append("Practice Areas: " + ", ".join(str(p) for p in d["practice_areas"]))
+        if d.get("contact_email"):
+            lines.append(f"Contact Email: {d['contact_email']}")
+        if d.get("prior_relationship"):
+            lines.append(f"Prior Relationship: {d['prior_relationship']}")
+
+        fit_notes = str(d.get("fit_notes") or "").strip()
+        if fit_notes:
+            lines.append(f"Fit Signals: {fit_notes}")
+
+        comps = d.get("score_components")
+        if isinstance(comps, list) and comps:
+            parts = []
+            for c in comps:
+                if not isinstance(c, dict):
+                    continue
+                lbl = str(c.get("label") or c.get("key") or "").strip()
+                val = c.get("value")
+                hi = c.get("max")
+                if lbl and val is not None:
+                    parts.append(f"{lbl} {val}/{hi}" if hi is not None and hi > 0 else f"{lbl} {val}")
+            if parts:
+                lines.append("Score Breakdown: " + ", ".join(parts))
+
+        skills = d.get("matched_skills") or []
+        if skills:
+            lines.append("Matched Skills: " + ", ".join(str(s) for s in skills[:24]))
+        domains = d.get("matched_domains") or []
+        if domains:
+            lines.append("Matched Domains: " + ", ".join(str(x) for x in domains[:12]))
+        if d.get("min_yoe") is not None:
+            lines.append(f"Min YOE: {d['min_yoe']}+")
+        if d.get("stretch_flag"):
+            lines.append(f"Stretch Flag: {d['stretch_flag']}")
+
+        user_notes = str(d.get("user_notes") or d.get("notes") or "").strip()
+        if user_notes:
+            lines.append(f"User Notes: {user_notes}")
+
+        resumes = d.get("resumes") if isinstance(d.get("resumes"), list) else []
+        if resumes:
+            latest = resumes[0]
+            r_name = str(latest.get("pdf_name") or "").strip()
+            r_pages = latest.get("page_count")
+            r_notes = str(latest.get("tailor_notes") or "").strip()
+            r_summary = f"{r_name or 'tailored PDF'} ({r_pages or 1}p)"
+            if r_notes:
+                r_summary += f" — {r_notes[:300]}"
+            lines.append(f"Tailored Resume: {r_summary}")
+
+        outreach = d.get("outreach") if isinstance(d.get("outreach"), list) else []
+        if outreach:
+            o_parts = []
+            for o in outreach[:3]:
+                if not isinstance(o, dict):
+                    continue
+                step = o.get("step") or "initial"
+                st = o.get("status") or "drafted"
+                rcpt = o.get("recipient_name") or o.get("recipient_email") or "contact"
+                o_parts.append(f"{step}:{st} ({rcpt})")
+            if o_parts:
+                lines.append(f"Outreach ({len(outreach)}): " + "; ".join(o_parts))
+
+        sim_count = len(d.get("similar_reqs") or []) or int(d.get("similar_req_count") or 0)
+        if sim_count > 0:
+            lines.append(f"Similar Open Reqs at Company: {sim_count}")
+
+        time_bits = []
+        if d.get("posted_at"):
+            time_bits.append(f"posted={d['posted_at']}")
+        if d.get("discovered_at"):
+            time_bits.append(f"discovered={d['discovered_at']}")
+        if d.get("applied_at"):
+            time_bits.append(f"applied={d['applied_at']}")
+        if time_bits:
+            lines.append("Timestamps: " + ", ".join(time_bits))
+
+        jd_raw = str(d.get("jd_text") or "").strip()
+        if jd_raw:
+            if len(jd_raw) > max_jd_chars:
+                jd_body = jd_raw[:max_jd_chars].rstrip() + "\n...[truncated]"
+            else:
+                jd_body = jd_raw
+            lines.append("")
+            lines.append("Job Description:")
+            lines.append(jd_body)
+
+    body = "\n".join(lines)
+    body = _ATTACHED_JOB_CLOSE_RE.sub("&lt;/attached_job", body)
+    return f"<attached_job {' '.join(attrs)}>\n{body}\n</attached_job>"

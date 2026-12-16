@@ -207,6 +207,7 @@ fun ChatMessageItem(
     onSteer: (ChatMessage) -> Unit,
     onPressReplyQuote: (String) -> Unit,
     onPressImage: (PreviewImageItem) -> Unit,
+    onOpenJob: ((ChatJobAttachment) -> Unit)? = null,
     onToggleActivityExpand: ((Boolean) -> Unit)? = null,
     onStreamingRevealGrow: (() -> Unit)? = null,
     t3ThreadPeeks: Map<String, T3ThreadPeekResponse?> = emptyMap(),
@@ -307,9 +308,10 @@ fun ChatMessageItem(
 
     val replyRef = remember(msg.replyTo) { msg.replyRef() }
     val attachments = msg.attachments.orEmpty()
+    val jobAttachments = msg.jobAttachments.orEmpty()
     val hasText = msg.text.isNotBlank()
     val canOpenActions = !msg.isPending && !msg.isStreaming &&
-        (msg.isUser || msg.isError || hasText || attachments.isNotEmpty())
+        (msg.isUser || msg.isError || hasText || attachments.isNotEmpty() || jobAttachments.isNotEmpty())
     val canSwipeReply = remember(msg) { !msg.isStreaming && ChatLogic.isReplyableMessage(msg) }
 
     val triggerLongPress: (() -> Unit)? = remember(canOpenActions, msg, onLongPress) {
@@ -435,6 +437,14 @@ fun ChatMessageItem(
                                 isUser = true,
                                 resolveAttachmentSource = resolveAttachmentSource,
                                 onPressImage = onPressImage,
+                                onLongPress = triggerLongPress,
+                            )
+                        }
+                        if (jobAttachments.isNotEmpty()) {
+                            MessageJobAttachmentsList(
+                                jobs = jobAttachments,
+                                isUser = true,
+                                onOpenJob = onOpenJob,
                                 onLongPress = triggerLongPress,
                             )
                         }
@@ -675,6 +685,14 @@ fun ChatMessageItem(
                             isUser = false,
                             resolveAttachmentSource = resolveAttachmentSource,
                             onPressImage = onPressImage,
+                            onLongPress = triggerLongPress,
+                        )
+                    }
+                    if (jobAttachments.isNotEmpty()) {
+                        MessageJobAttachmentsList(
+                            jobs = jobAttachments,
+                            isUser = false,
+                            onOpenJob = onOpenJob,
                             onLongPress = triggerLongPress,
                         )
                     }

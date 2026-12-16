@@ -632,6 +632,21 @@ class ChatViewModel(
         }
     }
 
+    fun attachJob(job: ChatJobAttachment) {
+        _uiState.update { state -> ChatReducer.onAttachJob(state, job, requestFocus = true) }
+        _events.tryEmit(ChatUiEvent.FocusComposer)
+    }
+
+    fun removeJobAttachment(profile: String, jobId: Long) {
+        _uiState.update { state -> ChatReducer.onRemoveJobAttachment(state, profile, jobId) }
+    }
+
+    fun consumePendingComposerFocus() {
+        _uiState.update { state ->
+            if (!state.pendingFocusComposer) state else state.copy(pendingFocusComposer = false)
+        }
+    }
+
     fun uploadFiles(files: List<PickedLocalFile>) {
         if (files.isEmpty()) return
         val currentState = _uiState.value
@@ -693,7 +708,11 @@ class ChatViewModel(
         val state = _uiState.value
         val currentDraft = draftState.text.toString()
         val citations = state.quotedCitations
-        if ((currentDraft.isBlank() && state.pendingAttachments.isEmpty() && citations.isEmpty()) || state.uploadingCount > 0) {
+        val pendingJobs = state.pendingJobAttachments
+        if (
+            (currentDraft.isBlank() && state.pendingAttachments.isEmpty() && pendingJobs.isEmpty() && citations.isEmpty()) ||
+            state.uploadingCount > 0
+        ) {
             return
         }
         val composedText = if (citations.isEmpty()) {
@@ -712,6 +731,7 @@ class ChatViewModel(
         sendMessagePayload(
             text = composedText,
             attachments = state.pendingAttachments,
+            jobAttachments = pendingJobs,
             clearComposer = true,
             replyTo = state.replyTo,
             restoreEditOnError = state.editingState,
@@ -761,6 +781,7 @@ class ChatViewModel(
         sendMessagePayload(
             text = msg.text,
             attachments = msg.attachments.orEmpty(),
+            jobAttachments = msg.jobAttachments.orEmpty(),
             clearComposer = false,
             replyTo = null,
             restoreEditOnError = null,
@@ -775,6 +796,7 @@ class ChatViewModel(
         sendMessagePayload(
             text = userMsg.text,
             attachments = userMsg.attachments.orEmpty(),
+            jobAttachments = userMsg.jobAttachments.orEmpty(),
             clearComposer = false,
             replyTo = null,
             restoreEditOnError = null,
@@ -790,11 +812,12 @@ class ChatViewModel(
         replaceQueuedMessageId: String? = null,
         restoreDraftOverride: String? = null,
         restoreCitationsOnError: List<QuotedCitation> = emptyList(),
+        jobAttachments: List<ChatJobAttachment> = emptyList(),
         busyMode: ChatBusySendMode? = null,
         isAlternateBusyAction: Boolean = false,
     ) {
         val trimmed = text.trim()
-        if (trimmed.isEmpty() && attachments.isEmpty()) return
+        if (trimmed.isEmpty() && attachments.isEmpty() && jobAttachments.isEmpty()) return
 
         val clientId = ChatLogic.makeClientId()
         val currentState = _uiState.value
@@ -813,6 +836,7 @@ class ChatViewModel(
             clientId = clientId,
             replyTo = replyTo?.toJsonObject(),
             attachments = attachments.takeIf { it.isNotEmpty() },
+            jobAttachments = jobAttachments.takeIf { it.isNotEmpty() },
             optimistic = true,
             queued = willQueue,
             steered = willSteer,
@@ -849,6 +873,7 @@ class ChatViewModel(
                         text = trimmed,
                         clientId = clientId,
                         attachments = attachments,
+                        jobAttachments = jobAttachments,
                         replyToId = replyTo?.id,
                         mode = if (willSteer) ChatBusySendMode.STEER.storageValue else null,
                     )
@@ -893,6 +918,7 @@ class ChatViewModel(
                             error = e.message ?: "Failed to send message",
                             restoreEditingQueuedId = replaceQueuedMessageId,
                             restoreCitations = restoreCitationsOnError,
+                            restoreJobAttachments = jobAttachments,
                         )
                     }
                 }
@@ -987,6 +1013,7 @@ class ChatViewModel(
             val edit = state.editingState
             state.copy(
                 pendingAttachments = edit?.previousAttachments ?: state.pendingAttachments,
+                pendingJobAttachments = edit?.previousJobAttachments ?: state.pendingJobAttachments,
                 editingState = null,
                 editingQueuedMessageId = null,
                 replyTo = ChatLogic.buildReplyRef(msg),
@@ -1012,9 +1039,11 @@ class ChatViewModel(
                     previewText = ChatLogic.formatMessagePreview(msg),
                     previousDraft = prevEdit?.previousDraft ?: currentDraft,
                     previousAttachments = prevEdit?.previousAttachments ?: state.pendingAttachments,
+                    previousJobAttachments = prevEdit?.previousJobAttachments ?: state.pendingJobAttachments,
                 ),
                 editingQueuedMessageId = if (isQueued) msg.id else null,
                 pendingAttachments = msg.attachments.orEmpty(),
+                pendingJobAttachments = msg.jobAttachments.orEmpty(),
             )
         }
         _events.tryEmit(ChatUiEvent.FocusComposer)
@@ -1026,6 +1055,7 @@ class ChatViewModel(
         _uiState.update { state ->
             state.copy(
                 pendingAttachments = edit.previousAttachments,
+                pendingJobAttachments = edit.previousJobAttachments,
                 editingState = null,
                 editingQueuedMessageId = null,
             )

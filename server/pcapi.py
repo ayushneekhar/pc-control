@@ -245,7 +245,7 @@ def _subtitle_offset_store():
 def _chat_manager():
     global CHAT
     if CHAT is None:
-        CHAT = chat_mod.ChatManager(notify=NOTIFY, watch_t3_events=True)
+        CHAT = chat_mod.ChatManager(notify=NOTIFY, watch_t3_events=True, jobs_fn=_jobs_service)
     return CHAT
 
 

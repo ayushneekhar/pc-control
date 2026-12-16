@@ -157,7 +157,6 @@ import com.neekhar.pccontrol.feature.chat.ChatScreen
 import com.neekhar.pccontrol.feature.chat.ChatViewModel
 import com.neekhar.pccontrol.feature.chat.PickedLocalFile
 import com.neekhar.pccontrol.feature.downloads.DownloadsScreen
-import com.neekhar.pccontrol.feature.jobs.JobsRepository
 import com.neekhar.pccontrol.feature.jobs.JobsScreen
 import com.neekhar.pccontrol.feature.jobs.JobsViewModel
 import com.neekhar.pccontrol.feature.home.HomeScreen
@@ -373,7 +372,7 @@ fun PcAppShell(
     val jobsViewModel: JobsViewModel = viewModel(
         key = "pc_jobs_vm",
         factory = simpleViewModelFactory {
-            JobsViewModel(JobsRepository(container.apiClient, context.applicationContext.cacheDir))
+            JobsViewModel(container.jobsRepository)
         },
     )
     val tvRemoteViewModel: TvRemoteViewModel = viewModel(
@@ -555,6 +554,33 @@ fun PcAppShell(
                     viewModel = chatViewModel,
                     onOpenExternalUrl = onOpenExternalUrl,
                     onOpenAgentSettings = { nav.navigate(PcRoute.AgentSettings) { launchSingleTop = true } },
+                    onOpenJob = if (authSession.capabilities.jobs) {
+                        { jobAttachment ->
+                            val targetProfile = if (authSession.capabilities.jobsAllProfiles) {
+                                jobAttachment.normalizedProfile
+                            } else {
+                                authSession.effectiveJobProfile
+                            }
+                            jobsViewModel.openJob(
+                                profile = targetProfile,
+                                jobId = jobAttachment.jobId,
+                                seed = jobAttachment.toSeedSummary(),
+                            )
+                            nav.navigate(
+                                PcRoute.Jobs(
+                                    initialProfile = targetProfile,
+                                    initialJobId = jobAttachment.jobId,
+                                ),
+                            ) {
+                                launchSingleTop = true
+                            }
+                        }
+                    } else {
+                        null
+                    },
+                    jobsRepository = if (authSession.capabilities.jobs) container.jobsRepository else null,
+                    canSwitchJobProfiles = authSession.capabilities.jobsAllProfiles,
+                    defaultJobProfile = authSession.effectiveJobProfile,
                 )
             },
             root = { nav, route ->
@@ -858,8 +884,17 @@ fun PcAppShell(
                     } else {
                         authSession.effectiveJobProfile
                     },
+                    initialJobId = route.initialJobId,
                     defaultProfile = authSession.effectiveJobProfile,
                     canSwitchProfiles = authSession.capabilities.jobsAllProfiles,
+                    onAskInChat = if (authSession.capabilities.chat) {
+                        { jobAttachment ->
+                            chatViewModel.attachJob(jobAttachment)
+                            nav.navigateToTopTab(PcRoute.Chat)
+                        }
+                    } else {
+                        null
+                    },
                 )
             },
             agentSettings = { nav ->
@@ -1399,7 +1434,10 @@ private fun coerceMemberRoute(route: PcRoute, jobProfile: String): PcRoute = whe
     is PcRoute.WatchPlayer,
     is PcRoute.Settings,
     -> route
-    is PcRoute.Jobs -> PcRoute.Jobs(initialProfile = jobProfile)
+    is PcRoute.Jobs -> PcRoute.Jobs(
+        initialProfile = jobProfile,
+        initialJobId = if (route.initialProfile == null || route.initialProfile == jobProfile) route.initialJobId else null,
+    )
     else -> PcRoute.Home
 }
 

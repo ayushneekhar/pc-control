@@ -1,6 +1,7 @@
 package com.neekhar.pccontrol.feature.jobs
 
 import androidx.compose.runtime.Immutable
+import com.neekhar.pccontrol.feature.chat.ChatJobAttachment
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
@@ -878,6 +879,53 @@ fun splitJdLinks(text: String): List<JdTextRun> {
 }
 
 private const val SHORT_URL_MAX = 48
+
+/** Builds a lightweight `GET /pc/api/jobs` search path for the Chat "Attach Job" picker. */
+fun buildJobsSearchPath(
+    profile: String = JobsProfileIds.DEFAULT,
+    query: String = "",
+    savedOnly: Boolean = false,
+    compAligned: Boolean = false,
+    limit: Int = 30,
+): String {
+    val normProfile = JobsProfileIds.normalize(profile) ?: JobsProfileIds.DEFAULT
+    val params = buildList {
+        add("profile=${URLEncoder.encode(normProfile, "UTF-8")}")
+        add("comp_aligned=$compAligned")
+        add("dedupe=true")
+        add("sort=score")
+        add("limit=${limit.coerceIn(1, 100)}")
+        if (savedOnly) add("status=${JobStatus.Saved.wire}")
+        val cleanQuery = query.trim().take(120)
+        if (cleanQuery.isNotEmpty()) {
+            add("search=" + URLEncoder.encode(cleanQuery, "UTF-8").replace("+", "%20"))
+        }
+    }
+    return "/pc/api/jobs?" + params.joinToString("&")
+}
+
+/** Converts a Jobs board row into a structured [ChatJobAttachment] snapshot for Chat. */
+fun JobSummary.toChatJobAttachment(profile: String): ChatJobAttachment {
+    val normProfile = JobsProfileIds.normalize(profile) ?: JobsProfileIds.DEFAULT
+    val isLawProfile = normProfile == JobsProfileIds.AMRITA
+    val compText = if (isLawProfile) {
+        stipendText.orEmpty()
+    } else {
+        salaryDisplay?.trim().orEmpty()
+    }
+    return ChatJobAttachment(
+        profile = normProfile,
+        jobId = id,
+        title = displayTitle,
+        company = displayCompany,
+        location = location?.trim().orEmpty(),
+        remoteType = remoteType?.trim()?.takeIf { it.isNotEmpty() && !it.equals("unknown", ignoreCase = true) },
+        salary = compText,
+        score = fitScore?.takeIf { it.isFinite() }?.roundToInt(),
+        status = jobStatus.wire,
+        url = apply.orEmpty(),
+    )
+}
 
 /** `https://www.supabase.com/compute/` → `supabase.com/compute` (long URLs end in `…`). */
 fun shortUrlLabel(url: String): String {

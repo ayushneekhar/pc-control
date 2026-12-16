@@ -60,9 +60,12 @@ sealed interface PcRoute {
     @Serializable
     data object Downloads : PcRoute
 
-    /** Jobs board. [initialProfile] is a known Jobs profile id (`ayush` / `amrita`); null = keep current (default `ayush`). */
+    /** Jobs board. [initialProfile] is a known Jobs profile id (`ayush` / `amrita`); [initialJobId] jumps straight to a job detail. */
     @Serializable
-    data class Jobs(val initialProfile: String? = null) : PcRoute
+    data class Jobs(
+        val initialProfile: String? = null,
+        val initialJobId: Long? = null,
+    ) : PcRoute
 
     @Serializable
     data object AgentSettings : PcRoute
@@ -244,9 +247,14 @@ object DeepLinkParser {
             }
             "space" -> PcRoute.Space
             "downloads" -> PcRoute.Downloads
-            "jobs" -> PcRoute.Jobs(
-                initialProfile = JobsProfileIds.normalize(segments.getOrNull(1) ?: query["profile"]),
-            )
+            "jobs" -> {
+                val seg1 = segments.getOrNull(1)
+                val seg2 = segments.getOrNull(2)
+                val profile = JobsProfileIds.normalize(seg1 ?: query["profile"])
+                val jobId = (seg2?.toLongOrNull() ?: query["jobId"]?.toLongOrNull() ?: query["job_id"]?.toLongOrNull())
+                    ?.takeIf { it > 0L }
+                PcRoute.Jobs(initialProfile = profile, initialJobId = jobId)
+            }
             "agent-settings" -> PcRoute.AgentSettings
             "agent-usage" -> {
                 val accountId = segments.getOrNull(1) ?: query["accountId"]

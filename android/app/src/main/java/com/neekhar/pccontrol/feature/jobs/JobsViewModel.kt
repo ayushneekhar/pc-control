@@ -60,6 +60,7 @@ data class JobsUiState(
     val unavailable: Boolean = false,
     val pollRequesting: Boolean = false,
     val selectedId: Long? = null,
+    val selectedSeed: JobSummary? = null,
     val detail: JobDetail? = null,
     val detailLoading: Boolean = false,
     val detailError: String? = null,
@@ -80,11 +81,13 @@ data class JobsUiState(
     /** Year-of-study filter: [LawEligibility.MY_YEAR] by default on the law board, null on SWE. */
     val selectedEligibility: String? get() = if (isLaw) filters.eligibility else null
 
-    /** Selected job: full detail when loaded, else the list row as an instant seed. */
+    /** Selected job: full detail when loaded, else the list row or navigation seed. */
     val selectedSummary: JobSummary?
         get() {
             val id = selectedId ?: return null
-            return detail?.summary?.takeIf { it.id == id } ?: jobs.firstOrNull { it.id == id }
+            return detail?.summary?.takeIf { it.id == id }
+                ?: jobs.firstOrNull { it.id == id }
+                ?: selectedSeed?.takeIf { it.id == id }
         }
 
     val selectedDetail: JobDetail?
@@ -300,11 +303,56 @@ class JobsViewModel(
         refresh(userInitiated = false)
     }
 
+    /**
+     * Jumps directly to a specific job (e.g. tapping a Job Context Card in Chat), switching profile
+     * first if needed and allowed by RBAC, seeding the header immediately, and fetching full detail.
+     */
+    fun openJob(profile: String?, jobId: Long, seed: JobSummary? = null) {
+        if (jobId <= 0L) return
+        val cur = _uiState.value
+        val targetProfile = JobsProfileIds.normalize(profile)
+            ?.takeIf { cur.canSwitchProfiles || it == cur.defaultProfileId }
+            ?: cur.profileId
+        if (cur.profileId != targetProfile) {
+            listJob?.cancel()
+            detailJob?.cancel()
+            debounceJob?.cancel()
+            pollWatchJob?.cancel()
+            pollWatchJob = null
+            pendingDetailRefresh = false
+            _uiState.update { state ->
+                val next = JobsUiState(
+                    profileId = targetProfile,
+                    defaultProfileId = state.defaultProfileId,
+                    canSwitchProfiles = state.canSwitchProfiles,
+                    profiles = state.profiles,
+                    selectedId = jobId,
+                    selectedSeed = seed,
+                    detailLoading = true,
+                )
+                next.copy(filters = JobsFilters.defaultsFor(profile = targetProfile, isLaw = next.isLaw))
+            }
+            refresh(userInitiated = false)
+            reloadDetail(jobId, showSpinner = true)
+        } else {
+            _uiState.update {
+                it.copy(
+                    selectedId = jobId,
+                    selectedSeed = seed ?: it.selectedSeed?.takeIf { s -> s.id == jobId },
+                    detailError = null,
+                    busyAction = null,
+                )
+            }
+            reloadDetail(jobId, showSpinner = _uiState.value.selectedDetail == null)
+        }
+    }
+
     fun select(jobId: Long) {
         if (_uiState.value.selectedId == jobId && _uiState.value.selectedDetail != null) return
         _uiState.update {
             it.copy(
                 selectedId = jobId,
+                selectedSeed = null,
                 detailError = null,
                 busyAction = null,
             )
@@ -325,7 +373,14 @@ class JobsViewModel(
     fun closeDetail() {
         detailJob?.cancel()
         _uiState.update {
-            it.copy(selectedId = null, detail = null, detailLoading = false, detailError = null, busyAction = null)
+            it.copy(
+                selectedId = null,
+                selectedSeed = null,
+                detail = null,
+                detailLoading = false,
+                detailError = null,
+                busyAction = null,
+            )
         }
     }
 

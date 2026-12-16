@@ -28,6 +28,7 @@ import kotlin.math.roundToInt
 
 const val THINKING_INDICATOR_ID = "__chat_thinking__"
 const val MAX_ATTACHMENTS = 4
+const val MAX_JOB_ATTACHMENTS = 4
 const val MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024
 const val INLINE_IMAGE_MAX_HEIGHT_DP = 440
 const val INLINE_IMAGE_MIN_WIDTH_DP = 64
@@ -2148,7 +2149,7 @@ object ChatLogic {
     }
 
     private fun hasSendableContent(msg: ChatMessage): Boolean =
-        msg.text.isNotBlank() || !msg.attachments.isNullOrEmpty()
+        msg.text.isNotBlank() || !msg.attachments.isNullOrEmpty() || !msg.jobAttachments.isNullOrEmpty()
 
     /**
      * Finds the preceding user message that corresponds to the message at [index]
@@ -2193,6 +2194,17 @@ object ChatLogic {
         if (atts.size > 1) {
             return "${atts.size} attachments"
         }
+        val jobs = msg.jobAttachments.orEmpty()
+        if (jobs.size == 1) {
+            val j = jobs[0]
+            return listOf(j.company.trim(), j.title.trim())
+                .filter { it.isNotEmpty() }
+                .joinToString(" · ")
+                .ifEmpty { "Job #${j.jobId}" }
+        }
+        if (jobs.size > 1) {
+            return "${jobs.size} jobs"
+        }
         return ""
     }
 
@@ -2200,9 +2212,12 @@ object ChatLogic {
         var snippet = formatMessagePreview(msg)
         if (snippet.isEmpty()) {
             val atts = msg.attachments.orEmpty()
+            val jobs = msg.jobAttachments.orEmpty()
             snippet = when {
                 atts.size == 1 -> if (atts[0].isImage) "[image]" else "[file]"
                 atts.size > 1 -> "[${atts.size} attachments]"
+                jobs.size == 1 -> "[job]"
+                jobs.size > 1 -> "[${jobs.size} jobs]"
                 else -> ""
             }
         }
@@ -2231,7 +2246,8 @@ object ChatLogic {
         return msg.role == ChatRoles.USER ||
             msg.status == ChatStatuses.ERROR ||
             msg.text.isNotBlank() ||
-            !msg.attachments.isNullOrEmpty()
+            !msg.attachments.isNullOrEmpty() ||
+            !msg.jobAttachments.isNullOrEmpty()
     }
 
     fun shouldCaptureSwipeReply(dx: Float, dy: Float): Boolean {
@@ -2513,6 +2529,20 @@ object ChatLogic {
                 for (att in atts) {
                     if (att.name.isNotEmpty()) {
                         count += findSearchMatchRanges(att.name, needle).size
+                    }
+                }
+            }
+            val jobAtts = msg.jobAttachments
+            if (!jobAtts.isNullOrEmpty()) {
+                for (job in jobAtts) {
+                    if (job.company.isNotEmpty()) {
+                        count += findSearchMatchRanges(job.company, needle).size
+                    }
+                    if (job.title.isNotEmpty()) {
+                        count += findSearchMatchRanges(job.title, needle).size
+                    }
+                    if (job.location.isNotEmpty()) {
+                        count += findSearchMatchRanges(job.location, needle).size
                     }
                 }
             }

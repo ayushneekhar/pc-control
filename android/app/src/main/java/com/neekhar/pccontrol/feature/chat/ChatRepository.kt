@@ -514,6 +514,7 @@ class ChatRepository(
         text: String,
         clientId: String,
         attachments: List<ChatAttachment> = emptyList(),
+        jobAttachments: List<ChatJobAttachment> = emptyList(),
         replyToId: String? = null,
         mode: String? = null,
     ): ChatSendResponse {
@@ -521,6 +522,7 @@ class ChatRepository(
             text = text,
             clientId = clientId,
             attachments = attachments.takeIf { it.isNotEmpty() },
+            jobAttachments = jobAttachments.takeIf { it.isNotEmpty() },
             replyToId = replyToId?.takeIf { it.isNotBlank() },
             mode = mode?.takeIf { it.isNotBlank() },
         )

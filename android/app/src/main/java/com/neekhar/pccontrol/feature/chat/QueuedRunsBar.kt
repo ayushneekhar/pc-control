@@ -141,11 +141,23 @@ fun QueuedRunsBar(
                                     color = colors.textFaint,
                                     style = type.micro.tabular(),
                                 )
-                                val preview = remember(item.text, item.attachmentCount) {
+                                val preview = remember(item.text, item.attachmentCount, item.jobAttachments) {
                                     val stripped = MarkdownStripper.stripToSingleLine(item.text)
                                         .ifBlank { item.text.trim() }
+                                    val jobSummary = when {
+                                        item.jobAttachments.size == 1 -> {
+                                            val j = item.jobAttachments[0]
+                                            listOf(j.displayCompany, j.displayTitle)
+                                                .filter { it.isNotBlank() }
+                                                .joinToString(" · ")
+                                        }
+                                        item.jobAttachments.size > 1 -> "${item.jobAttachments.size} jobs"
+                                        else -> ""
+                                    }
                                     when {
+                                        stripped.isNotEmpty() && jobSummary.isNotEmpty() -> "$jobSummary — $stripped"
                                         stripped.isNotEmpty() -> stripped
+                                        jobSummary.isNotEmpty() -> jobSummary
                                         item.attachmentCount == 1 -> "1 attachment"
                                         item.attachmentCount > 1 -> "${item.attachmentCount} attachments"
                                         else -> "Queued message"

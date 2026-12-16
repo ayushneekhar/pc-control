@@ -2,6 +2,9 @@ package com.neekhar.pccontrol.feature.chat
 
 import androidx.compose.runtime.Immutable
 import com.neekhar.pccontrol.core.storage.ChatBusySendMode
+import com.neekhar.pccontrol.feature.jobs.JobSummary
+import com.neekhar.pccontrol.feature.jobs.JobsProfileIds
+import com.neekhar.pccontrol.feature.jobs.remoteTypeLabel
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
@@ -53,6 +56,59 @@ data class ChatAttachment(
     val url: String = "",
 ) {
     val isImage: Boolean get() = kind == "image"
+}
+
+/**
+ * Structured job context attached to a Chat message (resolved live to full JD + fit signals on the server).
+ */
+@Immutable
+@Serializable
+data class ChatJobAttachment(
+    val profile: String = JobsProfileIds.DEFAULT,
+    @SerialName("job_id") val jobId: Long,
+    val title: String = "",
+    val company: String = "",
+    val location: String = "",
+    @SerialName("remote_type") val remoteType: String? = null,
+    val salary: String = "",
+    val score: Int? = null,
+    val status: String = "",
+    val url: String = "",
+) {
+    val normalizedProfile: String
+        get() = JobsProfileIds.normalize(profile) ?: JobsProfileIds.DEFAULT
+
+    val key: String
+        get() = "$normalizedProfile:$jobId"
+
+    val displayCompany: String
+        get() = company.trim().ifEmpty { "Job #$jobId" }
+
+    val displayTitle: String
+        get() = title.trim().ifEmpty { "Job #$jobId" }
+
+    val remoteLabel: String?
+        get() = remoteTypeLabel(remoteType)
+
+    /** Compact comp / location snippet for pending chips and message cards. */
+    val metaLine: String
+        get() = listOfNotNull(
+            salary.trim().takeIf { it.isNotEmpty() },
+            location.trim().takeIf { it.isNotEmpty() } ?: remoteLabel,
+        ).joinToString(" · ")
+
+    /** Lightweight [JobSummary] seed so tapping a card in Chat renders immediately while detail loads. */
+    fun toSeedSummary(): JobSummary = JobSummary(
+        id = jobId,
+        companyName = company.trim().takeIf { it.isNotEmpty() },
+        title = title.trim().takeIf { it.isNotEmpty() },
+        location = location.trim().takeIf { it.isNotEmpty() },
+        remoteType = remoteType?.trim()?.takeIf { it.isNotEmpty() },
+        applyUrl = url.trim().takeIf { it.isNotEmpty() },
+        salaryDisplay = salary.trim().takeIf { it.isNotEmpty() },
+        fitScore = score?.toDouble(),
+        status = status.trim().takeIf { it.isNotEmpty() },
+    )
 }
 
 @Immutable
@@ -157,6 +213,7 @@ data class ChatMessage(
     @SerialName("reply_to") val replyTo: JsonElement? = null,
     val kind: String? = null,
     val attachments: List<ChatAttachment>? = null,
+    @SerialName("job_attachments") val jobAttachments: List<ChatJobAttachment>? = null,
     val progress: ChatProgress? = null,
     val htmlRenders: List<HtmlRenderPayload> = emptyList(),
     val suggestions: List<String> = emptyList(),
@@ -236,6 +293,7 @@ data class ChatSendRequest(
     val text: String,
     @SerialName("client_id") val clientId: String,
     val attachments: List<ChatAttachment>? = null,
+    @SerialName("job_attachments") val jobAttachments: List<ChatJobAttachment>? = null,
     @SerialName("reply_to_id") val replyToId: String? = null,
     val mode: String? = null,
 )
@@ -749,6 +807,7 @@ data class EditingMessageState(
     val previewText: String,
     val previousDraft: String,
     val previousAttachments: List<ChatAttachment>,
+    val previousJobAttachments: List<ChatJobAttachment> = emptyList(),
 )
 
 class PickedLocalFile(
@@ -1339,6 +1398,7 @@ data class QueuedRunItem(
     val text: String,
     val createdAt: Double? = null,
     val attachmentCount: Int = 0,
+    val jobAttachments: List<ChatJobAttachment> = emptyList(),
     val source: QueuedRunSource = QueuedRunSource.T3_QUEUE,
     val localMessage: ChatMessage? = null,
 )

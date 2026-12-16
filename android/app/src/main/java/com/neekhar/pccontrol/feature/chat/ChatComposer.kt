@@ -178,6 +178,7 @@ fun ChatComposer(
     busySendMode: ChatBusySendMode = ChatBusySendMode.QUEUE,
     sending: Boolean,
     pendingAttachmentsCount: Int,
+    pendingJobAttachments: List<ChatJobAttachment> = emptyList(),
     uploadingCount: Int,
     replyTo: ChatReplyRef?,
     quotedCitations: List<QuotedCitation> = emptyList(),
@@ -189,6 +190,9 @@ fun ChatComposer(
     onOpenModelPicker: () -> Unit,
     onPrewarm: () -> Unit,
     onPickFiles: (List<PickedLocalFile>) -> Unit,
+    onRemoveJobAttachment: (profile: String, jobId: Long) -> Unit = { _, _ -> },
+    onOpenJobAttachment: ((ChatJobAttachment) -> Unit)? = null,
+    onOpenJobPicker: (() -> Unit)? = null,
     onCancelReply: () -> Unit,
     onRemoveCitation: (String) -> Unit = {},
     onCancelEdit: () -> Unit,
@@ -369,16 +373,19 @@ fun ChatComposer(
         }
     }
 
+    val hasJobAttachments = pendingJobAttachments.isNotEmpty()
     val canSend = if (questionMode) {
         canAnswerQuestion
     } else {
-        (hasDraftText || pendingAttachmentsCount > 0 || quotedCitations.isNotEmpty()) && uploadingCount == 0
+        (hasDraftText || pendingAttachmentsCount > 0 || hasJobAttachments || quotedCitations.isNotEmpty()) && uploadingCount == 0
     }
     val canAddAttachment = (pendingAttachmentsCount + uploadingCount) < MAX_ATTACHMENTS
+    val canOpenAttachMenu = canAddAttachment || onOpenJobPicker != null
+    var showAttachSheet by remember { mutableStateOf(false) }
     val showStopAction = if (questionMode) {
         running && !canAnswerQuestion && !questionSubmitting
     } else {
-        running && !hasDraftText && pendingAttachmentsCount == 0 && quotedCitations.isEmpty()
+        running && !hasDraftText && pendingAttachmentsCount == 0 && !hasJobAttachments && quotedCitations.isEmpty()
     }
     val glassSurface = colors.surface.copy(alpha = if (colors.isDark) 0.80f else 0.88f)
     val glassBorder = if (colors.isDark) Color.White.copy(alpha = 0.12f) else colors.hairline
@@ -421,6 +428,9 @@ fun ChatComposer(
 
     var lastQuotedCitations by remember { mutableStateOf(quotedCitations) }
     if (quotedCitations.isNotEmpty()) lastQuotedCitations = quotedCitations
+
+    var lastPendingJobAttachments by remember { mutableStateOf(pendingJobAttachments) }
+    if (pendingJobAttachments.isNotEmpty()) lastPendingJobAttachments = pendingJobAttachments
 
     var lastReplyTo by remember { mutableStateOf(replyTo) }
     if (replyTo != null) lastReplyTo = replyTo
@@ -536,6 +546,18 @@ fun ChatComposer(
                 onDelete = onDeleteStash,
             )
         }
+        // Pending Job Context Cards attached from Jobs board or Chat picker
+        ComposerTrayVisibility(
+            visible = pendingJobAttachments.isNotEmpty(),
+            label = "composerPendingJobs",
+        ) {
+            PendingJobAttachmentsTray(
+                jobs = lastPendingJobAttachments,
+                onRemoveJob = onRemoveJobAttachment,
+                onOpenJob = onOpenJobAttachment,
+            )
+        }
+
         // Select-to-Quote removable citation chips
         ComposerTrayVisibility(
             visible = quotedCitations.isNotEmpty(),
@@ -844,29 +866,36 @@ fun ChatComposer(
                     }
                     .padding(horizontal = 4.dp, vertical = 4.dp),
             ) {
-                // Direct attach button: tap = Photo Picker, long-press / right-click = File Picker (44dp touch target)
+                // Attach button: tap opens compact Photos / File / Job sheet (when job picker enabled) or Photo Picker;
+                // long-press / right-click goes straight to File Picker (44dp touch target).
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .size(44.dp)
-                        .alpha(if (canAddAttachment) 1f else 0.4f)
+                        .alpha(if (canOpenAttachMenu) 1f else 0.4f)
                         .clip(CircleShape)
-                        .pcHoverHighlight(enabled = canAddAttachment)
+                        .pcHoverHighlight(enabled = canOpenAttachMenu)
                         .onSecondaryClick(enabled = canAddAttachment) {
                             filePickerLauncher.launch("*/*")
                         }
                         .combinedClickable(
-                            enabled = canAddAttachment,
-                            onClickLabel = "Attach photo",
+                            enabled = canOpenAttachMenu,
+                            onClickLabel = if (onOpenJobPicker != null) "Attach photo, file, or job" else "Attach photo",
                             onLongClickLabel = "Attach file",
                             onClick = {
-                                photoPickerLauncher.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
-                                )
+                                if (onOpenJobPicker != null) {
+                                    showAttachSheet = true
+                                } else {
+                                    photoPickerLauncher.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                    )
+                                }
                             },
                             onLongClick = {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                filePickerLauncher.launch("*/*")
+                                if (canAddAttachment) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    filePickerLauncher.launch("*/*")
+                                }
                             },
                         ),
                 ) {
@@ -879,7 +908,7 @@ fun ChatComposer(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Add,
-                            contentDescription = "Attach photo (hold for file)",
+                            contentDescription = if (onOpenJobPicker != null) "Attach photo, file, or job" else "Attach photo (hold for file)",
                             tint = colors.text,
                             modifier = Modifier.size(19.dp),
                         )
@@ -910,12 +939,17 @@ fun ChatComposer(
                         decorator = { innerTextField ->
                             Box(modifier = Modifier.fillMaxWidth()) {
                                 if (draftState.text.isEmpty()) {
-                                    val placeholder = QuestionComposerLogic.placeholder(
+                                    val basePlaceholder = QuestionComposerLogic.placeholder(
                                         activeQuestion = activeQuestion,
                                         engineLabel = ChatLogic.formatEngineLabel(engine),
                                         canSteerOrQueue = canSteerOrQueue,
                                         busySendMode = busySendMode,
                                     )
+                                    val placeholder = if (activeQuestion == null && hasJobAttachments && !canSteerOrQueue) {
+                                        if (pendingJobAttachments.size == 1) "Ask about this role…" else "Ask about these roles…"
+                                    } else {
+                                        basePlaceholder
+                                    }
                                     Text(
                                         text = placeholder,
                                         color = colors.textFaint,
@@ -1170,6 +1204,24 @@ fun ChatComposer(
         }
         }
     }
+
+    if (showAttachSheet && onOpenJobPicker != null) {
+        ChatAttachPickerSheet(
+            canAddFileAttachment = canAddAttachment,
+            showJobOption = true,
+            attachedJobCount = pendingJobAttachments.size,
+            onPickPhotos = {
+                photoPickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                )
+            },
+            onPickFile = {
+                filePickerLauncher.launch("*/*")
+            },
+            onPickJob = onOpenJobPicker,
+            onDismiss = { showAttachSheet = false },
+        )
+    }
 }
 
 /**
@@ -1251,6 +1303,24 @@ fun PendingAttachmentsOverlay(
                 )
             }
         }
+    }
+
+    if (showAttachSheet && onOpenJobPicker != null) {
+        ChatAttachPickerSheet(
+            canAddFileAttachment = canAddAttachment,
+            showJobOption = true,
+            attachedJobCount = pendingJobAttachments.size,
+            onPickPhotos = {
+                photoPickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                )
+            },
+            onPickFile = {
+                filePickerLauncher.launch("*/*")
+            },
+            onPickJob = onOpenJobPicker,
+            onDismiss = { showAttachSheet = false },
+        )
     }
 }
 

@@ -44,6 +44,16 @@ from t3client import (
 )
 from t3rpc import T3RpcError, get_shared_native_client
 
+try:
+    import auth_users as _auth_users_mod
+except ImportError:  # pragma: no cover
+    _auth_users_mod = None  # type: ignore[assignment]
+
+try:
+    import jobs as _jobs_mod
+except ImportError:  # pragma: no cover
+    _jobs_mod = None  # type: ignore[assignment]
+
 HOME = os.path.expanduser("~")
 CONF_DIR = os.path.join(HOME, ".config", "pc-control")
 DATA_DIR = os.environ.get("PCAPI_DATA", os.path.join(HOME, ".local", "share", "pc-control"))
@@ -104,6 +114,7 @@ MAX_REPLY_SNIPPET_LEN = 240
 MAX_REPLY_PROMPT_LEN = 1200
 MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024
 MAX_ATTACHMENTS_PER_MSG = 4
+MAX_JOB_ATTACHMENTS_PER_MSG = 4
 MAX_ASSISTANT_ATTACHMENTS = 16
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 200
@@ -519,6 +530,40 @@ def _attachment_summary(attachments: Any) -> str:
     return f"[{len(valid)} attachments]"
 
 
+def _job_attachment_summary(job_attachments: Any) -> str:
+    if not isinstance(job_attachments, list) or not job_attachments:
+        return ""
+    valid = [j for j in job_attachments if isinstance(j, dict)]
+    if not valid:
+        return ""
+    if len(valid) == 1:
+        j = valid[0]
+        comp = str(j.get("company") or "").strip()
+        title = str(j.get("title") or "").strip()
+        label = " — ".join(p for p in (comp, title) if p)
+        return f"[job: {label}]" if label else "[job]"
+    return f"[{len(valid)} jobs]"
+
+
+_ATTACHED_JOB_BLOCK_RE = re.compile(r"<attached_job\b[^>]*>.*?</attached_job>\s*", re.IGNORECASE | re.DOTALL)
+_REPLY_TO_BLOCK_RE = re.compile(r"<reply_to\b[^>]*>.*?</reply_to>\s*", re.IGNORECASE | re.DOTALL)
+_JOB_PROFILE_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+
+
+def _strip_attached_job_blocks(text: str) -> str:
+    if not isinstance(text, str) or "<attached_job" not in text.lower():
+        return text if isinstance(text, str) else ""
+    return _ATTACHED_JOB_BLOCK_RE.sub("", text).strip()
+
+
+def _prepend_job_context(job_blocks: list[str], user_text: str) -> str:
+    blocks = [b for b in job_blocks if isinstance(b, str) and b.strip()]
+    if not blocks:
+        return user_text
+    joined = "\n\n".join(blocks)
+    return f"{joined}\n\n{user_text}" if user_text else joined
+
+
 def _reply_snippet(target: dict[str, Any], limit: int = MAX_REPLY_SNIPPET_LEN) -> str:
     txt = _clip(target.get("text"), limit)
     if txt:
@@ -527,7 +572,7 @@ def _reply_snippet(target: dict[str, Any], limit: int = MAX_REPLY_SNIPPET_LEN) -
         err = _clip(target.get("error"), limit)
         if err:
             return err
-    return _attachment_summary(target.get("attachments"))
+    return _attachment_summary(target.get("attachments")) or _job_attachment_summary(target.get("job_attachments"))
 
 
 def _reply_prompt_quote(target: dict[str, Any], limit: int = MAX_REPLY_PROMPT_LEN) -> str:
@@ -538,7 +583,7 @@ def _reply_prompt_quote(target: dict[str, Any], limit: int = MAX_REPLY_PROMPT_LE
         err = _clip(target.get("error"), limit)
         if err:
             return err
-    return _attachment_summary(target.get("attachments"))
+    return _attachment_summary(target.get("attachments")) or _job_attachment_summary(target.get("job_attachments"))
 
 
 def _build_reply_to(target: dict[str, Any]) -> dict[str, Any]:
@@ -570,6 +615,9 @@ def _public_message(msg: dict[str, Any], *, strip_progress_steps: bool = False) 
             for a in atts
             if isinstance(a, dict)
         ]
+    job_atts = out.get("job_attachments")
+    if isinstance(job_atts, list):
+        out["job_attachments"] = [dict(j) for j in job_atts if isinstance(j, dict)]
     if strip_progress_steps:
         prog = out.get("progress")
         if isinstance(prog, dict) and "steps" in prog:
@@ -1046,6 +1094,19 @@ class ChatHistoryStore:
                         if att_names:
                             joined_att = " ".join(att_names)
                             h_list.append((joined_att, joined_att.lower()))
+                    job_atts = m.get("job_attachments")
+                    if job_atts:
+                        job_parts: list[str] = []
+                        for j in job_atts:
+                            if not isinstance(j, dict):
+                                continue
+                            for jk in ("company", "title", "location"):
+                                jv = str(j.get(jk) or "").strip()
+                                if jv:
+                                    job_parts.append(jv)
+                        if job_parts:
+                            joined_jobs = " ".join(job_parts)
+                            h_list.append((joined_jobs, joined_jobs.lower()))
                     cached_h = tuple(h_list)
                     cache[mid] = cached_h
                 if cached_h:
@@ -2190,11 +2251,28 @@ def _is_internal_queued_item(item: Any) -> bool:
     return _is_internal_prompt_text(_extract_queued_item_text(item))
 
 
+def _sanitize_queued_item_for_display(item: Any) -> Any:
+    """Strip injected `<attached_job>` prompt blocks from user-facing T3 queue previews."""
+    if not isinstance(item, dict):
+        return item
+    out = dict(item)
+    had_job_block = False
+    for key in ("text", "message", "prompt", "preview", "summary"):
+        val = out.get(key)
+        if isinstance(val, str) and "<attached_job" in val.lower():
+            had_job_block = True
+            cleaned = _strip_attached_job_blocks(val)
+            out[key] = cleaned
+    if had_job_block and not str(out.get("text") or out.get("message") or out.get("prompt") or "").strip():
+        out["text"] = "Attached job"
+    return out
+
+
 def _filter_user_queued_items(items: Any) -> list[Any]:
     """Filter internal wake/watch/T3-system prompts out of user-facing queued runs."""
     if not isinstance(items, list):
         return []
-    return [it for it in items if not _is_internal_queued_item(it)]
+    return [_sanitize_queued_item_for_display(it) for it in items if not _is_internal_queued_item(it)]
 
 
 def format_wake_event(event: dict[str, Any], *, channel: str = "app") -> str:
@@ -6420,8 +6498,10 @@ class ChatManager:
         external_activity_poll_interval: float = DEFAULT_EXTERNAL_ACTIVITY_POLL_INTERVAL_S,
         external_idle_probe_interval: float = DEFAULT_EXTERNAL_IDLE_PROBE_INTERVAL_S,
         native_client_factory: Callable[[], Any] | None = None,
+        jobs_fn: Callable[[], Any] | None = None,
     ) -> None:
         self.store = store or ChatHistoryStore()
+        self.jobs_fn = jobs_fn
         self.engine_fn = engine_fn or active_engine
         shared_client = (
             get_shared_client()
@@ -6661,12 +6741,20 @@ class ChatManager:
         clean = (text or "").strip()
         if not clean:
             return True
+        stripped = _REPLY_TO_BLOCK_RE.sub("", _strip_attached_job_blocks(clean)).strip()
+        has_injected_job = "<attached_job" in clean.lower()
         now = float(self.clock())
         recent, _ = self.store.get_messages(limit=12)
         for m in reversed(recent):
             if m.get("role") != "user":
                 continue
-            if str(m.get("text") or "").strip() == clean:
+            stored_txt = str(m.get("text") or "").strip()
+            matched = (
+                stored_txt == clean
+                or (stripped and stored_txt == stripped)
+                or (has_injected_job and not stripped and not stored_txt and bool(m.get("job_attachments")))
+            )
+            if matched:
                 created = float(m.get("created_at") or 0.0)
                 if created <= 0.0 or abs(now - created) <= window_s:
                     return True
@@ -8955,7 +9043,7 @@ class ChatManager:
             extra["chat_reply_to"] = reply_to.strip()
         if running is not None:
             extra["chat_running"] = "1" if running else "0"
-        if message.get("attachments"):
+        if message.get("attachments") or message.get("job_attachments"):
             extra["chat_has_attachments"] = "1"
         err_val = message.get("error")
         if isinstance(err_val, str) and err_val.strip():
@@ -9332,7 +9420,133 @@ class ChatManager:
             "ts": int(self.clock()),
         }
 
+    def _check_chat_rbac(self) -> tuple[int, dict[str, Any]] | None:
+        if _auth_users_mod is None:
+            return None
+        principal = _auth_users_mod.get_current_principal()
+        if principal is None or getattr(principal, "is_admin", True):
+            return None
+        caps = _auth_users_mod.capabilities_for_principal(principal)
+        if not caps.get("chat"):
+            return 403, {"error": "Forbidden: insufficient permissions for chat"}
+        return None
+
+    def _parse_and_resolve_job_attachments(
+        self,
+        raw_jobs: Any,
+    ) -> tuple[int | None, dict[str, Any] | None, list[dict[str, Any]], list[str]]:
+        """Validate `job_attachments`, enforce RBAC, resolve live job details, and build prompt blocks."""
+        if raw_jobs is None:
+            return None, None, [], []
+        if not isinstance(raw_jobs, list):
+            return 400, {"error": "job_attachments must be an array"}, [], []
+        if len(raw_jobs) > MAX_JOB_ATTACHMENTS_PER_MSG:
+            return 400, {"error": f"at most {MAX_JOB_ATTACHMENTS_PER_MSG} job attachments allowed"}, [], []
+        if not raw_jobs:
+            return None, None, [], []
+
+        denied = self._check_chat_rbac()
+        if denied is not None:
+            return denied[0], denied[1], [], []
+
+        jobs_svc = self.jobs_fn() if callable(self.jobs_fn) else None
+        if jobs_svc is not None and hasattr(jobs_svc, "known_profiles"):
+            known_profiles = frozenset(jobs_svc.known_profiles())
+        elif jobs_svc is not None and hasattr(jobs_svc, "services"):
+            known_profiles = frozenset(jobs_svc.services.keys())
+        elif _jobs_mod is not None:
+            known_profiles = frozenset(_jobs_mod.PROFILES_BY_ID.keys())
+        else:
+            known_profiles = frozenset({"ayush", "amrita"})
+
+        principal = _auth_users_mod.get_current_principal() if _auth_users_mod is not None else None
+        snapshots: list[dict[str, Any]] = []
+        prompt_blocks: list[str] = []
+        seen_keys: set[tuple[str, int]] = set()
+
+        for item in raw_jobs:
+            if not isinstance(item, dict):
+                return 400, {"error": "invalid job attachment entry"}, [], []
+            raw_profile = item.get("profile")
+            if raw_profile is None:
+                profile = _jobs_mod.DEFAULT_PROFILE if _jobs_mod is not None else "ayush"
+            elif isinstance(raw_profile, str):
+                profile = raw_profile.strip().lower()
+            else:
+                return 400, {"error": "job profile must be a string"}, [], []
+            if not profile or not _JOB_PROFILE_RE.fullmatch(profile) or profile not in known_profiles:
+                return 400, {"error": f"unknown job profile: {profile or '(empty)'}"}, [], []
+
+            raw_jid = item.get("job_id")
+            if raw_jid is None and "id" in item:
+                raw_jid = item.get("id")
+            if isinstance(raw_jid, bool):
+                return 400, {"error": "job_id must be a positive integer"}, [], []
+            try:
+                if isinstance(raw_jid, int):
+                    job_id = raw_jid
+                elif isinstance(raw_jid, str) and raw_jid.strip().isdigit():
+                    job_id = int(raw_jid.strip())
+                else:
+                    raise ValueError("not an int")
+            except (TypeError, ValueError):
+                return 400, {"error": "job_id must be a positive integer"}, [], []
+            if job_id <= 0 or job_id > 10**12:
+                return 400, {"error": "job_id must be a positive integer"}, [], []
+
+            if principal is not None and not getattr(principal, "is_admin", True) and _auth_users_mod is not None:
+                ok_prof, err_prof = _auth_users_mod.check_jobs_profile_access(
+                    principal,
+                    body={"profile": profile},
+                    known_profiles=known_profiles,
+                )
+                if not ok_prof:
+                    return 403, {"error": err_prof or "forbidden"}, [], []
+
+            key = (profile, job_id)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+
+            detail: dict[str, Any] | None = None
+            if jobs_svc is not None and hasattr(jobs_svc, "resolve_job_for_chat"):
+                try:
+                    detail = jobs_svc.resolve_job_for_chat(profile, job_id)
+                except PermissionError as exc:
+                    return 403, {"error": str(exc) or "forbidden"}, [], []
+                except ValueError as exc:
+                    return 400, {"error": str(exc) or "invalid job profile"}, [], []
+                except Exception:
+                    detail = None
+
+            if _jobs_mod is not None:
+                snap = _jobs_mod.job_attachment_snapshot(detail, profile=profile, job_id=job_id, fallback=item)
+                block = _jobs_mod.format_attached_job_prompt(snap, detail)
+            else:  # pragma: no cover
+                snap = {
+                    "profile": profile,
+                    "job_id": job_id,
+                    "title": str(item.get("title") or f"Job #{job_id}")[:240],
+                    "company": str(item.get("company") or "")[:160],
+                    "location": str(item.get("location") or "")[:160],
+                    "salary": str(item.get("salary") or "")[:160],
+                    "status": str(item.get("status") or "")[:32],
+                    "url": str(item.get("url") or "")[:500],
+                }
+                block = (
+                    f'<attached_job profile="{_xml_attr(profile)}" job_id="{job_id}" source="snapshot">\n'
+                    f'Title: {snap["title"]}\nCompany: {snap["company"]}\n</attached_job>'
+                )
+            snapshots.append(snap)
+            prompt_blocks.append(block)
+
+        return None, None, snapshots, prompt_blocks
+
     def handle_send(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        denied = self._check_chat_rbac()
+        if denied is not None:
+            return denied
+
         raw_text = body.get("text")
         if raw_text is None:
             text = ""
@@ -9384,8 +9598,14 @@ class ChatManager:
                     }
                 )
 
-        if not text and not resolved_atts:
-            return 400, {"error": "text or attachments is required"}
+        job_err_code, job_err_body, resolved_jobs, job_blocks = self._parse_and_resolve_job_attachments(
+            body.get("job_attachments")
+        )
+        if job_err_code is not None and job_err_body is not None:
+            return job_err_code, job_err_body
+
+        if not text and not resolved_atts and not resolved_jobs:
+            return 400, {"error": "text, attachments, or job_attachments is required"}
 
         raw_cid = body.get("client_id")
         client_id: str | None = None
@@ -9446,7 +9666,8 @@ class ChatManager:
                 fresh_pending = self._fresh_next.get(steer_engine, False)
                 reply_target = self.store.get_by_id(reply_to_id) if reply_to_id else None
                 steer_reply_to_obj = _build_reply_to(reply_target) if reply_target is not None else None
-                steer_dispatch_text = _prepend_reply_context(reply_target, text) if reply_target is not None else text
+                steer_with_reply = _prepend_reply_context(reply_target, text) if reply_target is not None else text
+                steer_dispatch_text = _prepend_job_context(job_blocks, steer_with_reply)
                 if not fresh_pending and hasattr(steer_adapter, "steer"):
                     if self._active_job is not None and self._active_job.get("engine") == steer_engine:
                         steer_active_job = self._active_job
@@ -9508,6 +9729,7 @@ class ChatManager:
                                 "channel": channel,
                                 **({"client_id": client_id} if client_id else {}),
                                 **({"attachments": resolved_atts} if resolved_atts else {}),
+                                **({"job_attachments": resolved_jobs} if resolved_jobs else {}),
                                 **({"reply_to": steer_reply_to_obj} if steer_reply_to_obj is not None else {}),
                             }
                         )
@@ -9574,7 +9796,8 @@ class ChatManager:
 
             reply_target = self.store.get_by_id(reply_to_id) if reply_to_id else None
             reply_to_obj = _build_reply_to(reply_target) if reply_target is not None else None
-            dispatch_text = _prepend_reply_context(reply_target, text) if reply_target is not None else text
+            text_with_reply = _prepend_reply_context(reply_target, text) if reply_target is not None else text
+            dispatch_text = _prepend_job_context(job_blocks, text_with_reply)
             is_queued = self._in_flight > 0
 
             user_msg = self.store.append(
@@ -9591,6 +9814,7 @@ class ChatManager:
                     "channel": channel,
                     **({"client_id": client_id} if client_id else {}),
                     **({"attachments": resolved_atts} if resolved_atts else {}),
+                    **({"job_attachments": resolved_jobs} if resolved_jobs else {}),
                     **({"reply_to": reply_to_obj} if reply_to_obj is not None else {}),
                 }
             )
@@ -9608,6 +9832,7 @@ class ChatManager:
                     "origin": origin,
                     "channel": channel,
                     **({"attachments": resolved_atts} if resolved_atts else {}),
+                    **({"job_attachments": resolved_jobs} if resolved_jobs else {}),
                 }
             )
             self._cond.notify()
@@ -11366,11 +11591,36 @@ class ChatManager:
                 if isinstance(cand_active, str) and cand_active.strip() and cand_active.strip() != qrid:
                     active_target_run_id = cand_active.strip()
 
+        edited_clean_text: str | None = None
+        edited_jobs: list[dict[str, Any]] | None = None
         if action == "edit":
+            denied = self._check_chat_rbac()
+            if denied is not None:
+                return denied
             raw_text = body.get("text")
-            if not isinstance(raw_text, str) or not raw_text.strip():
+            if raw_text is None:
+                clean_edit = ""
+            elif isinstance(raw_text, str):
+                clean_edit = raw_text.strip()
+            else:
+                return 400, {"error": "text must be a string"}
+            if len(clean_edit) > MAX_TEXT_LEN:
+                return 400, {"error": f"text exceeds {MAX_TEXT_LEN} characters"}
+            if "job_attachments" in body:
+                raw_edit_jobs = body.get("job_attachments")
+            elif matched_user_id:
+                existing_u = self.store.get_by_id(matched_user_id)
+                raw_edit_jobs = existing_u.get("job_attachments") if isinstance(existing_u, dict) else None
+            else:
+                raw_edit_jobs = None
+            j_code, j_err, resolved_edit_jobs, edit_job_blocks = self._parse_and_resolve_job_attachments(raw_edit_jobs)
+            if j_code is not None and j_err is not None:
+                return j_code, j_err
+            if not clean_edit and not resolved_edit_jobs:
                 return 400, {"error": "text is required for edit"}
-            call_args["text"] = raw_text.strip()
+            edited_clean_text = clean_edit
+            edited_jobs = resolved_edit_jobs if ("job_attachments" in body or resolved_edit_jobs) else None
+            call_args["text"] = _prepend_job_context(edit_job_blocks, clean_edit)
         elif action == "promote_to_steer":
             raw_target = body.get("targetRunId") or body.get("target_run_id")
             resolved_target = (
@@ -11490,6 +11740,21 @@ class ChatManager:
                         "engine": eng,
                         "steered": True,
                         **({"removed_message_id": removed_pending_id} if removed_pending_id else {}),
+                        "ts": int(self.clock()),
+                    }
+            elif action == "edit" and matched_user_id and edited_clean_text is not None:
+                with self._lock:
+                    update_fields: dict[str, Any] = {"text": edited_clean_text}
+                    if edited_jobs is not None:
+                        update_fields["job_attachments"] = edited_jobs
+                    updated_edit = self.store.update(matched_user_id, **update_fields)
+                    still_running = self._in_flight > 0 or bool(self._queue) or self.store.has_pending()
+                if updated_edit is not None:
+                    pub_user = _public_message(updated_edit)
+                    emit_steer_payload = {
+                        "message": pub_user,
+                        "running": still_running,
+                        "engine": eng,
                         "ts": int(self.clock()),
                     }
             elif action == "cancel" and matched_active_job is not None:

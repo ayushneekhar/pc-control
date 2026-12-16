@@ -25,6 +25,8 @@ data class ChatUiState(
     val resetting: Boolean = false,
     val draft: String = "",
     val pendingAttachments: List<ChatAttachment> = emptyList(),
+    val pendingJobAttachments: List<ChatJobAttachment> = emptyList(),
+    val pendingFocusComposer: Boolean = false,
     val uploadingCount: Int = 0,
     val replyTo: ChatReplyRef? = null,
     val editingState: EditingMessageState? = null,
@@ -162,7 +164,8 @@ data class ChatUiState(
                                     id = msg.id,
                                     text = msg.text,
                                     createdAt = msg.createdAt,
-                                    attachmentCount = msg.attachments?.size ?: 0,
+                                    attachmentCount = (msg.attachments?.size ?: 0) + (msg.jobAttachments?.size ?: 0),
+                                    jobAttachments = msg.jobAttachments.orEmpty(),
                                     source = QueuedRunSource.LOCAL_CHAT_QUEUE,
                                     localMessage = msg,
                                 ),
@@ -180,10 +183,19 @@ data class ChatUiState(
         get() = running && busyKind != ChatBusyKinds.WAITING_FOR_CHILDREN
 
     val canSend: Boolean
-        get() = (draft.isNotBlank() || pendingAttachments.isNotEmpty() || quotedCitations.isNotEmpty()) && uploadingCount == 0
+        get() = (
+            draft.isNotBlank() ||
+                pendingAttachments.isNotEmpty() ||
+                pendingJobAttachments.isNotEmpty() ||
+                quotedCitations.isNotEmpty()
+            ) && uploadingCount == 0
 
     val hasActiveDraft: Boolean
-        get() = draft.isNotBlank() || pendingAttachments.isNotEmpty() || quotedCitations.isNotEmpty() || uploadingCount > 0
+        get() = draft.isNotBlank() ||
+            pendingAttachments.isNotEmpty() ||
+            pendingJobAttachments.isNotEmpty() ||
+            quotedCitations.isNotEmpty() ||
+            uploadingCount > 0
 
     val modelChipLabel: String
         get() {
@@ -352,6 +364,34 @@ object ChatReducer {
         loadingOlder = false,
     )
 
+    fun onAttachJob(
+        state: ChatUiState,
+        job: ChatJobAttachment,
+        requestFocus: Boolean = true,
+    ): ChatUiState {
+        val deduped = state.pendingJobAttachments.filterNot { it.key == job.key }
+        val updated = (deduped + job).takeLast(MAX_JOB_ATTACHMENTS)
+        return state.copy(
+            pendingJobAttachments = updated,
+            pendingFocusComposer = state.pendingFocusComposer || requestFocus,
+            error = null,
+        )
+    }
+
+    fun onRemoveJobAttachment(
+        state: ChatUiState,
+        profile: String,
+        jobId: Long,
+    ): ChatUiState {
+        val targetKey = ChatJobAttachment(profile = profile, jobId = jobId).key
+        val next = state.pendingJobAttachments.filterNot { it.key == targetKey }
+        if (next.size == state.pendingJobAttachments.size) return state
+        return state.copy(pendingJobAttachments = next)
+    }
+
+    fun onClearJobAttachments(state: ChatUiState): ChatUiState =
+        if (state.pendingJobAttachments.isEmpty()) state else state.copy(pendingJobAttachments = emptyList())
+
     fun onOptimisticSend(
         state: ChatUiState,
         optUser: ChatMessage,
@@ -376,6 +416,7 @@ object ChatReducer {
             },
             draft = if (clearComposer) "" else state.draft,
             pendingAttachments = if (clearComposer) emptyList() else state.pendingAttachments,
+            pendingJobAttachments = if (clearComposer) emptyList() else state.pendingJobAttachments,
             editingState = if (clearComposer) null else state.editingState,
             editingQueuedMessageId = if (clearComposer) null else state.editingQueuedMessageId,
             replyTo = if (clearComposer) null else state.replyTo,
@@ -426,6 +467,7 @@ object ChatReducer {
         error: String,
         restoreEditingQueuedId: String? = null,
         restoreCitations: List<QuotedCitation> = emptyList(),
+        restoreJobAttachments: List<ChatJobAttachment> = emptyList(),
     ): ChatUiState {
         val nextMessages = state.messages.filterNot { it.id == optUserId }
         val nextSendingCount = (state.sendingCount - 1).coerceAtLeast(0)
@@ -435,6 +477,7 @@ object ChatReducer {
             queuedIds = deriveQueuedIds(nextMessages, nextRunning),
             draft = if (restoreComposer) restoreDraft else state.draft,
             pendingAttachments = if (restoreComposer) restoreAttachments else state.pendingAttachments,
+            pendingJobAttachments = if (restoreComposer) restoreJobAttachments else state.pendingJobAttachments,
             editingState = if (restoreComposer) restoreEdit else state.editingState,
             editingQueuedMessageId = if (restoreComposer) restoreEditingQueuedId else state.editingQueuedMessageId,
             replyTo = if (restoreComposer) restoreReply else state.replyTo,

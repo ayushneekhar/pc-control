@@ -39,6 +39,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CalendarToday
+import androidx.compose.material.icons.rounded.ChatBubble
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudSync
@@ -46,6 +47,7 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Error
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
@@ -77,6 +79,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -126,6 +129,7 @@ import com.neekhar.pccontrol.core.ui.PcTone
 import com.neekhar.pccontrol.core.ui.PcTwoPaneLayout
 import com.neekhar.pccontrol.core.ui.pcHorizontalWheelScroll
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
+import com.neekhar.pccontrol.feature.chat.ChatJobAttachment
 import com.neekhar.pccontrol.feature.home.PcFormatters
 import kotlinx.coroutines.delay
 import java.io.File
@@ -147,8 +151,10 @@ fun JobsScreen(
     onOpenExternalUrl: (String) -> Unit,
     modifier: Modifier = Modifier,
     initialProfile: String? = null,
+    initialJobId: Long? = null,
     defaultProfile: String = JobsProfileIds.DEFAULT,
     canSwitchProfiles: Boolean = true,
+    onAskInChat: ((ChatJobAttachment) -> Unit)? = null,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val colors = PcTheme.colors
@@ -181,6 +187,17 @@ fun JobsScreen(
         if (!initialProfileApplied) {
             viewModel.applyInitialProfile(if (canSwitchProfiles) initialProfile else defaultProfile)
             initialProfileApplied = true
+        }
+    }
+
+    var initialJobApplied by rememberSaveable(initialProfile, initialJobId, defaultProfile, canSwitchProfiles) {
+        mutableStateOf(false)
+    }
+    LaunchedEffect(viewModel, initialProfile, initialJobId, defaultProfile, canSwitchProfiles) {
+        if (!initialJobApplied && initialJobId != null && initialJobId > 0L) {
+            val targetProfile = if (canSwitchProfiles) initialProfile else defaultProfile
+            viewModel.openJob(profile = targetProfile, jobId = initialJobId)
+            initialJobApplied = true
         }
     }
 
@@ -286,6 +303,15 @@ fun JobsScreen(
                 onCopyEmail = copyEmail,
                 onOpenUrl = onOpenExternalUrl,
                 onOpenApply = { openApply(summary) },
+                onAskInChat = if (onAskInChat != null) {
+                    {
+                        val attachment = summary.toChatJobAttachment(state.profileId)
+                        if (!embedded) viewModel.closeDetail()
+                        onAskInChat(attachment)
+                    }
+                } else {
+                    null
+                },
                 onTailor = { viewModel.tailorPdf(summary) },
                 onOpenPdf = { share -> viewModel.openLatestPdf(share) },
                 onSetStatus = { status -> viewModel.setStatus(summary, status) },
@@ -456,6 +482,12 @@ fun JobsScreen(
                         contentPadding = contentPadding,
                         selectedId = if (highlightSelection) state.selectedId else null,
                         onSelect = viewModel::select,
+                        onOpenApply = openApply,
+                        onAskInChat = if (onAskInChat != null) {
+                            { job -> onAskInChat(job.toChatJobAttachment(state.profileId)) }
+                        } else {
+                            null
+                        },
                         onRetry = { viewModel.refresh() },
                         onClearFilters = {
                             if (isLaw) {
@@ -735,6 +767,8 @@ private fun JobsList(
     contentPadding: PaddingValues,
     selectedId: Long?,
     onSelect: (Long) -> Unit,
+    onOpenApply: (JobSummary) -> Unit,
+    onAskInChat: ((JobSummary) -> Unit)?,
     onRetry: () -> Unit,
     onClearFilters: () -> Unit,
 ) {
@@ -830,6 +864,8 @@ private fun JobsList(
                 job = job,
                 selected = selectedId == job.id,
                 onClick = { onSelect(job.id) },
+                onOpenApply = { onOpenApply(job) },
+                onAskInChat = if (onAskInChat != null) ({ onAskInChat(job) }) else null,
                 law = state.isLaw,
             )
         }
@@ -841,16 +877,38 @@ private fun JobCard(
     job: JobSummary,
     selected: Boolean,
     onClick: () -> Unit,
+    onOpenApply: () -> Unit = {},
+    onAskInChat: (() -> Unit)? = null,
     law: Boolean = false,
 ) {
     val colors = PcTheme.colors
     val type = PcTheme.type
     val shape = RoundedCornerShape(PcDimens.RadiusLg)
-    PcCard(
-        modifier = if (selected) Modifier.border(1.dp, colors.textFaint, shape) else Modifier,
-        contentPadding = PaddingValues(14.dp),
-        onClick = onClick,
-    ) {
+    var contextMenuExpanded by remember { mutableStateOf(false) }
+    var contextMenuAnchor by remember { mutableStateOf(Offset.Zero) }
+
+    Box {
+        PcCard(
+            modifier = if (selected) Modifier.border(1.dp, colors.textFaint, shape) else Modifier,
+            contentPadding = PaddingValues(14.dp),
+            onClick = onClick,
+            onLongClick = if (onAskInChat != null) {
+                {
+                    contextMenuAnchor = Offset.Zero
+                    contextMenuExpanded = true
+                }
+            } else {
+                null
+            },
+            onSecondaryClick = if (onAskInChat != null) {
+                { offset ->
+                    contextMenuAnchor = offset
+                    contextMenuExpanded = true
+                }
+            } else {
+                null
+            },
+        ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -919,6 +977,37 @@ private fun JobCard(
             if (location != null || remote != null || stretch != null) {
                 Spacer(modifier = Modifier.height(8.dp))
                 JobMetaRow(location = location, remote = remote, stretch = stretch)
+            }
+        }
+        }
+
+        if (contextMenuExpanded && onAskInChat != null) {
+            PcContextDropdownMenu(
+                expanded = true,
+                onDismissRequest = { contextMenuExpanded = false },
+                anchorOffset = contextMenuAnchor,
+                headerTitle = job.displayCompany,
+                headerSubtitle = job.displayTitle,
+            ) {
+                PcContextMenuItem(
+                    label = "Ask in Chat",
+                    icon = Icons.Rounded.ChatBubble,
+                    iconTint = colors.accent,
+                    onClick = {
+                        contextMenuExpanded = false
+                        onAskInChat()
+                    },
+                )
+                if (job.apply != null) {
+                    PcContextMenuItem(
+                        label = if (law && job.isFirmPortal) "Open portal" else "Open Apply",
+                        icon = Icons.Rounded.OpenInNew,
+                        onClick = {
+                            contextMenuExpanded = false
+                            onOpenApply()
+                        },
+                    )
+                }
             }
         }
     }
@@ -1148,6 +1237,7 @@ private fun JobDetailContent(
     onCopyEmail: (String) -> Unit = {},
     onOpenUrl: (String) -> Unit = {},
     onOpenApply: () -> Unit,
+    onAskInChat: (() -> Unit)? = null,
     onTailor: () -> Unit,
     onOpenPdf: (share: Boolean) -> Unit,
     onSetStatus: (JobStatus) -> Unit,
@@ -1289,16 +1379,38 @@ private fun JobDetailContent(
 
             // Actions (never auto-apply: Open Apply only opens the external posting)
             Column(verticalArrangement = Arrangement.spacedBy(PcDimens.Space2)) {
-                PcButton(
-                    label = when {
-                        !isLaw -> "Open Apply ↗"
-                        summary.isFirmPortal -> "Open portal ↗"
-                        else -> "Apply ↗"
-                    },
-                    onClick = onOpenApply,
-                    enabled = summary.apply != null,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                val applyLabel = when {
+                    !isLaw -> "Open Apply ↗"
+                    summary.isFirmPortal -> "Open portal ↗"
+                    else -> "Apply ↗"
+                }
+                if (onAskInChat != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(PcDimens.Space2),
+                    ) {
+                        PcButton(
+                            label = applyLabel,
+                            onClick = onOpenApply,
+                            enabled = summary.apply != null,
+                            modifier = Modifier.weight(1f),
+                        )
+                        PcButton(
+                            label = "Ask in Chat",
+                            onClick = onAskInChat,
+                            variant = PcButtonVariant.Subtle,
+                            icon = Icons.Rounded.ChatBubble,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                } else {
+                    PcButton(
+                        label = applyLabel,
+                        onClick = onOpenApply,
+                        enabled = summary.apply != null,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(PcDimens.Space2),

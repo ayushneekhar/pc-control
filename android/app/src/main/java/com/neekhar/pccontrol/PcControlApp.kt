@@ -43,6 +43,7 @@ import com.neekhar.pccontrol.feature.auth.AuthSessionManager
 import com.neekhar.pccontrol.feature.cams.CamsRepository
 import com.neekhar.pccontrol.feature.cams.WebRtcRuntime
 import com.neekhar.pccontrol.feature.chat.ChatRepository
+import com.neekhar.pccontrol.feature.jobs.JobsRepository
 import com.neekhar.pccontrol.feature.root.Decision
 import com.neekhar.pccontrol.feature.root.RootRequest
 import com.neekhar.pccontrol.feature.root.EnrollmentKey
@@ -155,6 +156,7 @@ class AppContainer(
 
     // Feature repositories
     val chatRepository: ChatRepository = ChatRepository(apiClient, cache)
+    val jobsRepository: JobsRepository = JobsRepository(apiClient, appContext.cacheDir)
     val camsRepository: CamsRepository = CamsRepository(apiClient, cache)
     val seerrRepository: SeerrRepository = SeerrRepository(apiClient, cache)
     val spaceRepository: SpaceRepository = SpaceRepository(apiClient, cache)

@@ -8,7 +8,7 @@ import java.time.OffsetDateTime
 import kotlin.math.roundToInt
 
 /*
- * Wire models for `/pc/api/jobs/*` (see docs/JOBS_API.md).
+ * Wire models for `/pc/api/jobs` endpoints (see docs/JOBS_API.md).
  *
  * `PcApiClient.DefaultJson` ignores unknown keys but does NOT coerce JSON `null` into non-null
  * defaults, so every scalar the engine may leave empty is nullable here and exposed through

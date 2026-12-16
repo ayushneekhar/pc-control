@@ -11,7 +11,7 @@ import kotlinx.serialization.decodeFromString
 import java.io.File
 
 /**
- * Thin wrapper over `/pc/api/jobs/*` using the shared [PcApiClient] (same auth + transport
+ * Thin wrapper over `/pc/api/jobs` endpoints using the shared [PcApiClient] (same auth + transport
  * fallback as every other screen). Never sends email or submits applications: the only
  * write calls are status, tailor (PDF), block-company and poll.
  */

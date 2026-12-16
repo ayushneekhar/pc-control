@@ -24,9 +24,21 @@ POST /pc/api/notify                   {category, title, body, image_b64?, link?,
                                       notification router: sends to the app (FCM) per category settings.
                                       cam/ts (a sighting's camera key and epoch ms) ride in the app push,
                                       so a cat alert opens Replay at that moment.
-GET  /pc/api/notify/settings          {masters: {app}, categories: [...], channels: {...}}
-POST /pc/api/notify/settings          {masters?: {app?}, categories?: {<id>: {app?}}}
-POST /pc/api/notify/test              {channel: app}: a labelled test message on the app channel
+GET  /pc/api/notify/settings          {masters: {app, echo}, categories: [...], channels: {...}}
+POST /pc/api/notify/settings          {masters?: {app?, echo?}, categories?: {<id>: {app?, echo?}}}
+POST /pc/api/notify/test              {channel: app|echo}: a labelled test message on the chosen channel
+GET  /pc/api/scenes                   list available smart-room scenes and Alexa routine pairing tips
+POST /pc/api/scenes/<name>            run a smart-room scene (movie-night|watch-together|sleep|focus|good-morning)
+GET  /pc/api/echo/status              Echo bridge readiness, pinned serial, quiet hours, presence gating
+POST /pc/api/echo/config              update Echo config (bedroom_light_name, quiet_hours, presence_gating, pinned_serial)
+POST /pc/api/echo/speak               speak text on pinned Echo Dot (quiet-hours + presence gated unless force/urgent)
+POST /pc/api/echo/announce            announcement chime + speech on pinned Echo Dot
+POST /pc/api/echo/command             silent Alexa text command on pinned Echo Dot
+POST /pc/api/echo/dnd                 {enabled: bool}: toggle Echo Do Not Disturb on pinned Echo Dot
+POST /pc/api/echo/light               {action, brightness?, color_temp?, light_name?}: control bedroom light via Echo
+GET  /pc/api/presence                 home/away presence state machine status
+POST /pc/api/presence/hint            feed home/away hint, probe observation, or presence config update
+POST /pc/api/projector/volume         {volume: 0..100}: set Jellyfin TV volume or fallback to projector media volume
 GET  /pc/api/notify/image/<id>        a notification's picture (the app fetches it for a big-picture notification)
 GET  /pc/api/downloads                active qBittorrent downloads (all categories) for the app's live progress
                                       notification: {enabled, qbt, downloads: [...], total: {...}}. Read-only.
@@ -77,11 +89,14 @@ if _SERVER_DIR not in sys.path:
     sys.path.insert(0, _SERVER_DIR)
 import apex_ops as apex_ops_mod  # noqa: E402
 import chat as chat_mod  # noqa: E402
+import echo_bridge as echo_bridge_mod  # noqa: E402
 import http_pool as http_pool_mod  # noqa: E402
 import link_preview as link_preview_mod  # noqa: E402
 import mcp_servers as mcp_servers_mod  # noqa: E402
+import presence as presence_mod  # noqa: E402
 import projector as projector_mod  # noqa: E402
 import projector_remote as projector_remote_mod  # noqa: E402
+import scenes as scenes_mod  # noqa: E402
 import scheduler as scheduler_mod  # noqa: E402
 import subsync as subsync_mod  # noqa: E402
 import subtitle_offset as subtitle_offset_mod  # noqa: E402
@@ -96,6 +111,39 @@ PROJECTOR = None
 PROJECTOR_REMOTE = None
 T3_OAUTH_WATCHER = None
 SCHEDULER = None
+ECHO = None
+PRESENCE = None
+SCENES = None
+
+
+def _presence_engine():
+    global PRESENCE
+    if PRESENCE is None:
+        PRESENCE = presence_mod.PresenceEngine()
+    return PRESENCE
+
+
+def _echo_bridge():
+    global ECHO
+    if ECHO is None:
+        ECHO = echo_bridge_mod.EchoBridge(
+            presence_fn=lambda: _presence_engine().state(),
+        )
+    return ECHO
+
+
+def _scene_runner():
+    global SCENES
+    if SCENES is None:
+        SCENES = scenes_mod.SceneRunner(
+            projector_fn=_projector_controller,
+            projector_remote_fn=_projector_remote_controller,
+            set_alt_speed_fn=lambda enabled: downloads_set_alt_speed({"enabled": bool(enabled)}),
+            echo_fn=_echo_bridge,
+            syncplay_groups_fn=lambda: _watch_service().syncplay_groups(),
+            downloads_fn=lambda: DOWNLOADS.active() if DOWNLOADS is not None else {"downloads": []},
+        )
+    return SCENES
 
 
 def _projector_controller():
@@ -910,7 +958,7 @@ CATEGORIES = [
 ]
 CAT_IDS = [c[0] for c in CATEGORIES]
 NON_NOTIFY_CATS = {"live"}  # live progress is woken via live_kick(), not /pc/api/notify
-CHANNELS = ("app",)
+CHANNELS = ("app", "echo")
 HOOK_SECRET_FILE = os.environ.get("PCAPI_HOOK_SECRET", os.path.join(CONF_DIR, "hook-secret"))
 IMG_RE = re.compile(r"^[0-9a-f]{16}$")
 MAX_IMAGES = 40
@@ -995,41 +1043,81 @@ def image_type(b):
     return None
 
 
-class Notify:
-    """Routes a notification of a category to the app (FCM), per the settings in
-    DATA_DIR/notify-settings.json. Gracefully ignores any legacy keys (e.g. telegram) in persisted JSON."""
+def _format_echo_notification(title, body=""):
+    """Format a notification title + body into clean, concise spoken text for Echo."""
+    def _clean(s):
+        txt = re.sub(r"https?://\S+", "", str(s or ""))
+        txt = re.sub(r"[*_`~#>]+", "", txt)
+        txt = re.sub(r"[^\w\s.,:;!?'\-()/&+%°]", " ", txt)
+        return re.sub(r"\s+", " ", txt).strip()
 
-    def __init__(self, push, data_dir=DATA_DIR):
+    t = _clean(title)
+    b = _clean(body)
+    if t and b:
+        if b.lower().startswith(t.lower()):
+            out = b
+        else:
+            out = f"{t.rstrip('.!?')}. {b}"
+    else:
+        out = t or b or "Notification from your PC."
+    return out[:240].strip()
+
+
+class Notify:
+    """Routes a notification of a category to the app (FCM) and optionally the pinned Echo Dot,
+    per the settings in DATA_DIR/notify-settings.json. Gracefully ignores any legacy keys
+    (e.g. telegram) in persisted JSON."""
+
+    def __init__(self, push, data_dir=DATA_DIR, echo=None):
         self.push = push
+        self.echo = echo
         self.file = os.path.join(data_dir, "notify-settings.json")
         self.img_dir = os.path.join(data_dir, "notify-images")
         self.lock = threading.Lock()
         s = load_json(self.file, {})
         self.s = s if isinstance(s, dict) else {}
 
+    def _echo_configured(self):
+        return bool(self.echo is not None and self.echo.is_configured())
+
+    def _echo_channel_status(self):
+        if self.echo is not None:
+            try:
+                return self.echo.status()
+            except Exception:
+                pass
+        return {"available": False, "configured": False, "pinned": False, "mode": "standby"}
+
     # ---- settings
     def settings(self):
+        echo_default_master = self._echo_configured()
         with self.lock:
             m, c = self.s.get("masters") or {}, self.s.get("categories") or {}
             cats = []
             for cid, label, desc, d_app, icon in CATEGORIES:
                 cur = c.get(cid) or {}
+                d_echo = False  # Echo channel defaults OFF per category
+                cat_channels = ["app"] if cid in NON_NOTIFY_CATS else list(CHANNELS)
                 cats.append({"id": cid, "label": label, "description": desc, "icon": icon,
                              "app": bool(cur.get("app", d_app)),
-                             "defaults": {"app": d_app},
-                             "channels": list(CHANNELS)})
-            masters = {ch: bool(m.get(ch, True)) for ch in CHANNELS}
+                             "echo": False if cid in NON_NOTIFY_CATS else bool(cur.get("echo", d_echo)),
+                             "defaults": {"app": d_app, "echo": d_echo},
+                             "channels": cat_channels})
+            masters = {
+                "app": bool(m.get("app", True)),
+                "echo": bool(m.get("echo", echo_default_master)),
+            }
         return {"masters": masters, "categories": cats,
-                "channels": {"app": self.push.status()}}
+                "channels": {"app": self.push.status(), "echo": self._echo_channel_status()}}
 
     def update(self, b):
         m, c = b.get("masters"), b.get("categories")
         if m is not None and not (isinstance(m, dict) and all(k in CHANNELS and isinstance(v, bool) for k, v in m.items())):
-            return 400, {"error": "masters must be {app?: bool}"}
+            return 400, {"error": "masters must be {app?: bool, echo?: bool}"}
         if c is not None and not (isinstance(c, dict) and all(
                 k in CAT_IDS and isinstance(v, dict) and all(ch in CHANNELS and isinstance(x, bool) for ch, x in v.items())
                 for k, v in c.items())):
-            return 400, {"error": "categories must be {<category>: {app?: bool}}"}
+            return 400, {"error": "categories must be {<category>: {app?: bool, echo?: bool}}"}
         with self.lock:
             self.s.setdefault("masters", {}).update(m or {})
             for k, v in (c or {}).items(): self.s.setdefault("categories", {}).setdefault(k, {}).update(v)
@@ -1040,7 +1128,7 @@ class Notify:
         return 200, self.settings()
 
     def wants(self, cat):
-        """-> {"app": bool} after the master switch."""
+        """-> {"app": bool, "echo": bool} after master switches."""
         s = self.settings()
         row = next(x for x in s["categories"] if x["id"] == cat)
         return {ch: s["masters"][ch] and row[ch] for ch in CHANNELS}
@@ -1107,6 +1195,24 @@ class Notify:
                 self.push.notify(nid, title, clipped_body, fcm_extra)
                 res["app"] = "queued"
         else: res["app"] = "off"
+
+        if w.get("echo"):
+            if self.echo is None or not self.echo.is_configured():
+                res["echo"] = "not configured"
+            elif not self.echo.is_ready():
+                res["echo"] = "not pinned"
+            else:
+                spoken = _format_echo_notification(title, body)
+                e_code, e_res = self.echo.announce(spoken, display_text=title, force=False, urgent=False)
+                if e_code == 200 and e_res.get("skipped"):
+                    res["echo"] = f"skipped:{e_res.get('reason') or 'gated'}"
+                elif e_code == 200:
+                    res["echo"] = "sent"
+                else:
+                    res["echo"] = "error"
+                    res["echo_error"] = e_res.get("error") or f"HTTP {e_code}"
+        else:
+            res["echo"] = "off"
         return 200, res
 
     def live_kick(self, why=""):
@@ -1139,14 +1245,26 @@ class Notify:
             r = self.push.send_all({"kind": "notify", "id": "test-" + secrets.token_hex(6), "cat": "other",
                                     "title": "Test notification", "body": f"Push from {host} works."}, True, 300)
             return 200, {"ok": any(x["ok"] for x in r), "sent": sum(x["ok"] for x in r), "results": r}
-        return 400, {"error": "channel must be app"}
+        if channel == "echo":
+            if self.echo is None or not self.echo.is_configured():
+                return 503, {"error": "Echo bridge is not configured on the laptop"}
+            return self.echo.announce(f"Test announcement from {host} works.", force=True)
+        return 400, {"error": "channel must be app or echo"}
 
-    # ---- rootd events: the app gets the usual push
+    # ---- rootd events: the app gets the usual push; Echo announces pending approvals if enabled
     def on_root_event(self, t, r):
         st = r.get("status")
         cat = "root" if t == "request" and st == "pending" else "results" if t == "update" and st == "done" else None
-        w = self.wants(cat) if cat else {"app": True}      # dismissals always go to the app
+        w = self.wants(cat) if cat else {"app": True, "echo": False}      # dismissals always go to the app
         if w["app"] and self.push.configured(): self.push.on_root_event(t, r)
+        if cat == "root" and w.get("echo") and self.echo is not None and self.echo.is_ready():
+            reason = clip(str(r.get("reason") or "approval requested"), 140)
+            msg = f"Root approval waiting on your phone: {reason}."
+            threading.Thread(
+                target=lambda: self.echo.announce(msg, display_text="Root approval needed", force=False, urgent=False),
+                name="pcapi-echo-root",
+                daemon=True,
+            ).start()
 
 
 # ---------------------------------------------------------------- webhooks (Radarr, Sonarr, Seerr -> categories)
@@ -9882,7 +10000,54 @@ def _gdrive_offload_manager():
     return gdrive_offload.get_manager(notify_fn=notify_fn)
 
 
+def projector_set_volume(body):
+    """Set projector media volume (0..100): tries active Jellyfin TV session first, falls back to ADB media volume."""
+    if not isinstance(body, dict):
+        return 400, {"ok": False, "error": "invalid request body"}
+    raw = body.get("volume", body.get("level"))
+    try:
+        vol = int(round(float(raw)))
+    except (TypeError, ValueError):
+        return 400, {"ok": False, "error": "volume (0..100) is required"}
+    vol = max(0, min(100, vol))
+
+    jf_code, jf_res = jellyfin_tv_command({"command": "SetVolume", "volume": vol})
+    if jf_code == 200:
+        return 200, {**(jf_res if isinstance(jf_res, dict) else {}), "ok": True, "volume": vol, "transport": "jellyfin"}
+
+    # Fallback: Android TV media stream 3 volume (0..15) via ADB
+    proj = _projector_controller()
+    st = proj._settings()
+    ip = proj.resolve_ip(st, persist=False)
+    target = f"{ip}:{st['adb_port']}"
+    adb_path = st["adb_path"]
+    adb_step = max(0, min(15, int(round(vol * 15 / 100.0))))
+    ok, msg = proj._adb_connect(target, adb_path=adb_path)
+    if ok:
+        try:
+            env = dict(os.environ, ADB_MDNS_OPENSCREEN="0")
+            p = proj._subprocess_run(
+                [adb_path, "-s", target, "shell", "cmd", "media_session", "volume", "--stream", "3", "--set", str(adb_step)],
+                capture_output=True, text=True, timeout=6, env=env,
+            )
+            if p.returncode == 0:
+                return 200, {"ok": True, "volume": vol, "android_step": adb_step, "transport": "adb"}
+        except Exception as e:
+            msg = str(e)
+    return 502, {
+        "ok": False,
+        "volume": vol,
+        "error": clip(f"Volume update failed (Jellyfin: {jf_res.get('error') if isinstance(jf_res, dict) else jf_code}; ADB: {msg})", 240),
+    }
+
+
 def route_round4_get(path, qs):
+    if path == "/api/scenes":
+        return 200, _scene_runner().list_scenes()
+    if path == "/api/echo/status":
+        return 200, _echo_bridge().status()
+    if path == "/api/presence":
+        return 200, _presence_engine().status()
     if path == "/api/space":
         scope = (qs.get("scope") or ["watched"])[0]
         refresh = (qs.get("refresh") or [""])[0] in ("1", "true", "yes")
@@ -9985,6 +10150,47 @@ def route_round4_get(path, qs):
 
 
 def route_round4_post(path, b):
+    m = re.fullmatch(r"/api/scenes/([A-Za-z0-9_-]{1,64})", path)
+    if m:
+        return _scene_runner().run(m.group(1), b)
+    if path == "/api/echo/speak":
+        return _echo_bridge().speak(
+            b.get("text"),
+            force=bool(b.get("force", False)),
+            urgent=bool(b.get("urgent", False)),
+            serial=b.get("serial"),
+        )
+    if path == "/api/echo/announce":
+        return _echo_bridge().announce(
+            b.get("text"),
+            display_text=b.get("display_text"),
+            force=bool(b.get("force", False)),
+            urgent=bool(b.get("urgent", False)),
+            serial=b.get("serial"),
+        )
+    if path == "/api/echo/command":
+        return _echo_bridge().text_command(
+            b.get("phrase") or b.get("text") or b.get("command"),
+            force=bool(b.get("force", True)),
+            urgent=bool(b.get("urgent", False)),
+            serial=b.get("serial"),
+        )
+    if path == "/api/echo/dnd":
+        return _echo_bridge().set_dnd(b.get("enabled"), serial=b.get("serial"))
+    if path == "/api/echo/light":
+        return _echo_bridge().light_control(
+            b.get("action"),
+            brightness=b.get("brightness"),
+            color_temp=b.get("color_temp"),
+            light_name=b.get("light_name"),
+            serial=b.get("serial"),
+        )
+    if path == "/api/echo/config":
+        return _echo_bridge().save_config(b)
+    if path == "/api/presence/hint":
+        return _presence_engine().handle_hint(b)
+    if path == "/api/projector/volume":
+        return projector_set_volume(b)
     if path == "/api/space/free":
         return _space_module().free_space(b)
     if path == "/api/space/offload":
@@ -11558,9 +11764,12 @@ class Server(ThreadingHTTPServer):
 
 
 def main():
-    global HUB, PUSH, NOTIFY, DOWNLOADS, WATCHER, VPN, USAGE_ALERTS, T3_OAUTH_WATCHER, KEYRING, CHAT
+    global HUB, PUSH, NOTIFY, DOWNLOADS, WATCHER, VPN, USAGE_ALERTS, T3_OAUTH_WATCHER, KEYRING, CHAT, ECHO, PRESENCE, SCENES
     PUSH = Push()
-    NOTIFY = Notify(PUSH)
+    PRESENCE = _presence_engine().start()
+    ECHO = _echo_bridge()
+    NOTIFY = Notify(PUSH, echo=ECHO)
+    SCENES = _scene_runner()
     CHAT = chat_mod.ChatManager(notify=NOTIFY, watch_t3_events=True)
     DOWNLOADS = Downloads()
     VPN = VpnManager(NOTIFY, qbt=DOWNLOADS).start()
@@ -11603,6 +11812,10 @@ def main():
             PROJECTOR_REMOTE.stop(timeout=2.0)
         if SCHEDULER is not None:
             SCHEDULER.stop(timeout=2.0)
+        if PRESENCE is not None:
+            PRESENCE.stop(timeout=2.0)
+        if ECHO is not None:
+            ECHO.stop(timeout=2.0)
         srv.server_close()
 
 

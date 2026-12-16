@@ -1,0 +1,18 @@
+[Unit]
+Description=PC Control local Matter-over-WiFi bridge (eno1, calls pc-api on 127.0.0.1:1990)
+After=network-online.target pc-api.service
+Wants=pc-api.service
+
+[Service]
+WorkingDirectory=%h/remote-pc/matter-bridge
+ExecStart=/usr/bin/node %h/remote-pc/matter-bridge/index.mjs
+Environment=MATTER_INTERFACE=eno1
+Environment=MATTER_PORT=5540
+Environment=PCAPI_BASE_URL=http://127.0.0.1:1990
+Restart=always
+RestartSec=3
+Nice=0
+OOMScoreAdjust=100
+
+[Install]
+WantedBy=default.target

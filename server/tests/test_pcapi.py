@@ -222,14 +222,19 @@ class RouterTests(unittest.TestCase):
 
     def test_defaults_match_app_only_behaviour(self):
         s = self.n.settings()
-        self.assertEqual(s["masters"], {"app": True})
+        self.assertEqual(s["masters"], {"app": True, "echo": False})
         d = {c["id"]: c["app"] for c in s["categories"]}
+        d_echo = {c["id"]: c["echo"] for c in s["categories"]}
         for cat in ("cats", "grabbed", "available", "qwen_done"):
             self.assertFalse(d[cat], cat)
         for cat in ("problems", "system", "root", "results", "other"):
             self.assertTrue(d[cat], cat)
+        for cat, enabled in d_echo.items():
+            self.assertFalse(enabled, f"echo should default off for {cat}")
         self.assertNotIn("telegram", s["channels"])
         self.assertTrue(s["channels"]["app"]["configured"])
+        self.assertIn("echo", s["channels"])
+        self.assertFalse(s["channels"]["echo"]["configured"])
 
     def test_ignores_legacy_telegram_keys_in_persisted_json(self):
         with open(os.path.join(self.data, "notify-settings.json"), "w") as f:
@@ -242,9 +247,9 @@ class RouterTests(unittest.TestCase):
             }, f)
         n = pcapi.Notify(self.push, data_dir=self.data)
         s = n.settings()
-        self.assertEqual(s["masters"], {"app": True})
-        self.assertEqual(n.wants("system"), {"app": False})
-        self.assertEqual(n.wants("cats"), {"app": True})
+        self.assertEqual(s["masters"], {"app": True, "echo": False})
+        self.assertEqual(n.wants("system"), {"app": False, "echo": False})
+        self.assertEqual(n.wants("cats"), {"app": True, "echo": False})
 
     def test_routes_per_category_and_masters(self):
         code, r = self.n.send("system", "Backup failed", "disk full")
@@ -261,8 +266,8 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(self.n.send("problems", "x")[1]["app"], "off")
         # persisted
         n2 = pcapi.Notify(self.push, data_dir=self.data)
-        self.assertEqual(n2.wants("system"), {"app": False})
-        self.assertEqual(n2.wants("cats"), {"app": False})
+        self.assertEqual(n2.wants("system"), {"app": False, "echo": False})
+        self.assertEqual(n2.wants("cats"), {"app": False, "echo": False})
 
     def test_validation(self):
         self.assertEqual(self.n.update({"categories": {"nope": {"app": True}}})[0], 400)

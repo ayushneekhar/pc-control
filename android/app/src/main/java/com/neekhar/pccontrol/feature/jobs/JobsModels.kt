@@ -4,7 +4,12 @@ import androidx.compose.runtime.Immutable
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
+import java.net.URLEncoder
+import java.time.LocalDate
 import java.time.OffsetDateTime
+import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
+import java.util.Locale
 import kotlin.math.roundToInt
 
 /*
@@ -14,6 +19,56 @@ import kotlin.math.roundToInt
  * defaults, so every scalar the engine may leave empty is nullable here and exposed through
  * non-null convenience getters. `score_breakdown` and `comp_floor` are heterogeneous and ignored.
  */
+
+/** Known Jobs profile ids (`?profile=` on every `/pc/api/jobs` endpoint). */
+object JobsProfileIds {
+    const val AYUSH = "ayush"
+    const val AMRITA = "amrita"
+    const val DEFAULT = AYUSH
+    val KNOWN: Set<String> = setOf(AYUSH, AMRITA)
+
+    /** Lower-cased known id, or null for blank / unknown values. */
+    fun normalize(raw: String?): String? = raw?.trim()?.lowercase()?.takeIf { it in KNOWN }
+}
+
+/** Engine kind of a profile: `swe` (Ayush) or `law` (Amrita). */
+object JobsProfileKind {
+    const val SWE = "swe"
+    const val LAW = "law"
+}
+
+/** One entry of `GET /pc/api/jobs/profiles`. */
+@Immutable
+@Serializable
+data class JobsProfile(
+    val id: String = JobsProfileIds.DEFAULT,
+    val label: String? = null,
+    val subtitle: String? = null,
+    val kind: String? = null,
+    val available: Boolean? = null,
+    val total: Int? = null,
+    @SerialName("top_matches") val topMatches: Int? = null,
+    val poll: JobsPollState? = null,
+    val error: String? = null,
+) {
+    val isLaw: Boolean
+        get() = kind?.trim()?.lowercase()?.let { it == JobsProfileKind.LAW } ?: (id == JobsProfileIds.AMRITA)
+    val displayLabel: String
+        get() = label?.takeIf { it.isNotBlank() } ?: id.replaceFirstChar { it.titlecase(Locale.ROOT) }
+}
+
+@Immutable
+@Serializable
+data class JobsProfilesResponse(
+    @SerialName("default") val defaultId: String? = null,
+    val profiles: List<JobsProfile>? = null,
+)
+
+/** Used until (or if) `GET /pc/api/jobs/profiles` answers, e.g. on an older server. */
+val FallbackJobsProfiles: List<JobsProfile> = listOf(
+    JobsProfile(id = JobsProfileIds.AYUSH, label = "Ayush", subtitle = "SWE · ₹80L+ TC", kind = JobsProfileKind.SWE),
+    JobsProfile(id = JobsProfileIds.AMRITA, label = "Amrita", subtitle = "Law · Intern & Fresher", kind = JobsProfileKind.LAW),
+)
 
 /** API-level status vocabulary, in pipeline order. */
 enum class JobStatus(val wire: String, val label: String) {
@@ -84,6 +139,17 @@ data class JobSummary(
     @SerialName("discovered_at") val discoveredAt: String? = null,
     @SerialName("updated_at") val updatedAt: String? = null,
     @SerialName("applied_at") val appliedAt: String? = null,
+    // Law-profile fields (null / [] on SWE jobs; absent on older servers).
+    @SerialName("firm_tier") val firmTier: String? = null,
+    @SerialName("opportunity_type") val opportunityType: String? = null,
+    @SerialName("source_type") val sourceType: String? = null,
+    @SerialName("source_name") val sourceName: String? = null,
+    @SerialName("practice_areas") val practiceAreas: List<String>? = null,
+    @SerialName("application_deadline") val applicationDeadline: String? = null,
+    @SerialName("contact_email") val contactEmail: String? = null,
+    @SerialName("prior_relationship") val priorRelationship: String? = null,
+    @SerialName("stipend_display") val stipendDisplay: String? = null,
+    @SerialName("target_months") val targetMonths: List<String>? = null,
 ) {
     val displayCompany: String
         get() = companyName?.takeIf { it.isNotBlank() } ?: companyDomain?.takeIf { it.isNotBlank() } ?: "Unknown company"
@@ -100,6 +166,21 @@ data class JobSummary(
     val remoteLabel: String? get() = remoteTypeLabel(remoteType)
     val isRemote: Boolean get() = remoteType?.lowercase()?.startsWith("remote") == true
     val apply: String? get() = applyUrl?.trim()?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+
+    val firmTierLabel: String? get() = firmTierLabelFor(firmTier)
+    val opportunityLabel: String? get() = opportunityTypeLabel(opportunityType)
+    val isFirmPortal: Boolean get() = sourceType?.trim()?.lowercase() == LawSourceType.FIRM_PORTAL
+    val sourceLabel: String?
+        get() = sourceName?.trim()?.takeIf { it.isNotEmpty() } ?: sourceTypeLabel(sourceType)
+    val practices: List<String> get() = practiceAreas.orEmpty().map { it.trim() }.filter { it.isNotEmpty() }
+    val months: List<String> get() = targetMonths.orEmpty().map { it.trim() }.filter { it.isNotEmpty() }
+    val email: String? get() = contactEmail?.trim()?.takeIf { it.contains('@') && !it.contains(' ') }
+    val priorRelation: String? get() = priorRelationship?.trim()?.takeIf { it.isNotEmpty() }
+    val deadline: String? get() = applicationDeadline?.trim()?.takeIf { it.isNotEmpty() }
+
+    /** Stipend / A0 text for law roles, falling back to the generic salary line. */
+    val stipendText: String?
+        get() = stipendDisplay?.trim()?.takeIf { it.isNotEmpty() } ?: salaryDisplay?.trim()?.takeIf { it.isNotEmpty() }
 }
 
 @Immutable
@@ -112,6 +193,8 @@ data class JobsListResponse(
     val limit: Int? = null,
     val offset: Int? = null,
     val sort: String? = null,
+    val profile: String? = null,
+    val kind: String? = null,
 )
 
 @Immutable
@@ -140,6 +223,12 @@ data class JobsStats(
     @SerialName("active_companies") val activeCompanies: Int? = null,
     @SerialName("blocked_companies") val blockedCompanies: Int? = null,
     val poll: JobsPollState? = null,
+    val profile: String? = null,
+    val kind: String? = null,
+    @SerialName("by_firm_tier") val byFirmTier: Map<String, Int>? = null,
+    @SerialName("by_opportunity_type") val byOpportunityType: Map<String, Int>? = null,
+    @SerialName("by_source_type") val bySourceType: Map<String, Int>? = null,
+    @SerialName("profile_meta") val profileMeta: JsonObject? = null,
 )
 
 @Immutable
@@ -242,9 +331,52 @@ data class JobsSseEvent(
     val type: String? = null,
     val poll: JobsPollState? = null,
     @SerialName("job_id") val jobId: Long? = null,
-)
+    val profile: String? = null,
+    /** Only on `snapshot`: every loaded profile's poll state keyed by profile id. */
+    val polls: Map<String, JobsPollState>? = null,
+) {
+    /** Profile this event belongs to; missing means the default profile. */
+    val profileId: String get() = profile?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: JobsProfileIds.DEFAULT
+}
 
-/** Filter chips on the Jobs list. */
+/** Wire values of the law-only list filters. */
+object LawFirmTier {
+    const val TIER1 = "tier1"
+    const val TIER2 = "tier2"
+    const val BOUTIQUE = "boutique"
+    const val INHOUSE = "inhouse"
+    val ALL: List<String> = listOf(TIER1, TIER2, BOUTIQUE, INHOUSE)
+}
+
+object LawOpportunityType {
+    const val ASSESSMENT = "assessment_internship"
+    const val INTERNSHIP = "internship"
+    const val FRESHER = "fresher"
+    const val INHOUSE = "inhouse"
+    val ALL: List<String> = listOf(ASSESSMENT, INTERNSHIP, FRESHER, INHOUSE)
+}
+
+object LawSourceType {
+    const val LIVE_POSTING = "live_posting"
+    const val FIRM_PORTAL = "firm_portal"
+}
+
+/** City filter values accepted by the server for the law profile. */
+object LawCity {
+    val ALL: List<Pair<String, String>> = listOf(
+        "bengaluru" to "Bengaluru",
+        "mumbai" to "Mumbai",
+        "pune" to "Pune",
+        "delhi ncr" to "Delhi NCR",
+        "remote" to "Remote",
+    )
+}
+
+/**
+ * Filter chips on the Jobs list. [profile] is part of the filters so a response for another
+ * profile is dropped like any other stale response. SWE-only: [compAligned], [remote],
+ * [bengaluru]. Law-only: [sourceType] (null = all), [opportunityTypes], [firmTiers], [lawCity].
+ */
 @Immutable
 data class JobsFilters(
     val compAligned: Boolean = true,
@@ -252,11 +384,36 @@ data class JobsFilters(
     val bengaluru: Boolean = false,
     val saved: Boolean = false,
     val applied: Boolean = false,
-)
+    val profile: String = JobsProfileIds.DEFAULT,
+    val sourceType: String? = null,
+    val opportunityTypes: Set<String> = emptySet(),
+    val firmTiers: Set<String> = emptySet(),
+    val lawCity: String? = null,
+) {
+    val hasLawFilters: Boolean
+        get() = sourceType != null || opportunityTypes.isNotEmpty() || firmTiers.isNotEmpty() || lawCity != null
+
+    /** True when any chip beyond the profile defaults narrows the list. */
+    val isNarrowed: Boolean get() = remote || bengaluru || saved || applied || hasLawFilters
+
+    companion object {
+        /** Default filters for a profile: SWE keeps the comp floor on; law turns it off. */
+        fun defaultsFor(profile: String, isLaw: Boolean): JobsFilters =
+            if (isLaw) JobsFilters(compAligned = false, profile = profile) else JobsFilters(profile = profile)
+    }
+}
+
+/** Appends `profile=<id>` to [path] (keeps an existing `profile=` untouched). */
+fun withProfileParam(path: String, profile: String): String {
+    if (Regex("""[?&]profile=""").containsMatchIn(path)) return path
+    val sep = if (path.contains('?')) "&" else "?"
+    return path + sep + "profile=" + URLEncoder.encode(profile, "UTF-8")
+}
 
 /** Builds the `GET /pc/api/jobs` path for [filters]. Pure so it is unit-testable. */
 fun buildJobsListPath(filters: JobsFilters, limit: Int = 100): String {
     val params = buildList {
+        add("profile=${URLEncoder.encode(filters.profile, "UTF-8")}")
         add("comp_aligned=${filters.compAligned}")
         add("dedupe=true")
         add("sort=score")
@@ -268,8 +425,68 @@ fun buildJobsListPath(filters: JobsFilters, limit: Int = 100): String {
             if (filters.applied) add(JobStatus.Applied.wire)
         }
         if (statuses.isNotEmpty()) add("status=${statuses.joinToString(",")}")
+        filters.sourceType?.let { add("source_type=$it") }
+        if (filters.opportunityTypes.isNotEmpty()) {
+            add("opportunity_type=" + LawOpportunityType.ALL.filter { it in filters.opportunityTypes }.joinToString(","))
+        }
+        if (filters.firmTiers.isNotEmpty()) {
+            add("firm_tier=" + LawFirmTier.ALL.filter { it in filters.firmTiers }.joinToString(","))
+        }
+        val lawCity = filters.lawCity
+        if (lawCity != null && !filters.bengaluru) {
+            add("city=" + URLEncoder.encode(lawCity, "UTF-8").replace("+", "%20"))
+        }
     }
     return "/pc/api/jobs?" + params.joinToString("&")
+}
+
+fun firmTierLabelFor(raw: String?): String? = when (raw?.trim()?.lowercase()) {
+    LawFirmTier.TIER1 -> "Tier 1"
+    LawFirmTier.TIER2 -> "Tier 2"
+    LawFirmTier.BOUTIQUE -> "Boutique"
+    LawFirmTier.INHOUSE -> "In-House"
+    else -> null
+}
+
+fun opportunityTypeLabel(raw: String?): String? = when (raw?.trim()?.lowercase()) {
+    LawOpportunityType.ASSESSMENT -> "Assessment"
+    LawOpportunityType.INTERNSHIP -> "Internship"
+    LawOpportunityType.FRESHER -> "Fresher"
+    LawOpportunityType.INHOUSE -> "In-House"
+    else -> null
+}
+
+fun sourceTypeLabel(raw: String?): String? = when (raw?.trim()?.lowercase()) {
+    LawSourceType.LIVE_POSTING -> "Live posting"
+    LawSourceType.FIRM_PORTAL -> "Firm portal"
+    else -> null
+}
+
+/** How close an application deadline is: drives the pill tone. */
+enum class DeadlineUrgency { Passed, Soon, Later }
+
+@Immutable
+data class DeadlineInfo(val label: String, val urgency: DeadlineUrgency)
+
+private val DEADLINE_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("d MMM yyyy", Locale.ENGLISH)
+
+/**
+ * Formats an ISO date (`2027-01-15`, optionally with a time part) as "Apply by 15 Jan 2027".
+ * Within 7 days is [DeadlineUrgency.Soon]; before [today] is [DeadlineUrgency.Passed]. Unparseable
+ * values are shown verbatim.
+ */
+fun deadlineInfo(raw: String?, today: LocalDate = LocalDate.now()): DeadlineInfo? {
+    val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val date = runCatching { LocalDate.parse(trimmed.take(10)) }.getOrNull()
+        ?: return DeadlineInfo("Apply by $trimmed", DeadlineUrgency.Later)
+    val days = ChronoUnit.DAYS.between(today, date)
+    val formatted = date.format(DEADLINE_FORMAT)
+    return when {
+        days < 0 -> DeadlineInfo("Closed $formatted", DeadlineUrgency.Passed)
+        days == 0L -> DeadlineInfo("Closes today", DeadlineUrgency.Soon)
+        days <= 7 -> DeadlineInfo("Apply by $formatted · ${days}d left", DeadlineUrgency.Soon)
+        else -> DeadlineInfo("Apply by $formatted", DeadlineUrgency.Later)
+    }
 }
 
 fun remoteTypeLabel(raw: String?): String? = when (raw?.trim()?.lowercase()) {

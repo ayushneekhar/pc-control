@@ -3,6 +3,7 @@ package com.neekhar.pccontrol.feature.jobs
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import androidx.compose.foundation.background
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -32,10 +34,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.CalendarToday
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudSync
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Error
+import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
@@ -56,6 +61,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -94,8 +100,11 @@ import com.neekhar.pccontrol.core.ui.PcMeter
 import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcScaffold
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
+import com.neekhar.pccontrol.core.ui.PcSegmentOption
+import com.neekhar.pccontrol.core.ui.PcSegmentedControl
 import com.neekhar.pccontrol.core.ui.PcTone
 import com.neekhar.pccontrol.core.ui.PcTwoPaneLayout
+import com.neekhar.pccontrol.core.ui.pcDesktopSegmentedWidth
 import com.neekhar.pccontrol.core.ui.pcHorizontalWheelScroll
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 import com.neekhar.pccontrol.feature.home.PcFormatters
@@ -115,6 +124,7 @@ fun JobsScreen(
     onBack: () -> Unit,
     onOpenExternalUrl: (String) -> Unit,
     modifier: Modifier = Modifier,
+    initialProfile: String? = null,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val colors = PcTheme.colors
@@ -130,6 +140,16 @@ fun JobsScreen(
     LifecycleResumeEffect(viewModel) {
         viewModel.onResume()
         onPauseOrDispose { viewModel.onPause() }
+    }
+
+    // Apply the route / deep-link profile once per route value; a later manual switch survives
+    // configuration changes because this flag is saved with the back-stack entry.
+    var initialProfileApplied by rememberSaveable(initialProfile) { mutableStateOf(false) }
+    LaunchedEffect(viewModel, initialProfile) {
+        if (!initialProfileApplied) {
+            viewModel.applyInitialProfile(initialProfile)
+            initialProfileApplied = true
+        }
     }
 
     LaunchedEffect(viewModel, context) {
@@ -171,13 +191,19 @@ fun JobsScreen(
     }
 
     val stats = state.stats
+    val isLaw = state.isLaw
     val lastPollSec = parseIsoEpochSeconds(stats?.lastPollAt)
     val statusText = when {
-        state.isPolling -> "Polling ATS…"
-        state.unavailable -> "Job engine unavailable"
+        state.isPolling -> if (isLaw) "Polling law sources…" else "Polling ATS…"
+        state.unavailable -> if (isLaw) "Law engine not running" else "Job engine unavailable"
         state.listError != null && state.jobs.isEmpty() -> "Offline"
         stats != null -> buildString {
-            append("${stats.compAligned ?: 0} comp-aligned")
+            if (isLaw) {
+                val total = stats.total ?: 0
+                append("$total ${if (total == 1) "role" else "roles"}")
+            } else {
+                append("${stats.compAligned ?: 0} comp-aligned")
+            }
             if (lastPollSec != null) {
                 append(" · last polled ")
                 append(PcFormatters.formatSeenAgo(lastPollSec, nowSeconds = nowMs / 1000.0))
@@ -197,6 +223,16 @@ fun JobsScreen(
         if (url != null) onOpenExternalUrl(url) else viewModel.reportMessage("No apply link for this job", isError = true)
     }
 
+    val copyEmail: (String) -> Unit = { email ->
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        if (cm != null) {
+            cm.setPrimaryClip(ClipData.newPlainText("HR email", email))
+            viewModel.reportMessage("Copied $email")
+        } else {
+            viewModel.reportMessage("Couldn't copy the email", isError = true)
+        }
+    }
+
     val detailContent: @Composable (Boolean) -> Unit = { embedded ->
         val summary = state.selectedSummary
         if (summary != null) {
@@ -208,6 +244,8 @@ fun JobsScreen(
                 busyAction = state.busyAction,
                 inlineToast = if (embedded) null else toast,
                 embeddedInPane = embedded,
+                isLaw = isLaw,
+                onCopyEmail = copyEmail,
                 onOpenApply = { openApply(summary) },
                 onTailor = { viewModel.tailorPdf(summary) },
                 onOpenPdf = { share -> viewModel.openLatestPdf(share) },
@@ -271,7 +309,7 @@ fun JobsScreen(
             } else {
                 PcIconButton(
                     icon = Icons.Rounded.CloudSync,
-                    contentDescription = "Poll ATS for new jobs",
+                    contentDescription = if (isLaw) "Poll law sources for new roles" else "Poll ATS for new jobs",
                     tint = colors.textDim,
                     onClick = viewModel::startPoll,
                 )
@@ -287,14 +325,33 @@ fun JobsScreen(
             }
         },
         headerBottom = {
-            JobsFilterRow(
-                filters = state.filters,
-                onToggleCompAligned = viewModel::toggleCompAligned,
-                onToggleRemote = viewModel::toggleRemote,
-                onToggleBengaluru = viewModel::toggleBengaluru,
-                onToggleSaved = viewModel::toggleSaved,
-                onToggleApplied = viewModel::toggleApplied,
-            )
+            Column(modifier = Modifier.fillMaxWidth()) {
+                JobsProfileSwitcher(
+                    profiles = state.profiles,
+                    selected = state.profileId,
+                    onSelect = viewModel::selectProfile,
+                )
+                if (isLaw) {
+                    LawFilterRow(
+                        filters = state.filters,
+                        onSetSourceType = viewModel::setSourceType,
+                        onToggleOpportunityType = viewModel::toggleOpportunityType,
+                        onToggleFirmTier = viewModel::toggleFirmTier,
+                        onToggleCity = viewModel::toggleLawCity,
+                        onToggleSaved = viewModel::toggleSaved,
+                        onToggleApplied = viewModel::toggleApplied,
+                    )
+                } else {
+                    JobsFilterRow(
+                        filters = state.filters,
+                        onToggleCompAligned = viewModel::toggleCompAligned,
+                        onToggleRemote = viewModel::toggleRemote,
+                        onToggleBengaluru = viewModel::toggleBengaluru,
+                        onToggleSaved = viewModel::toggleSaved,
+                        onToggleApplied = viewModel::toggleApplied,
+                    )
+                }
+            }
         },
     ) { innerPadding ->
         val topPad = innerPadding.calculateTopPadding()
@@ -325,10 +382,14 @@ fun JobsScreen(
                         onSelect = viewModel::select,
                         onRetry = { viewModel.refresh() },
                         onClearFilters = {
-                            if (state.filters.remote) viewModel.toggleRemote()
-                            if (state.filters.bengaluru) viewModel.toggleBengaluru()
-                            if (state.filters.saved) viewModel.toggleSaved()
-                            if (state.filters.applied) viewModel.toggleApplied()
+                            if (isLaw) {
+                                viewModel.clearFilters()
+                            } else {
+                                if (state.filters.remote) viewModel.toggleRemote()
+                                if (state.filters.bengaluru) viewModel.toggleBengaluru()
+                                if (state.filters.saved) viewModel.toggleSaved()
+                                if (state.filters.applied) viewModel.toggleApplied()
+                            }
                         },
                     )
                 }
@@ -365,8 +426,12 @@ fun JobsScreen(
                                 ) {
                                     PcEmptyState(
                                         icon = Icons.Rounded.Work,
-                                        title = "Select a job",
-                                        body = "Pick a role on the left to see its fit breakdown, salary and JD. Use j / k to move.",
+                                        title = if (isLaw) "Select a role" else "Select a job",
+                                        body = if (isLaw) {
+                                            "Pick a role on the left to see its fit breakdown, stipend, deadline and contact. Use j / k to move."
+                                        } else {
+                                            "Pick a role on the left to see its fit breakdown, salary and JD. Use j / k to move."
+                                        },
                                     )
                                 }
                             }
@@ -412,8 +477,12 @@ fun JobsScreen(
         val domain = blockTarget.companyDomain?.takeIf { it.isNotBlank() } ?: blockTarget.displayCompany
         PcConfirmDialog(
             title = "Block ${blockTarget.displayCompany}?",
-            message = "Every open job at $domain will be skipped and the company is left out of future polls. Nothing is sent to the company.",
-            confirmLabel = "Block company",
+            message = if (isLaw) {
+                "Every open role at $domain will be skipped and the firm is left out of future polls. Nothing is sent to the firm."
+            } else {
+                "Every open job at $domain will be skipped and the company is left out of future polls. Nothing is sent to the company."
+            },
+            confirmLabel = if (isLaw) "Block firm" else "Block company",
             confirmVariant = PcButtonVariant.Danger,
             confirmBusy = state.busyAction == JobsBusy.BLOCK,
             onConfirm = {
@@ -423,6 +492,113 @@ fun JobsScreen(
             onDismiss = { pendingBlock = null },
         )
     }
+}
+
+@Composable
+private fun JobsProfileSwitcher(
+    profiles: List<JobsProfile>,
+    selected: String,
+    onSelect: (String) -> Unit,
+) {
+    val options = remember(profiles) {
+        profiles.map { PcSegmentOption(id = it.id, label = it.displayLabel) }
+    }
+    PcSegmentedControl(
+        options = options,
+        selected = selected,
+        onSelect = onSelect,
+        modifier = Modifier
+            .padding(
+                start = PcDimens.ScreenPad,
+                end = PcDimens.ScreenPad,
+                top = 8.dp,
+                bottom = 2.dp,
+            )
+            .pcDesktopSegmentedWidth(480.dp),
+    )
+}
+
+/** Law filters: Source (single) · Opportunity type · Firm tier · City (single) · Status. */
+@Composable
+private fun LawFilterRow(
+    filters: JobsFilters,
+    onSetSourceType: (String?) -> Unit,
+    onToggleOpportunityType: (String) -> Unit,
+    onToggleFirmTier: (String) -> Unit,
+    onToggleCity: (String) -> Unit,
+    onToggleSaved: () -> Unit,
+    onToggleApplied: () -> Unit,
+) {
+    val rowState = rememberLazyListState()
+    LazyRow(
+        state = rowState,
+        modifier = Modifier
+            .fillMaxWidth()
+            .pcHorizontalWheelScroll(rowState),
+        contentPadding = PaddingValues(horizontal = PcDimens.ScreenPad - 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        item(key = "src_all") {
+            PcFilterChip(label = "All", selected = filters.sourceType == null, onClick = { onSetSourceType(null) })
+        }
+        item(key = "src_live") {
+            PcFilterChip(
+                label = "Live",
+                selected = filters.sourceType == LawSourceType.LIVE_POSTING,
+                onClick = { onSetSourceType(LawSourceType.LIVE_POSTING) },
+            )
+        }
+        item(key = "src_portal") {
+            PcFilterChip(
+                label = "Portals",
+                selected = filters.sourceType == LawSourceType.FIRM_PORTAL,
+                onClick = { onSetSourceType(LawSourceType.FIRM_PORTAL) },
+            )
+        }
+        item(key = "div_opp") { FilterGroupDivider() }
+        items(count = LawOpportunityType.ALL.size, key = { "opp_${LawOpportunityType.ALL[it]}" }) { idx ->
+            val value = LawOpportunityType.ALL[idx]
+            PcFilterChip(
+                label = opportunityTypeLabel(value) ?: value,
+                selected = value in filters.opportunityTypes,
+                onClick = { onToggleOpportunityType(value) },
+            )
+        }
+        item(key = "div_tier") { FilterGroupDivider() }
+        items(count = LawFirmTier.ALL.size, key = { "tier_${LawFirmTier.ALL[it]}" }) { idx ->
+            val value = LawFirmTier.ALL[idx]
+            PcFilterChip(
+                label = firmTierLabelFor(value) ?: value,
+                selected = value in filters.firmTiers,
+                onClick = { onToggleFirmTier(value) },
+            )
+        }
+        item(key = "div_city") { FilterGroupDivider() }
+        items(count = LawCity.ALL.size, key = { "city_${LawCity.ALL[it].first}" }) { idx ->
+            val (value, label) = LawCity.ALL[idx]
+            PcFilterChip(
+                label = label,
+                selected = filters.lawCity == value,
+                onClick = { onToggleCity(value) },
+            )
+        }
+        item(key = "div_status") { FilterGroupDivider() }
+        item(key = "saved") { PcFilterChip(label = "Saved", selected = filters.saved, onClick = onToggleSaved) }
+        item(key = "applied") { PcFilterChip(label = "Applied", selected = filters.applied, onClick = onToggleApplied) }
+    }
+}
+
+@Composable
+private fun FilterGroupDivider() {
+    val colors = PcTheme.colors
+    Box(
+        modifier = Modifier
+            .padding(horizontal = 6.dp)
+            .width(1.dp)
+            .height(20.dp)
+            .background(colors.hairline),
+    )
 }
 
 @Composable
@@ -474,6 +650,12 @@ private fun JobsList(
             Column(verticalArrangement = Arrangement.spacedBy(PcDimens.Space2)) {
                 val listError = state.listError
                 when {
+                    state.unavailable && state.isLaw -> PcEmptyState(
+                        icon = Icons.Rounded.Work,
+                        title = "${state.activeProfile.displayLabel}'s law engine isn't running yet",
+                        body = "It switches on by itself once the law job-search engine is set up on the laptop.",
+                        action = { PcButton(label = "Check again", onClick = onRetry, variant = PcButtonVariant.Subtle, compact = true) },
+                    )
                     state.unavailable -> PcEmptyState(
                         icon = Icons.Rounded.Work,
                         title = "Job engine unavailable",
@@ -497,8 +679,7 @@ private fun JobsList(
                         CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp, color = colors.textDim)
                     }
                 } else if (state.loaded && state.jobs.isEmpty() && listError == null && !state.unavailable) {
-                    val f = state.filters
-                    val narrowed = f.remote || f.bengaluru || f.saved || f.applied
+                    val narrowed = state.filters.isNarrowed
                     if (narrowed) {
                         PcEmptyState(
                             icon = Icons.Rounded.Work,
@@ -517,7 +698,11 @@ private fun JobsList(
                         PcEmptyState(
                             icon = Icons.Rounded.Work,
                             title = "No jobs match",
-                            body = "Poll the ATS boards to look for new roles.",
+                            body = if (state.isLaw) {
+                                "Poll the law boards and firm portals to look for new roles."
+                            } else {
+                                "Poll the ATS boards to look for new roles."
+                            },
                         )
                     }
                 } else if (state.jobs.isNotEmpty()) {
@@ -544,6 +729,7 @@ private fun JobsList(
                 job = job,
                 selected = selectedId == job.id,
                 onClick = { onSelect(job.id) },
+                law = state.isLaw,
             )
         }
     }
@@ -554,6 +740,7 @@ private fun JobCard(
     job: JobSummary,
     selected: Boolean,
     onClick: () -> Unit,
+    law: Boolean = false,
 ) {
     val colors = PcTheme.colors
     val type = PcTheme.type
@@ -604,14 +791,120 @@ private fun JobCard(
             }
         }
         Spacer(modifier = Modifier.height(10.dp))
-        SalaryRow(job = job, prominent = false)
-        val location = job.location?.takeIf { it.isNotBlank() }
-        val remote = job.remoteLabel
-        val stretch = job.stretch
-        if (location != null || remote != null || stretch != null) {
-            Spacer(modifier = Modifier.height(8.dp))
-            JobMetaRow(location = location, remote = remote, stretch = stretch)
+        if (law) {
+            StipendRow(job = job, prominent = false)
+            val hasMeta = job.opportunityLabel != null || !job.location.isNullOrBlank() ||
+                job.deadline != null || job.priorRelation != null
+            if (hasMeta) {
+                Spacer(modifier = Modifier.height(8.dp))
+                LawMetaRow(job = job)
+            }
+            val practices = job.practices
+            if (practices.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = practices.joinToString(" · "),
+                    style = type.caption,
+                    color = colors.textFaint,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        } else {
+            SalaryRow(job = job, prominent = false)
+            val location = job.location?.takeIf { it.isNotBlank() }
+            val remote = job.remoteLabel
+            val stretch = job.stretch
+            if (location != null || remote != null || stretch != null) {
+                Spacer(modifier = Modifier.height(8.dp))
+                JobMetaRow(location = location, remote = remote, stretch = stretch)
+            }
         }
+    }
+}
+
+/** Law stipend / A0 line with the firm-tier badge. */
+@Composable
+private fun StipendRow(job: JobSummary, prominent: Boolean) {
+    val colors = PcTheme.colors
+    val stipend = job.stipendText
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = stipend ?: "Stipend not listed",
+            color = if (stipend == null) colors.textFaint else colors.text,
+            style = TabularNumStyle.copy(
+                fontSize = if (prominent) 17.sp else 14.5.sp,
+                fontWeight = FontWeight.Medium,
+            ),
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        job.firmTierLabel?.let { FirmTierBadge(label = it) }
+    }
+}
+
+@Composable
+private fun FirmTierBadge(label: String) {
+    val colors = PcTheme.colors
+    Box(
+        modifier = Modifier
+            .height(24.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(colors.surfaceRaised)
+            .padding(horizontal = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = colors.text,
+            style = TabularNumStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun DeadlinePill(raw: String?) {
+    val info = remember(raw) { deadlineInfo(raw) } ?: return
+    val tone = when (info.urgency) {
+        DeadlineUrgency.Passed -> PcTone.Bad
+        DeadlineUrgency.Soon -> PcTone.Warn
+        DeadlineUrgency.Later -> PcTone.Dim
+    }
+    PcPill(label = info.label, tone = tone, icon = Icons.Rounded.CalendarToday)
+}
+
+/** Opportunity type, location, deadline and prior-relationship chips for a law role. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LawMetaRow(job: JobSummary, showStatus: Boolean = false) {
+    val colors = PcTheme.colors
+    val type = PcTheme.type
+    val location = job.location?.takeIf { it.isNotBlank() }
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        if (showStatus && job.jobStatus != JobStatus.New) JobStatusPill(status = job.jobStatus)
+        job.opportunityLabel?.let { PcPill(label = it, tone = PcTone.Dim) }
+        if (location != null) {
+            Text(
+                text = location,
+                style = type.caption,
+                color = colors.textDim,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .widthIn(max = 220.dp)
+                    .align(Alignment.CenterVertically),
+            )
+        }
+        DeadlinePill(raw = job.deadline)
+        job.priorRelation?.let { PcPill(label = it, tone = PcTone.Dim, icon = Icons.Rounded.Group) }
     }
 }
 
@@ -741,6 +1034,8 @@ private fun JobDetailContent(
     busyAction: String?,
     inlineToast: JobsToast?,
     embeddedInPane: Boolean,
+    isLaw: Boolean = false,
+    onCopyEmail: (String) -> Unit = {},
     onOpenApply: () -> Unit,
     onTailor: () -> Unit,
     onOpenPdf: (share: Boolean) -> Unit,
@@ -805,7 +1100,9 @@ private fun JobDetailContent(
         }
 
         val location = summary.location?.takeIf { it.isNotBlank() }
-        if (location != null || summary.remoteLabel != null || summary.stretch != null || summary.jobStatus != JobStatus.New) {
+        if (isLaw) {
+            LawMetaRow(job = summary, showStatus = true)
+        } else if (location != null || summary.remoteLabel != null || summary.stretch != null || summary.jobStatus != JobStatus.New) {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -824,14 +1121,32 @@ private fun JobDetailContent(
             }
         }
 
-        // Salary
-        PcCard(contentPadding = PaddingValues(14.dp)) {
-            Text(text = "Compensation", style = type.label, color = colors.textFaint)
-            Spacer(modifier = Modifier.height(6.dp))
-            SalaryRow(job = summary, prominent = true)
-            if (summary.meetsCompFloor == false) {
+        // Salary (SWE) or stipend / A0 (law)
+        if (isLaw) {
+            PcCard(contentPadding = PaddingValues(14.dp)) {
+                Text(text = "Stipend / A0", style = type.label, color = colors.textFaint)
                 Spacer(modifier = Modifier.height(6.dp))
-                Text(text = "Below the ₹80L TC floor", style = type.caption, color = colors.warn)
+                StipendRow(job = summary, prominent = true)
+                val months = summary.months
+                val source = summary.sourceLabel
+                val lawFacts = listOfNotNull(
+                    months.takeIf { it.isNotEmpty() }?.let { "For ${it.joinToString(", ")}" },
+                    source?.let { "via $it" },
+                )
+                if (lawFacts.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(text = lawFacts.joinToString(" · "), style = type.caption, color = colors.textDim)
+                }
+            }
+        } else {
+            PcCard(contentPadding = PaddingValues(14.dp)) {
+                Text(text = "Compensation", style = type.label, color = colors.textFaint)
+                Spacer(modifier = Modifier.height(6.dp))
+                SalaryRow(job = summary, prominent = true)
+                if (summary.meetsCompFloor == false) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(text = "Below the ₹80L TC floor", style = type.caption, color = colors.warn)
+                }
             }
         }
 
@@ -845,7 +1160,11 @@ private fun JobDetailContent(
         // Actions (never auto-apply: Open Apply only opens the external posting)
         Column(verticalArrangement = Arrangement.spacedBy(PcDimens.Space2)) {
             PcButton(
-                label = "Open Apply ↗",
+                label = when {
+                    !isLaw -> "Open Apply ↗"
+                    summary.isFirmPortal -> "Open portal ↗"
+                    else -> "Apply ↗"
+                },
                 onClick = onOpenApply,
                 enabled = summary.apply != null,
                 modifier = Modifier.fillMaxWidth(),
@@ -858,6 +1177,8 @@ private fun JobDetailContent(
                 PcButton(
                     label = when {
                         busyAction == JobsBusy.TAILOR -> "Tailoring…"
+                        isLaw && latestPdf != null -> "Re-tailor law CV"
+                        isLaw -> "Tailor law CV"
                         latestPdf != null -> "Re-tailor PDF"
                         else -> "Tailor PDF"
                     },
@@ -890,7 +1211,11 @@ private fun JobDetailContent(
             }
             if (busyAction == JobsBusy.TAILOR) {
                 Text(
-                    text = "Building a tailored CV. This usually takes a few seconds.",
+                    text = if (isLaw) {
+                        "Building a tailored law CV. This usually takes a few seconds."
+                    } else {
+                        "Building a tailored CV. This usually takes a few seconds."
+                    },
                     style = type.caption,
                     color = colors.textFaint,
                 )
@@ -907,6 +1232,30 @@ private fun JobDetailContent(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+            val email = summary.email
+            if (isLaw && email != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(PcDimens.Space2),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    PcButton(
+                        label = "Copy HR email",
+                        onClick = { onCopyEmail(email) },
+                        variant = PcButtonVariant.Subtle,
+                        icon = Icons.Rounded.ContentCopy,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = email,
+                        style = type.caption,
+                        color = colors.textDim,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(PcDimens.Space2),
@@ -920,7 +1269,7 @@ private fun JobDetailContent(
                     modifier = Modifier.weight(1f),
                 )
                 PcButton(
-                    label = "Block company",
+                    label = if (isLaw) "Block firm" else "Block company",
                     onClick = onBlock,
                     variant = PcButtonVariant.Danger,
                     icon = Icons.Rounded.Block,
@@ -978,9 +1327,22 @@ private fun JobDetailContent(
             }
         }
 
+        val practices = summary.practices
+        if (isLaw && practices.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(PcDimens.Space2)) {
+                PcSectionLabel(label = "Practice areas")
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    practices.forEach { area -> PcPill(label = area, tone = PcTone.Dim) }
+                }
+            }
+        }
+
         if (summary.skills.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(PcDimens.Space2)) {
-                PcSectionLabel(label = "Matched skills")
+                PcSectionLabel(label = if (isLaw) "Matched strengths" else "Matched skills")
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),

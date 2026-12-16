@@ -1,5 +1,6 @@
 package com.neekhar.pccontrol.navigation
 
+import com.neekhar.pccontrol.feature.jobs.JobsProfileIds
 import kotlinx.serialization.Serializable
 import java.net.URI
 import java.net.URLDecoder
@@ -59,8 +60,9 @@ sealed interface PcRoute {
     @Serializable
     data object Downloads : PcRoute
 
+    /** Jobs board. [initialProfile] is a known Jobs profile id (`ayush` / `amrita`); null = keep current (default `ayush`). */
     @Serializable
-    data object Jobs : PcRoute
+    data class Jobs(val initialProfile: String? = null) : PcRoute
 
     @Serializable
     data object AgentSettings : PcRoute
@@ -229,7 +231,9 @@ object DeepLinkParser {
             }
             "space" -> PcRoute.Space
             "downloads" -> PcRoute.Downloads
-            "jobs" -> PcRoute.Jobs
+            "jobs" -> PcRoute.Jobs(
+                initialProfile = JobsProfileIds.normalize(segments.getOrNull(1) ?: query["profile"]),
+            )
             "agent-settings" -> PcRoute.AgentSettings
             "agent-usage" -> {
                 val accountId = segments.getOrNull(1) ?: query["accountId"]

@@ -1,79 +1,123 @@
 import { ApiError, apiFetchJson, authHeaders } from './api';
-import type {
-  DraftOutreachRequest,
-  DraftOutreachResponse,
-  JobDetail,
-  JobsListResponse,
-  JobsQuery,
-  JobsStats,
-  JobStatus,
-  JobSummary,
-  PollState,
-  TailorResponse,
+import {
+  DEFAULT_JOBS_PROFILE,
+  type AnyJobsQuery,
+  type DraftOutreachRequest,
+  type DraftOutreachResponse,
+  type FirmTier,
+  type JobDetail,
+  type JobsListResponse,
+  type JobsProfileId,
+  type JobsProfilesResponse,
+  type JobsStats,
+  type JobStatus,
+  type JobSummary,
+  type LawSourceType,
+  type OpportunityType,
+  type PollState,
+  type TailorResponse,
 } from '../types/jobs';
 
-export function buildJobsListPath(q: JobsQuery, limit = 300): string {
+/** Append `profile=` to an API path (handles paths that already carry a query string). */
+export function withProfile(path: string, profile: JobsProfileId = DEFAULT_JOBS_PROFILE): string {
+  return `${path}${path.includes('?') ? '&' : '?'}profile=${encodeURIComponent(profile)}`;
+}
+
+export function buildJobsListPath(
+  q: AnyJobsQuery,
+  limit = 300,
+  profile: JobsProfileId = DEFAULT_JOBS_PROFILE,
+): string {
   const p = new URLSearchParams();
-  p.set('comp_aligned', q.compAligned ? 'true' : 'false');
-  p.set('dedupe', 'true');
-  p.set('sort', q.sort);
-  p.set('limit', String(limit));
-  if (q.status !== 'open') p.set('status', q.status);
-  if (q.scope === 'tier_s') p.set('comp_tier', 'S');
-  if (q.scope === 'remote_global') p.set('remote_type', 'remote_global');
-  if (q.scope === 'remote_india') p.set('remote_type', 'remote_india');
-  if (q.scope === 'bengaluru') p.set('city', 'bengaluru');
+  p.set('profile', profile);
+  if (q.kind === 'law') {
+    // Never hide law roles behind the SWE comp floor.
+    p.set('comp_aligned', 'false');
+    p.set('dedupe', 'true');
+    p.set('sort', q.sort);
+    p.set('limit', String(limit));
+    if (q.status !== 'open') p.set('status', q.status);
+    if (q.sourceType !== 'all') p.set('source_type', q.sourceType);
+    if (q.opportunityTypes.length) p.set('opportunity_type', q.opportunityTypes.join(','));
+    if (q.firmTiers.length) p.set('firm_tier', q.firmTiers.join(','));
+    if (q.city) p.set('city', q.city);
+    const practice = q.practice.trim();
+    if (practice) p.set('practice', practice);
+  } else {
+    p.set('comp_aligned', q.compAligned ? 'true' : 'false');
+    p.set('dedupe', 'true');
+    p.set('sort', q.sort);
+    p.set('limit', String(limit));
+    if (q.status !== 'open') p.set('status', q.status);
+    if (q.scope === 'tier_s') p.set('comp_tier', 'S');
+    if (q.scope === 'remote_global') p.set('remote_type', 'remote_global');
+    if (q.scope === 'remote_india') p.set('remote_type', 'remote_india');
+    if (q.scope === 'bengaluru') p.set('city', 'bengaluru');
+  }
   const s = q.search.trim();
   if (s) p.set('search', s);
   return `/pc/api/jobs?${p.toString()}`;
 }
 
 export const jobsApi = {
-  list: (q: JobsQuery, signal?: AbortSignal) =>
-    apiFetchJson<JobsListResponse>(buildJobsListPath(q), { signal }),
+  profiles: (signal?: AbortSignal) => apiFetchJson<JobsProfilesResponse>('/pc/api/jobs/profiles', { signal }),
 
-  stats: (signal?: AbortSignal) => apiFetchJson<JobsStats>('/pc/api/jobs/stats', { signal }),
+  list: (profile: JobsProfileId, q: AnyJobsQuery, signal?: AbortSignal) =>
+    apiFetchJson<JobsListResponse>(buildJobsListPath(q, 300, profile), { signal }),
 
-  detail: (id: number, signal?: AbortSignal) => apiFetchJson<JobDetail>(`/pc/api/jobs/${id}`, { signal }),
+  stats: (profile: JobsProfileId, signal?: AbortSignal) =>
+    apiFetchJson<JobsStats>(withProfile('/pc/api/jobs/stats', profile), { signal }),
 
-  setStatus: (id: number, status: JobStatus) =>
-    apiFetchJson<{ ok: boolean; job: JobSummary | null; status: JobStatus }>(`/pc/api/jobs/${id}/status`, {
-      method: 'POST',
-      body: { status },
-    }),
+  detail: (profile: JobsProfileId, id: number, signal?: AbortSignal) =>
+    apiFetchJson<JobDetail>(withProfile(`/pc/api/jobs/${id}`, profile), { signal }),
 
-  tailor: (id: number) =>
-    apiFetchJson<TailorResponse>(`/pc/api/jobs/${id}/tailor`, {
+  setStatus: (profile: JobsProfileId, id: number, status: JobStatus) =>
+    apiFetchJson<{ ok: boolean; job: JobSummary | null; status: JobStatus }>(
+      withProfile(`/pc/api/jobs/${id}/status`, profile),
+      {
+        method: 'POST',
+        body: { status },
+      },
+    ),
+
+  tailor: (profile: JobsProfileId, id: number) =>
+    apiFetchJson<TailorResponse>(withProfile(`/pc/api/jobs/${id}/tailor`, profile), {
       method: 'POST',
       body: {},
       timeoutMs: 180_000,
     }),
 
-  draftOutreach: (id: number, req: DraftOutreachRequest) =>
-    apiFetchJson<DraftOutreachResponse>(`/pc/api/jobs/${id}/draft-outreach`, {
+  draftOutreach: (profile: JobsProfileId, id: number, req: DraftOutreachRequest) =>
+    apiFetchJson<DraftOutreachResponse>(withProfile(`/pc/api/jobs/${id}/draft-outreach`, profile), {
       method: 'POST',
       body: { ...req, create_gmail_draft: false },
       timeoutMs: 60_000,
     }),
 
-  blockCompany: (domain: string) =>
-    apiFetchJson<{ ok: boolean; domain: string; skipped_jobs: number }>('/pc/api/jobs/block-company', {
-      method: 'POST',
-      body: { domain, reason: 'Blocked from PC Control Jobs' },
-    }),
+  blockCompany: (profile: JobsProfileId, domain: string) =>
+    apiFetchJson<{ ok: boolean; domain: string; skipped_jobs: number }>(
+      withProfile('/pc/api/jobs/block-company', profile),
+      {
+        method: 'POST',
+        body: { domain, reason: 'Blocked from PC Control Jobs' },
+      },
+    ),
 
-  poll: () =>
-    apiFetchJson<{ ok: boolean; started: boolean; poll: PollState }>('/pc/api/jobs/poll', {
+  poll: (profile: JobsProfileId) =>
+    apiFetchJson<{ ok: boolean; started: boolean; poll: PollState }>(withProfile('/pc/api/jobs/poll', profile), {
       method: 'POST',
       body: {},
     }),
 
-  rescore: () =>
-    apiFetchJson<{ ok: boolean; rescored: number; comp_aligned: number }>('/pc/api/jobs/rescore', {
-      method: 'POST',
-      body: {},
-      timeoutMs: 120_000,
-    }),
+  rescore: (profile: JobsProfileId) =>
+    apiFetchJson<{ ok: boolean; rescored: number; comp_aligned: number }>(
+      withProfile('/pc/api/jobs/rescore', profile),
+      {
+        method: 'POST',
+        body: {},
+        timeoutMs: 120_000,
+      },
+    ),
 };
 
 /** Fetch the tailored PDF with bearer auth and return an object URL usable by <iframe>/<a download>. */
@@ -150,6 +194,52 @@ export function statusLabel(s: JobStatus | string): string {
     skipped: 'Skipped',
   };
   return map[s] || s;
+}
+
+// ---------------------------------------------------------------- law labels
+
+export function firmTierLabel(tier: FirmTier | string | null | undefined): string {
+  switch (tier) {
+    case 'tier1':
+      return 'Tier 1';
+    case 'tier2':
+      return 'Tier 2';
+    case 'boutique':
+      return 'Boutique';
+    case 'inhouse':
+      return 'In-House';
+    default:
+      return '';
+  }
+}
+
+export function opportunityTypeLabel(t: OpportunityType | string | null | undefined): string {
+  switch (t) {
+    case 'assessment_internship':
+      return 'Assessment';
+    case 'internship':
+      return 'Internship';
+    case 'fresher':
+      return 'Fresher A0';
+    case 'inhouse':
+      return 'In-House';
+    default:
+      return '';
+  }
+}
+
+/** Source badge text: engine's source name, else a generic label for the source type. */
+export function sourceLabel(job: { source_name?: string | null; source_type?: LawSourceType | string | null }): string {
+  const name = (job.source_name || '').trim();
+  if (name) return name;
+  if (job.source_type === 'firm_portal') return 'Direct Portal';
+  if (job.source_type === 'live_posting') return 'Live posting';
+  return '';
+}
+
+/** Stipend / A0 comp for law rows: stipend, else the salary string, else "Stipend n/a". */
+export function stipendText(job: Pick<JobSummary, 'stipend_display' | 'salary_display'>): string {
+  return (job.stipend_display || '').trim() || stripEstPrefix(job.salary_display) || 'Stipend n/a';
 }
 
 export function relativeTime(iso: string | number | null | undefined, now = Date.now()): string {

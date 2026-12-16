@@ -14,6 +14,9 @@ import java.io.File
  * Thin wrapper over `/pc/api/jobs` endpoints using the shared [PcApiClient] (same auth + transport
  * fallback as every other screen). Never sends email or submits applications: the only
  * write calls are status, tailor (PDF), block-company and poll.
+ *
+ * Every call takes a Jobs profile id (see [JobsProfileIds]) and always sends it as the
+ * `profile` query parameter, POSTs included.
  */
 class JobsRepository(
     private val api: PcApiClient,
@@ -35,21 +38,31 @@ class JobsRepository(
             retryOnTransportError = true,
         )
 
-    suspend fun stats(): ApiResult<JobsStats> =
+    suspend fun profiles(): ApiResult<JobsProfilesResponse> =
+        api.getJson<JobsProfilesResponse>(
+            pathOrUrl = "/pc/api/jobs/profiles",
+            timeoutMs = 10_000L,
+            retryOnTransportError = true,
+        )
+
+    suspend fun stats(profile: String = JobsProfileIds.DEFAULT): ApiResult<JobsStats> =
         api.getJson<JobsStats>(
-            pathOrUrl = "/pc/api/jobs/stats",
+            pathOrUrl = withProfileParam("/pc/api/jobs/stats", profile),
             timeoutMs = LIST_TIMEOUT_MS,
             retryOnTransportError = true,
         )
 
-    suspend fun pollState(): ApiResult<JobsPollResponse> =
-        api.getJson<JobsPollResponse>(pathOrUrl = "/pc/api/jobs/poll", timeoutMs = 10_000L)
+    suspend fun pollState(profile: String = JobsProfileIds.DEFAULT): ApiResult<JobsPollResponse> =
+        api.getJson<JobsPollResponse>(
+            pathOrUrl = withProfileParam("/pc/api/jobs/poll", profile),
+            timeoutMs = 10_000L,
+        )
 
     /** Decodes the detail body twice: once as [JobSummary], once for detail-only fields. */
-    suspend fun detail(jobId: Long): ApiResult<JobDetail> {
+    suspend fun detail(jobId: Long, profile: String = JobsProfileIds.DEFAULT): ApiResult<JobDetail> {
         return when (
             val raw = api.getJson<String>(
-                pathOrUrl = "/pc/api/jobs/$jobId",
+                pathOrUrl = withProfileParam("/pc/api/jobs/$jobId", profile),
                 timeoutMs = DETAIL_TIMEOUT_MS,
                 retryOnTransportError = true,
             )
@@ -77,45 +90,55 @@ class JobsRepository(
         }
     }
 
-    suspend fun setStatus(jobId: Long, status: JobStatus): ApiResult<JobStatusResponse> =
+    suspend fun setStatus(
+        jobId: Long,
+        status: JobStatus,
+        profile: String = JobsProfileIds.DEFAULT,
+    ): ApiResult<JobStatusResponse> =
         api.postJson<JobStatusRequest, JobStatusResponse>(
-            pathOrUrl = "/pc/api/jobs/$jobId/status",
+            pathOrUrl = withProfileParam("/pc/api/jobs/$jobId/status", profile),
             body = JobStatusRequest(status = status.wire),
         )
 
-    suspend fun tailor(jobId: Long): ApiResult<JobTailorResponse> =
+    suspend fun tailor(jobId: Long, profile: String = JobsProfileIds.DEFAULT): ApiResult<JobTailorResponse> =
         api.postJson<JobTailorResponse>(
-            pathOrUrl = "/pc/api/jobs/$jobId/tailor",
+            pathOrUrl = withProfileParam("/pc/api/jobs/$jobId/tailor", profile),
             bodyJson = "{}",
             timeoutMs = TAILOR_TIMEOUT_MS,
         )
 
-    suspend fun blockCompany(domain: String): ApiResult<JobBlockCompanyResponse> =
+    suspend fun blockCompany(
+        domain: String,
+        profile: String = JobsProfileIds.DEFAULT,
+    ): ApiResult<JobBlockCompanyResponse> =
         api.postJson<JobBlockCompanyRequest, JobBlockCompanyResponse>(
-            pathOrUrl = "/pc/api/jobs/block-company",
+            pathOrUrl = withProfileParam("/pc/api/jobs/block-company", profile),
             body = JobBlockCompanyRequest(domain = domain),
         )
 
-    suspend fun startPoll(): ApiResult<JobsPollResponse> =
+    suspend fun startPoll(profile: String = JobsProfileIds.DEFAULT): ApiResult<JobsPollResponse> =
         api.postJson<JobsPollResponse>(
-            pathOrUrl = "/pc/api/jobs/poll",
+            pathOrUrl = withProfileParam("/pc/api/jobs/poll", profile),
             bodyJson = "{}",
         )
 
     /**
-     * Downloads a tailored PDF into `cacheDir/jobs-pdf/<jobId>/<resumeId>/<name>` (covered by the
-     * FileProvider `cache_root` path). A copy for a known [resumeId] is reused.
+     * Downloads a tailored PDF into `cacheDir/jobs-pdf/<profile>/<jobId>/<resumeId>/<name>` (covered
+     * by the FileProvider `cache_root` path; job ids are per-profile so the profile is part of the
+     * path). A copy for a known [resumeId] is reused. The server's `pdf_url` already carries the
+     * profile for non-default profiles; [withProfileParam] adds it when missing.
      */
     suspend fun downloadPdf(
         jobId: Long,
         pdfUrl: String?,
         pdfName: String?,
         resumeId: Long?,
+        profile: String = JobsProfileIds.DEFAULT,
     ): ApiResult<File> {
-        val url = pdfUrl?.trim()?.takeIf { it.isNotEmpty() } ?: "/pc/api/jobs/$jobId/pdf"
+        val url = withProfileParam(pdfUrl?.trim()?.takeIf { it.isNotEmpty() } ?: "/pc/api/jobs/$jobId/pdf", profile)
         val dest = File(
             cacheDir,
-            "$PDF_CACHE_DIR/$jobId/${resumeId ?: "latest"}/${safePdfName(pdfName, jobId)}",
+            "$PDF_CACHE_DIR/${safePathSegment(profile)}/$jobId/${resumeId ?: "latest"}/${safePdfName(pdfName, jobId)}",
         )
         if (resumeId != null) {
             val cached = withContext(Dispatchers.IO) { dest.isFile && dest.length() > 0L }
@@ -163,6 +186,9 @@ class JobsRepository(
                 runCatching { api.json.decodeFromString<JobsSseEvent>(ev.data) }.getOrNull() ?: JobsSseEvent()
             }
 }
+
+internal fun safePathSegment(raw: String): String =
+    raw.replace(Regex("""[^A-Za-z0-9_-]"""), "_").ifEmpty { JobsProfileIds.DEFAULT }
 
 internal fun safePdfName(raw: String?, jobId: Long): String {
     val base = raw?.substringAfterLast('/')?.trim().orEmpty()

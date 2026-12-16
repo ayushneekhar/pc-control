@@ -3,12 +3,14 @@ import {
   ArrowUpRight,
   Ban,
   Check,
+  Clock,
   Copy,
   Download,
   ExternalLink,
   FileText,
   Mail,
   RefreshCw,
+  Scale,
   Search,
   SkipForward,
   X,
@@ -17,23 +19,38 @@ import { ApiError, connectSse } from '../lib/api';
 import {
   compactSalary,
   fetchPdfObjectUrl,
+  firmTierLabel,
   formatJd,
   jobsApi,
+  opportunityTypeLabel,
   relativeTime,
   remoteLabel,
   shortDate,
+  sourceLabel,
   statusLabel,
+  stipendText,
   stripEstPrefix,
 } from '../lib/jobsApi';
+import { isJobsPath, jobsUrlForProfile, profileFromLocation } from '../lib/jobsRoute';
 import {
   JOB_STATUSES,
+  JOBS_PROFILE_IDS,
+  type AnyJobsQuery,
   type DraftOutreachResponse,
+  type FirmTier,
   type JobDetail,
   type JobsEvent,
+  type JobsProfileId,
+  type JobsProfileInfo,
+  type JobsProfileKind,
   type JobsQuery,
   type JobsStats,
   type JobStatus,
   type JobSummary,
+  type LawCity,
+  type LawJobsQuery,
+  type OpportunityType,
+  type OutreachRoleType,
   type PollState,
   type ScoreComponent,
 } from '../types/jobs';
@@ -76,12 +93,82 @@ const SORTS: { id: JobsQuery['sort']; label: string }[] = [
   { id: 'newest', label: 'Newest' },
 ];
 
+// ---------------------------------------------------------------- profiles + law filters
+
+/** Rendered immediately; the profiles endpoint refines labels, availability and counts. */
+const STATIC_PROFILES: Record<JobsProfileId, { label: string; kind: JobsProfileKind }> = {
+  ayush: { label: 'Ayush', kind: 'swe' },
+  amrita: { label: 'Amrita', kind: 'law' },
+};
+
+const KIND_TAG: Record<JobsProfileKind, string> = { swe: 'SWE', law: 'Law' };
+
+const DEFAULT_LAW_QUERY: LawJobsQuery = {
+  kind: 'law',
+  sourceType: 'all',
+  opportunityTypes: [],
+  firmTiers: [],
+  city: null,
+  practice: '',
+  status: 'open',
+  sort: 'score',
+  search: '',
+};
+
+const LAW_SOURCES: { id: LawJobsQuery['sourceType']; label: string }[] = [
+  { id: 'all', label: 'All' },
+  { id: 'live_posting', label: 'Live Postings' },
+  { id: 'firm_portal', label: 'Firm Portals' },
+];
+
+const LAW_OPPORTUNITY_FILTERS: { id: OpportunityType; label: string }[] = [
+  { id: 'assessment_internship', label: 'Assessment' },
+  { id: 'internship', label: 'Internship' },
+  { id: 'fresher', label: 'Fresher (A0)' },
+  { id: 'inhouse', label: 'In-House' },
+];
+
+const LAW_TIER_FILTERS: { id: FirmTier; label: string }[] = [
+  { id: 'tier1', label: 'Tier 1' },
+  { id: 'tier2', label: 'Tier 2' },
+  { id: 'boutique', label: 'Boutique' },
+  { id: 'inhouse', label: 'In-House' },
+];
+
+const LAW_CITIES: { id: LawCity; label: string }[] = [
+  { id: 'bengaluru', label: 'Bengaluru' },
+  { id: 'mumbai', label: 'Mumbai' },
+  { id: 'pune', label: 'Pune' },
+  { id: 'delhi ncr', label: 'Delhi NCR' },
+  { id: 'remote', label: 'Remote' },
+];
+
+const LAW_STATUS_FILTERS: { id: LawJobsQuery['status']; label: string }[] = [
+  { id: 'open', label: 'Open' },
+  { id: 'new', label: 'New' },
+  { id: 'saved', label: 'Saved' },
+  { id: 'applied', label: 'Applied' },
+  { id: 'interviewing', label: 'Interviewing' },
+  { id: 'offer', label: 'Offer' },
+  { id: 'skipped', label: 'Skipped' },
+];
+
+const LAW_SORTS: { id: LawJobsQuery['sort']; label: string }[] = [
+  { id: 'score', label: 'Fit score' },
+  { id: 'salary', label: 'Stipend' },
+  { id: 'newest', label: 'Newest' },
+];
+
+function toggleIn<T>(list: T[], v: T): T[] {
+  return list.includes(v) ? list.filter((x) => x !== v) : [...list, v];
+}
+
 function errMsg(err: unknown): string {
   if (err instanceof ApiError || err instanceof Error) return err.message;
   return 'Something went wrong';
 }
 
-function matchesStatusFilter(filter: JobsQuery['status'], status: JobStatus): boolean {
+function matchesStatusFilter(filter: AnyJobsQuery['status'], status: JobStatus): boolean {
   if (filter === 'open') return status !== 'skipped';
   return filter === status;
 }
@@ -179,6 +266,182 @@ function stretchShort(flag: string | null): string | null {
   if (!flag) return null;
   return flag.replace(/^Stretch:\s*/i, '').replace(/\s*req$/i, '');
 }
+
+// ---------------------------------------------------------------- profile switcher
+
+const ProfileSwitcher: React.FC<{
+  active: JobsProfileId;
+  profiles: JobsProfileInfo[] | null;
+  onSelect: (id: JobsProfileId) => void;
+}> = ({ active, profiles, onSelect }) => (
+  <div className="segmented segmented-sm profile-switch" role="radiogroup" aria-label="Jobs profile">
+    {JOBS_PROFILE_IDS.map((id) => {
+      const info = profiles?.find((p) => p.id === id);
+      const label = info?.label || STATIC_PROFILES[id].label;
+      const kind = info?.kind || STATIC_PROFILES[id].kind;
+      const on = id === active;
+      const running = Boolean(info?.available && info.poll?.running);
+      const offline = info ? !info.available : false;
+      const title = info
+        ? [info.subtitle, offline ? 'Engine not running yet' : `${info.total} roles · ${info.top_matches} top matches`]
+            .filter(Boolean)
+            .join(' · ')
+        : undefined;
+      return (
+        <button
+          key={id}
+          type="button"
+          role="radio"
+          aria-checked={on}
+          className={`segmented-btn profile-switch-btn ${on ? 'active' : ''}`}
+          onClick={() => onSelect(id)}
+          title={title}
+        >
+          <span>{label}</span>
+          <span className="profile-switch-kind">· {KIND_TAG[kind]}</span>
+          {running ? (
+            <span className="dot dot-warn" aria-label="Polling" />
+          ) : offline ? (
+            <span className="dot dot-faint" aria-label="Not running" />
+          ) : info && info.total > 0 ? (
+            <span className="profile-switch-count tabular">{info.total}</span>
+          ) : null}
+        </button>
+      );
+    })}
+  </div>
+);
+
+// ---------------------------------------------------------------- law pieces
+
+function deadlineInfo(raw: string | null | undefined, now = Date.now()): { text: string; tone: '' | 'soon' | 'past' } | null {
+  const v = (raw || '').trim();
+  if (!v) return null;
+  // Date-only deadlines close at the end of that local day.
+  const t = Date.parse(/^\d{4}-\d{2}-\d{2}$/.test(v) ? `${v}T23:59:59` : v);
+  if (!Number.isFinite(t)) return { text: `Due ${v}`, tone: '' };
+  const date = new Date(t).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  if (t < now) return { text: `Closed ${date}`, tone: 'past' };
+  const days = (t - now) / 86_400_000;
+  return { text: `Due ${date}`, tone: days <= 7 ? 'soon' : '' };
+}
+
+const DeadlinePill: React.FC<{ deadline: string | null | undefined }> = ({ deadline }) => {
+  const info = deadlineInfo(deadline);
+  if (!info) return null;
+  return (
+    <span
+      className={`law-deadline ${info.tone === 'soon' ? 'law-deadline-soon' : info.tone === 'past' ? 'law-deadline-past' : ''}`}
+      title={`Application deadline ${deadline}`}
+    >
+      <Clock size={11} /> {info.text}
+    </span>
+  );
+};
+
+const StipendPill: React.FC<{ job: JobSummary }> = ({ job }) => {
+  const text = stipendText(job);
+  const missing = !(job.stipend_display || '').trim() && !stripEstPrefix(job.salary_display);
+  return (
+    <span className={`job-salary law-stipend ${missing ? 'job-salary-below' : ''}`} title={text}>
+      <span className="job-salary-value tabular truncate">{text}</span>
+    </span>
+  );
+};
+
+/** Firm tier · opportunity type · source · prior relationship · practice areas. */
+const LawTags: React.FC<{ job: JobSummary; practiceLimit?: number; className?: string }> = ({
+  job,
+  practiceLimit,
+  className = '',
+}) => {
+  const tier = firmTierLabel(job.firm_tier);
+  const opp = opportunityTypeLabel(job.opportunity_type);
+  const src = sourceLabel(job);
+  const practice = job.practice_areas || [];
+  const shown = practiceLimit != null ? practice.slice(0, practiceLimit) : practice;
+  const more = practice.length - shown.length;
+  if (!tier && !opp && !src && !job.prior_relationship && !practice.length) return null;
+  return (
+    <span className={`law-tags ${className}`}>
+      {tier && (
+        <span className={`law-badge law-badge-${job.firm_tier}`} title="Firm tier">
+          {tier}
+        </span>
+      )}
+      {opp && (
+        <span className="law-badge" title="Opportunity type">
+          {opp}
+        </span>
+      )}
+      {src && (
+        <span className="law-badge law-badge-outline" title={job.source_type === 'firm_portal' ? 'Firm portal' : 'Live posting'}>
+          {src}
+        </span>
+      )}
+      {job.prior_relationship && (
+        <span className="law-badge law-badge-rel" title="Prior relationship">
+          {job.prior_relationship}
+        </span>
+      )}
+      {shown.map((p) => (
+        <span key={p} className="law-badge law-badge-practice">
+          {p}
+        </span>
+      ))}
+      {more > 0 && <span className="law-badge law-badge-practice tabular">+{more}</span>}
+    </span>
+  );
+};
+
+const LawJobRow = React.memo(function LawJobRow({
+  job,
+  selected,
+  onSelect,
+}: {
+  job: JobSummary;
+  selected: boolean;
+  onSelect: (id: number) => void;
+}) {
+  return (
+    <button
+      type="button"
+      data-job-id={job.id}
+      className={`job-row job-row-law ${selected ? 'selected' : ''}`}
+      onClick={() => onSelect(job.id)}
+      aria-selected={selected}
+      role="option"
+    >
+      <ScoreBadge score={job.fit_score} />
+      <span className="job-row-main">
+        <span className="job-row-title truncate">{job.title}</span>
+        <span className="job-row-sub">
+          <span className="job-row-company truncate">{job.company_name}</span>
+          {job.similar_req_count > 0 && (
+            <span className="job-similar tabular" title={`${job.similar_req_count} more roles with the same title`}>
+              +{job.similar_req_count} similar
+            </span>
+          )}
+          <span className="job-row-dot">·</span>
+          <span className="job-row-loc truncate">{locationText(job)}</span>
+        </span>
+        <LawTags job={job} practiceLimit={2} />
+      </span>
+      <span className="job-row-side">
+        <StipendPill job={job} />
+        <span className="job-row-flags">
+          <DeadlinePill deadline={job.application_deadline} />
+          {job.has_tailored_pdf && (
+            <span className="job-flag" title="Tailored CV PDF ready">
+              <FileText size={11} /> CV
+            </span>
+          )}
+          <StatusPill status={job.status} />
+        </span>
+      </span>
+    </button>
+  );
+});
 
 // ---------------------------------------------------------------- list row
 
@@ -354,15 +617,20 @@ const PdfPreview: React.FC<{ url: string; name: string; pageCount: number; creat
 
 // ---------------------------------------------------------------- outreach
 
+const LAW_DEFAULT_RECIPIENT = 'Hiring Team';
+
 const OutreachPanel: React.FC<{
   job: JobDetail;
+  profile: JobsProfileId;
+  kind: JobsProfileKind;
   onNotify: (msg: string) => void;
   onDrafted: () => void;
   nameRef: React.RefObject<HTMLInputElement>;
-}> = ({ job, onNotify, onDrafted, nameRef }) => {
-  const [name, setName] = useState('');
-  const [email, setEmail] = useState('');
-  const [role, setRole] = useState<'hm' | 'recruiter'>('hm');
+}> = ({ job, profile, kind, onNotify, onDrafted, nameRef }) => {
+  const isLaw = kind === 'law';
+  const [name, setName] = useState(isLaw ? LAW_DEFAULT_RECIPIENT : '');
+  const [email, setEmail] = useState(isLaw ? job.contact_email || '' : '');
+  const [role, setRole] = useState<OutreachRoleType>(isLaw ? 'hr' : 'hm');
   const [title, setTitle] = useState('');
   const [hook, setHook] = useState('');
   const [busy, setBusy] = useState(false);
@@ -374,12 +642,22 @@ const OutreachPanel: React.FC<{
     setError(null);
   }, [job.id]);
 
+  // Law: cover emails go to the firm's listed contact, so re-prefill per role.
+  useEffect(() => {
+    if (!isLaw) return;
+    setName(LAW_DEFAULT_RECIPIENT);
+    setEmail(job.contact_email || '');
+    setRole('hr');
+    setTitle('');
+    setHook('');
+  }, [isLaw, job.id, job.contact_email]);
+
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
     setError(null);
     try {
-      const res = await jobsApi.draftOutreach(job.id, {
+      const res = await jobsApi.draftOutreach(profile, job.id, {
         recipient_name: name.trim(),
         recipient_email: email.trim(),
         role_type: role,
@@ -388,7 +666,7 @@ const OutreachPanel: React.FC<{
       });
       setResult(res);
       onDrafted();
-      onNotify('Outreach draft created. Nothing was sent.');
+      onNotify(isLaw ? 'Cover email drafted. Nothing was sent.' : 'Outreach draft created. Nothing was sent.');
     } catch (err) {
       setError(errMsg(err));
     } finally {
@@ -421,7 +699,7 @@ const OutreachPanel: React.FC<{
               className="input input-sm"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="Priya Sharma"
+              placeholder={isLaw ? LAW_DEFAULT_RECIPIENT : 'Priya Sharma'}
               required
               maxLength={120}
             />
@@ -433,15 +711,24 @@ const OutreachPanel: React.FC<{
               type="email"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
-              placeholder={`priya@${job.company_domain}`}
+              placeholder={isLaw ? `careers@${job.company_domain || 'firm.com'}` : `priya@${job.company_domain}`}
               required
             />
           </label>
           <label className="field">
             <span>Role</span>
-            <select className="input input-sm" value={role} onChange={(e) => setRole(e.target.value as 'hm' | 'recruiter')}>
-              <option value="hm">Hiring manager</option>
-              <option value="recruiter">Recruiter</option>
+            <select className="input input-sm" value={role} onChange={(e) => setRole(e.target.value as OutreachRoleType)}>
+              {isLaw ? (
+                <>
+                  <option value="hr">HR / Recruitment</option>
+                  <option value="partner">Partner</option>
+                </>
+              ) : (
+                <>
+                  <option value="hm">Hiring manager</option>
+                  <option value="recruiter">Recruiter</option>
+                </>
+              )}
             </select>
           </label>
           <label className="field">
@@ -450,7 +737,7 @@ const OutreachPanel: React.FC<{
               className="input input-sm"
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              placeholder="Engineering Manager, Platform"
+              placeholder={isLaw ? 'Partner, Corporate M&A' : 'Engineering Manager, Platform'}
               maxLength={160}
             />
           </label>
@@ -461,7 +748,11 @@ const OutreachPanel: React.FC<{
             className="input input-area"
             value={hook}
             onChange={(e) => setHook(e.target.value)}
-            placeholder="One line on why this team, e.g. a talk, post, or product you use."
+            placeholder={
+              isLaw
+                ? 'One line on why this firm, e.g. a matter, partner, or practice you follow.'
+                : 'One line on why this team, e.g. a talk, post, or product you use.'
+            }
             maxLength={600}
             rows={2}
           />
@@ -470,7 +761,7 @@ const OutreachPanel: React.FC<{
         <div className="row" style={{ gap: 8 }}>
           <button type="submit" className="btn btn-subtle btn-sm" disabled={busy || !name.trim() || !email.trim()}>
             {busy ? <span className="spinner" /> : <Mail size={15} />}
-            Generate draft
+            {isLaw ? 'Draft cover email' : 'Generate draft'}
           </button>
         </div>
       </form>
@@ -541,6 +832,8 @@ const DraftCard: React.FC<{
 // ---------------------------------------------------------------- inspector
 
 interface InspectorProps {
+  profile: JobsProfileId;
+  kind: JobsProfileKind;
   job: JobSummary | null;
   detail: JobDetail | null;
   loading: boolean;
@@ -560,6 +853,8 @@ interface InspectorProps {
 }
 
 const Inspector: React.FC<InspectorProps> = ({
+  profile,
+  kind,
   job,
   detail,
   loading,
@@ -590,10 +885,16 @@ const Inspector: React.FC<InspectorProps> = ({
   }
   const d = detail && detail.id === job.id ? detail : null;
   const view: JobSummary = d || job;
+  const isLaw = kind === 'law';
   const notes = (view.fit_notes || '')
     .split('|')
     .map((s) => s.trim())
     .filter((s) => s && !/^Comp:/i.test(s) && !/^Skills:/i.test(s));
+  const contactEmail = isLaw ? (view.contact_email || '').trim() : '';
+  const targetMonths = isLaw ? view.target_months || [] : [];
+  const copyEmail = async () => {
+    onNotify((await copyText(contactEmail)) ? `Copied ${contactEmail}` : 'Clipboard unavailable');
+  };
 
   return (
     <div className="inspector">
@@ -602,7 +903,7 @@ const Inspector: React.FC<InspectorProps> = ({
           <div style={{ minWidth: 0 }}>
             <div className="inspector-company">
               {view.company_name}
-              <span className="text-faint"> · {view.company_domain}</span>
+              {view.company_domain && <span className="text-faint"> · {view.company_domain}</span>}
             </div>
             <h2 className="inspector-title">{view.title}</h2>
             <div className="inspector-meta">
@@ -613,7 +914,10 @@ const Inspector: React.FC<InspectorProps> = ({
                 <span className="job-similar tabular">+{view.similar_req_count} similar</span>
               )}
               {view.stretch_flag && <span className="job-flag-warn">{view.stretch_flag}</span>}
+              {isLaw && <DeadlinePill deadline={view.application_deadline} />}
+              {targetMonths.length > 0 && <span className="text-faint">For {targetMonths.join(', ')}</span>}
             </div>
+            {isLaw && <LawTags job={view} className="law-tags-lg" />}
           </div>
           {onClose && (
             <button type="button" className="btn-icon" onClick={onClose} aria-label="Close job">
@@ -622,6 +926,28 @@ const Inspector: React.FC<InspectorProps> = ({
           )}
         </div>
 
+        {isLaw ? (
+          <div className="inspector-salary">
+            <div className="inspector-salary-main">
+              <span className="law-comp-label">{view.opportunity_type === 'fresher' ? 'A0 comp' : 'Stipend'}</span>
+              <span className="inspector-salary-value tabular">{stipendText(view)}</span>
+            </div>
+            {contactEmail ? (
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs law-email"
+                onClick={() => void copyEmail()}
+                title="Copy contact email"
+              >
+                <Mail size={13} />
+                <span className="mono truncate">{contactEmail}</span>
+                <Copy size={13} />
+              </button>
+            ) : (
+              <span className="fs-12 text-faint">No contact email listed</span>
+            )}
+          </div>
+        ) : (
         <div className="inspector-salary">
           <div className="inspector-salary-main">
             <span className="inspector-salary-value tabular">{stripEstPrefix(view.salary_display) || compactSalary(view)}</span>
@@ -632,7 +958,60 @@ const Inspector: React.FC<InspectorProps> = ({
             {view.meets_comp_floor ? `Meets ${floorLabel} floor` : `Below ${floorLabel} floor`}
           </span>
         </div>
+        )}
 
+        {isLaw ? (
+        <div className="inspector-actions">
+          <a
+            className="btn btn-primary btn-sm"
+            href={view.apply_url}
+            target="_blank"
+            rel="noopener noreferrer"
+            title="Opens the posting or firm portal in a new tab. Nothing is submitted for you."
+          >
+            Apply / Portal <ArrowUpRight size={15} />
+          </a>
+          <button type="button" className="btn btn-subtle btn-sm" onClick={onTailor} disabled={tailoring}>
+            {tailoring ? <span className="spinner" /> : <FileText size={15} />}
+            {tailoring ? 'Tailoring…' : view.has_tailored_pdf ? 'Re-tailor Law CV' : 'Tailor Law CV'}
+          </button>
+          <button type="button" className="btn btn-subtle btn-sm" onClick={onDraft}>
+            <Mail size={15} /> Draft Cover Email
+          </button>
+          <select
+            className="status-select"
+            value={view.status}
+            onChange={(e) => onStatus(e.target.value as JobStatus)}
+            aria-label="Status"
+          >
+            {JOB_STATUSES.map((s) => (
+              <option key={s} value={s}>
+                {statusLabel(s)}
+              </option>
+            ))}
+          </select>
+          <span className="inspector-actions-end">
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => onStatus('skipped')}
+              disabled={view.status === 'skipped'}
+              title="Skip (x)"
+            >
+              <SkipForward size={15} /> Skip
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm btn-ghost-bad"
+              onClick={onBlock}
+              disabled={!view.company_domain}
+              title={view.company_domain ? 'Block firm' : 'No firm domain to block'}
+            >
+              <Ban size={15} /> Block firm
+            </button>
+          </span>
+        </div>
+        ) : (
         <div className="inspector-actions">
           <a
             className="btn btn-primary btn-sm"
@@ -677,6 +1056,7 @@ const Inspector: React.FC<InspectorProps> = ({
           </button>
           </span>
         </div>
+        )}
       </header>
 
       <section className="inspector-score">
@@ -728,9 +1108,18 @@ const Inspector: React.FC<InspectorProps> = ({
       <nav className="inspector-tabs" role="tablist">
         {(
           [
-            ['jd', 'Job description'],
-            ['pdf', d?.latest_pdf ? 'Tailored PDF' : 'Tailored PDF'],
-            ['outreach', d && d.outreach.length ? `Outreach drafts · ${d.outreach.length}` : 'Outreach drafts'],
+            ['jd', isLaw ? 'Posting' : 'Job description'],
+            ['pdf', isLaw ? 'Tailored CV' : 'Tailored PDF'],
+            [
+              'outreach',
+              isLaw
+                ? d && d.outreach.length
+                  ? `Cover emails · ${d.outreach.length}`
+                  : 'Cover emails'
+                : d && d.outreach.length
+                  ? `Outreach drafts · ${d.outreach.length}`
+                  : 'Outreach drafts',
+            ],
           ] as [InspectorTab, string][]
         ).map(([id, label]) => (
           <button
@@ -767,6 +1156,20 @@ const Inspector: React.FC<InspectorProps> = ({
               pageCount={d.latest_pdf.page_count}
               createdAt={d.latest_pdf.created_at}
             />
+          ) : isLaw ? (
+            <div className="jobs-empty-inline">
+              <div className="fs-15 fw-500" style={{ color: 'var(--text)' }}>
+                No tailored CV yet
+              </div>
+              <div className="mt-8">
+                Builds a 1-page law CV for this firm and role, reordering experience and practice highlights. Takes a few
+                seconds.
+              </div>
+              <button type="button" className="btn btn-subtle btn-sm mt-16" onClick={onTailor} disabled={tailoring}>
+                {tailoring ? <span className="spinner" /> : <FileText size={15} />}
+                Tailor Law CV
+              </button>
+            </div>
           ) : (
             <div className="jobs-empty-inline">
               <div className="fs-15 fw-500" style={{ color: 'var(--text)' }}>
@@ -783,7 +1186,14 @@ const Inspector: React.FC<InspectorProps> = ({
             </div>
           )
         ) : (
-          <OutreachPanel job={d} onNotify={onNotify} onDrafted={onReloadDetail} nameRef={outreachNameRef} />
+          <OutreachPanel
+            job={d}
+            profile={profile}
+            kind={kind}
+            onNotify={onNotify}
+            onDrafted={onReloadDetail}
+            nameRef={outreachNameRef}
+          />
         )}
       </section>
     </div>
@@ -793,8 +1203,14 @@ const Inspector: React.FC<InspectorProps> = ({
 // ---------------------------------------------------------------- page
 
 export const JobsPage: React.FC<JobsPageProps> = ({ onNotify }) => {
-  const [query, setQuery] = useState<JobsQuery>(DEFAULT_QUERY);
+  const [profile, setProfile] = useState<JobsProfileId>(() =>
+    profileFromLocation(window.location.pathname, window.location.search),
+  );
+  const [profiles, setProfiles] = useState<JobsProfileInfo[] | null>(null);
+  const [sweQuery, setSweQuery] = useState<JobsQuery>(DEFAULT_QUERY);
+  const [lawQuery, setLawQuery] = useState<LawJobsQuery>(DEFAULT_LAW_QUERY);
   const [searchInput, setSearchInput] = useState('');
+  const [practiceInput, setPracticeInput] = useState('');
   const [jobs, setJobs] = useState<JobSummary[]>([]);
   const [total, setTotal] = useState(0);
   const [listLoading, setListLoading] = useState(true);
@@ -807,11 +1223,17 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify }) => {
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [tab, setTab] = useState<InspectorTab>('jd');
-  const [tailoringId, setTailoringId] = useState<number | null>(null);
+  const [tailoring, setTailoring] = useState<{ profile: JobsProfileId; id: number } | null>(null);
   const [rescoring, setRescoring] = useState(false);
   const [confirmBlock, setConfirmBlock] = useState<JobSummary | null>(null);
   const [blocking, setBlocking] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+
+  const profileInfo = profiles?.find((p) => p.id === profile) || null;
+  const kind: JobsProfileKind = profileInfo?.kind || STATIC_PROFILES[profile].kind;
+  const isLaw = kind === 'law';
+  const profileLabel = profileInfo?.label || STATIC_PROFILES[profile].label;
+  const query: AnyJobsQuery = isLaw ? lawQuery : sweQuery;
 
   const narrow = useMediaQuery('(max-width: 1023px)');
   const searchRef = useRef<HTMLInputElement>(null);
@@ -821,29 +1243,60 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify }) => {
   const detailAbort = useRef<AbortController | null>(null);
   const jobsRef = useRef<JobSummary[]>([]);
   const selectedRef = useRef<number | null>(null);
-  const queryRef = useRef(query);
+  const queryRef = useRef<AnyJobsQuery>(query);
   const narrowRef = useRef(narrow);
+  // Updated synchronously on switch so responses for the previous profile are dropped.
+  const profileRef = useRef(profile);
+  const kindRef = useRef(kind);
   jobsRef.current = jobs;
   selectedRef.current = selectedId;
   queryRef.current = query;
   narrowRef.current = narrow;
+  profileRef.current = profile;
+  kindRef.current = kind;
 
   // Debounced search → query
   useEffect(() => {
     const t = window.setTimeout(() => {
-      setQuery((q) => (q.search === searchInput ? q : { ...q, search: searchInput }));
+      if (kindRef.current === 'law') {
+        setLawQuery((q) => (q.search === searchInput ? q : { ...q, search: searchInput }));
+      } else {
+        setSweQuery((q) => (q.search === searchInput ? q : { ...q, search: searchInput }));
+      }
     }, 180);
     return () => window.clearTimeout(t);
   }, [searchInput]);
+
+  // Debounced practice filter → law query
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      setLawQuery((q) => (q.practice === practiceInput ? q : { ...q, practice: practiceInput }));
+    }, 220);
+    return () => window.clearTimeout(t);
+  }, [practiceInput]);
+
+  const loadProfiles = useCallback(async () => {
+    try {
+      const res = await jobsApi.profiles();
+      if (Array.isArray(res.profiles)) setProfiles(res.profiles);
+    } catch {
+      // Static labels keep the switcher usable.
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadProfiles();
+  }, [loadProfiles]);
 
   const loadList = useCallback(async (opts?: { quiet?: boolean }) => {
     listAbort.current?.abort();
     const ctrl = new AbortController();
     listAbort.current = ctrl;
     if (!opts?.quiet) setListLoading(true);
+    const reqProfile = profileRef.current;
     try {
-      const res = await jobsApi.list(queryRef.current, ctrl.signal);
-      if (ctrl.signal.aborted) return;
+      const res = await jobsApi.list(reqProfile, queryRef.current, ctrl.signal);
+      if (ctrl.signal.aborted || profileRef.current !== reqProfile) return;
       setJobs(res.jobs);
       setTotal(res.total);
       setListError(null);
@@ -855,7 +1308,7 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify }) => {
         if (sel == null) setSelectedId(res.jobs[0].id);
       }
     } catch (err) {
-      if (ctrl.signal.aborted) return;
+      if (ctrl.signal.aborted || profileRef.current !== reqProfile) return;
       if (err instanceof ApiError && err.status === 503) setUnavailable(err.message);
       setListError(errMsg(err));
     } finally {
@@ -864,8 +1317,10 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify }) => {
   }, []);
 
   const loadStats = useCallback(async () => {
+    const reqProfile = profileRef.current;
     try {
-      const st = await jobsApi.stats();
+      const st = await jobsApi.stats(reqProfile);
+      if (profileRef.current !== reqProfile) return;
       setStats(st);
       setPoll(st.poll);
     } catch {
@@ -881,15 +1336,16 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify }) => {
       setDetailLoading(true);
       setDetailError(null);
     }
+    const reqProfile = profileRef.current;
     try {
-      const d = await jobsApi.detail(id, ctrl.signal);
-      if (ctrl.signal.aborted) return;
+      const d = await jobsApi.detail(reqProfile, id, ctrl.signal);
+      if (ctrl.signal.aborted || profileRef.current !== reqProfile) return;
       setDetail(d);
       setDetailError(null);
       // keep list row in sync with fresher detail data
       setJobs((list) => list.map((j) => (j.id === d.id ? { ...j, ...stripDetail(d) } : j)));
     } catch (err) {
-      if (!ctrl.signal.aborted) setDetailError(errMsg(err));
+      if (!ctrl.signal.aborted && profileRef.current === reqProfile) setDetailError(errMsg(err));
     } finally {
       if (!ctrl.signal.aborted) setDetailLoading(false);
     }
@@ -897,11 +1353,64 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify }) => {
 
   useEffect(() => {
     void loadList();
-  }, [query, loadList]);
+  }, [query, profile, loadList]);
 
   useEffect(() => {
     void loadStats();
-  }, [loadStats]);
+  }, [profile, loadStats]);
+
+  /** Switch profile: reset that profile's filters, clear selection/detail/PDF, reload stats + list. */
+  const applyProfile = useCallback((next: JobsProfileId) => {
+    if (next === profileRef.current) return;
+    listAbort.current?.abort();
+    detailAbort.current?.abort();
+    profileRef.current = next;
+    setProfile(next);
+    setSweQuery(DEFAULT_QUERY);
+    setLawQuery(DEFAULT_LAW_QUERY);
+    setSearchInput('');
+    setPracticeInput('');
+    setJobs([]);
+    setTotal(0);
+    setListError(null);
+    setUnavailable(null);
+    setListLoading(true);
+    setStats(null);
+    setPoll(null);
+    setSelectedId(null);
+    setDetail(null);
+    setDetailError(null);
+    setDetailLoading(false);
+    setTab('jd');
+    setConfirmBlock(null);
+  }, []);
+
+  const switchProfile = useCallback(
+    (next: JobsProfileId) => {
+      if (next === profileRef.current) return;
+      const { pathname, search } = window.location;
+      const url = jobsUrlForProfile(pathname, search, next);
+      if (`${pathname}${search}` !== url) window.history.pushState({ tab: 'jobs', profile: next }, '', url);
+      applyProfile(next);
+      void loadProfiles();
+    },
+    [applyProfile, loadProfiles],
+  );
+
+  // URL → profile: canonicalise on mount (?profile=amrita → /jobs/amrita) and follow back/forward.
+  useEffect(() => {
+    const { pathname, search } = window.location;
+    if (isJobsPath(pathname)) {
+      const url = jobsUrlForProfile(pathname, search, profileFromLocation(pathname, search));
+      if (`${pathname}${search}` !== url) window.history.replaceState(window.history.state, '', url);
+    }
+    const onPop = () => {
+      if (!isJobsPath(window.location.pathname)) return;
+      applyProfile(profileFromLocation(window.location.pathname, window.location.search));
+    };
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, [applyProfile]);
 
   useEffect(() => {
     if (selectedId == null) {
@@ -914,6 +1423,7 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify }) => {
   // Live updates over the unified SSE bus
   useEffect(() => {
     let timer = 0;
+    let profilesTimer = 0;
     let pendingDetail = false;
     const flush = () => {
       timer = 0;
@@ -922,6 +1432,13 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify }) => {
       const sel = selectedRef.current;
       if (pendingDetail && sel != null) void loadDetail(sel, { quiet: true });
       pendingDetail = false;
+    };
+    const refreshProfiles = () => {
+      if (!profilesTimer)
+        profilesTimer = window.setTimeout(() => {
+          profilesTimer = 0;
+          void loadProfiles();
+        }, 800);
     };
     const stop = connectSse('/pc/api/stream?topics=jobs', {
       onEvent: (event, data) => {
@@ -932,17 +1449,38 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify }) => {
         } catch {
           return;
         }
+        const active = profileRef.current;
+        const evProfile: JobsProfileId = ev.profile || 'ayush';
+        if (ev.type === 'snapshot') {
+          const polls = ev.polls || {};
+          const mine = polls[active] || (evProfile === active ? ev.poll : undefined);
+          if (mine) setPoll(mine);
+          setProfiles((ps) => ps && ps.map((p) => (polls[p.id] ? { ...p, poll: polls[p.id] } : p)));
+          return;
+        }
+        if (ev.poll) {
+          const pollState = ev.poll;
+          setProfiles((ps) => ps && ps.map((p) => (p.id === evProfile ? { ...p, poll: pollState } : p)));
+        }
+        // Other profile: only its switcher badge/counts update.
+        if (evProfile !== active) {
+          if (ev.type !== 'poll_started') refreshProfiles();
+          return;
+        }
         if (ev.poll) setPoll(ev.poll);
-        if (ev.type === 'snapshot') return;
+        const law = kindRef.current === 'law';
         if (ev.type === 'poll_done') {
           const r = ev.poll?.last_result;
           onNotify(
-            `ATS poll done · ${r?.jobs_inserted ?? 0} new, ${r?.jobs_updated ?? 0} updated across ${r?.companies_polled ?? 0} boards`,
+            law
+              ? `Law poll done · ${r?.jobs_inserted ?? 0} new, ${r?.jobs_updated ?? 0} updated across ${r?.companies_polled ?? 0} sources`
+              : `ATS poll done · ${r?.jobs_inserted ?? 0} new, ${r?.jobs_updated ?? 0} updated across ${r?.companies_polled ?? 0} boards`,
           );
         } else if (ev.type === 'poll_failed') {
-          onNotify(`ATS poll failed: ${ev.poll?.error || 'unknown error'}`);
+          onNotify(`${law ? 'Law' : 'ATS'} poll failed: ${ev.poll?.error || 'unknown error'}`);
         }
         if (ev.type === 'poll_started') return;
+        refreshProfiles();
         if (ev.job_id == null || ev.job_id === selectedRef.current) pendingDetail = true;
         if (!timer) timer = window.setTimeout(flush, 450);
       },
@@ -950,8 +1488,9 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify }) => {
     return () => {
       stop();
       if (timer) window.clearTimeout(timer);
+      if (profilesTimer) window.clearTimeout(profilesTimer);
     };
-  }, [loadList, loadStats, loadDetail, onNotify]);
+  }, [loadList, loadStats, loadDetail, loadProfiles, onNotify]);
 
   // Clock for relative times; ticks every second only while a poll runs
   useEffect(() => {
@@ -1007,13 +1546,14 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify }) => {
         }
       }
       setDetail((d) => (d && d.id === job.id ? { ...d, status } : d));
+      const reqProfile = profileRef.current;
       try {
-        await jobsApi.setStatus(job.id, status);
+        await jobsApi.setStatus(reqProfile, job.id, status);
         onNotify(`${job.company_name} · ${statusLabel(status)}`);
-        void loadStats();
+        if (profileRef.current === reqProfile) void loadStats();
       } catch (err) {
         onNotify(`Couldn't update status: ${errMsg(err)}`);
-        void loadList({ quiet: true });
+        if (profileRef.current === reqProfile) void loadList({ quiet: true });
       }
     },
     [loadList, loadStats, onNotify],
@@ -1021,29 +1561,38 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify }) => {
 
   const tailor = useCallback(
     async (job: JobSummary) => {
-      if (tailoringId != null) return;
-      setTailoringId(job.id);
+      if (tailoring != null) return;
+      const reqProfile = profileRef.current;
+      const law = kindRef.current === 'law';
+      setTailoring({ profile: reqProfile, id: job.id });
       try {
-        const res = await jobsApi.tailor(job.id);
-        onNotify(`Tailored PDF ready · ${res.page_count} page · ${res.track}`);
-        setJobs((list) => list.map((j) => (j.id === job.id ? { ...j, has_tailored_pdf: true } : j)));
-        if (selectedRef.current === job.id) {
-          setTab('pdf');
-          void loadDetail(job.id, { quiet: true });
+        const res = await jobsApi.tailor(reqProfile, job.id);
+        onNotify(
+          law
+            ? `Tailored law CV ready · ${job.company_name} · ${res.page_count} page`
+            : `Tailored PDF ready · ${res.page_count} page · ${res.track}`,
+        );
+        if (profileRef.current === reqProfile) {
+          setJobs((list) => list.map((j) => (j.id === job.id ? { ...j, has_tailored_pdf: true } : j)));
+          if (selectedRef.current === job.id) {
+            setTab('pdf');
+            void loadDetail(job.id, { quiet: true });
+          }
         }
       } catch (err) {
         onNotify(`Tailoring failed: ${errMsg(err)}`);
       } finally {
-        setTailoringId(null);
+        setTailoring(null);
       }
     },
-    [tailoringId, loadDetail, onNotify],
+    [tailoring, loadDetail, onNotify],
   );
 
   const startPoll = useCallback(async () => {
     try {
-      const res = await jobsApi.poll();
-      setPoll(res.poll);
+      const reqProfile = profileRef.current;
+      const res = await jobsApi.poll(reqProfile);
+      if (profileRef.current === reqProfile) setPoll(res.poll);
       if (!res.started) onNotify('A poll is already running');
     } catch (err) {
       onNotify(`Couldn't start poll: ${errMsg(err)}`);
@@ -1052,9 +1601,15 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify }) => {
 
   const rescore = useCallback(async () => {
     setRescoring(true);
+    const reqProfile = profileRef.current;
     try {
-      const res = await jobsApi.rescore();
-      onNotify(`Rescored ${res.rescored} jobs · ${res.comp_aligned} comp-aligned`);
+      const res = await jobsApi.rescore(reqProfile);
+      onNotify(
+        kindRef.current === 'law'
+          ? `Rescored ${res.rescored} roles`
+          : `Rescored ${res.rescored} jobs · ${res.comp_aligned} comp-aligned`,
+      );
+      if (profileRef.current !== reqProfile) return;
       void loadList({ quiet: true });
       void loadStats();
       const sel = selectedRef.current;
@@ -1071,9 +1626,11 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify }) => {
     if (!job) return;
     setBlocking(true);
     try {
-      const res = await jobsApi.blockCompany(job.company_domain);
+      const reqProfile = profileRef.current;
+      const res = await jobsApi.blockCompany(reqProfile, job.company_domain);
       onNotify(`Blocked ${res.domain} · ${res.skipped_jobs} open job${res.skipped_jobs === 1 ? '' : 's'} skipped`);
       setConfirmBlock(null);
+      if (profileRef.current !== reqProfile) return;
       const remaining = jobsRef.current.filter((j) => j.company_domain !== job.company_domain);
       setJobs(remaining);
       if (selectedRef.current != null && !remaining.some((j) => j.id === selectedRef.current)) {
@@ -1151,17 +1708,37 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify }) => {
   const saved = stats?.status_funnel.saved ?? 0;
   const applied = (stats?.status_funnel.applied ?? 0) + (stats?.status_funnel.interviewing ?? 0) + (stats?.status_funnel.offer ?? 0);
 
-  const setQ = (patch: Partial<JobsQuery>) => setQuery((q) => ({ ...q, ...patch }));
+  const setQ = (patch: Partial<JobsQuery>) => setSweQuery((q) => ({ ...q, ...patch }));
+  const setLawQ = (patch: Partial<LawJobsQuery>) => setLawQuery((q) => ({ ...q, ...patch }));
+  const resetFilters = () => {
+    setSearchInput('');
+    setPracticeInput('');
+    if (isLaw) setLawQuery(DEFAULT_LAW_QUERY);
+    else setSweQuery(DEFAULT_QUERY);
+  };
+  const retryProfile = () => {
+    void loadList();
+    void loadStats();
+    void loadProfiles();
+  };
+
+  const funnel = stats?.status_funnel;
+  const statNum = (v: number | undefined) => (stats ? v ?? 0 : '—');
+  const lawInternships = stats
+    ? (stats.by_opportunity_type?.internship ?? 0) + (stats.by_opportunity_type?.assessment_internship ?? 0)
+    : '—';
 
   const inspector = (
     <Inspector
+      profile={profile}
+      kind={kind}
       job={selectedJob}
       detail={detail}
       loading={detailLoading}
       error={detailError}
       tab={tab}
       setTab={setTab}
-      tailoring={selectedJob != null && tailoringId === selectedJob.id}
+      tailoring={selectedJob != null && tailoring?.profile === profile && tailoring.id === selectedJob.id}
       floorLabel={floorLabel}
       onStatus={(s) => selectedJob && void changeStatus(selectedJob, s)}
       onTailor={() => selectedJob && void tailor(selectedJob)}
@@ -1180,29 +1757,41 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify }) => {
         <div className="page-header jobs-header">
           <div>
             <div className="status-line">
-              <span className={`dot ${unavailable ? 'dot-bad' : pollRunning ? 'dot-warn' : 'dot-ok'}`} />
+              <span
+                className={`dot ${unavailable ? (isLaw ? 'dot-faint' : 'dot-bad') : pollRunning ? 'dot-warn' : 'dot-ok'}`}
+              />
               <span>
                 {unavailable
-                  ? 'Job-search engine offline'
+                  ? isLaw
+                    ? 'Law engine not running yet'
+                    : 'Job-search engine offline'
                   : pollRunning
-                    ? `Polling ${stats?.active_companies ?? ''} boards…`
-                    : `${stats?.active_companies ?? '—'} boards · polled ${lastPolled}`}
+                    ? `Polling ${stats?.active_companies ?? ''} ${isLaw ? 'sources' : 'boards'}…`
+                    : `${stats?.active_companies ?? '—'} ${isLaw ? 'sources' : 'boards'} · polled ${lastPolled}`}
               </span>
             </div>
-            <h1 className="page-title">Jobs</h1>
+            <div className="jobs-title-row">
+              <h1 className="page-title">Jobs</h1>
+              <ProfileSwitcher active={profile} profiles={profiles} onSelect={switchProfile} />
+            </div>
           </div>
           <div className="row" style={{ gap: 8 }}>
             <button
               type="button"
               className="btn btn-ghost btn-sm"
               onClick={rescore}
-              disabled={rescoring || pollRunning}
-              title="Re-run salary bands and scoring offline"
+              disabled={rescoring || pollRunning || (isLaw && Boolean(unavailable))}
+              title={isLaw ? 'Re-run scoring offline' : 'Re-run salary bands and scoring offline'}
             >
               {rescoring ? <span className="spinner" /> : <RefreshCw size={15} />}
               Rescore
             </button>
-            <button type="button" className="btn btn-subtle btn-sm poll-btn" onClick={startPoll} disabled={pollRunning}>
+            <button
+              type="button"
+              className="btn btn-subtle btn-sm poll-btn"
+              onClick={startPoll}
+              disabled={pollRunning || (isLaw && Boolean(unavailable))}
+            >
               {pollRunning ? (
                 <>
                   <span className="spinner" />
@@ -1214,119 +1803,306 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify }) => {
               ) : (
                 <>
                   <RefreshCw size={15} />
-                  Poll ATS now
+                  {isLaw ? 'Poll sources now' : 'Poll ATS now'}
                 </>
               )}
             </button>
           </div>
         </div>
 
-        <div className="jobs-stats">
-          <div className="stat-cell">
-            <div className="stat-label">Comp-aligned</div>
-            <div className="stat-value">
-              {stats?.comp_aligned ?? '—'}
-              <span className="stat-unit">/ {stats?.total ?? '—'}</span>
+        {isLaw ? (
+          <>
+            <div className="jobs-stats jobs-stats-6">
+              <div className="stat-cell">
+                <div className="stat-label">Live Postings</div>
+                <div className="stat-value">{statNum(stats?.by_source_type?.live_posting)}</div>
+              </div>
+              <div className="stat-cell">
+                <div className="stat-label">Tier 1</div>
+                <div className="stat-value">{statNum(stats?.by_firm_tier?.tier1)}</div>
+              </div>
+              <div className="stat-cell">
+                <div className="stat-label">Internships</div>
+                <div className="stat-value">{lawInternships}</div>
+              </div>
+              <div className="stat-cell">
+                <div className="stat-label">Fresher (A0)</div>
+                <div className="stat-value">{statNum(stats?.by_opportunity_type?.fresher)}</div>
+              </div>
+              <div className="stat-cell">
+                <div className="stat-label">Firm Portals</div>
+                <div className="stat-value">{statNum(stats?.by_source_type?.firm_portal)}</div>
+              </div>
+              <div className="stat-cell">
+                <div className="stat-label">Shortlisted · Applied</div>
+                <div className="stat-value">
+                  {statNum(funnel?.saved)}
+                  <span className="stat-unit">·</span> {stats ? applied : '—'}
+                </div>
+              </div>
             </div>
-          </div>
-          <div className="stat-cell">
-            <div className="stat-label">Tier S</div>
-            <div className="stat-value">{stats?.tiers.S ?? '—'}</div>
-          </div>
-          <div className="stat-cell">
-            <div className="stat-label">Saved · Applied</div>
-            <div className="stat-value">
-              {saved}
-              <span className="stat-unit">·</span> {applied}
+
+            <div className="jobs-filters jobs-filters-1">
+              <div className="input-wrap jobs-search">
+                <Search size={15} className="input-icon" />
+                <input
+                  ref={searchRef}
+                  className="input input-with-icon input-sm"
+                  placeholder="Search role, firm, location"
+                  value={searchInput}
+                  onChange={(e) => setSearchInput(e.target.value)}
+                  aria-label="Search roles"
+                />
+                {searchInput ? (
+                  <button type="button" className="jobs-search-clear" onClick={() => setSearchInput('')} aria-label="Clear search">
+                    <X size={14} />
+                  </button>
+                ) : (
+                  <kbd className="jobs-search-kbd">/</kbd>
+                )}
+              </div>
+              <div className="input-wrap jobs-practice">
+                <Scale size={15} className="input-icon" />
+                <input
+                  className="input input-with-icon input-sm"
+                  placeholder="Practice area, e.g. M&A, Disputes"
+                  value={practiceInput}
+                  onChange={(e) => setPracticeInput(e.target.value)}
+                  aria-label="Filter by practice area"
+                />
+                {practiceInput && (
+                  <button
+                    type="button"
+                    className="jobs-search-clear"
+                    onClick={() => setPracticeInput('')}
+                    aria-label="Clear practice filter"
+                  >
+                    <X size={14} />
+                  </button>
+                )}
+              </div>
+              <span className="jobs-filter-sep" />
+              <div className="segmented segmented-sm" role="radiogroup" aria-label="Source">
+                {LAW_SOURCES.map((src) => (
+                  <button
+                    key={src.id}
+                    type="button"
+                    className={`segmented-btn ${lawQuery.sourceType === src.id ? 'active' : ''}`}
+                    onClick={() => setLawQ({ sourceType: src.id })}
+                    aria-checked={lawQuery.sourceType === src.id}
+                    role="radio"
+                  >
+                    {src.label}
+                  </button>
+                ))}
+              </div>
             </div>
-          </div>
-          <div className="stat-cell">
-            <div className="stat-label">Last polled</div>
-            <div className="stat-value stat-value-sm">{lastPolled}</div>
-          </div>
-        </div>
 
-        <div className="jobs-filters jobs-filters-1">
-          <div className="input-wrap jobs-search">
-            <Search size={15} className="input-icon" />
-            <input
-              ref={searchRef}
-              className="input input-with-icon input-sm"
-              placeholder="Search title, company, location"
-              value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
-              aria-label="Search jobs"
-            />
-            {searchInput ? (
-              <button type="button" className="jobs-search-clear" onClick={() => setSearchInput('')} aria-label="Clear search">
-                <X size={14} />
-              </button>
-            ) : (
-              <kbd className="jobs-search-kbd">/</kbd>
-            )}
-          </div>
-          <button
-            type="button"
-            className={`chip ${query.compAligned ? 'active' : ''}`}
-            onClick={() => setQ({ compAligned: !query.compAligned })}
-            aria-pressed={query.compAligned}
-            title="Only roles whose total comp meets your floor"
-          >
-            Comp ≥ {floorLabel}
-          </button>
-          <span className="jobs-filter-sep" />
-          {SCOPES.map((s) => (
-            <button
-              key={s.id}
-              type="button"
-              className={`chip ${query.scope === s.id ? 'chip-selected' : ''}`}
-              onClick={() => setQ({ scope: s.id })}
-              aria-pressed={query.scope === s.id}
-            >
-              {s.label}
-            </button>
-          ))}
-        </div>
+            <div className="jobs-filters jobs-filters-law">
+              <span className="jobs-filter-label">Type</span>
+              {LAW_OPPORTUNITY_FILTERS.map((o) => {
+                const on = lawQuery.opportunityTypes.includes(o.id);
+                return (
+                  <button
+                    key={o.id}
+                    type="button"
+                    className={`chip chip-multi ${on ? 'chip-selected' : ''}`}
+                    onClick={() => setLawQ({ opportunityTypes: toggleIn(lawQuery.opportunityTypes, o.id) })}
+                    aria-pressed={on}
+                  >
+                    {on && <Check size={12} />}
+                    {o.label}
+                  </button>
+                );
+              })}
+              <span className="jobs-filter-sep" />
+              <span className="jobs-filter-label">Tier</span>
+              {LAW_TIER_FILTERS.map((t) => {
+                const on = lawQuery.firmTiers.includes(t.id);
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    className={`chip chip-multi ${on ? 'chip-selected' : ''}`}
+                    onClick={() => setLawQ({ firmTiers: toggleIn(lawQuery.firmTiers, t.id) })}
+                    aria-pressed={on}
+                  >
+                    {on && <Check size={12} />}
+                    {t.label}
+                  </button>
+                );
+              })}
+              <span className="jobs-filter-sep" />
+              <span className="jobs-filter-label">City</span>
+              {LAW_CITIES.map((c) => (
+                <button
+                  key={c.id}
+                  type="button"
+                  className={`chip ${lawQuery.city === c.id ? 'chip-selected' : ''}`}
+                  onClick={() => setLawQ({ city: lawQuery.city === c.id ? null : c.id })}
+                  aria-pressed={lawQuery.city === c.id}
+                >
+                  {c.label}
+                </button>
+              ))}
+            </div>
 
-        <div className="jobs-filters jobs-filters-2">
-          <div className="segmented segmented-sm" role="radiogroup" aria-label="Status filter">
-            {STATUS_FILTERS.map((s) => (
+            <div className="jobs-filters jobs-filters-2">
+              <div className="segmented segmented-sm" role="radiogroup" aria-label="Status filter">
+                {LAW_STATUS_FILTERS.map((st) => (
+                  <button
+                    key={st.id}
+                    type="button"
+                    className={`segmented-btn ${lawQuery.status === st.id ? 'active' : ''}`}
+                    onClick={() => setLawQ({ status: st.id })}
+                    aria-checked={lawQuery.status === st.id}
+                    role="radio"
+                  >
+                    {st.label}
+                  </button>
+                ))}
+              </div>
+              <span className="grow" />
+              <span className="fs-12 text-faint tabular">
+                {listLoading ? 'Loading…' : `${total} role${total === 1 ? '' : 's'}`}
+              </span>
+              <div className="segmented segmented-sm" role="radiogroup" aria-label="Sort">
+                {LAW_SORTS.map((so) => (
+                  <button
+                    key={so.id}
+                    type="button"
+                    className={`segmented-btn ${lawQuery.sort === so.id ? 'active' : ''}`}
+                    onClick={() => setLawQ({ sort: so.id })}
+                    aria-checked={lawQuery.sort === so.id}
+                    role="radio"
+                  >
+                    {so.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="jobs-stats">
+              <div className="stat-cell">
+                <div className="stat-label">Comp-aligned</div>
+                <div className="stat-value">
+                  {stats?.comp_aligned ?? '—'}
+                  <span className="stat-unit">/ {stats?.total ?? '—'}</span>
+                </div>
+              </div>
+              <div className="stat-cell">
+                <div className="stat-label">Tier S</div>
+                <div className="stat-value">{stats?.tiers.S ?? '—'}</div>
+              </div>
+              <div className="stat-cell">
+                <div className="stat-label">Saved · Applied</div>
+                <div className="stat-value">
+                  {saved}
+                  <span className="stat-unit">·</span> {applied}
+                </div>
+              </div>
+              <div className="stat-cell">
+                <div className="stat-label">Last polled</div>
+                <div className="stat-value stat-value-sm">{lastPolled}</div>
+              </div>
+            </div>
+
+            <div className="jobs-filters jobs-filters-1">
+              <div className="input-wrap jobs-search">
+                <Search size={15} className="input-icon" />
+                <input
+                  ref={searchRef}
+                  className="input input-with-icon input-sm"
+                  placeholder="Search title, company, location"
+                  value={searchInput}
+                  onChange={(e) => setSearchInput(e.target.value)}
+                  aria-label="Search jobs"
+                />
+                {searchInput ? (
+                  <button type="button" className="jobs-search-clear" onClick={() => setSearchInput('')} aria-label="Clear search">
+                    <X size={14} />
+                  </button>
+                ) : (
+                  <kbd className="jobs-search-kbd">/</kbd>
+                )}
+              </div>
               <button
-                key={s.id}
                 type="button"
-                className={`segmented-btn ${query.status === s.id ? 'active' : ''}`}
-                onClick={() => setQ({ status: s.id })}
-                aria-checked={query.status === s.id}
-                role="radio"
+                className={`chip ${sweQuery.compAligned ? 'active' : ''}`}
+                onClick={() => setQ({ compAligned: !sweQuery.compAligned })}
+                aria-pressed={sweQuery.compAligned}
+                title="Only roles whose total comp meets your floor"
               >
-                {s.label}
+                Comp ≥ {floorLabel}
               </button>
-            ))}
-          </div>
-          <span className="grow" />
-          <span className="fs-12 text-faint tabular">
-            {listLoading ? 'Loading…' : `${total} job${total === 1 ? '' : 's'}`}
-          </span>
-          <div className="segmented segmented-sm" role="radiogroup" aria-label="Sort">
-            {SORTS.map((s) => (
-              <button
-                key={s.id}
-                type="button"
-                className={`segmented-btn ${query.sort === s.id ? 'active' : ''}`}
-                onClick={() => setQ({ sort: s.id })}
-                aria-checked={query.sort === s.id}
-                role="radio"
-              >
-                {s.label}
-              </button>
-            ))}
-          </div>
-        </div>
+              <span className="jobs-filter-sep" />
+              {SCOPES.map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  className={`chip ${sweQuery.scope === s.id ? 'chip-selected' : ''}`}
+                  onClick={() => setQ({ scope: s.id })}
+                  aria-pressed={sweQuery.scope === s.id}
+                >
+                  {s.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="jobs-filters jobs-filters-2">
+              <div className="segmented segmented-sm" role="radiogroup" aria-label="Status filter">
+                {STATUS_FILTERS.map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    className={`segmented-btn ${sweQuery.status === s.id ? 'active' : ''}`}
+                    onClick={() => setQ({ status: s.id })}
+                    aria-checked={sweQuery.status === s.id}
+                    role="radio"
+                  >
+                    {s.label}
+                  </button>
+                ))}
+              </div>
+              <span className="grow" />
+              <span className="fs-12 text-faint tabular">
+                {listLoading ? 'Loading…' : `${total} job${total === 1 ? '' : 's'}`}
+              </span>
+              <div className="segmented segmented-sm" role="radiogroup" aria-label="Sort">
+                {SORTS.map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    className={`segmented-btn ${sweQuery.sort === s.id ? 'active' : ''}`}
+                    onClick={() => setQ({ sort: s.id })}
+                    aria-checked={sweQuery.sort === s.id}
+                    role="radio"
+                  >
+                    {s.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </>
+        )}
       </div>
 
       <div className="jobs-split">
-        <div className="jobs-list-pane" ref={listRef} role="listbox" aria-label="Jobs">
-          {unavailable ? (
+        <div className="jobs-list-pane" ref={listRef} role="listbox" aria-label={isLaw ? 'Roles' : 'Jobs'}>
+          {unavailable && isLaw ? (
+            <div className="jobs-empty" title={unavailable}>
+              <Scale size={22} className="text-faint" />
+              <div className="fs-15 fw-500 mt-8">{profileLabel}'s law engine isn't running yet</div>
+              <div className="fs-13 text-faint mt-8">
+                Roles, stats and CV tailoring show up here once it's online. The profile switcher keeps working.
+              </div>
+              <button type="button" className="btn btn-subtle btn-sm mt-16" onClick={retryProfile}>
+                Check again
+              </button>
+            </div>
+          ) : unavailable ? (
             <div className="jobs-empty">
               <div className="fs-15 fw-500">Job-search engine unavailable</div>
               <div className="fs-13 text-faint mt-8">{unavailable}</div>
@@ -1344,22 +2120,17 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify }) => {
             </div>
           ) : !listLoading && !jobs.length ? (
             <div className="jobs-empty">
-              <div className="fs-15 fw-500">No jobs match</div>
+              <div className="fs-15 fw-500">{isLaw ? 'No roles match' : 'No jobs match'}</div>
               <div className="fs-13 text-faint mt-8">
-                {query.compAligned ? `Try turning off the ${floorLabel} comp filter or ` : 'Try '}
+                {!isLaw && sweQuery.compAligned ? `Try turning off the ${floorLabel} comp filter or ` : 'Try '}
                 clearing search and filters.
               </div>
-              <button
-                type="button"
-                className="btn btn-subtle btn-sm mt-16"
-                onClick={() => {
-                  setSearchInput('');
-                  setQuery(DEFAULT_QUERY);
-                }}
-              >
+              <button type="button" className="btn btn-subtle btn-sm mt-16" onClick={resetFilters}>
                 Reset filters
               </button>
             </div>
+          ) : isLaw ? (
+            jobs.map((j) => <LawJobRow key={j.id} job={j} selected={j.id === selectedId} onSelect={select} />)
           ) : (
             jobs.map((j) => <JobRow key={j.id} job={j} selected={j.id === selectedId} onSelect={select} />)
           )}
@@ -1386,7 +2157,7 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify }) => {
               <div className="fs-15 fw-600">Block {confirmBlock.company_name}?</div>
               <div className="fs-13 text-dim mt-8">
                 <span className="mono">{confirmBlock.company_domain}</span> will stop being polled, and its new and saved
-                jobs will be skipped. Tailoring and outreach for it will be refused.
+                {isLaw ? 'roles' : 'jobs'} will be skipped. Tailoring and outreach for it will be refused.
               </div>
               <div className="row mt-16" style={{ gap: 8, justifyContent: 'flex-end' }}>
                 <button type="button" className="btn btn-subtle btn-sm" onClick={() => setConfirmBlock(null)} disabled={blocking}>
@@ -1394,7 +2165,7 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify }) => {
                 </button>
                 <button type="button" className="btn btn-danger btn-sm" onClick={doBlock} disabled={blocking}>
                   {blocking ? <span className="spinner" /> : <Ban size={15} />}
-                  Block company
+                  {isLaw ? 'Block firm' : 'Block company'}
                 </button>
               </div>
             </div>

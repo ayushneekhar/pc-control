@@ -45,6 +45,8 @@ object JobsBusy {
 
 @Immutable
 data class JobsUiState(
+    val profileId: String = JobsProfileIds.DEFAULT,
+    val profiles: List<JobsProfile> = FallbackJobsProfiles,
     val filters: JobsFilters = JobsFilters(),
     val jobs: List<JobSummary> = emptyList(),
     val total: Int? = null,
@@ -63,6 +65,15 @@ data class JobsUiState(
     val toast: JobsToast? = null,
 ) {
     val isPolling: Boolean get() = pollRequesting || poll?.isRunning == true
+
+    /** Active profile entry (server list, or the built-in fallback for unknown servers). */
+    val activeProfile: JobsProfile
+        get() = profiles.firstOrNull { it.id == profileId }
+            ?: FallbackJobsProfiles.firstOrNull { it.id == profileId }
+            ?: JobsProfile(id = profileId)
+
+    /** True when the active profile is a law engine (Amrita). */
+    val isLaw: Boolean get() = activeProfile.isLaw
 
     /** Selected job: full detail when loaded, else the list row as an instant seed. */
     val selectedSummary: JobSummary?
@@ -95,9 +106,63 @@ class JobsViewModel(
     private var pollWatchJob: Job? = null
     private var pendingDetailRefresh = false
 
+    private var profilesJob: Job? = null
+
     fun onResume() {
         startStream()
+        loadProfiles()
         refresh(userInitiated = false)
+    }
+
+    /**
+     * Applies a deep-link / route profile. `null` or an unknown id keeps the current profile.
+     */
+    fun applyInitialProfile(profile: String?) {
+        val id = JobsProfileIds.normalize(profile) ?: return
+        selectProfile(id)
+    }
+
+    /**
+     * Switches the Jobs profile: clears the list, stats, poll state and detail selection, resets the
+     * filters to that profile's defaults, then reloads list + stats.
+     */
+    fun selectProfile(profileId: String) {
+        val id = JobsProfileIds.normalize(profileId) ?: return
+        if (_uiState.value.profileId == id) return
+        listJob?.cancel()
+        detailJob?.cancel()
+        debounceJob?.cancel()
+        pollWatchJob?.cancel()
+        pollWatchJob = null
+        pendingDetailRefresh = false
+        _uiState.update { cur ->
+            val next = JobsUiState(profileId = id, profiles = cur.profiles)
+            next.copy(filters = JobsFilters.defaultsFor(profile = id, isLaw = next.isLaw))
+        }
+        refresh(userInitiated = false)
+    }
+
+    /** Best-effort profile list (labels, kind, availability). Older servers keep the fallback list. */
+    private fun loadProfiles() {
+        if (profilesJob?.isActive == true) return
+        profilesJob = viewModelScope.launch {
+            val res = repository.profiles()
+            if (res is ApiResult.Success) {
+                val known = res.data.profiles.orEmpty().filter { it.id in JobsProfileIds.KNOWN }
+                if (known.isNotEmpty()) {
+                    val merged = FallbackJobsProfiles.map { fb -> known.firstOrNull { it.id == fb.id } ?: fb }
+                    _uiState.update { cur ->
+                        val next = cur.copy(profiles = merged)
+                        // Kind can only change if the server disagrees with the fallback: realign the comp floor default.
+                        if (next.isLaw != cur.isLaw && !cur.filters.isNarrowed) {
+                            next.copy(filters = JobsFilters.defaultsFor(profile = cur.profileId, isLaw = next.isLaw))
+                        } else {
+                            next
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fun onPause() {
@@ -127,6 +192,24 @@ class JobsViewModel(
     fun toggleBengaluru() = updateFilters { it.copy(bengaluru = !it.bengaluru) }
     fun toggleSaved() = updateFilters { it.copy(saved = !it.saved) }
     fun toggleApplied() = updateFilters { it.copy(applied = !it.applied) }
+
+    /** Law source filter: null = all, else [LawSourceType.LIVE_POSTING] / [LawSourceType.FIRM_PORTAL]. */
+    fun setSourceType(sourceType: String?) = updateFilters { it.copy(sourceType = sourceType) }
+    fun toggleOpportunityType(type: String) = updateFilters {
+        it.copy(opportunityTypes = if (type in it.opportunityTypes) it.opportunityTypes - type else it.opportunityTypes + type)
+    }
+    fun toggleFirmTier(tier: String) = updateFilters {
+        it.copy(firmTiers = if (tier in it.firmTiers) it.firmTiers - tier else it.firmTiers + tier)
+    }
+
+    /** Single-select law city: tapping the active city clears it. */
+    fun toggleLawCity(city: String) = updateFilters { it.copy(lawCity = if (it.lawCity == city) null else city) }
+
+    /** Resets every chip to the active profile's defaults. */
+    fun clearFilters() {
+        val state = _uiState.value
+        updateFilters { JobsFilters.defaultsFor(profile = state.profileId, isLaw = state.isLaw) }
+    }
 
     private fun updateFilters(transform: (JobsFilters) -> JobsFilters) {
         _uiState.update { it.copy(filters = transform(it.filters)) }
@@ -169,10 +252,15 @@ class JobsViewModel(
     fun setStatus(job: JobSummary, status: JobStatus, advanceAfterSkip: Boolean = false) {
         if (_uiState.value.busyAction != null) return
         if (job.jobStatus == status) return
+        val profile = _uiState.value.profileId
         viewModelScope.launch {
             _uiState.update { it.copy(busyAction = JobsBusy.status(status)) }
-            when (val res = repository.setStatus(job.id, status)) {
+            when (val res = repository.setStatus(job.id, status, profile = profile)) {
                 is ApiResult.Success -> {
+                    if (_uiState.value.profileId != profile) {
+                        _uiState.update { it.copy(busyAction = null) }
+                        return@launch
+                    }
                     val updated = res.data.job ?: job.copy(status = res.data.status ?: status.wire)
                     val nextId = if (status == JobStatus.Skipped && advanceAfterSkip) neighbourOf(job.id) else null
                     _uiState.update { cur ->
@@ -206,10 +294,15 @@ class JobsViewModel(
             return
         }
         if (_uiState.value.busyAction != null) return
+        val profile = _uiState.value.profileId
         viewModelScope.launch {
             _uiState.update { it.copy(busyAction = JobsBusy.BLOCK) }
-            when (val res = repository.blockCompany(domain)) {
+            when (val res = repository.blockCompany(domain, profile = profile)) {
                 is ApiResult.Success -> {
+                    if (_uiState.value.profileId != profile) {
+                        _uiState.update { it.copy(busyAction = null) }
+                        return@launch
+                    }
                     val skipped = res.data.skippedJobs ?: 0
                     _uiState.update {
                         it.copy(
@@ -234,15 +327,17 @@ class JobsViewModel(
     /** POST tailor (slow), then download the new PDF and ask the screen to open it. */
     fun tailorPdf(job: JobSummary) {
         if (_uiState.value.busyAction != null) return
+        val profile = _uiState.value.profileId
         viewModelScope.launch {
             _uiState.update { it.copy(busyAction = JobsBusy.TAILOR) }
-            when (val res = repository.tailor(job.id)) {
+            when (val res = repository.tailor(job.id, profile = profile)) {
                 is ApiResult.Success -> {
                     val pdf = repository.downloadPdf(
                         jobId = job.id,
                         pdfUrl = res.data.pdfUrl,
                         pdfName = res.data.pdfName,
                         resumeId = res.data.resumeId,
+                        profile = profile,
                     )
                     when (pdf) {
                         is ApiResult.Success -> {
@@ -261,7 +356,9 @@ class JobsViewModel(
                             }
                         }
                     }
-                    if (_uiState.value.selectedId == job.id) reloadDetail(job.id, showSpinner = false)
+                    if (_uiState.value.profileId == profile && _uiState.value.selectedId == job.id) {
+                        reloadDetail(job.id, showSpinner = false)
+                    }
                 }
                 is ApiResult.Error -> {
                     _uiState.update { it.copy(busyAction = null, toast = JobsToast(res.message, isError = true)) }
@@ -276,6 +373,7 @@ class JobsViewModel(
         val detail = state.selectedDetail ?: return
         val latest = detail.extras.latestPdf ?: return
         if (state.busyAction != null) return
+        val profile = state.profileId
         viewModelScope.launch {
             _uiState.update { it.copy(busyAction = if (share) JobsBusy.PDF_SHARE else JobsBusy.PDF_OPEN) }
             when (
@@ -284,6 +382,7 @@ class JobsViewModel(
                     pdfUrl = latest.pdfUrl,
                     pdfName = latest.pdfName,
                     resumeId = latest.resumeId,
+                    profile = profile,
                 )
             ) {
                 is ApiResult.Success -> {
@@ -299,10 +398,15 @@ class JobsViewModel(
 
     fun startPoll() {
         if (_uiState.value.isPolling) return
+        val profile = _uiState.value.profileId
         viewModelScope.launch {
             _uiState.update { it.copy(pollRequesting = true) }
-            when (val res = repository.startPoll()) {
+            when (val res = repository.startPoll(profile = profile)) {
                 is ApiResult.Success -> {
+                    if (_uiState.value.profileId != profile) {
+                        _uiState.update { it.copy(pollRequesting = false) }
+                        return@launch
+                    }
                     _uiState.update {
                         it.copy(
                             pollRequesting = false,
@@ -326,12 +430,14 @@ class JobsViewModel(
     /** Fallback when SSE is unavailable: check poll state every few seconds while it runs. */
     private fun watchPollUntilDone() {
         if (pollWatchJob?.isActive == true) return
+        val profile = _uiState.value.profileId
         pollWatchJob = viewModelScope.launch {
             var checks = 0
             while (checks < 150 && _uiState.value.poll?.isRunning == true) {
                 delay(4_000L)
                 checks++
-                val res = repository.pollState()
+                val res = repository.pollState(profile = profile)
+                if (_uiState.value.profileId != profile) break
                 if (res is ApiResult.Success) {
                     val poll = res.data.poll ?: continue
                     val wasRunning = _uiState.value.poll?.isRunning == true
@@ -362,11 +468,19 @@ class JobsViewModel(
             repository.events()
                 .catch { /* SSE reconnects internally; nothing to surface */ }
                 .collect { ev ->
+                    val active = _uiState.value.profileId
+                    // The snapshot carries every profile's poll state; other events only refresh their own profile.
+                    val evPoll = if (ev.type == "snapshot") {
+                        ev.polls?.get(active) ?: ev.poll.takeIf { ev.profileId == active }
+                    } else {
+                        if (ev.profileId != active) return@collect
+                        ev.poll
+                    }
                     val prevRunning = _uiState.value.poll?.isRunning == true
-                    ev.poll?.let { poll -> _uiState.update { it.copy(poll = poll) } }
-                    val nowRunning = ev.poll?.isRunning == true
-                    if (ev.type == "poll_done" || ev.type == "poll_failed" || (prevRunning && ev.poll != null && !nowRunning)) {
-                        ev.poll?.let { if (prevRunning) onPollFinished(it) }
+                    evPoll?.let { poll -> _uiState.update { it.copy(poll = poll) } }
+                    val nowRunning = evPoll?.isRunning == true
+                    if (ev.type == "poll_done" || ev.type == "poll_failed" || (prevRunning && evPoll != null && !nowRunning)) {
+                        evPoll?.let { if (prevRunning) onPollFinished(it) }
                     }
                     val selected = _uiState.value.selectedId
                     val touchesDetail = selected != null && (ev.jobId == null || ev.jobId == selected)
@@ -392,7 +506,7 @@ class JobsViewModel(
         val filters = _uiState.value.filters
         coroutineScope {
             val listDeferred = async { repository.list(filters) }
-            val statsDeferred = async { repository.stats() }
+            val statsDeferred = async { repository.stats(profile = filters.profile) }
             val list = listDeferred.await()
             val stats = statsDeferred.await()
             _uiState.update { cur ->
@@ -428,11 +542,12 @@ class JobsViewModel(
 
     private fun reloadDetail(jobId: Long, showSpinner: Boolean) {
         detailJob?.cancel()
+        val profile = _uiState.value.profileId
         detailJob = viewModelScope.launch {
             if (showSpinner) _uiState.update { it.copy(detailLoading = true) }
-            val res = repository.detail(jobId)
+            val res = repository.detail(jobId, profile = profile)
             _uiState.update { cur ->
-                if (cur.selectedId != jobId) return@update cur
+                if (cur.selectedId != jobId || cur.profileId != profile) return@update cur
                 when (res) {
                     is ApiResult.Success -> cur.copy(
                         detail = res.data,
@@ -455,6 +570,7 @@ class JobsViewModel(
 
     override fun onCleared() {
         onPause()
+        profilesJob?.cancel()
         super.onCleared()
     }
 }

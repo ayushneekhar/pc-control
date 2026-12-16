@@ -5,6 +5,41 @@ export type CompTier = 'S' | 'A' | 'B' | 'C';
 export type RemoteType = 'remote_global' | 'remote_india' | 'onsite' | 'hybrid' | 'unknown';
 export type JobSort = 'score' | 'salary' | 'newest';
 
+// ---------------------------------------------------------------- profiles
+
+export type JobsProfileId = 'ayush' | 'amrita';
+export type JobsProfileKind = 'swe' | 'law';
+
+export const JOBS_PROFILE_IDS: JobsProfileId[] = ['ayush', 'amrita'];
+export const DEFAULT_JOBS_PROFILE: JobsProfileId = 'ayush';
+
+export interface JobsProfileInfo {
+  id: JobsProfileId;
+  label: string;
+  subtitle: string;
+  kind: JobsProfileKind;
+  available: boolean;
+  total: number;
+  top_matches: number;
+  poll?: PollState;
+  error?: string;
+}
+
+export interface JobsProfilesResponse {
+  default: JobsProfileId;
+  profiles: JobsProfileInfo[];
+}
+
+// ---------------------------------------------------------------- law vocabulary (kind == "law")
+
+export type FirmTier = 'tier1' | 'tier2' | 'boutique' | 'inhouse';
+export type OpportunityType = 'assessment_internship' | 'internship' | 'fresher' | 'inhouse';
+export type LawSourceType = 'live_posting' | 'firm_portal';
+export type LawCity = 'bengaluru' | 'mumbai' | 'pune' | 'delhi ncr' | 'remote';
+
+export const FIRM_TIERS: FirmTier[] = ['tier1', 'tier2', 'boutique', 'inhouse'];
+export const OPPORTUNITY_TYPES: OpportunityType[] = ['assessment_internship', 'internship', 'fresher', 'inhouse'];
+
 export const JOB_STATUSES: JobStatus[] = ['new', 'saved', 'applied', 'interviewing', 'offer', 'rejected', 'skipped'];
 
 export interface ScoreComponent {
@@ -47,6 +82,17 @@ export interface JobSummary {
   discovered_at: string | null;
   updated_at: string | null;
   applied_at: string | null;
+  // Law fields: always sent by the server (null / [] on SWE jobs), optional here so older payloads stay valid.
+  firm_tier?: FirmTier | null;
+  opportunity_type?: OpportunityType | null;
+  source_type?: LawSourceType | null;
+  source_name?: string | null;
+  practice_areas?: string[];
+  application_deadline?: string | null;
+  contact_email?: string | null;
+  prior_relationship?: string | null;
+  stipend_display?: string | null;
+  target_months?: string[];
 }
 
 export interface JobResume {
@@ -84,6 +130,8 @@ export interface SimilarReq {
 }
 
 export interface JobDetail extends JobSummary {
+  profile?: JobsProfileId;
+  kind?: JobsProfileKind;
   jd_text: string;
   similar_reqs: SimilarReq[];
   resumes: JobResume[];
@@ -99,6 +147,8 @@ export interface JobDetail extends JobSummary {
 
 export interface JobsListResponse {
   available: boolean;
+  profile?: JobsProfileId;
+  kind?: JobsProfileKind;
   jobs: JobSummary[];
   count: number;
   total: number;
@@ -136,6 +186,13 @@ export interface JobsStats {
   blocked_companies: number;
   comp_floor: { min_tc_lpa?: number; min_fixed_lpa?: number; [k: string]: unknown };
   poll: PollState;
+  profile?: JobsProfileId;
+  kind?: JobsProfileKind;
+  // Law profile only (canonical keys as in FirmTier / OpportunityType / LawSourceType).
+  by_firm_tier?: Partial<Record<FirmTier, number>>;
+  by_opportunity_type?: Partial<Record<OpportunityType, number>>;
+  by_source_type?: Partial<Record<LawSourceType, number>>;
+  profile_meta?: { subtitle?: string; [k: string]: unknown };
 }
 
 export interface TailorResponse {
@@ -149,10 +206,13 @@ export interface TailorResponse {
   pdf_name: string;
 }
 
+export type OutreachRoleType = 'hm' | 'recruiter' | 'hr' | 'partner';
+
 export interface DraftOutreachRequest {
   recipient_name: string;
   recipient_email: string;
-  role_type: 'hm' | 'recruiter';
+  /** SWE: hm | recruiter. Law: hr | partner | recruiter. */
+  role_type: OutreachRoleType;
   recipient_title?: string;
   custom_hook?: string;
 }
@@ -171,16 +231,36 @@ export interface DraftOutreachResponse {
 
 export interface JobsEvent {
   type: 'poll_started' | 'poll_done' | 'poll_failed' | 'job_updated' | 'rescored' | 'company_blocked' | 'tailored' | 'snapshot';
+  /** Profile the event belongs to; missing means "ayush" (pre-profile servers). */
+  profile?: JobsProfileId;
   poll?: PollState;
+  /** snapshot only: poll state per profile id. */
+  polls?: Partial<Record<JobsProfileId, PollState>>;
   job_id?: number;
   status?: JobStatus;
   domain?: string;
 }
 
 export interface JobsQuery {
+  kind?: 'swe';
   compAligned: boolean;
   scope: 'all' | 'tier_s' | 'remote_global' | 'remote_india' | 'bengaluru';
   status: 'open' | JobStatus;
   sort: JobSort;
   search: string;
 }
+
+/** List filters for a law profile (kind == "law"). */
+export interface LawJobsQuery {
+  kind: 'law';
+  sourceType: 'all' | LawSourceType;
+  opportunityTypes: OpportunityType[];
+  firmTiers: FirmTier[];
+  city: LawCity | null;
+  practice: string;
+  status: 'open' | JobStatus;
+  sort: JobSort;
+  search: string;
+}
+
+export type AnyJobsQuery = JobsQuery | LawJobsQuery;

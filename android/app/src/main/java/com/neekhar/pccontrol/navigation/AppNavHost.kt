@@ -221,7 +221,7 @@ class PcScreenRegistry(
     val seerrPerson: @Composable (NavHostController, PcRoute.SeerrPerson) -> Unit,
     val space: @Composable (NavHostController) -> Unit,
     val downloads: @Composable (NavHostController) -> Unit,
-    val jobs: @Composable (NavHostController) -> Unit,
+    val jobs: @Composable (NavHostController, PcRoute.Jobs) -> Unit,
     val agentSettings: @Composable (NavHostController) -> Unit,
     val mcpServers: @Composable (NavHostController) -> Unit,
     val usageAccountDetail: @Composable (NavHostController, PcRoute.UsageAccountDetail) -> Unit,
@@ -435,7 +435,7 @@ fun PcAppShell(
                     onOpenSeerr = { nav.navigate(PcRoute.Seerr) { launchSingleTop = true } },
                     onOpenSpace = { nav.navigate(PcRoute.Space) { launchSingleTop = true } },
                     onOpenDownloads = { nav.navigate(PcRoute.Downloads) { launchSingleTop = true } },
-                    onOpenJobs = { nav.navigate(PcRoute.Jobs) { launchSingleTop = true } },
+                    onOpenJobs = { nav.navigate(PcRoute.Jobs()) { launchSingleTop = true } },
                     onOpenAgentView = { nav.navigate(PcRoute.AgentView) { launchSingleTop = true } },
                     onOpenSettings = { nav.navigateToTopTab(PcRoute.Settings) },
                     onUnlockKeyring = {
@@ -772,11 +772,12 @@ fun PcAppShell(
                     onBack = { nav.popBackStack() },
                 )
             },
-            jobs = { nav ->
+            jobs = { nav, route ->
                 JobsScreen(
                     viewModel = jobsViewModel,
                     onBack = { nav.popBackStack() },
                     onOpenExternalUrl = onOpenExternalUrl,
+                    initialProfile = route.initialProfile,
                 )
             },
             agentSettings = { nav ->
@@ -1335,7 +1336,7 @@ fun AppNavHost(
         composable<PcRoute.SeerrPerson> { entry -> screens.seerrPerson(navController, entry.toRoute()) }
         composable<PcRoute.Space> { screens.space(navController) }
         composable<PcRoute.Downloads> { screens.downloads(navController) }
-        composable<PcRoute.Jobs> { screens.jobs(navController) }
+        composable<PcRoute.Jobs> { entry -> screens.jobs(navController, entry.toRoute()) }
         composable<PcRoute.AgentSettings> { screens.agentSettings(navController) }
         composable<PcRoute.McpServers> { screens.mcpServers(navController) }
         composable<PcRoute.UsageAccountDetail> { entry -> screens.usageAccountDetail(navController, entry.toRoute()) }

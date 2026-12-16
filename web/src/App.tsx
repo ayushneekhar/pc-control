@@ -27,6 +27,7 @@ import { WatchPage } from './pages/WatchPage';
 import { RemotePage } from './pages/RemotePage';
 import { DiscoverPage } from './pages/DiscoverPage';
 import { SpacePage } from './pages/SpacePage';
+import { isJobsPath, jobsUrlForProfile, profileFromLocation } from './lib/jobsRoute';
 import type { WhoAmIResponse } from './types/api';
 
 const JobsPage = lazy(() => import('./pages/JobsPage'));
@@ -44,15 +45,21 @@ function tabFromPath(pathname: string): AppTab {
   if (clean.endsWith('/remote')) return 'remote';
   if (clean.endsWith('/discover')) return 'discover';
   if (clean.endsWith('/space')) return 'space';
-  if (clean === '/jobs' || clean.endsWith('/jobs')) return 'jobs';
+  // /jobs, /pc/jobs, /pc/watch/jobs, plus /jobs/{profile} variants (e.g. /jobs/amrita).
+  if (isJobsPath(clean)) return 'jobs';
   return 'watch';
 }
 
+// Last jobs URL (path + ?query) seen before leaving the Jobs tab, so coming back keeps the profile.
+let lastJobsUrl: string | null = null;
+
 function pathForTab(tab: AppTab): string {
   if (tab === 'jobs') {
-    // Keep the short /jobs (Cloudflare root) or /pc/jobs (tailnet) URL the user arrived on.
-    const cur = window.location.pathname.replace(/\/+$/, '');
-    if (cur === '/jobs' || cur === '/pc/jobs') return cur;
+    // Keep the short /jobs (Cloudflare root) or /pc/jobs (tailnet) URL the user arrived on,
+    // including a profile suffix such as /jobs/amrita.
+    const { pathname, search } = window.location;
+    if (isJobsPath(pathname)) return jobsUrlForProfile(pathname, search, profileFromLocation(pathname, search));
+    if (lastJobsUrl) return lastJobsUrl;
     return `${BASE_PATH}/jobs`;
   }
   return tab === 'watch' ? `${BASE_PATH}/` : `${BASE_PATH}/${tab}`;
@@ -110,9 +117,14 @@ export const App: React.FC = () => {
 
   // Sync URL with tab state
   const navigateTab = useCallback((next: AppTab) => {
+    const { pathname, search } = window.location;
+    if (next !== 'jobs' && isJobsPath(pathname)) {
+      lastJobsUrl = jobsUrlForProfile(pathname, search, profileFromLocation(pathname, search));
+    }
     setTab(next);
     const targetPath = pathForTab(next);
-    if (window.location.pathname !== targetPath) {
+    const current = next === 'jobs' ? `${pathname}${search}` : pathname;
+    if (current !== targetPath) {
       window.history.pushState({ tab: next }, '', targetPath);
     }
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });

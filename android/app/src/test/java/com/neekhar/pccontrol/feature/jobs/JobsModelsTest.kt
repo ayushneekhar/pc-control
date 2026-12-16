@@ -6,6 +6,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.LocalDate
 
 class JobsModelsTest {
 
@@ -116,15 +117,248 @@ class JobsModelsTest {
     @Test
     fun buildsListPathFromFilters() {
         assertEquals(
-            "/pc/api/jobs?comp_aligned=true&dedupe=true&sort=score&limit=100",
+            "/pc/api/jobs?profile=ayush&comp_aligned=true&dedupe=true&sort=score&limit=100",
             buildJobsListPath(JobsFilters()),
         )
         assertEquals(
-            "/pc/api/jobs?comp_aligned=false&dedupe=true&sort=score&limit=100&remote_type=remote&city=bengaluru&status=saved,applied",
+            "/pc/api/jobs?profile=ayush&comp_aligned=false&dedupe=true&sort=score&limit=100&remote_type=remote&city=bengaluru&status=saved,applied",
             buildJobsListPath(
                 JobsFilters(compAligned = false, remote = true, bengaluru = true, saved = true, applied = true),
             ),
         )
+    }
+
+    @Test
+    fun buildsLawListPathFromFilters() {
+        val defaults = JobsFilters.defaultsFor(profile = JobsProfileIds.AMRITA, isLaw = true)
+        assertFalse(defaults.compAligned)
+        assertFalse(defaults.isNarrowed)
+        assertEquals(
+            "/pc/api/jobs?profile=amrita&comp_aligned=false&dedupe=true&sort=score&limit=100",
+            buildJobsListPath(defaults),
+        )
+        val narrowed = defaults.copy(
+            sourceType = LawSourceType.FIRM_PORTAL,
+            opportunityTypes = setOf(LawOpportunityType.FRESHER, LawOpportunityType.ASSESSMENT),
+            firmTiers = setOf(LawFirmTier.BOUTIQUE, LawFirmTier.TIER1),
+            lawCity = "delhi ncr",
+            saved = true,
+        )
+        assertTrue(narrowed.isNarrowed)
+        assertEquals(
+            "/pc/api/jobs?profile=amrita&comp_aligned=false&dedupe=true&sort=score&limit=100&status=saved" +
+                "&source_type=firm_portal&opportunity_type=assessment_internship,fresher&firm_tier=tier1,boutique&city=delhi%20ncr",
+            buildJobsListPath(narrowed),
+        )
+        assertTrue(JobsFilters.defaultsFor(profile = JobsProfileIds.AYUSH, isLaw = false).compAligned)
+    }
+
+    @Test
+    fun appendsProfileParamOnce() {
+        assertEquals("/pc/api/jobs/stats?profile=amrita", withProfileParam("/pc/api/jobs/stats", "amrita"))
+        assertEquals(
+            "/pc/api/jobs/9/pdf?resume_id=3&profile=ayush",
+            withProfileParam("/pc/api/jobs/9/pdf?resume_id=3", "ayush"),
+        )
+        assertEquals(
+            "/pc/api/jobs/9/pdf?resume_id=3&profile=amrita",
+            withProfileParam("/pc/api/jobs/9/pdf?resume_id=3&profile=amrita", "amrita"),
+        )
+    }
+
+    @Test
+    fun decodesSweJobWithoutLawFieldsUsingDefaults() {
+        val job = json.decodeFromString(JobSummary.serializer(), sampleJob)
+        assertNull(job.firmTier)
+        assertNull(job.firmTierLabel)
+        assertNull(job.opportunityType)
+        assertNull(job.opportunityLabel)
+        assertNull(job.sourceType)
+        assertNull(job.sourceName)
+        assertNull(job.sourceLabel)
+        assertFalse(job.isFirmPortal)
+        assertTrue(job.practices.isEmpty())
+        assertTrue(job.months.isEmpty())
+        assertNull(job.deadline)
+        assertNull(job.email)
+        assertNull(job.priorRelation)
+        assertNull(job.stipendDisplay)
+        // Law stipend line falls back to the SWE salary text.
+        assertEquals("Est. ₹60–82L base · ₹82L–1.18Cr TC", job.stipendText)
+    }
+
+    @Test
+    fun decodesSweJobWithExplicitNullLawFields() {
+        val body = sampleJob.trimEnd().removeSuffix("}") + """,
+          "firm_tier": null, "opportunity_type": null, "source_type": null, "source_name": null,
+          "practice_areas": [], "application_deadline": null, "contact_email": null,
+          "prior_relationship": null, "stipend_display": null, "target_months": []
+        }"""
+        val job = json.decodeFromString(JobSummary.serializer(), body)
+        assertEquals(9L, job.id)
+        assertNull(job.firmTierLabel)
+        assertTrue(job.practices.isEmpty())
+        assertTrue(job.months.isEmpty())
+        assertEquals("A", job.tier)
+    }
+
+    private val lawJob = """
+        {
+          "id": 41, "company_domain": "trilegal.com", "company_name": "Trilegal", "company_tier": 1,
+          "title": "Corporate Internship (May 2027)", "department": null,
+          "location": "Mumbai", "remote_type": "onsite",
+          "apply_url": "https://trilegal.com/careers/internships",
+          "salary_display": null, "salary_source": null, "salary_min_lpa": null, "salary_max_lpa": null,
+          "comp_tier": null, "meets_comp_floor": null,
+          "fit_score": 88, "fit_notes": "Practice: Corporate | Tier 1",
+          "score_breakdown": {},
+          "score_components": [
+            { "key": "role_level", "label": "Role & stage", "value": 20.0, "max": 23.0, "min": 0.0 },
+            { "key": "stack_match", "label": "Practice fit", "value": 30.0, "max": 35.0, "min": 0.0 },
+            { "key": "comp_adjustment", "label": "Stipend / A0", "value": -4.0, "max": 12.0, "min": -35.0 }
+          ],
+          "matched_skills": ["Corporate"], "matched_domains": [],
+          "stretch_flag": null, "min_yoe": null,
+          "status": "new", "db_status": "new",
+          "similar_req_count": 0, "similar_job_ids": [],
+          "has_tailored_pdf": true,
+          "posted_at": null, "discovered_at": "2026-12-10T08:00:00+00:00", "updated_at": null, "applied_at": null,
+          "firm_tier": "tier1",
+          "opportunity_type": "assessment_internship",
+          "source_type": "firm_portal",
+          "source_name": "Direct Portal",
+          "practice_areas": ["Corporate", "M&A", " "],
+          "application_deadline": "2027-01-15",
+          "contact_email": "internships@trilegal.com",
+          "prior_relationship": "Trilegal · Oct 2026",
+          "stipend_display": "₹25k / month",
+          "target_months": ["May 2027"]
+        }
+    """.trimIndent()
+
+    @Test
+    fun decodesLawJobWithAllLawFields() {
+        val job = json.decodeFromString(JobSummary.serializer(), lawJob)
+        assertEquals(41L, job.id)
+        assertEquals("Trilegal", job.displayCompany)
+        assertEquals(88, job.score)
+        assertEquals("tier1", job.firmTier)
+        assertEquals("Tier 1", job.firmTierLabel)
+        assertEquals("assessment_internship", job.opportunityType)
+        assertEquals("Assessment", job.opportunityLabel)
+        assertEquals("firm_portal", job.sourceType)
+        assertTrue(job.isFirmPortal)
+        assertEquals("Direct Portal", job.sourceLabel)
+        assertEquals(listOf("Corporate", "M&A"), job.practices)
+        assertEquals("2027-01-15", job.deadline)
+        assertEquals("internships@trilegal.com", job.email)
+        assertEquals("Trilegal · Oct 2026", job.priorRelation)
+        assertEquals("₹25k / month", job.stipendText)
+        assertEquals(listOf("May 2027"), job.months)
+        assertNull(job.tier)
+        assertEquals("https://trilegal.com/careers/internships", job.apply)
+        assertEquals(listOf("Role & stage", "Practice fit", "Stipend / A0"), job.components.map { it.label })
+        assertEquals(-4.0, job.components[2].value!!, 0.0001)
+    }
+
+    @Test
+    fun lawStipendFallsBackToSalaryDisplay() {
+        val job = JobSummary(id = 1, salaryDisplay = "A0 ₹15–18L", stipendDisplay = " ")
+        assertEquals("A0 ₹15–18L", job.stipendText)
+        assertNull(JobSummary(id = 2).stipendText)
+    }
+
+    @Test
+    fun decodesLawListAndStatsResponses() {
+        val list = json.decodeFromString(
+            JobsListResponse.serializer(),
+            """{"available": true, "profile": "amrita", "kind": "law", "jobs": [$lawJob], "count": 1, "total": 44,
+               "limit": 100, "offset": 0, "sort": "score"}""",
+        )
+        assertEquals("amrita", list.profile)
+        assertEquals("law", list.kind)
+        assertEquals("tier1", list.jobs?.single()?.firmTier)
+
+        val stats = json.decodeFromString(
+            JobsStats.serializer(),
+            """{"available": true, "total": 44, "comp_aligned": 0, "top_matches": 6, "profile": "amrita", "kind": "law",
+               "by_firm_tier": {"tier1": 12, "tier2": 9, "boutique": 15, "inhouse": 8},
+               "by_opportunity_type": {"internship": 9, "fresher": 4},
+               "by_source_type": {"live_posting": 30, "firm_portal": 14},
+               "profile_meta": {"subtitle": "Law · Tier 1/2 & Boutiques", "nested": {"a": [1, 2]}},
+               "poll": {"running": false, "started_at": null, "finished_at": 1765868000.5, "last_result": {"jobs_inserted": 3}, "error": null}}""",
+        )
+        assertEquals("amrita", stats.profile)
+        assertEquals("law", stats.kind)
+        assertEquals(12, stats.byFirmTier?.get("tier1"))
+        assertEquals(4, stats.byOpportunityType?.get("fresher"))
+        assertEquals(14, stats.bySourceType?.get("firm_portal"))
+        assertTrue(stats.profileMeta?.containsKey("subtitle") == true)
+        assertFalse(stats.poll?.isRunning == true)
+    }
+
+    @Test
+    fun decodesProfilesResponse() {
+        val res = json.decodeFromString(
+            JobsProfilesResponse.serializer(),
+            """{ "default": "ayush", "profiles": [
+                 { "id": "ayush", "label": "Ayush", "subtitle": "SWE · ₹80L+ TC", "kind": "swe", "available": true,
+                   "total": 176, "top_matches": 18,
+                   "poll": {"running": false, "started_at": null, "finished_at": null, "last_result": null, "error": null} },
+                 { "id": "amrita", "label": "Amrita", "subtitle": "Law · Tier 1/2 & Boutiques", "kind": "law",
+                   "available": false, "total": 0, "top_matches": 0, "error": "engine missing" } ] }""",
+        )
+        assertEquals("ayush", res.defaultId)
+        val profiles = res.profiles.orEmpty()
+        assertEquals(listOf("ayush", "amrita"), profiles.map { it.id })
+        val ayush = profiles[0]
+        assertFalse(ayush.isLaw)
+        assertEquals("Ayush", ayush.displayLabel)
+        assertEquals(true, ayush.available)
+        assertEquals(176, ayush.total)
+        assertEquals(18, ayush.topMatches)
+        assertFalse(ayush.poll?.isRunning == true)
+        val amrita = profiles[1]
+        assertTrue(amrita.isLaw)
+        assertEquals(false, amrita.available)
+        assertEquals("engine missing", amrita.error)
+        assertNull(amrita.poll)
+    }
+
+    @Test
+    fun profileIdsAndFallbacks() {
+        assertEquals("amrita", JobsProfileIds.normalize(" Amrita "))
+        assertEquals("ayush", JobsProfileIds.normalize("ayush"))
+        assertNull(JobsProfileIds.normalize("bob"))
+        assertNull(JobsProfileIds.normalize(null))
+        assertEquals(listOf("ayush", "amrita"), FallbackJobsProfiles.map { it.id })
+        assertTrue(JobsProfile(id = "amrita").isLaw)
+        assertFalse(JobsProfile(id = "ayush").isLaw)
+        assertEquals("Amrita", JobsProfile(id = "amrita").displayLabel)
+    }
+
+    @Test
+    fun sseEventProfileDefaultsToAyush() {
+        val legacy = json.decodeFromString(JobsSseEvent.serializer(), """{"type": "poll_done", "poll": {"running": false}}""")
+        assertEquals("ayush", legacy.profileId)
+        val law = json.decodeFromString(
+            JobsSseEvent.serializer(),
+            """{"type": "snapshot", "profile": "ayush", "poll": {"running": false},
+               "polls": {"ayush": {"running": false}, "amrita": {"running": true}}}""",
+        )
+        assertEquals("ayush", law.profileId)
+        assertTrue(law.polls?.get("amrita")?.isRunning == true)
+    }
+
+    @Test
+    fun formatsDeadlines() {
+        val today = LocalDate.of(2027, 1, 10)
+        assertNull(deadlineInfo(null, today))
+        assertEquals(DeadlineInfo("Apply by 15 Jan 2027 · 5d left", DeadlineUrgency.Soon), deadlineInfo("2027-01-15", today))
+        assertEquals(DeadlineInfo("Closes today", DeadlineUrgency.Soon), deadlineInfo("2027-01-10", today))
+        assertEquals(DeadlineInfo("Closed 9 Jan 2027", DeadlineUrgency.Passed), deadlineInfo("2027-01-09", today))
+        assertEquals(DeadlineInfo("Apply by 28 Feb 2027", DeadlineUrgency.Later), deadlineInfo("2027-02-28T00:00:00", today))
+        assertEquals(DeadlineInfo("Apply by Rolling", DeadlineUrgency.Later), deadlineInfo("Rolling", today))
     }
 
     @Test

@@ -1345,7 +1345,7 @@ private fun HomeRoutes(
         if (state.catCamEnabled) {
             add(HomeRoute("cameras", "Cameras", Icons.Rounded.Videocam, "Live, replay & music") { onOpenCams(null) })
         }
-        add(HomeRoute("jobs", "Jobs", Icons.Rounded.Work, "Comp-aligned roles & tailored CVs", onOpenJobs))
+        add(HomeRoute("jobs", "Jobs", Icons.Rounded.Work, "SWE & Law roles · tailored CVs", onOpenJobs))
         add(HomeRoute("capture", "Capture rules", Icons.Rounded.Visibility, "Proxy capture & website rewrites", onOpenAgentView))
         add(HomeRoute("vitals", "Vitals", Icons.Rounded.Speed, "CPU, memory & temperatures", onOpenVitals))
         add(HomeRoute("services", "Services", Icons.Rounded.Dns, "Status & logs", onOpenServices))

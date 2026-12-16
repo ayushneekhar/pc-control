@@ -58,7 +58,7 @@ class DeepLinkParserTest {
         assertEquals(DeepLinkTarget.Route(PcRoute.Chat), DeepLinkParser.parseUri("pccontrol://chat"))
         assertEquals(DeepLinkTarget.Route(PcRoute.Space), DeepLinkParser.parseUri("pccontrol://space"))
         assertEquals(DeepLinkTarget.Route(PcRoute.Downloads), DeepLinkParser.parseUri("pccontrol://downloads"))
-        assertEquals(DeepLinkTarget.Route(PcRoute.Jobs), DeepLinkParser.parseUri("pccontrol://jobs"))
+        assertEquals(DeepLinkTarget.Route(PcRoute.Jobs()), DeepLinkParser.parseUri("pccontrol://jobs"))
         assertEquals(DeepLinkTarget.Route(PcRoute.AgentSettings), DeepLinkParser.parseUri("pccontrol://agent-settings"))
         assertEquals(DeepLinkTarget.Route(PcRoute.AgentView), DeepLinkParser.parseUri("pccontrol://agent-view"))
         assertEquals(
@@ -67,6 +67,52 @@ class DeepLinkParserTest {
         )
         assertEquals(DeepLinkTarget.Route(PcRoute.TvRemote), DeepLinkParser.parseUri("pccontrol://tv-remote"))
         assertEquals(DeepLinkTarget.Route(PcRoute.TvRemote), DeepLinkParser.parseUri("pccontrol://tv"))
+    }
+
+    @Test
+    fun parsesJobsProfileDeepLinks() {
+        assertEquals(
+            DeepLinkTarget.Route(PcRoute.Jobs(initialProfile = null)),
+            DeepLinkParser.parseUri("pccontrol://jobs"),
+        )
+        assertEquals(
+            DeepLinkTarget.Route(PcRoute.Jobs(initialProfile = "amrita")),
+            DeepLinkParser.parseUri("pccontrol://jobs?profile=amrita"),
+        )
+        assertEquals(
+            DeepLinkTarget.Route(PcRoute.Jobs(initialProfile = "amrita")),
+            DeepLinkParser.parseUri("pccontrol://jobs/amrita"),
+        )
+        assertEquals(
+            DeepLinkTarget.Route(PcRoute.Jobs(initialProfile = "ayush")),
+            DeepLinkParser.parseUri("pccontrol://jobs/ayush"),
+        )
+        assertEquals(
+            DeepLinkTarget.Route(PcRoute.Jobs(initialProfile = "ayush")),
+            DeepLinkParser.parseUri("pccontrol://jobs?profile=ayush"),
+        )
+        assertEquals(
+            DeepLinkTarget.Route(PcRoute.Jobs(initialProfile = "amrita")),
+            DeepLinkParser.parseUri("pccontrol://jobs/Amrita"),
+        )
+        // Path segment wins over the query string.
+        assertEquals(
+            DeepLinkTarget.Route(PcRoute.Jobs(initialProfile = "amrita")),
+            DeepLinkParser.parseUri("pccontrol://jobs/amrita?profile=ayush"),
+        )
+        // Unknown ids are dropped instead of reaching the API.
+        assertEquals(
+            DeepLinkTarget.Route(PcRoute.Jobs(initialProfile = null)),
+            DeepLinkParser.parseUri("pccontrol://jobs?profile=bob"),
+        )
+        assertEquals(
+            DeepLinkTarget.Route(PcRoute.Jobs(initialProfile = null)),
+            DeepLinkParser.parseUri("pccontrol://jobs/unknown"),
+        )
+        assertEquals(
+            DeepLinkTarget.Route(PcRoute.Jobs(initialProfile = null)),
+            DeepLinkParser.parseUri("pccontrol://jobs?profile="),
+        )
     }
 
     @Test

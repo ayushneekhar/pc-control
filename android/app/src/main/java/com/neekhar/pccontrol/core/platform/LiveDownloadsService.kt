@@ -129,7 +129,7 @@ private data class DriveJobsApiResponse(
 )
 
 @Serializable
-private data class DriveJobApiItem(
+internal data class DriveJobApiItem(
   val id: String = "",
   val op: String = "offload",
   val title: String = "Drive transfer",
@@ -682,7 +682,7 @@ class LiveDownloadsService : Service() {
 
   private fun startSseStream() {
     if (finished || sseJob?.isActive == true) return
-    val api = (application as? PcControlApp)?.container?.api
+    val api = (application as? PcControlApp)?.container?.apiClient
     if (api == null) {
       runOneShotBackgroundSync()
       return

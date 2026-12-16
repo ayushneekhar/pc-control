@@ -110,7 +110,9 @@ class VitalsViewModel(
         }
         if (nowMs - lastCachePersistMs >= CACHE_PERSIST_INTERVAL_MS) {
             lastCachePersistMs = nowMs
-            cache.putAsync(CACHE_KEY, data.copy(hist = nextHist, procs = null))
+            viewModelScope.launch {
+                cache.putAsync(CACHE_KEY, data.copy(hist = nextHist, procs = null))
+            }
         }
         _uiState.update { cur ->
             cur.copy(

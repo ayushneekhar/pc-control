@@ -92,6 +92,7 @@ import chat as chat_mod  # noqa: E402
 import echo_bridge as echo_bridge_mod  # noqa: E402
 import event_bus as event_bus_mod  # noqa: E402
 import http_pool as http_pool_mod  # noqa: E402
+import jobs as jobs_mod  # noqa: E402
 import link_preview as link_preview_mod  # noqa: E402
 import mcp_servers as mcp_servers_mod  # noqa: E402
 import media_lifecycle as media_lifecycle_mod  # noqa: E402
@@ -116,6 +117,7 @@ SCHEDULER = None
 ECHO = None
 PRESENCE = None
 SCENES = None
+JOBS = None
 EVENT_BUS = event_bus_mod.TopicEventBus()
 DOWNLOADS_PUBLISHER = None
 SYNCPLAY_PUBLISHER = None
@@ -142,6 +144,13 @@ def _echo_bridge():
             presence_fn=lambda: _presence_engine().state(),
         )
     return ECHO
+
+
+def _jobs_service():
+    global JOBS
+    if JOBS is None:
+        JOBS = jobs_mod.JobsService(publish=lambda topic, payload: EVENT_BUS.publish(topic, topic, payload))
+    return JOBS
 
 
 def _scene_runner():
@@ -10769,6 +10778,9 @@ def projector_set_volume(body):
 
 
 def route_round4_get(path, qs):
+    jobs_res = _jobs_service().route_get(path, qs)
+    if jobs_res is not None:
+        return jobs_res
     if path == "/api/scenes":
         return 200, _scene_runner().list_scenes()
     if path == "/api/echo/status":
@@ -10877,6 +10889,9 @@ def route_round4_get(path, qs):
 
 
 def route_round4_post(path, b):
+    jobs_res = _jobs_service().route_post(path, b)
+    if jobs_res is not None:
+        return jobs_res
     m = re.fullmatch(r"/api/scenes/([A-Za-z0-9_-]{1,64})", path)
     if m:
         return _scene_runner().run(m.group(1), b)
@@ -11494,6 +11509,10 @@ class H(BaseHTTPRequestHandler):
         # all /pc/api/* endpoints keep full Tailscale / Bearer token enforcement.
         if method in ("GET", "HEAD") and (raw_path == "/pc/watch" or raw_path.startswith("/pc/watch/")):
             return self.send_watch_web(raw_path, query=u.query, head_only=(method == "HEAD"))
+        # Jobs desktop webapp: same SPA shell at /jobs (Cloudflare host root) and /pc/jobs (tailnet /pc mount).
+        # The shell is static; every /pc/api/jobs/* call it makes stays behind normal API auth.
+        if method in ("GET", "HEAD") and raw_path in ("/jobs", "/jobs/", "/pc/jobs", "/pc/jobs/"):
+            return self.send_watch_web("/pc/watch/jobs", query=u.query, head_only=(method == "HEAD"))
 
         is_hook = method == "POST" and bool(re.fullmatch(r"/pc/api/hook/(radarr|sonarr|seerr|jellyfin)", path))
         is_chat_push = method == "POST" and path == "/pc/api/chat/push"
@@ -11873,6 +11892,9 @@ class H(BaseHTTPRequestHandler):
                     extra=extra_hdrs,
                     cache_control="public, max-age=86400",
                 )
+            pdf_job_id = jobs_mod.JobsService.match_pdf_path(path)
+            if pdf_job_id is not None:
+                return self.send_job_pdf(pdf_job_id, (qs.get("resume_id") or [None])[0])
             r4 = route_round4_get(path, qs)
             if r4 is not None:
                 return self.send_json(*r4)
@@ -12061,6 +12083,30 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(data)
+
+    def send_job_pdf(self, job_id, resume_id):
+        """GET /pc/api/jobs/<id>/pdf: tailored resume PDF, realpath-confined to the engine's resumes dir."""
+        code, res = _jobs_service().pdf_file(job_id, resume_id)
+        if code != 200:
+            return self.send_json(code, res)
+        pdf_path, filename = res
+        try:
+            with open(pdf_path, "rb") as f:
+                data = f.read(jobs_mod.MAX_PDF_BYTES + 1)
+        except OSError:
+            return self.send_json(500, {"error": "failed to read tailored PDF"})
+        if len(data) > jobs_mod.MAX_PDF_BYTES:
+            return self.send_json(413, {"error": "PDF too large"})
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", filename)[:120] or "resume.pdf"
+        return self.send_bytes(
+            data,
+            "application/pdf",
+            extra=(
+                ("Content-Disposition", f'inline; filename="{safe_name}"'),
+                ("X-Content-Type-Options", "nosniff"),
+            ),
+            cache_control="private, no-store",
+        )
 
     def send_watch_web(self, raw_path, query="", head_only=False):
         """Serve the built Watch + Projector Remote SPA from web/dist/ with SPA fallback."""
@@ -12640,6 +12686,7 @@ def _ensure_event_bus_wired():
     )
     EVENT_BUS.register_topic_hooks("space_jobs", snapshot_fn=_space_jobs_snapshot)
     EVENT_BUS.register_topic_hooks("projector", snapshot_fn=_projector_snapshot)
+    EVENT_BUS.register_topic_hooks("jobs", snapshot_fn=lambda qs: _jobs_service().sse_snapshot(qs))
 
     _tv_bus_dummy = {"q": None}
 

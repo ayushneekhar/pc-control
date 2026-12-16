@@ -1,5 +1,6 @@
 import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import {
+  Briefcase,
   Compass,
   HardDrive,
   KeyRound,
@@ -28,11 +29,13 @@ import { DiscoverPage } from './pages/DiscoverPage';
 import { SpacePage } from './pages/SpacePage';
 import type { WhoAmIResponse } from './types/api';
 
+const JobsPage = lazy(() => import('./pages/JobsPage'));
+
 const WebVideoPlayer = lazy(() =>
   import('./components/WebVideoPlayer').then((m) => ({ default: m.WebVideoPlayer })),
 );
 
-type AppTab = 'watch' | 'remote' | 'discover' | 'space';
+type AppTab = 'watch' | 'remote' | 'discover' | 'space' | 'jobs';
 
 const BASE_PATH = '/pc/watch';
 
@@ -41,10 +44,17 @@ function tabFromPath(pathname: string): AppTab {
   if (clean.endsWith('/remote')) return 'remote';
   if (clean.endsWith('/discover')) return 'discover';
   if (clean.endsWith('/space')) return 'space';
+  if (clean === '/jobs' || clean.endsWith('/jobs')) return 'jobs';
   return 'watch';
 }
 
 function pathForTab(tab: AppTab): string {
+  if (tab === 'jobs') {
+    // Keep the short /jobs (Cloudflare root) or /pc/jobs (tailnet) URL the user arrived on.
+    const cur = window.location.pathname.replace(/\/+$/, '');
+    if (cur === '/jobs' || cur === '/pc/jobs') return cur;
+    return `${BASE_PATH}/jobs`;
+  }
   return tab === 'watch' ? `${BASE_PATH}/` : `${BASE_PATH}/${tab}`;
 }
 
@@ -53,6 +63,7 @@ const NAV_ITEMS: { id: AppTab; label: string; icon: LucideIcon }[] = [
   { id: 'remote', label: 'Remote', icon: Tv },
   { id: 'discover', label: 'Discover', icon: Compass },
   { id: 'space', label: 'Space', icon: HardDrive },
+  { id: 'jobs', label: 'Jobs', icon: Briefcase },
 ];
 
 export const App: React.FC = () => {
@@ -155,7 +166,7 @@ export const App: React.FC = () => {
             <span className={`dot ${projector.isProjectorOn ? 'dot-ok' : 'dot-faint'}`} />
             <span className="truncate">{projector.projectorName}</span>
           </div>
-          <div className="sidebar-brand-title">Watch</div>
+          <div className="sidebar-brand-title">{tab === 'jobs' ? 'Jobs' : 'Watch'}</div>
         </div>
 
         <nav className="sidebar-nav">
@@ -211,7 +222,7 @@ export const App: React.FC = () => {
       </aside>
 
       {/* Main Content */}
-      <main className={`main-area ${showMiniBar ? 'has-mini-bar' : ''}`}>
+      <main className={`main-area ${showMiniBar ? 'has-mini-bar' : ''} ${tab === 'jobs' ? 'main-area-jobs' : ''}`}>
         {tab === 'watch' && (
           <WatchPage
             projector={projector}
@@ -239,6 +250,18 @@ export const App: React.FC = () => {
             space={space}
             onOpenDetail={setDetailTarget}
           />
+        )}
+        {tab === 'jobs' && (
+          <Suspense
+            fallback={
+              <div className="row text-dim" style={{ padding: 24 }}>
+                <span className="spinner" />
+                <span>Loading Jobs…</span>
+              </div>
+            }
+          >
+            <JobsPage onNotify={notify} />
+          </Suspense>
         )}
       </main>
 

@@ -53,6 +53,7 @@ TOPIC_ALIASES: dict[str, str] = {
     "vitals": "vitals",
     "vitals_procs": "vitals_procs",
     "root": "root",
+    "jobs": "jobs",
 }
 
 CANONICAL_TOPICS = frozenset(TOPIC_ALIASES.values())

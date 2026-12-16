@@ -39,7 +39,6 @@ data class DownloadsTotalAll(
 @Serializable
 data class DownloadsAllResponse(
     val qbt: String = "ok",
-    @SerialName("alt_speed") val altSpeed: Boolean = false,
     val torrents: List<TorrentItem> = emptyList(),
     val total: DownloadsTotalAll = DownloadsTotalAll(),
     val radarr: ArrQueue = ArrQueue(),
@@ -56,17 +55,6 @@ data class TorrentHashRequest(
 data class TorrentDeleteRequest(
     val hash: String,
     @SerialName("delete_files") val deleteFiles: Boolean,
-)
-
-@Serializable
-data class AltSpeedRequest(
-    val enabled: Boolean,
-)
-
-@Serializable
-data class AltSpeedResponse(
-    val ok: Boolean = false,
-    @SerialName("alt_speed") val altSpeed: Boolean = false,
 )
 
 @Serializable

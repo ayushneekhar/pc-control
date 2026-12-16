@@ -911,7 +911,6 @@ class DownloadsEventPublisher:
         full_update = bool(data.get("full_update"))
         delta_torrents = data.get("torrents") if isinstance(data.get("torrents"), dict) else {}
         removed = data.get("torrents_removed") if isinstance(data.get("torrents_removed"), list) else []
-        server_state = data.get("server_state") if isinstance(data.get("server_state"), dict) else {}
 
         with self._lock:
             if isinstance(new_rid, int):
@@ -924,7 +923,7 @@ class DownloadsEventPublisher:
                 }
                 changed = True
             else:
-                if delta_torrents or removed or "use_alt_speed_limits" in server_state:
+                if delta_torrents or removed:
                     changed = True
                 for h, patch in delta_torrents.items():
                     if not isinstance(patch, dict):

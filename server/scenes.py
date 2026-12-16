@@ -1,11 +1,11 @@
 """Smart-room scene orchestration for Ayush's room (`POST /pc/api/scenes/<name>`).
 
 Orchestrates existing `pc-api` controllers (`projector.py`, `projector_remote.py`,
-`watch.py`, qBittorrent `alt-speed`, `vitals`) alongside `echo_bridge.py` for
+`watch.py`, `vitals`) alongside `echo_bridge.py` for
 native Alexa light control, DND/quiet hours, and brief voice feedback.
 
 All scenes degrade gracefully when `echo_bridge` is in standby (unconfigured) so
-local projector/download/SyncPlay actions still succeed with zero crashes.
+local projector and SyncPlay actions still succeed with zero crashes.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ SCENE_CATALOG: dict[str, dict[str, Any]] = {
         "name": "movie-night",
         "label": "Movie Night",
         "matter_device": "Movie Night",
-        "description": "Wake Lumio Arc 7, launch Jellyfin, enable qBittorrent alt-speed cap, dim bedroom light.",
+        "description": "Wake Lumio Arc 7, launch Jellyfin, dim bedroom light.",
         "alexa_routine_tip": "When you say 'Alexa, movie night' -> Turn on Matter switch 'Movie Night' + Dim Ayush's Bedroom Light to 10%.",
     },
     "watch-together": {
@@ -46,7 +46,7 @@ SCENE_CATALOG: dict[str, dict[str, Any]] = {
         "name": "sleep",
         "label": "Sleep Mode",
         "matter_device": "Sleep Mode",
-        "description": "Sleep Lumio Arc 7, turn off bedroom light, uncap qBittorrent overnight speed, enable Echo DND & quiet hours until 08:00 IST.",
+        "description": "Sleep Lumio Arc 7, turn off bedroom light, enable Echo DND & quiet hours until 08:00 IST.",
         "alexa_routine_tip": "When you say 'Alexa, goodnight' -> Turn on Matter switch 'Sleep Mode' + Turn off Ayush's Bedroom Light.",
     },
     "focus": {
@@ -129,14 +129,13 @@ def _default_fetch_vitals(url: str = DEFAULT_VITALS_URL, timeout: float = 1.5) -
 
 
 class SceneRunner:
-    """Executes named smart-room scenes across projector, Jellyfin, qBittorrent, and Echo."""
+    """Executes named smart-room scenes across projector, Jellyfin, and Echo."""
 
     def __init__(
         self,
         *,
         projector_fn: Callable[[], Any],
         projector_remote_fn: Callable[[], Any],
-        set_alt_speed_fn: Callable[[bool], tuple[int, dict[str, Any]]],
         echo_fn: Callable[[], Any],
         syncplay_groups_fn: Callable[[], tuple[int, dict[str, Any]]] | None = None,
         downloads_fn: Callable[[], dict[str, Any]] | None = None,
@@ -146,7 +145,6 @@ class SceneRunner:
     ) -> None:
         self._projector_fn = projector_fn
         self._projector_remote_fn = projector_remote_fn
-        self._set_alt_speed_fn = set_alt_speed_fn
         self._echo_fn = echo_fn
         self._syncplay_groups_fn = syncplay_groups_fn
         self._downloads_fn = downloads_fn
@@ -212,14 +210,6 @@ class SceneRunner:
             return {"ok": ok, "status": "ok" if ok else "error", "code": p_code, **p_res}
         except Exception as e:
             return {"ok": False, "status": "error", "error": f"projector sleep failed: {e}"}
-
-    def _set_alt_speed(self, enabled: bool) -> dict[str, Any]:
-        try:
-            code, res = self._set_alt_speed_fn(enabled)
-            ok = code == 200 and bool(res.get("ok", True))
-            return {"ok": ok, "status": "ok" if ok else "error", "code": code, **res}
-        except Exception as e:
-            return {"ok": False, "status": "error", "error": f"alt-speed update failed: {e}"}
 
     def _light(self, action: str, *, brightness: int | None = None, light_name: str | None = None) -> dict[str, Any]:
         echo = self._echo_fn()
@@ -396,7 +386,6 @@ class SceneRunner:
         proj_step, launch_step = self._wake_projector_and_launch_jellyfin()
         steps["projector"] = proj_step
         steps["jellyfin"] = launch_step
-        steps["alt_speed"] = self._set_alt_speed(True)
 
         if opts.get("light", True) is not False:
             brightness = opts.get("brightness", 10)
@@ -415,7 +404,6 @@ class SceneRunner:
         proj_step, launch_step = self._wake_projector_and_launch_jellyfin()
         steps["projector"] = proj_step
         steps["jellyfin"] = launch_step
-        steps["alt_speed"] = self._set_alt_speed(True)
 
         if opts.get("light", True) is not False:
             brightness = opts.get("brightness", 10)
@@ -466,12 +454,9 @@ class SceneRunner:
         else:
             steps["light"] = {"ok": True, "status": "skipped", "reason": "disabled_by_caller"}
 
-        # Uncap overnight downloads!
-        steps["alt_speed"] = self._set_alt_speed(False)
-
         echo = self._echo_fn()
         if opts.get("speak", False) is True:
-            steps["echo"] = self._speak("Goodnight. Projector off, downloads uncapped.", announce=False, force=True)
+            steps["echo"] = self._speak("Goodnight. Projector off.", announce=False, force=True)
 
         if echo is not None:
             quiet_until = echo.set_quiet_until_next_end()

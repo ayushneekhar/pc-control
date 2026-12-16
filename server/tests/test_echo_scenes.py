@@ -395,7 +395,6 @@ class SceneRunnerTests(unittest.TestCase):
         self.tmpdir = tempfile.mkdtemp()
         self.projector = FakeProjector()
         self.remote = FakeProjectorRemote()
-        self.alt_speed_calls = []
         self.syncplay_payload = {"groups": []}
         self.downloads_payload = {"downloads": [{"name": "Dune Part Two"}]}
         self.vitals_payload = {"temps": {"cpu": 56.2}, "mem": {"pct": 42.1}}
@@ -404,7 +403,6 @@ class SceneRunnerTests(unittest.TestCase):
         return scenes.SceneRunner(
             projector_fn=lambda: self.projector,
             projector_remote_fn=lambda: self.remote,
-            set_alt_speed_fn=lambda en: (self.alt_speed_calls.append(en) or (200, {"ok": True, "alt_speed": en})),
             echo_fn=lambda: bridge,
             syncplay_groups_fn=lambda: (200, self.syncplay_payload),
             downloads_fn=lambda: self.downloads_payload,
@@ -424,7 +422,7 @@ class SceneRunnerTests(unittest.TestCase):
         self.assertEqual(self.projector.actions[-1], {"action": "on"})
         self.assertEqual(self.remote.reconnected, 1)
         self.assertEqual(self.remote.launched[-1], {"app": "jellyfin"})
-        self.assertEqual(self.alt_speed_calls[-1], True)
+        self.assertEqual(set(res["steps"]), {"projector", "jellyfin", "light", "echo"})
         self.assertEqual(fake_api.commands[-1], ("AYUSH-SERIAL-001", "dim Ayush's Bedroom Light to 10 percent"))
         self.assertEqual(fake_api.spoken[-1], ("AYUSH-SERIAL-001", "Cinema mode ready."))
 
@@ -456,6 +454,7 @@ class SceneRunnerTests(unittest.TestCase):
         }
         code, res = runner.run("watch-together")
         self.assertEqual(code, 200)
+        self.assertEqual(set(res["steps"]), {"projector", "jellyfin", "light", "syncplay", "echo"})
         self.assertTrue(res["syncplay"]["amrita_live"])
         self.assertIn("Amrita's SyncPlay room is live with Severance", fake_api.announced[-1][1])
 
@@ -474,12 +473,12 @@ class SceneRunnerTests(unittest.TestCase):
         self.addCleanup(bridge.stop)
         runner = self._make_runner(bridge)
 
-        # Sleep: sleeps projector, turns off light, UNCAPS qBittorrent (alt_speed=False), DND=True + quiet hours
-        code, res = runner.run("sleep")
+        code, res = runner.run("sleep", {"speak": True})
         self.assertEqual(code, 200)
         self.assertTrue(res["ok"])
         self.assertEqual(self.projector.actions[-1], {"action": "off"})
-        self.assertEqual(self.alt_speed_calls[-1], False)
+        self.assertEqual(set(res["steps"]), {"projector", "light", "echo", "quiet_hours", "dnd"})
+        self.assertEqual(fake_api.spoken[-1], ("AYUSH-SERIAL-001", "Goodnight. Projector off."))
         self.assertEqual(fake_api.commands[-1], ("AYUSH-SERIAL-001", "turn off Ayush's Bedroom Light"))
         self.assertEqual(fake_api.dnd_calls[-1], ("AYUSH-SERIAL-001", True))
         self.assertTrue(bridge.is_quiet_hours())
@@ -632,11 +631,9 @@ class HttpRoutesTests(unittest.TestCase):
 
         cls.proj = FakeProjector()
         cls.remote = FakeProjectorRemote()
-        cls.alt_speeds = []
         cls.runner = scenes.SceneRunner(
             projector_fn=lambda: cls.proj,
             projector_remote_fn=lambda: cls.remote,
-            set_alt_speed_fn=lambda en: (cls.alt_speeds.append(en) or (200, {"ok": True, "alt_speed": en})),
             echo_fn=lambda: cls.bridge,
             syncplay_groups_fn=lambda: (200, {"groups": []}),
             downloads_fn=lambda: {"downloads": []},
@@ -699,7 +696,7 @@ class HttpRoutesTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertTrue(res["ok"])
         self.assertEqual(res["scene"], "movie-night")
-        self.assertEqual(self.alt_speeds[-1], True)
+        self.assertEqual(set(res["steps"]), {"projector", "jellyfin", "light", "echo"})
 
         # POST /pc/api/presence/hint drives Echo presence gating
         code, res = self._req("POST", "/pc/api/presence/hint", {"state": "away", "immediate": True}, headers=api_h)

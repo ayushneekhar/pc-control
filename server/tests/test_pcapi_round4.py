@@ -98,7 +98,6 @@ class ArrHookTests(unittest.TestCase):
 class FakeDownloads:
     def __init__(self):
         self.calls = []
-        self.alt_speed = 0
         self.arr = {}
         self.arr_at = {}
         self.titles = {}
@@ -121,11 +120,6 @@ class FakeDownloads:
         self.calls.append((method, get, params))
         if method == "torrents/info":
             return self.torrents
-        if method == "transfer/speedLimitsMode":
-            return self.alt_speed
-        if method == "transfer/toggleSpeedLimitsMode":
-            self.alt_speed = 0 if self.alt_speed else 1
-            return {}
         return {}
 
 
@@ -135,7 +129,8 @@ class DownloadsControlTests(unittest.TestCase):
         with mock.patch.object(pcapi, "arr_queue", return_value={"queue": 0, "needs_action": 0, "items": []}):
             res = pcapi.downloads_all(dl=dl)
         self.assertEqual(res["qbt"], "ok")
-        self.assertFalse(res["alt_speed"])
+        self.assertEqual([method for method, _, _ in dl.calls], ["torrents/info"])
+        self.assertEqual(set(res), {"qbt", "torrents", "total", "radarr", "sonarr", "ts"})
         self.assertEqual(len(res["torrents"]), 2)
         self.assertEqual(res["torrents"][0]["state"], "downloading")
         self.assertFalse(res["torrents"][0]["paused"])
@@ -150,10 +145,6 @@ class DownloadsControlTests(unittest.TestCase):
         self.assertIn(("torrents/stop", False, {"hashes": h}), dl.calls)
         self.assertIn(("torrents/start", False, {"hashes": h}), dl.calls)
         self.assertIn(("torrents/delete", False, {"hashes": h, "deleteFiles": "true"}), dl.calls)
-
-        self.assertEqual(pcapi.downloads_set_alt_speed({"enabled": True}, dl=dl), (200, {"ok": True, "alt_speed": True}))
-        self.assertEqual(pcapi.downloads_set_alt_speed({"enabled": True}, dl=dl), (200, {"ok": True, "alt_speed": True}))
-        self.assertEqual(pcapi.downloads_set_alt_speed({"enabled": "1"}, dl=dl)[0], 400)
 
         notify = mock.Mock()
         code, body = pcapi.downloads_add_magnet({"uri": "magnet:?xt=urn:btih:" + h}, dl=dl, notify=notify)

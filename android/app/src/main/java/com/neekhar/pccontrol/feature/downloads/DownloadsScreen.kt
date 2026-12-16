@@ -33,7 +33,6 @@ import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -53,7 +52,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -86,7 +84,6 @@ import com.neekhar.pccontrol.core.ui.onSecondaryClick
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
-import com.neekhar.pccontrol.core.ui.PcSwitch
 import com.neekhar.pccontrol.core.ui.PcTone
 import com.neekhar.pccontrol.feature.home.ACTIVE_TRANSFER_STATUSES
 import com.neekhar.pccontrol.feature.home.PcFormatters
@@ -115,7 +112,6 @@ fun DownloadsScreen(
         state = state,
         onBack = onBack,
         onRefresh = viewModel::refresh,
-        onToggleAltSpeed = viewModel::toggleAltSpeed,
         onTogglePause = viewModel::togglePause,
         onDeleteTorrent = viewModel::deleteTorrent,
         onCancelDriveJob = viewModel::cancelDriveJob,
@@ -131,7 +127,6 @@ fun DownloadsScreenContent(
     state: DownloadsUiState,
     onBack: () -> Unit,
     onRefresh: () -> Unit,
-    onToggleAltSpeed: (Boolean) -> Unit,
     onTogglePause: (TorrentItem) -> Unit,
     onDeleteTorrent: (hash: String, deleteFiles: Boolean) -> Unit,
     onCancelDriveJob: (String) -> Unit,
@@ -205,7 +200,6 @@ fun DownloadsScreenContent(
                     }
                 }
 
-                // Controls card: compact desktop toolbar on DeX; stacked on phone
                 item(key = "controls") {
                     if (useDesktopTable) {
                         PcCard(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
@@ -214,31 +208,6 @@ fun DownloadsScreenContent(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                             ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Speed,
-                                        contentDescription = null,
-                                        tint = if (state.altSpeedEnabled) colors.warn else colors.textDim,
-                                        modifier = Modifier.size(19.dp),
-                                    )
-                                    Text(
-                                        text = "Alt speed limit",
-                                        color = colors.text,
-                                        fontSize = 14.5.sp,
-                                        fontWeight = FontWeight.Medium,
-                                    )
-                                    PcSwitch(
-                                        checked = state.altSpeedEnabled,
-                                        onCheckedChange = onToggleAltSpeed,
-                                        enabled = state.data != null && !state.altSpeedBusy,
-                                    )
-                                }
-
-                                Spacer(modifier = Modifier.weight(1f))
-
                                 if (total != null) {
                                     Text(
                                         text = "↓ ${PcFormatters.formatRate(total.speed)}  ·  ↑ ${PcFormatters.formatRate(total.upspeed)}",
@@ -246,6 +215,7 @@ fun DownloadsScreenContent(
                                         style = TabularNumStyle.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
                                     )
                                 }
+                                Spacer(modifier = Modifier.weight(1f))
 
                                 PcButton(
                                     label = if (state.jellyfinRefreshed) "Jellyfin refreshed" else "Refresh Jellyfin",
@@ -258,44 +228,15 @@ fun DownloadsScreenContent(
                             }
                         }
                     } else {
-                        PcCard {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Speed,
-                                    contentDescription = null,
-                                    tint = if (state.altSpeedEnabled) colors.warn else colors.textDim,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                                Text(
-                                    text = "Alt speed limit",
-                                    color = colors.text,
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                PcSwitch(
-                                    checked = state.altSpeedEnabled,
-                                    onCheckedChange = onToggleAltSpeed,
-                                    enabled = state.data != null && !state.altSpeedBusy,
-                                )
-                            }
-
-                            Spacer(modifier = Modifier.height(10.dp))
-
-                            PcButton(
-                                label = if (state.jellyfinRefreshed) "Jellyfin refreshed" else "Refresh Jellyfin library",
-                                onClick = onRefreshJellyfin,
-                                variant = PcButtonVariant.Subtle,
-                                icon = if (state.jellyfinRefreshed) Icons.Filled.Check else Icons.Filled.Refresh,
-                                busy = state.jellyfinBusy,
-                                compact = true,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
+                        PcButton(
+                            label = if (state.jellyfinRefreshed) "Jellyfin refreshed" else "Refresh Jellyfin library",
+                            onClick = onRefreshJellyfin,
+                            variant = PcButtonVariant.Subtle,
+                            icon = if (state.jellyfinRefreshed) Icons.Filled.Check else Icons.Filled.Refresh,
+                            busy = state.jellyfinBusy,
+                            compact = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                     }
                 }
 

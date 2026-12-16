@@ -160,7 +160,6 @@ def _scene_runner():
         SCENES = scenes_mod.SceneRunner(
             projector_fn=_projector_controller,
             projector_remote_fn=_projector_remote_controller,
-            set_alt_speed_fn=lambda enabled: downloads_set_alt_speed({"enabled": bool(enabled)}),
             echo_fn=_echo_bridge,
             syncplay_groups_fn=lambda: _watch_service().syncplay_groups(),
             downloads_fn=lambda: DOWNLOADS.active() if DOWNLOADS is not None else {"downloads": []},
@@ -6410,7 +6409,7 @@ def _qbt_invalidate_cache():
 
 
 def downloads_all(dl=None, timeout=8):
-    """All qBittorrent torrents (active, paused, seeding, stopped, error) + alt-speed + Arr queues."""
+    """All qBittorrent torrents (active, paused, seeding, stopped, error) + Arr queues."""
     dl = DOWNLOADS if dl is None else dl
 
     def _fetch_arr(cat):
@@ -6422,15 +6421,9 @@ def downloads_all(dl=None, timeout=8):
     f_radarr = http_pool_mod.SHARED_EXECUTOR.submit(_fetch_arr, "radarr")
     f_sonarr = http_pool_mod.SHARED_EXECUTOR.submit(_fetch_arr, "tv-sonarr")
 
-    alt_speed = False
     try:
         items = dl.qbt("torrents/info", timeout=timeout, filter="all", sort="added_on")
         st = "ok"
-        try:
-            mode = dl.qbt("transfer/speedLimitsMode", get=True, timeout=timeout)
-            alt_speed = str(mode).strip() == "1"
-        except (OSError, ValueError, PermissionError):
-            alt_speed = False
     except PermissionError:
         items, st = [], "auth"
     except (OSError, ValueError):
@@ -6489,7 +6482,7 @@ def downloads_all(dl=None, timeout=8):
         "eta": max(etas) if etas else None,
     }
     arr_res = {"radarr": f_radarr.result(), "sonarr": f_sonarr.result()}
-    return {"qbt": st, "alt_speed": alt_speed, "torrents": out, "total": total,
+    return {"qbt": st, "torrents": out, "total": total,
             "radarr": arr_res["radarr"], "sonarr": arr_res["sonarr"], "ts": int(time.time())}
 
 
@@ -6514,23 +6507,6 @@ def downloads_action(action, body, dl=None):
     if DOWNLOADS_PUBLISHER is not None:
         DOWNLOADS_PUBLISHER.notify_activity(arm_seconds=30.0)
     return 200, {"ok": True}
-
-
-def downloads_set_alt_speed(body, dl=None):
-    dl = DOWNLOADS if dl is None else dl
-    enabled = body.get("enabled")
-    if not isinstance(enabled, bool):
-        return 400, {"error": "enabled must be true or false"}
-    try:
-        cur = str(dl.qbt("transfer/speedLimitsMode", get=True)).strip() == "1"
-        if cur != enabled:
-            dl.qbt("transfer/toggleSpeedLimitsMode")
-        after = str(dl.qbt("transfer/speedLimitsMode", get=True)).strip() == "1"
-    except (OSError, ValueError, PermissionError) as e:
-        return 502, {"error": clip(f"qBittorrent alt-speed failed: {e}", 240)}
-    if DOWNLOADS_PUBLISHER is not None:
-        DOWNLOADS_PUBLISHER.notify_activity(arm_seconds=15.0)
-    return 200, {"ok": True, "alt_speed": after}
 
 
 def downloads_add_magnet(body, dl=None, notify=None):
@@ -10951,8 +10927,6 @@ def route_round4_post(path, b, qs=None):
         return downloads_action("resume", b)
     if path == "/api/downloads/delete":
         return downloads_action("delete", b)
-    if path == "/api/downloads/alt-speed":
-        return downloads_set_alt_speed(b)
     if path == "/api/downloads/add":
         return downloads_add_magnet(b)
     if path == "/api/arr/retry":
@@ -12616,7 +12590,7 @@ def _ensure_event_bus_wired():
             EVENT_BUS,
             get_downloads_client=lambda: DOWNLOADS,
             build_all_payload=lambda: downloads_all(DOWNLOADS) if DOWNLOADS is not None else {
-                "qbt": "down", "alt_speed": False, "torrents": [], "total": {}, "ts": int(time.time()),
+                "qbt": "down", "torrents": [], "total": {}, "ts": int(time.time()),
             },
             is_live_enabled=lambda: bool(NOTIFY.wants("live")["app"]) if NOTIFY is not None else True,
             on_torrents_delta=lambda snap: SEEDING_MGR.on_torrents_delta(snap) if SEEDING_MGR is not None else None,

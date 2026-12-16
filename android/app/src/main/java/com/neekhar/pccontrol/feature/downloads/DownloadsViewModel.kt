@@ -38,13 +38,10 @@ data class DownloadsUiState(
     val isRefreshing: Boolean = false,
     val busyTorrentHash: String? = null,
     val cancellingJobId: String? = null,
-    val altSpeedPending: Boolean? = null,
-    val altSpeedBusy: Boolean = false,
     val retryingArrApp: String? = null,
     val jellyfinBusy: Boolean = false,
     val jellyfinRefreshed: Boolean = false,
 ) {
-    val altSpeedEnabled: Boolean get() = altSpeedPending ?: data?.altSpeed ?: false
     val torrents: List<TorrentItem> get() = data?.torrents.orEmpty()
     val hasStuckArr: Boolean
         get() = (data?.radarr?.needsAction ?: 0) > 0 || (data?.sonarr?.needsAction ?: 0) > 0
@@ -99,39 +96,6 @@ class DownloadsViewModel(
                 }
             } finally {
                 _uiState.update { it.copy(isRefreshing = false) }
-            }
-        }
-    }
-
-    fun toggleAltSpeed(enabled: Boolean) {
-        if (_uiState.value.altSpeedBusy) return
-        viewModelScope.launch {
-            _uiState.update { it.copy(altSpeedPending = enabled, altSpeedBusy = true) }
-            when (
-                val res = api.postJson<AltSpeedRequest, AltSpeedResponse>(
-                    pathOrUrl = "/pc/api/downloads/alt-speed",
-                    body = AltSpeedRequest(enabled = enabled),
-                )
-            ) {
-                is ApiResult.Success -> {
-                    _uiState.update { cur ->
-                        cur.copy(
-                            data = cur.data?.copy(altSpeed = res.data.altSpeed),
-                            error = null,
-                            altSpeedBusy = false,
-                            altSpeedPending = null,
-                        )
-                    }
-                }
-                is ApiResult.Error -> {
-                    _uiState.update { cur ->
-                        cur.copy(
-                            error = res.message,
-                            altSpeedBusy = false,
-                            altSpeedPending = null,
-                        )
-                    }
-                }
             }
         }
     }

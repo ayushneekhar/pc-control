@@ -317,7 +317,6 @@ class DownloadsEventPublisherTests(unittest.TestCase):
             avg = (sum(x["progress"] for x in active) / len(active)) if active else None
             return {
                 "qbt": "ok",
-                "alt_speed": False,
                 "torrents": items,
                 "total": {"count": len(items), "active": len(active), "progress": avg},
                 "ts": int(time.time()),

@@ -6,6 +6,10 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
@@ -59,10 +63,13 @@ import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -70,14 +77,25 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withLink
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
@@ -117,6 +135,9 @@ import kotlin.math.roundToInt
 
 /** Number of LazyColumn items rendered above the first job card (see [JobsList]). */
 private const val LEADING_LIST_ITEMS = 1
+
+/** Vertical gap between sections of the job detail column. */
+private val DETAIL_SECTION_GAP = 20.dp
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -263,6 +284,7 @@ fun JobsScreen(
                 embeddedInPane = embedded,
                 isLaw = isLaw,
                 onCopyEmail = copyEmail,
+                onOpenUrl = onOpenExternalUrl,
                 onOpenApply = { openApply(summary) },
                 onTailor = { viewModel.tailorPdf(summary) },
                 onOpenPdf = { share -> viewModel.openLatestPdf(share) },
@@ -521,6 +543,8 @@ fun JobsScreen(
             onDismissRequest = viewModel::closeDetail,
             contentPadding = PaddingValues(0.dp),
             desktopMaxWidth = 680.dp,
+            // True-black sheet so the #141414 detail cards keep their contrast (matches DeX / list).
+            containerColor = colors.bg,
         ) {
             detailContent(false)
         }
@@ -987,18 +1011,22 @@ private fun LawMetaRow(job: JobSummary, showStatus: Boolean = false) {
 }
 
 @Composable
-private fun FitScoreBadge(score: Int, large: Boolean = false) {
+private fun FitScoreBadge(score: Int, large: Boolean = false, small: Boolean = false) {
     val colors = PcTheme.colors
     val (bg, fg) = when (fitScoreBand(score)) {
         0 -> colors.accentSoft to colors.accent
         1 -> colors.surfaceRaised to colors.text
         else -> colors.surfaceRaised to colors.textFaint
     }
-    val size = if (large) 52.dp else 42.dp
+    val size = when {
+        large -> 52.dp
+        small -> 34.dp
+        else -> 42.dp
+    }
     Box(
         modifier = Modifier
             .size(size)
-            .clip(RoundedCornerShape(PcDimens.RadiusMd))
+            .clip(RoundedCornerShape(if (small) PcDimens.RadiusSm else PcDimens.RadiusMd))
             .background(bg),
         contentAlignment = Alignment.Center,
     ) {
@@ -1006,7 +1034,11 @@ private fun FitScoreBadge(score: Int, large: Boolean = false) {
             text = score.toString(),
             color = fg,
             style = TabularNumStyle.copy(
-                fontSize = if (large) 20.sp else 16.sp,
+                fontSize = when {
+                    large -> 20.sp
+                    small -> 14.sp
+                    else -> 16.sp
+                },
                 fontWeight = FontWeight.SemiBold,
             ),
             maxLines = 1,
@@ -1114,6 +1146,7 @@ private fun JobDetailContent(
     embeddedInPane: Boolean,
     isLaw: Boolean = false,
     onCopyEmail: (String) -> Unit = {},
+    onOpenUrl: (String) -> Unit = {},
     onOpenApply: () -> Unit,
     onTailor: () -> Unit,
     onOpenPdf: (share: Boolean) -> Unit,
@@ -1130,42 +1163,419 @@ private fun JobDetailContent(
     val anyBusy = busyAction != null
     val latestPdf = detail?.extras?.latestPdf
     val jdBlocks = remember(detail?.extras?.jdText) { parseJdBlocks(detail?.extras?.jdText) }
+    val topPad = if (embeddedInPane) 8.dp else 4.dp
+    val topPadPx = with(LocalDensity.current) { topPad.roundToPx() }
+    var headerHeightPx by remember { mutableIntStateOf(0) }
+    // Compact header appears once the full header (company, title, meta) has scrolled away.
+    val showStickyHeader by remember {
+        derivedStateOf { headerHeightPx > 0 && scroll.value > topPadPx + headerHeightPx }
+    }
 
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (embeddedInPane) Modifier.fillMaxSize() else Modifier),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (embeddedInPane) Modifier.fillMaxSize() else Modifier)
+                .verticalScroll(scroll)
+                .padding(horizontal = sidePad)
+                .padding(top = topPad, bottom = if (embeddedInPane) 40.dp else 24.dp)
+                .then(if (embeddedInPane) Modifier.navigationBarsPadding() else Modifier),
+            verticalArrangement = Arrangement.spacedBy(DETAIL_SECTION_GAP),
+        ) {
+            // Header (title row + meta pills), measured so the sticky header knows when to appear.
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onSizeChanged { headerHeightPx = it.height },
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    FitScoreBadge(score = summary.score, large = true)
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = summary.displayCompany,
+                            style = type.caption.copy(fontWeight = FontWeight.Medium),
+                            color = colors.textDim,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = summary.displayTitle,
+                            style = type.collapsedTitle.copy(fontSize = 20.sp, lineHeight = 26.sp),
+                            color = colors.text,
+                        )
+                        if (!summary.department.isNullOrBlank()) {
+                            Text(text = summary.department, style = type.caption, color = colors.textFaint, maxLines = 1)
+                        }
+                    }
+                    if (embeddedInPane) {
+                        PcIconButton(
+                            icon = Icons.Rounded.Close,
+                            contentDescription = "Close",
+                            tint = colors.textDim,
+                            iconSize = 18.dp,
+                            visualSize = 32.dp,
+                            onClick = onClose,
+                        )
+                    }
+                }
+
+                val location = summary.location?.takeIf { it.isNotBlank() }
+                if (isLaw) {
+                    LawMetaRow(job = summary, showStatus = true)
+                } else if (location != null || summary.remoteLabel != null || summary.stretch != null || summary.jobStatus != JobStatus.New) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (summary.jobStatus != JobStatus.New) JobStatusPill(status = summary.jobStatus)
+                        if (location != null) {
+                            Text(
+                                text = location,
+                                style = type.caption,
+                                color = colors.textDim,
+                                modifier = Modifier.align(Alignment.CenterVertically),
+                            )
+                        }
+                        summary.remoteLabel?.let { PcPill(label = it, tone = PcTone.Dim) }
+                        summary.stretch?.let { PcPill(label = it, tone = PcTone.Warn) }
+                    }
+                }
+            }
+
+            // Salary (SWE) or stipend / A0 (law)
+            if (isLaw) {
+                PcCard(contentPadding = PaddingValues(14.dp)) {
+                    Text(text = "Stipend / A0", style = type.label, color = colors.textFaint)
+                    Spacer(modifier = Modifier.height(6.dp))
+                    StipendRow(job = summary, prominent = true)
+                    val months = summary.months
+                    val source = summary.sourceLabel
+                    val lawFacts = listOfNotNull(
+                        months.takeIf { it.isNotEmpty() }?.let { "For ${it.joinToString(", ")}" },
+                        source?.let { "via $it" },
+                    )
+                    if (lawFacts.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(text = lawFacts.joinToString(" · "), style = type.caption, color = colors.textDim)
+                    }
+                }
+            } else {
+                PcCard(contentPadding = PaddingValues(14.dp)) {
+                    Text(text = "Compensation", style = type.label, color = colors.textFaint)
+                    Spacer(modifier = Modifier.height(6.dp))
+                    SalaryRow(job = summary, prominent = true)
+                    if (summary.meetsCompFloor == false) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(text = "Below the ₹80L TC floor", style = type.caption, color = colors.warn)
+                    }
+                }
+            }
+
+            if (inlineToast != null) {
+                PcErrorBanner(
+                    message = inlineToast.message,
+                    tone = if (inlineToast.isError) PcTone.Bad else PcTone.Ok,
+                )
+            }
+
+            // Actions (never auto-apply: Open Apply only opens the external posting)
+            Column(verticalArrangement = Arrangement.spacedBy(PcDimens.Space2)) {
+                PcButton(
+                    label = when {
+                        !isLaw -> "Open Apply ↗"
+                        summary.isFirmPortal -> "Open portal ↗"
+                        else -> "Apply ↗"
+                    },
+                    onClick = onOpenApply,
+                    enabled = summary.apply != null,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(PcDimens.Space2),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    PcButton(
+                        label = when {
+                            busyAction == JobsBusy.TAILOR -> "Tailoring…"
+                            isLaw && latestPdf != null -> "Re-tailor law CV"
+                            isLaw -> "Tailor law CV"
+                            latestPdf != null -> "Re-tailor PDF"
+                            else -> "Tailor PDF"
+                        },
+                        onClick = onTailor,
+                        variant = PcButtonVariant.Subtle,
+                        icon = Icons.Rounded.PictureAsPdf,
+                        busy = busyAction == JobsBusy.TAILOR,
+                        enabled = !anyBusy || busyAction == JobsBusy.TAILOR,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (latestPdf != null) {
+                        PcButton(
+                            label = "Open PDF",
+                            onClick = { onOpenPdf(false) },
+                            variant = PcButtonVariant.Subtle,
+                            busy = busyAction == JobsBusy.PDF_OPEN,
+                            enabled = !anyBusy || busyAction == JobsBusy.PDF_OPEN,
+                            modifier = Modifier.weight(1f),
+                        )
+                        PcIconButton(
+                            icon = Icons.Rounded.Share,
+                            contentDescription = "Share tailored PDF",
+                            tint = colors.textDim,
+                            enabled = !anyBusy,
+                            containerColor = colors.surfaceRaised,
+                            iconSize = 18.dp,
+                            onClick = { onOpenPdf(true) },
+                        )
+                    }
+                }
+                if (busyAction == JobsBusy.TAILOR) {
+                    Text(
+                        text = if (isLaw) {
+                            "Building a tailored law CV. This usually takes a few seconds."
+                        } else {
+                            "Building a tailored CV. This usually takes a few seconds."
+                        },
+                        style = type.caption,
+                        color = colors.textFaint,
+                    )
+                } else if (latestPdf != null) {
+                    val pages = latestPdf.pageCount ?: 1
+                    Text(
+                        text = listOfNotNull(
+                            latestPdf.pdfName?.takeIf { it.isNotBlank() },
+                            "$pages ${if (pages == 1) "page" else "pages"}",
+                        ).joinToString(" · "),
+                        style = type.caption.tabular(),
+                        color = colors.textFaint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                val email = summary.email
+                if (isLaw && email != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(PcDimens.Space2),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        PcButton(
+                            label = "Copy HR email",
+                            onClick = { onCopyEmail(email) },
+                            variant = PcButtonVariant.Subtle,
+                            icon = Icons.Rounded.ContentCopy,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = email,
+                            style = type.caption,
+                            color = colors.textDim,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(PcDimens.Space2),
+                ) {
+                    PcButton(
+                        label = "Skip",
+                        onClick = onSkip,
+                        variant = PcButtonVariant.Subtle,
+                        busy = busyAction == JobsBusy.status(JobStatus.Skipped),
+                        enabled = !anyBusy && summary.jobStatus != JobStatus.Skipped,
+                        modifier = Modifier.weight(1f),
+                    )
+                    PcButton(
+                        label = if (isLaw) "Block firm" else "Block company",
+                        onClick = onBlock,
+                        variant = PcButtonVariant.Danger,
+                        icon = Icons.Rounded.Block,
+                        busy = busyAction == JobsBusy.BLOCK,
+                        enabled = !anyBusy && !summary.companyDomain.isNullOrBlank(),
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            // Status selector
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                PcSectionLabel(label = "Status")
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    JobStatus.entries.forEach { status ->
+                        PcFilterChip(
+                            label = status.label,
+                            selected = summary.jobStatus == status,
+                            enabled = !anyBusy || busyAction == JobsBusy.status(status),
+                            onClick = { onSetStatus(status) },
+                        )
+                    }
+                }
+            }
+
+            if (loading && detail == null) {
+                Box(modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = colors.textDim)
+                }
+            }
+            if (error != null && detail == null) {
+                PcErrorBanner(title = "Couldn't load details", message = error)
+            }
+
+            // Fit breakdown (penalty-only rows such as Scope only when the penalty fired)
+            val components = remember(summary.scoreComponents) { visibleScoreComponents(summary.components) }
+            if (components.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(PcDimens.Space2)) {
+                    PcSectionLabel(label = "Fit breakdown")
+                    PcCard(contentPadding = PaddingValues(16.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            components.forEach { c -> ScoreComponentRow(component = c) }
+                        }
+                    }
+                }
+            }
+
+            // Fit signals: humanized fit_notes minus what the sheet already shows (skills, comp, pills).
+            val signals = remember(summary, isLaw) { fitSignals(summary, isLaw) }
+            if (signals.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(PcDimens.Space2)) {
+                    PcSectionLabel(label = "Fit signals")
+                    PcCard(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)) {
+                        signals.forEachIndexed { index, signal ->
+                            FitSignalRow(signal = signal, showDivider = index < signals.lastIndex)
+                        }
+                    }
+                }
+            }
+
+            val practices = summary.practices
+            if (isLaw && practices.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(PcDimens.Space2)) {
+                    PcSectionLabel(label = "Practice areas")
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        practices.forEach { area -> PcPill(label = area, tone = PcTone.Dim) }
+                    }
+                }
+            }
+
+            if (summary.skills.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(PcDimens.Space2)) {
+                    PcSectionLabel(label = if (isLaw) "Matched strengths" else "Matched skills")
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        summary.skills.forEach { skill -> PcPill(label = skill, tone = PcTone.Dim) }
+                    }
+                }
+            }
+
+            val similar = detail?.extras?.similarReqs.orEmpty()
+            if (similar.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(PcDimens.Space2)) {
+                    PcSectionLabel(label = "Similar openings")
+                    PcCard(contentPadding = PaddingValues(0.dp)) {
+                        similar.forEachIndexed { index, req ->
+                            SimilarReqRow(
+                                req = req,
+                                showDivider = index < similar.lastIndex,
+                                onClick = { onSelectJob(req.id) },
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Job description
+            if (jdBlocks.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(PcDimens.Space2)) {
+                    PcSectionLabel(label = if (isLaw) "Posting" else "Job description")
+                    PcCard(contentPadding = PaddingValues(16.dp)) {
+                        jdBlocks.forEachIndexed { index, block ->
+                            JdBlockText(block = block, previous = jdBlocks.getOrNull(index - 1), onOpenUrl = onOpenUrl)
+                        }
+                    }
+                }
+            } else if (detail != null) {
+                Text(text = "No job description captured.", style = type.caption, color = colors.textFaint)
+            }
+        }
+
+        AnimatedVisibility(
+            visible = showStickyHeader,
+            enter = fadeIn(tween(140)),
+            exit = fadeOut(tween(120)),
+            modifier = Modifier.align(Alignment.TopCenter),
+        ) {
+            JobDetailStickyHeader(
+                summary = summary,
+                horizontalPadding = sidePad,
+                showClose = embeddedInPane,
+                onClose = onClose,
+            )
+        }
+    }
+}
+
+/**
+ * Compact header pinned above the scrolling detail column (score · company · role) so scrolled
+ * content passes under a crisp edge instead of the sheet drag handle.
+ */
+@Composable
+private fun JobDetailStickyHeader(
+    summary: JobSummary,
+    horizontalPadding: Dp,
+    showClose: Boolean,
+    onClose: () -> Unit,
+) {
+    val colors = PcTheme.colors
+    val type = PcTheme.type
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .then(if (embeddedInPane) Modifier.fillMaxSize() else Modifier)
-            .verticalScroll(scroll)
-            .padding(horizontal = sidePad)
-            .padding(top = if (embeddedInPane) 8.dp else 4.dp, bottom = if (embeddedInPane) 40.dp else 24.dp)
-            .then(if (embeddedInPane) Modifier.navigationBarsPadding() else Modifier),
-        verticalArrangement = Arrangement.spacedBy(PcDimens.Space4),
+            .background(colors.bg),
     ) {
-        // Header
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
-            verticalAlignment = Alignment.Top,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = horizontalPadding, end = if (showClose) horizontalPadding - 8.dp else horizontalPadding)
+                .padding(vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            FitScoreBadge(score = summary.score, large = true)
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            FitScoreBadge(score = summary.score, small = true)
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = summary.displayCompany,
-                    style = type.caption.copy(fontWeight = FontWeight.Medium),
+                    style = type.label,
                     color = colors.textDim,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     text = summary.displayTitle,
-                    style = type.collapsedTitle.copy(fontSize = 20.sp, lineHeight = 26.sp),
+                    style = type.cardTitle,
                     color = colors.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
-                if (!summary.department.isNullOrBlank()) {
-                    Text(text = summary.department, style = type.caption, color = colors.textFaint, maxLines = 1)
-                }
             }
-            if (embeddedInPane) {
+            if (showClose) {
                 PcIconButton(
                     icon = Icons.Rounded.Close,
                     contentDescription = "Close",
@@ -1176,287 +1586,40 @@ private fun JobDetailContent(
                 )
             }
         }
+        HorizontalDivider(thickness = 0.5.dp, color = colors.hairline)
+    }
+}
 
-        val location = summary.location?.takeIf { it.isNotBlank() }
-        if (isLaw) {
-            LawMetaRow(job = summary, showStatus = true)
-        } else if (location != null || summary.remoteLabel != null || summary.stretch != null || summary.jobStatus != JobStatus.New) {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                if (summary.jobStatus != JobStatus.New) JobStatusPill(status = summary.jobStatus)
-                if (location != null) {
-                    Text(
-                        text = location,
-                        style = type.caption,
-                        color = colors.textDim,
-                        modifier = Modifier.align(Alignment.CenterVertically),
-                    )
-                }
-                summary.remoteLabel?.let { PcPill(label = it, tone = PcTone.Dim) }
-                summary.stretch?.let { PcPill(label = it, tone = PcTone.Warn) }
-            }
-        }
-
-        // Salary (SWE) or stipend / A0 (law)
-        if (isLaw) {
-            PcCard(contentPadding = PaddingValues(14.dp)) {
-                Text(text = "Stipend / A0", style = type.label, color = colors.textFaint)
-                Spacer(modifier = Modifier.height(6.dp))
-                StipendRow(job = summary, prominent = true)
-                val months = summary.months
-                val source = summary.sourceLabel
-                val lawFacts = listOfNotNull(
-                    months.takeIf { it.isNotEmpty() }?.let { "For ${it.joinToString(", ")}" },
-                    source?.let { "via $it" },
-                )
-                if (lawFacts.isNotEmpty()) {
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(text = lawFacts.joinToString(" · "), style = type.caption, color = colors.textDim)
-                }
-            }
-        } else {
-            PcCard(contentPadding = PaddingValues(14.dp)) {
-                Text(text = "Compensation", style = type.label, color = colors.textFaint)
-                Spacer(modifier = Modifier.height(6.dp))
-                SalaryRow(job = summary, prominent = true)
-                if (summary.meetsCompFloor == false) {
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(text = "Below the ₹80L TC floor", style = type.caption, color = colors.warn)
-                }
-            }
-        }
-
-        if (inlineToast != null) {
-            PcErrorBanner(
-                message = inlineToast.message,
-                tone = if (inlineToast.isError) PcTone.Bad else PcTone.Ok,
+@Composable
+private fun FitSignalRow(signal: FitSignal, showDivider: Boolean) {
+    val colors = PcTheme.colors
+    val type = PcTheme.type
+    Column {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
+            Text(
+                text = signal.label,
+                style = type.caption,
+                color = colors.textFaint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .width(92.dp)
+                    .padding(top = 1.dp),
+            )
+            Text(
+                text = signal.value,
+                style = type.body.copy(fontSize = 14.sp, lineHeight = 20.sp),
+                color = if (signal.tone == FitSignalTone.Warn) colors.warn else colors.text,
+                modifier = Modifier.weight(1f),
             )
         }
-
-        // Actions (never auto-apply: Open Apply only opens the external posting)
-        Column(verticalArrangement = Arrangement.spacedBy(PcDimens.Space2)) {
-            PcButton(
-                label = when {
-                    !isLaw -> "Open Apply ↗"
-                    summary.isFirmPortal -> "Open portal ↗"
-                    else -> "Apply ↗"
-                },
-                onClick = onOpenApply,
-                enabled = summary.apply != null,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(PcDimens.Space2),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                PcButton(
-                    label = when {
-                        busyAction == JobsBusy.TAILOR -> "Tailoring…"
-                        isLaw && latestPdf != null -> "Re-tailor law CV"
-                        isLaw -> "Tailor law CV"
-                        latestPdf != null -> "Re-tailor PDF"
-                        else -> "Tailor PDF"
-                    },
-                    onClick = onTailor,
-                    variant = PcButtonVariant.Subtle,
-                    icon = Icons.Rounded.PictureAsPdf,
-                    busy = busyAction == JobsBusy.TAILOR,
-                    enabled = !anyBusy || busyAction == JobsBusy.TAILOR,
-                    modifier = Modifier.weight(1f),
-                )
-                if (latestPdf != null) {
-                    PcButton(
-                        label = "Open PDF",
-                        onClick = { onOpenPdf(false) },
-                        variant = PcButtonVariant.Subtle,
-                        busy = busyAction == JobsBusy.PDF_OPEN,
-                        enabled = !anyBusy || busyAction == JobsBusy.PDF_OPEN,
-                        modifier = Modifier.weight(1f),
-                    )
-                    PcIconButton(
-                        icon = Icons.Rounded.Share,
-                        contentDescription = "Share tailored PDF",
-                        tint = colors.textDim,
-                        enabled = !anyBusy,
-                        containerColor = colors.surfaceRaised,
-                        iconSize = 18.dp,
-                        onClick = { onOpenPdf(true) },
-                    )
-                }
-            }
-            if (busyAction == JobsBusy.TAILOR) {
-                Text(
-                    text = if (isLaw) {
-                        "Building a tailored law CV. This usually takes a few seconds."
-                    } else {
-                        "Building a tailored CV. This usually takes a few seconds."
-                    },
-                    style = type.caption,
-                    color = colors.textFaint,
-                )
-            } else if (latestPdf != null) {
-                val pages = latestPdf.pageCount ?: 1
-                Text(
-                    text = listOfNotNull(
-                        latestPdf.pdfName?.takeIf { it.isNotBlank() },
-                        "$pages ${if (pages == 1) "page" else "pages"}",
-                    ).joinToString(" · "),
-                    style = type.caption.tabular(),
-                    color = colors.textFaint,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            val email = summary.email
-            if (isLaw && email != null) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(PcDimens.Space2),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    PcButton(
-                        label = "Copy HR email",
-                        onClick = { onCopyEmail(email) },
-                        variant = PcButtonVariant.Subtle,
-                        icon = Icons.Rounded.ContentCopy,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text(
-                        text = email,
-                        style = type.caption,
-                        color = colors.textDim,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(PcDimens.Space2),
-            ) {
-                PcButton(
-                    label = "Skip",
-                    onClick = onSkip,
-                    variant = PcButtonVariant.Subtle,
-                    busy = busyAction == JobsBusy.status(JobStatus.Skipped),
-                    enabled = !anyBusy && summary.jobStatus != JobStatus.Skipped,
-                    modifier = Modifier.weight(1f),
-                )
-                PcButton(
-                    label = if (isLaw) "Block firm" else "Block company",
-                    onClick = onBlock,
-                    variant = PcButtonVariant.Danger,
-                    icon = Icons.Rounded.Block,
-                    busy = busyAction == JobsBusy.BLOCK,
-                    enabled = !anyBusy && !summary.companyDomain.isNullOrBlank(),
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
-
-        // Status selector
-        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            PcSectionLabel(label = "Status")
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                JobStatus.entries.forEach { status ->
-                    PcFilterChip(
-                        label = status.label,
-                        selected = summary.jobStatus == status,
-                        enabled = !anyBusy || busyAction == JobsBusy.status(status),
-                        onClick = { onSetStatus(status) },
-                    )
-                }
-            }
-        }
-
-        if (loading && detail == null) {
-            Box(modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = colors.textDim)
-            }
-        }
-        if (error != null && detail == null) {
-            PcErrorBanner(title = "Couldn't load details", message = error)
-        }
-
-        // Fit breakdown
-        val components = summary.components
-        if (components.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(PcDimens.Space2)) {
-                PcSectionLabel(label = "Fit breakdown")
-                PcCard(contentPadding = PaddingValues(14.dp)) {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        components.forEach { c -> ScoreComponentRow(component = c) }
-                    }
-                }
-            }
-        }
-
-        val notes = summary.fitNotes?.split('|')?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
-        if (notes.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                PcSectionLabel(label = "Fit notes")
-                notes.forEach { line ->
-                    Text(text = line, style = type.caption, color = colors.textDim)
-                }
-            }
-        }
-
-        val practices = summary.practices
-        if (isLaw && practices.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(PcDimens.Space2)) {
-                PcSectionLabel(label = "Practice areas")
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    practices.forEach { area -> PcPill(label = area, tone = PcTone.Dim) }
-                }
-            }
-        }
-
-        if (summary.skills.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(PcDimens.Space2)) {
-                PcSectionLabel(label = if (isLaw) "Matched strengths" else "Matched skills")
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    summary.skills.forEach { skill -> PcPill(label = skill, tone = PcTone.Dim) }
-                }
-            }
-        }
-
-        val similar = detail?.extras?.similarReqs.orEmpty()
-        if (similar.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(PcDimens.Space2)) {
-                PcSectionLabel(label = "Similar openings")
-                PcCard(contentPadding = PaddingValues(0.dp)) {
-                    similar.forEachIndexed { index, req ->
-                        SimilarReqRow(
-                            req = req,
-                            showDivider = index < similar.lastIndex,
-                            onClick = { onSelectJob(req.id) },
-                        )
-                    }
-                }
-            }
-        }
-
-        // Job description
-        if (jdBlocks.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(PcDimens.Space2)) {
-                PcSectionLabel(label = "Job description")
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    jdBlocks.forEach { block -> JdBlockText(block = block) }
-                }
-            }
-        } else if (detail != null) {
-            Text(text = "No job description captured.", style = type.caption, color = colors.textFaint)
-        }
+        if (showDivider) HorizontalDivider(thickness = 0.5.dp, color = colors.hairline)
     }
 }
 
@@ -1470,6 +1633,7 @@ private fun ScoreComponentRow(component: JobScoreComponent) {
     val negative = value < 0.0
     val fraction = when {
         negative && min < 0.0 -> (abs(value) / abs(min)).toFloat()
+        negative -> 1f
         !negative && max > 0.0 -> (value / max).toFloat()
         else -> 0f
     }.coerceIn(0f, 1f)
@@ -1551,17 +1715,73 @@ private fun SimilarReqRow(req: JobSimilarReq, showDivider: Boolean, onClick: () 
     }
 }
 
+/** One JD block inside the description card; spacing depends on the [previous] block. */
 @Composable
-private fun JdBlockText(block: JdBlock) {
+private fun JdBlockText(block: JdBlock, previous: JdBlock?, onOpenUrl: (String) -> Unit) {
     val colors = PcTheme.colors
     val type = PcTheme.type
+    val top = when {
+        previous == null -> 0.dp
+        block.heading -> 16.dp
+        previous.heading -> 6.dp
+        block.bullet && previous.bullet -> 6.dp
+        else -> 10.dp
+    }
+    val bodyStyle = type.body.copy(lineHeight = 22.sp)
+    val bodyColor = colors.text.copy(alpha = 0.86f)
+    if (block.heading) {
+        Text(
+            text = block.text,
+            style = type.body.copy(fontSize = 15.sp, lineHeight = 21.sp, fontWeight = FontWeight.SemiBold),
+            color = colors.text,
+            modifier = Modifier.padding(top = top),
+        )
+        return
+    }
+    val currentOpenUrl by rememberUpdatedState(onOpenUrl)
+    val linkColor = colors.accent
+    val annotated = remember(block.text, linkColor) {
+        jdAnnotatedText(text = block.text, linkColor = linkColor, onOpenUrl = { url -> currentOpenUrl(url) })
+    }
     if (block.bullet) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(text = "•", style = type.body, color = colors.textFaint)
-            Text(text = block.text, style = type.body, color = colors.textDim, modifier = Modifier.weight(1f))
+        Row(modifier = Modifier.padding(top = top)) {
+            Text(
+                text = "•",
+                style = bodyStyle,
+                color = colors.textFaint,
+                modifier = Modifier.width(16.dp),
+            )
+            Text(text = annotated, style = bodyStyle, color = bodyColor, modifier = Modifier.weight(1f))
         }
     } else {
-        Text(text = block.text, style = type.body, color = colors.textDim)
+        Text(text = annotated, style = bodyStyle, color = bodyColor, modifier = Modifier.padding(top = top))
+    }
+}
+
+/** JD text with inline `http(s)://` URLs as mint links showing a shortened label (see [splitJdLinks]). */
+private fun jdAnnotatedText(text: String, linkColor: Color, onOpenUrl: (String) -> Unit): AnnotatedString {
+    val runs = splitJdLinks(text)
+    return buildAnnotatedString {
+        runs.forEach { run ->
+            val url = run.url
+            if (url == null) {
+                append(run.text)
+            } else {
+                withLink(
+                    LinkAnnotation.Url(
+                        url = url,
+                        styles = TextLinkStyles(
+                            style = SpanStyle(color = linkColor),
+                            hoveredStyle = SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline),
+                            pressedStyle = SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline),
+                        ),
+                        linkInteractionListener = { onOpenUrl(url) },
+                    ),
+                ) {
+                    append(run.text)
+                }
+            }
+        }
     }
 }
 

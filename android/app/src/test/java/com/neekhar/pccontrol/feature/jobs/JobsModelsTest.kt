@@ -73,7 +73,7 @@ class JobsModelsTest {
         val blocks = parseJdBlocks(extras.jdText)
         assertEquals(
             listOf(
-                JdBlock("About us", bullet = false),
+                JdBlock("About us", bullet = false, heading = true),
                 JdBlock("We build.", bullet = false),
                 JdBlock("Ship APIs", bullet = true),
                 JdBlock("Own infra", bullet = true),
@@ -439,5 +439,141 @@ class JobsModelsTest {
         assertEquals("sarvam_ai_9.pdf", safePdfName("sarvam_ai_9.pdf", 9))
         assertEquals("job_9.pdf", safePdfName(null, 9))
         assertEquals("a_b.pdf", safePdfName("../a b", 9))
+    }
+
+    @Test
+    fun jdParserFormatsHeadingsListsAndDropsAtsTags() {
+        val raw = "ABOUT SUPABASE\n\nSupabase is the Postgres platform.\n\nWHAT YOU'LL DO\n\nIn this role, you'll:\n\n" +
+            " - Ship it.\n\n - Own evals.\n#LI-Remote\n\nBenefits\nHealth insurance\nAnnual leave\nRSU grants\n\n" +
+            "What we offer colleagues\n\nAnnual compensation review\n\nRecognition rewards\n\nAnnual holiday leave"
+        assertEquals(
+            listOf(
+                JdBlock("About Supabase", bullet = false, heading = true),
+                JdBlock("Supabase is the Postgres platform.", bullet = false),
+                JdBlock("What You'll Do", bullet = false, heading = true),
+                JdBlock("In this role, you'll:", bullet = false),
+                JdBlock("Ship it.", bullet = true),
+                JdBlock("Own evals.", bullet = true),
+                JdBlock("Benefits", bullet = false, heading = true),
+                JdBlock("Health insurance", bullet = true),
+                JdBlock("Annual leave", bullet = true),
+                JdBlock("RSU grants", bullet = true),
+                JdBlock("What we offer colleagues", bullet = false, heading = true),
+                JdBlock("Annual compensation review", bullet = false),
+                JdBlock("Recognition rewards", bullet = false),
+                JdBlock("Annual holiday leave", bullet = false),
+            ),
+            parseJdBlocks(raw),
+        )
+        // Key/value lines and req codes are not headings.
+        assertFalse(looksLikeJdHeading("Offices: Mumbai, Delhi NCR", "Long description follows here."))
+        assertFalse(looksLikeJdHeading("GAQ226R75", "Something"))
+        assertTrue(looksLikeJdHeading("Number of Vacancies", "2."))
+    }
+
+    @Test
+    fun titleCasesShoutyHeadingsKeepingAcronyms() {
+        assertEquals("About Supabase", titleCaseHeading("ABOUT SUPABASE"))
+        assertEquals("What You'll Be Responsible for", titleCaseHeading("WHAT YOU'LL BE RESPONSIBLE FOR"))
+        assertEquals("About the Role", titleCaseHeading("ABOUT THE ROLE"))
+        assertEquals("M&A and AI Practice", titleCaseHeading("M&A AND AI PRACTICE"))
+        assertEquals("APIs for LLMs", titleCaseHeading("APIS FOR LLMS"))
+        assertEquals("Why Work with Us", titleCaseHeading("WHY WORK WITH US"))
+        assertEquals("Requirements", cleanJdHeading("REQUIREMENTS:"))
+        assertEquals("What you'll do", cleanJdHeading("What you'll do:"))
+    }
+
+    @Test
+    fun splitsInlineLinksWithShortLabels() {
+        assertEquals(
+            listOf(
+                JdTextRun("Compute ("),
+                JdTextRun("supabase.com/compute", url = "https://supabase.com/compute"),
+                JdTextRun(") is great. See "),
+                JdTextRun("example.com/a/b", url = "https://www.example.com/a/b/"),
+                JdTextRun(". Or http://x"),
+            ),
+            splitJdLinks("Compute (https://supabase.com/compute) is great. See https://www.example.com/a/b/. Or http://x"),
+        )
+        assertEquals(listOf(JdTextRun("No links here")), splitJdLinks("No links here"))
+        assertEquals("supabase.com/compute", shortUrlLabel("https://www.supabase.com/compute/"))
+        assertTrue(shortUrlLabel("https://example.com/" + "a".repeat(80)).endsWith("…"))
+    }
+
+    @Test
+    fun hidesZeroPenaltyOnlyScoreComponents() {
+        val scope0 = JobScoreComponent(key = "scope_penalty", label = "Scope", value = 0.0, max = 0.0, min = -18.0)
+        val scopeHit = scope0.copy(value = -18.0)
+        val yoe0 = JobScoreComponent(key = "yoe_adjustment", label = "YOE fit", value = 0.0, max = 2.0, min = -25.0)
+        assertEquals(listOf(scopeHit, yoe0), visibleScoreComponents(listOf(scope0, scopeHit, yoe0)))
+    }
+
+    @Test
+    fun humanizesAndDedupesSweFitNotes() {
+        val job = JobSummary(
+            salaryDisplay = "Est. $111k–$152k base",
+            meetsCompFloor = false,
+            matchedSkills = listOf("TypeScript"),
+            fitNotes = "Track: platform/ai | Loc: global_remote (remote_global) | Comp: Tier S (Est. $111k–$152k base) | " +
+                "Below comp floor | YOE: 5+ | Skills: TypeScript, MCP | Domain: Fintech/Spend/Payments, AI/Agentic Tooling | " +
+                "Note: partial stack mismatch | AI(+3): strong agent infra overlap",
+        )
+        assertEquals(
+            listOf(
+                FitSignal("Track", "Platform / AI"),
+                FitSignal("Location", "Global Remote"),
+                FitSignal("Experience", "5+ yrs"),
+                FitSignal("Domain", "Fintech / Spend / Payments, AI / Agentic Tooling"),
+                FitSignal("Note", "Partial stack mismatch", FitSignalTone.Warn),
+                FitSignal("AI review", "+3 · strong agent infra overlap"),
+            ),
+            fitSignals(job, isLaw = false),
+        )
+        // Nothing else on screen shows skills / comp: keep them.
+        val bare = JobSummary(fitNotes = "Loc: bengaluru (onsite) | Comp: Tier A (Est. ₹60L) | Skills: Go | Stretch: 7+ YOE req")
+        assertEquals(
+            listOf(
+                FitSignal("Location", "Bengaluru · Onsite"),
+                FitSignal("Comp", "Tier A (Est. ₹60L)"),
+                FitSignal("Skills", "Go"),
+                FitSignal("Stretch", "7+ YOE req", FitSignalTone.Warn),
+            ),
+            fitSignals(bare, isLaw = false),
+        )
+        assertEquals("Bengaluru · Remote", humanizeFitLocation("bengaluru (remote_india)"))
+        assertEquals("Remote · India", humanizeFitLocation("remote (remote_india)"))
+        assertEquals("Delhi NCR · Hybrid", humanizeFitLocation("delhi_ncr (hybrid)"))
+    }
+
+    @Test
+    fun humanizesAndDedupesLawFitNotes() {
+        val notes = "Stage: assessment internship | Tier: tier1 | Loc: bengaluru (onsite) | Comp: Tier S (Est. ₹20k–35k/mo) | " +
+            "Elig: 4th Yr → 2027 Assessment | Rel: Prior intern (Mar 2026) | Stretch: 1-2 PQE | Practice: M&A, PE/VC"
+        val shown = JobSummary(
+            fitNotes = notes,
+            opportunityType = "assessment_internship",
+            firmTier = "tier1",
+            stipendDisplay = "₹20k–35k/mo",
+            eligibilityLabel = "4th Yr → 2027 Assessment",
+            priorRelationship = "Prior intern (Mar 2026)",
+            practiceAreas = listOf("M&A", "PE/VC"),
+        )
+        assertEquals(
+            listOf(
+                FitSignal("Location", "Bengaluru · Onsite"),
+                FitSignal("Stretch", "1-2 PQE", FitSignalTone.Warn),
+            ),
+            fitSignals(shown, isLaw = true),
+        )
+        val bare = JobSummary(fitNotes = "Stage: fresher | Tier: other | Loc: delhi_ncr (onsite) | Elig: Final Yr Only")
+        assertEquals(
+            listOf(
+                FitSignal("Stage", "Fresher"),
+                FitSignal("Firm tier", "Other"),
+                FitSignal("Location", "Delhi NCR · Onsite"),
+                FitSignal("Eligibility", "Final Yr Only"),
+            ),
+            fitSignals(bare, isLaw = true),
+        )
     }
 }

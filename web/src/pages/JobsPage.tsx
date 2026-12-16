@@ -20,6 +20,7 @@ import {
   compactSalary,
   fetchPdfObjectUrl,
   firmTierLabel,
+  fitSignals,
   formatJd,
   jobsApi,
   opportunityTypeLabel,
@@ -27,9 +28,11 @@ import {
   remoteLabel,
   shortDate,
   sourceLabel,
+  splitJdLinks,
   statusLabel,
   stipendText,
   stripEstPrefix,
+  visibleScoreComponents,
 } from '../lib/jobsApi';
 import { isJobsPath, isJobsProfileId, jobsUrlForProfile, profileFromLocation } from '../lib/jobsRoute';
 import type { WhoAmIResponse } from '../types/api';
@@ -510,6 +513,21 @@ const ScoreBars: React.FC<{ components: ScoreComponent[] }> = ({ components }) =
 
 // ---------------------------------------------------------------- JD
 
+/** JD text with inline `http(s)://` URLs as links showing a shortened label. */
+const JdText: React.FC<{ text: string }> = ({ text }) => (
+  <>
+    {splitJdLinks(text).map((run, i) =>
+      run.url ? (
+        <a key={i} href={run.url} target="_blank" rel="noopener noreferrer" title={run.url}>
+          {run.text}
+        </a>
+      ) : (
+        <React.Fragment key={i}>{run.text}</React.Fragment>
+      ),
+    )}
+  </>
+);
+
 const JobDescription: React.FC<{ text: string }> = ({ text }) => {
   const blocks = useMemo(() => formatJd(text), [text]);
   if (!blocks.length) {
@@ -523,11 +541,17 @@ const JobDescription: React.FC<{ text: string }> = ({ text }) => {
           return (
             <ul key={i}>
               {b.items.map((it, j) => (
-                <li key={j}>{it}</li>
+                <li key={j}>
+                  <JdText text={it} />
+                </li>
               ))}
             </ul>
           );
-        return <p key={i}>{b.text}</p>;
+        return (
+          <p key={i}>
+            <JdText text={b.text} />
+          </p>
+        );
       })}
     </article>
   );
@@ -867,10 +891,8 @@ const Inspector: React.FC<InspectorProps> = ({
   const d = detail && detail.id === job.id ? detail : null;
   const view: JobSummary = d || job;
   const isLaw = kind === 'law';
-  const notes = (view.fit_notes || '')
-    .split('|')
-    .map((s) => s.trim())
-    .filter((s) => s && !/^Comp:/i.test(s) && !/^Skills:/i.test(s));
+  const signals = fitSignals(view, isLaw);
+  const components = visibleScoreComponents(view.score_components);
   const contactEmail = isLaw ? (view.contact_email || '').trim() : '';
   const targetMonths = isLaw ? view.target_months || [] : [];
   const copyEmail = async () => {
@@ -1045,18 +1067,19 @@ const Inspector: React.FC<InspectorProps> = ({
           <ScoreBadge score={view.fit_score} size="lg" />
           <div style={{ minWidth: 0 }}>
             <div className="fs-13 fw-500">Why it scored {view.fit_score}</div>
-            {notes.length > 0 && (
-              <div className="fit-notes">
-                {notes.map((n, i) => (
-                  <span key={i} className="fit-note">
-                    {n}
-                  </span>
+            {signals.length > 0 && (
+              <dl className="fit-signals">
+                {signals.map((sig) => (
+                  <div key={`${sig.label}:${sig.value}`} className="fit-signal">
+                    <dt>{sig.label}</dt>
+                    <dd className={sig.warn ? 'text-warn' : undefined}>{sig.value}</dd>
+                  </div>
                 ))}
-              </div>
+              </dl>
             )}
           </div>
         </div>
-        {view.score_components.length > 0 && <ScoreBars components={view.score_components} />}
+        {components.length > 0 && <ScoreBars components={components} />}
         {view.matched_skills.length > 0 && (
           <div className="skill-row">
             {view.matched_skills.map((s) => (

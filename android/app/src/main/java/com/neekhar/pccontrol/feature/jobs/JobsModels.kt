@@ -555,41 +555,335 @@ fun parseIsoEpochSeconds(raw: String?): Double? {
     return runCatching { OffsetDateTime.parse(trimmed).toEpochSecond().toDouble() }.getOrNull()
 }
 
-/** A JD paragraph block: plain text, or a bullet item. */
-@Immutable
-data class JdBlock(val text: String, val bullet: Boolean)
+/**
+ * Score components worth drawing in "Fit breakdown". Penalty-only components (`max <= 0`, e.g.
+ * Scope) are dropped unless the penalty actually fired (`value < 0`).
+ */
+fun visibleScoreComponents(components: List<JobScoreComponent>): List<JobScoreComponent> =
+    components.filterNot { (it.max ?: 0.0) <= 0.0 && (it.value ?: 0.0) == 0.0 }
 
-private val BULLET_PREFIX = Regex("""^\s*(?:[•\-*·▪◦‣]|\d{1,2}[.)])\s+""")
+enum class FitSignalTone { Neutral, Warn }
+
+/** One humanized `fit_notes` entry, e.g. `Track` → `Platform / AI`. */
+@Immutable
+data class FitSignal(val label: String, val value: String, val tone: FitSignalTone = FitSignalTone.Neutral)
+
+private val AI_NOTE_KEY = Regex("""^AI\s*\(([+\-−]?\d+)\)$""", RegexOption.IGNORE_CASE)
 
 /**
- * Splits plain-text JD into readable blocks: blank lines separate paragraphs, lines starting
- * with `•`, `-`, `*` (or similar glyphs / `1.`) become bullets, other consecutive lines join.
+ * Parses the engine's `fit_notes` (`Track: platform/ai | Loc: global_remote (remote_global) | …`)
+ * into humanized rows, dropping entries the detail screen already shows elsewhere: `Skills`
+ * (matched-skill pills), `Comp` (salary / stipend card), `Below comp floor` (SWE comp card),
+ * `Stretch` (SWE meta pill) and, for law roles, `Stage` / `Tier` / `Elig` / `Rel` / `Practice`
+ * (law meta pills and practice areas).
  */
-fun parseJdBlocks(raw: String?): List<JdBlock> {
-    val text = raw?.replace("\r\n", "\n")?.replace('\r', '\n')?.trim().orEmpty()
-    if (text.isEmpty()) return emptyList()
-    val out = mutableListOf<JdBlock>()
-    val para = StringBuilder()
-    fun flush() {
-        val p = para.toString().trim()
-        if (p.isNotEmpty()) out += JdBlock(p, bullet = false)
-        para.setLength(0)
-    }
-    for (line in text.split('\n')) {
-        val trimmed = line.trim()
-        when {
-            trimmed.isEmpty() -> flush()
-            BULLET_PREFIX.containsMatchIn(trimmed) -> {
-                flush()
-                val body = trimmed.replaceFirst(BULLET_PREFIX, "").trim()
-                if (body.isNotEmpty()) out += JdBlock(body, bullet = true)
+fun fitSignals(job: JobSummary, isLaw: Boolean): List<FitSignal> {
+    val parts = job.fitNotes?.split('|')?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+    if (parts.isEmpty()) return emptyList()
+    val compShown = if (isLaw) job.stipendText != null else !job.salaryDisplay.isNullOrBlank()
+    val out = mutableListOf<FitSignal>()
+    for (part in parts) {
+        val colon = part.indexOf(':')
+        val key = if (colon > 0) part.substring(0, colon).trim() else ""
+        val value = if (colon > 0) part.substring(colon + 1).trim() else part
+        val aiMatch = AI_NOTE_KEY.find(key)
+        val signal: FitSignal? = when {
+            aiMatch != null -> {
+                val delta = aiMatch.groupValues[1].replace('−', '-')
+                val signed = if (delta.startsWith("-") || delta.startsWith("+")) delta else "+$delta"
+                FitSignal("AI review", listOf(signed, value).filter { it.isNotBlank() }.joinToString(" · "))
             }
-            else -> {
-                if (para.isNotEmpty()) para.append(' ')
-                para.append(trimmed)
+            key.isEmpty() && part.equals("Below comp floor", ignoreCase = true) ->
+                if (!isLaw && job.meetsCompFloor == false) null else FitSignal("Comp", "Below floor", FitSignalTone.Warn)
+            key.isEmpty() -> FitSignal("Note", capitalizeFirst(part))
+            else -> when (key.lowercase(Locale.ROOT)) {
+                "track" -> FitSignal("Track", humanizeTrack(value))
+                "loc", "location" -> FitSignal("Location", humanizeFitLocation(value))
+                "comp" -> if (compShown) null else FitSignal("Comp", value)
+                "yoe" -> FitSignal("Experience", humanizeYoe(value))
+                "skills" -> if (job.skills.isNotEmpty()) null else FitSignal("Skills", value)
+                "domain" -> FitSignal("Domain", spaceSlashes(value))
+                "stretch" -> if (!isLaw && job.stretch != null) null else FitSignal("Stretch", value, FitSignalTone.Warn)
+                "note" -> FitSignal("Note", capitalizeFirst(value), FitSignalTone.Warn)
+                "stage" -> if (job.opportunityLabel != null) null else FitSignal("Stage", capitalizeFirst(value.replace('_', ' ')))
+                "tier" -> if (job.firmTierLabel != null) {
+                    null
+                } else {
+                    FitSignal("Firm tier", firmTierLabelFor(value) ?: capitalizeFirst(value.replace('_', ' ')))
+                }
+                "elig" -> if (job.eligibilityBadge != null) null else FitSignal("Eligibility", value)
+                "rel" -> if (job.priorRelation != null) null else FitSignal("Relationship", value)
+                "practice" -> if (job.practices.isNotEmpty() || job.skills.isNotEmpty()) null else FitSignal("Practice", value)
+                else -> FitSignal(capitalizeFirst(key), value)
             }
         }
+        if (signal != null && signal.value.isNotBlank()) out += signal
     }
-    flush()
+    return out.distinct()
+}
+
+private val TRACK_LABELS: Map<String, String> = mapOf(
+    "ai" to "AI",
+    "ml" to "ML",
+    "fullstack" to "Full-stack",
+    "frontend" to "Frontend",
+    "backend" to "Backend",
+    "platform" to "Platform",
+    "systems" to "Systems",
+    "mobile" to "Mobile",
+    "infra" to "Infra",
+    "data" to "Data",
+)
+
+/** `platform/ai` → `Platform / AI`. */
+fun humanizeTrack(raw: String): String =
+    raw.split('/').map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" / ") { token ->
+        TRACK_LABELS[token.lowercase(Locale.ROOT)] ?: capitalizeFirst(token.replace('_', ' '))
+    }
+
+private val LOCATION_BUCKET_LABELS: Map<String, String> = mapOf(
+    "global_remote" to "Global Remote",
+    "remote" to "Remote",
+    "bengaluru" to "Bengaluru",
+    "india" to "India",
+    "india_other" to "India",
+    "mumbai" to "Mumbai",
+    "pune" to "Pune",
+    "delhi_ncr" to "Delhi NCR",
+    "excluded" to "Excluded",
+)
+
+private val FIT_LOCATION = Regex("""^([^()]+?)\s*(?:\(([^)]*)\))?$""")
+
+/** `global_remote (remote_global)` → `Global Remote`; `bengaluru (onsite)` → `Bengaluru · Onsite`. */
+fun humanizeFitLocation(raw: String): String {
+    val m = FIT_LOCATION.find(raw.trim()) ?: return raw.trim()
+    val bucketRaw = m.groupValues[1].trim().lowercase(Locale.ROOT)
+    val remoteRaw = m.groupValues[2].trim().lowercase(Locale.ROOT)
+    val bucket = LOCATION_BUCKET_LABELS[bucketRaw]
+        ?: bucketRaw.split('_', ' ').filter { it.isNotEmpty() }.joinToString(" ") { capitalizeFirst(it) }
+    val bucketIsRemote = bucketRaw == "global_remote" || bucketRaw == "remote"
+    val suffix = when (remoteRaw) {
+        "onsite" -> "Onsite"
+        "hybrid" -> "Hybrid"
+        "remote_india" -> if (bucketIsRemote) "India" else "Remote"
+        "remote_global" -> if (bucketIsRemote) null else "Remote (global)"
+        "remote" -> if (bucketIsRemote) null else "Remote"
+        else -> null
+    }
+    return listOfNotNull(bucket.takeIf { it.isNotEmpty() }, suffix).joinToString(" · ")
+}
+
+/** `5+` / `5.0+` → `5+ yrs`. */
+fun humanizeYoe(raw: String): String {
+    val t = raw.trim()
+    val m = Regex("""^(\d+(?:\.\d+)?)\s*\+?$""").find(t) ?: return t
+    val n = m.groupValues[1].removeSuffix(".0")
+    return "$n+ ${if (n == "1") "yr" else "yrs"}"
+}
+
+/** `Fintech/Spend/Payments, AI/Agentic Tooling` → `Fintech / Spend / Payments, AI / Agentic Tooling`. */
+fun spaceSlashes(raw: String): String = raw.replace(Regex("""\s*/\s*"""), " / ").trim()
+
+private fun capitalizeFirst(s: String): String = s.trim().replaceFirstChar { it.titlecase(Locale.ROOT) }
+
+/** A JD block: paragraph, bullet item, or section heading. */
+@Immutable
+data class JdBlock(val text: String, val bullet: Boolean, val heading: Boolean = false)
+
+private val BULLET_PREFIX = Regex("""^\s*(?:[•·▪◦‣●○■□\-–—*]|\d{1,2}[.)])\s+""")
+private val ATS_TAG_LINE = Regex("""^#LI-[\w-]+$""", RegexOption.IGNORE_CASE)
+private val HEADING_END_PUNCT = Regex("""[.!?,;]$""")
+private val WHITESPACE = Regex("""\s+""")
+private const val IMPLICIT_LIST_MAX_LINE = 280
+
+/** Common JD section titles that read as headings even in sentence case ("About the team"). */
+private val JD_SECTION_TITLE = Regex(
+    """^(?:about\b|what\b|who\b|why\b|how\b|where\b|your\b|our\b|the (?:role|team|opportunity)\b|role\b|""" +
+        """responsibilities|requirements|required\b|qualifications|preferred\b|basic\b|minimum\b|key\b|benefits|""" +
+        """perks|compensation|nice[- ]to[- ]have|bonus\b|overview|skills|experience|education|we offer|""" +
+        """you will|you['’]ll|a day in the life|location\b|job description|summary|duties|eligibility|""" +
+        """selection process|stipend|internship)""",
+    RegexOption.IGNORE_CASE,
+)
+
+private fun mostlyCapitalised(words: List<String>): Boolean {
+    val caps = words.count { w ->
+        val c = w.firstOrNull()
+        c != null && (c.isUpperCase() || c.isDigit() || c == '&' || c == '(')
+    }
+    return caps * 2 >= words.size
+}
+
+/** Short (≤ 8 words, ≤ 64 chars), unpunctuated, non-bullet line: a title or a terse list item. */
+private fun isTerseLine(line: String?): Boolean {
+    val t = line?.trim().orEmpty()
+    if (t.isEmpty() || t.length > 64 || BULLET_PREFIX.containsMatchIn(t)) return false
+    if (HEADING_END_PUNCT.containsMatchIn(t) || t.endsWith(':')) return false
+    return t.split(WHITESPACE).size <= 8
+}
+
+private fun isShouty(t: String): Boolean = t.count { it.isLetter() } >= 2 && t.none { it.isLowerCase() }
+
+/**
+ * True when [line] reads like a JD section title: a short line ending with `:` (no comma), or a
+ * short unpunctuated line followed by more content ([next]) that is ALL CAPS, a common section
+ * title ("About the team"), or mostly capitalised and not followed by another terse line (a run of
+ * terse lines such as "Annual holiday leave" is a list, not a stack of headings).
+ */
+fun looksLikeJdHeading(line: String, next: String?): Boolean {
+    val t = line.trim()
+    if (t.isEmpty() || t.length > 64) return false
+    if (BULLET_PREFIX.containsMatchIn(t)) return false
+    val words = t.split(WHITESPACE)
+    if (words.size > 8) return false
+    if (t.endsWith(':')) return !t.contains(',')
+    // "Offices: Mumbai, Pune" is a key/value line, not a title.
+    if (HEADING_END_PUNCT.containsMatchIn(t) || t.contains(':')) return false
+    // Req codes like "GAQ226R75" are not section titles.
+    if (words.size == 1 && t.any { it.isDigit() }) return false
+    if (next.isNullOrBlank()) return false
+    if (isShouty(t) || JD_SECTION_TITLE.containsMatchIn(t)) return true
+    return mostlyCapitalised(words) && !isTerseLine(next)
+}
+
+/**
+ * Splits plain-text JD into readable blocks: headings (see [looksLikeJdHeading]), bullets (lines
+ * starting with `•`, `-`, `*`, `1.` …), and paragraphs (one per line). Two or more consecutive short
+ * lines right under a heading or bullet run become bullets (ATS-stripped list markup). LinkedIn
+ * tracking tags such as `#LI-Remote` are dropped. Mirrors `formatJd` in `web/src/lib/jobsApi.ts`.
+ */
+fun parseJdBlocks(raw: String?): List<JdBlock> {
+    val text = raw?.replace("\r\n", "\n")?.replace('\r', '\n')?.replace('\u00A0', ' ')?.trim().orEmpty()
+    if (text.isEmpty()) return emptyList()
+    val lines = text.split('\n').map { it.trim() }.map { if (ATS_TAG_LINE.matches(it)) "" else it }
+    fun nextNonBlank(from: Int): String? {
+        for (j in from until lines.size) if (lines[j].isNotEmpty()) return lines[j]
+        return null
+    }
+    val out = mutableListOf<JdBlock>()
+    var afterHeading = false
+    var i = 0
+    while (i < lines.size) {
+        val line = lines[i]
+        var nextIndex = i + 1
+        when {
+            line.isEmpty() -> Unit
+            BULLET_PREFIX.containsMatchIn(line) -> {
+                val body = line.replaceFirst(BULLET_PREFIX, "").trim()
+                if (body.isNotEmpty()) out += JdBlock(body, bullet = true)
+                afterHeading = false
+            }
+            looksLikeJdHeading(line, nextNonBlank(i + 1)) -> {
+                out += JdBlock(cleanJdHeading(line), bullet = false, heading = true)
+                afterHeading = true
+            }
+            else -> {
+                val run = mutableListOf<String>()
+                if (afterHeading || out.lastOrNull()?.bullet == true) {
+                    var j = i
+                    while (j < lines.size) {
+                        val l = lines[j]
+                        if (l.isEmpty() || BULLET_PREFIX.containsMatchIn(l) || looksLikeJdHeading(l, nextNonBlank(j + 1))) break
+                        if (l.length > IMPLICIT_LIST_MAX_LINE) break
+                        run += l
+                        j++
+                    }
+                }
+                if (run.size >= 2) {
+                    run.forEach { out += JdBlock(it, bullet = true) }
+                    nextIndex = i + run.size
+                } else {
+                    out += JdBlock(line, bullet = false)
+                }
+                afterHeading = false
+            }
+        }
+        i = nextIndex
+    }
     return out
+}
+
+/** Heading display text: trailing `:` removed, shouty ALL-CAPS converted with [titleCaseHeading]. */
+fun cleanJdHeading(raw: String): String {
+    val t = raw.trim().removeSuffix(":").trim()
+    return if (isShouty(t)) titleCaseHeading(t) else t
+}
+
+/** Upper-case tokens kept as-is (or with their canonical casing) when title-casing headings. */
+private val HEADING_ACRONYMS: Map<String, String> = listOf(
+    "AI", "API", "SQL", "LLM", "M&A", "IPO", "SWE", "ML", "UI", "UX", "USA", "UK", "EU", "EEO",
+    "CEO", "CTO", "CFO", "COO", "HR", "QA", "SDK", "AWS", "GCP", "B2B", "B2C", "PE", "VC", "GTM",
+    "R&D", "DEI", "ESOP", "RSU", "PTO", "OKR", "KPI", "CI", "CD", "SRE", "ETL", "NLP", "LLP", "GST",
+    "FEMA", "RBI", "SEBI", "NCLT", "TMT", "IP", "IPR", "PQE", "CV", "FAQ", "EEOC", "APAC", "EMEA", "NYC",
+).associateWith { it } + mapOf(
+    "APIS" to "APIs",
+    "LLMS" to "LLMs",
+    "SAAS" to "SaaS",
+    "DEVOPS" to "DevOps",
+    "IOS" to "iOS",
+    "MLOPS" to "MLOps",
+    "GENAI" to "GenAI",
+)
+
+private val HEADING_SMALL_WORDS = setOf(
+    "a", "an", "and", "as", "at", "but", "by", "for", "in", "of", "on", "or", "the", "to", "via", "vs", "with",
+)
+
+private val HEADING_WORD = Regex("""[\p{L}\p{N}&]+(?:['’][\p{L}]+)?""")
+
+/** `ABOUT SUPABASE` → `About Supabase`, `WHAT YOU'LL DO` → `What You'll Do`, keeps `AI`, `M&A`… */
+fun titleCaseHeading(raw: String): String {
+    val firstStart = HEADING_WORD.find(raw)?.range?.first ?: return raw
+    return HEADING_WORD.replace(raw) { m ->
+        val word = m.value
+        val upper = word.uppercase(Locale.ROOT)
+        val lower = word.lowercase(Locale.ROOT)
+        HEADING_ACRONYMS[upper]
+            ?: if (m.range.first != firstStart && lower in HEADING_SMALL_WORDS) {
+                lower
+            } else {
+                lower.replaceFirstChar { it.titlecase(Locale.ROOT) }
+            }
+    }
+}
+
+/** A run of JD text; [url] is set for an inline link whose display text is shortened. */
+@Immutable
+data class JdTextRun(val text: String, val url: String? = null)
+
+private val JD_URL = Regex("""https?://[^\s<>"'`{}|\\^\[\]]+""", RegexOption.IGNORE_CASE)
+private const val URL_TRAILING_PUNCT = ".,;:!?'\"”’"
+
+/** Splits [text] into plain runs and `http(s)://` link runs (trailing punctuation stays outside the link). */
+fun splitJdLinks(text: String): List<JdTextRun> {
+    if (!text.contains("http", ignoreCase = true)) return listOf(JdTextRun(text))
+    val out = mutableListOf<JdTextRun>()
+    var cursor = 0
+    for (m in JD_URL.findAll(text)) {
+        var url = m.value
+        while (url.isNotEmpty()) {
+            val last = url.last()
+            val unbalancedParen = last == ')' && url.count { it == ')' } > url.count { it == '(' }
+            if (last in URL_TRAILING_PUNCT || unbalancedParen) url = url.dropLast(1) else break
+        }
+        if (url.length <= "https://".length) continue
+        val start = m.range.first
+        if (start > cursor) out += JdTextRun(text.substring(cursor, start))
+        out += JdTextRun(shortUrlLabel(url), url = url)
+        cursor = start + url.length
+    }
+    if (cursor < text.length) out += JdTextRun(text.substring(cursor))
+    return out
+}
+
+private const val SHORT_URL_MAX = 48
+
+/** `https://www.supabase.com/compute/` → `supabase.com/compute` (long URLs end in `…`). */
+fun shortUrlLabel(url: String): String {
+    val bare = url.trim()
+        .replaceFirst(Regex("""^https?://""", RegexOption.IGNORE_CASE), "")
+        .replaceFirst(Regex("""^www\.""", RegexOption.IGNORE_CASE), "")
+        .trimEnd('/')
+    return if (bare.length > SHORT_URL_MAX) bare.take(SHORT_URL_MAX - 1).trimEnd('/', '?', '&', '-') + "…" else bare
 }

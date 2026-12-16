@@ -513,13 +513,26 @@
   align-items: flex-start;
 }
 
-.fit-notes {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 12px;
-  margin-top: 4px;
+.fit-signals {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 14px;
+  margin: 8px 0 0;
   font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.fit-signal {
+  display: contents;
+}
+
+.fit-signal dt {
   color: var(--text-faint);
+}
+
+.fit-signal dd {
+  margin: 0;
+  color: var(--text);
 }
 
 .score-bars {
@@ -705,10 +718,10 @@
 }
 
 .jd h3 {
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 600;
   color: var(--text);
-  margin: 22px 0 6px;
+  margin: 18px 0 6px;
   letter-spacing: -0.1px;
 }
 
@@ -732,6 +745,17 @@
 
 .jd li::marker {
   color: var(--text-faint);
+}
+
+.jd a {
+  color: var(--accent);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.jd a:hover,
+.jd a:focus-visible {
+  text-decoration: underline;
 }
 
 .jobs-empty-inline {

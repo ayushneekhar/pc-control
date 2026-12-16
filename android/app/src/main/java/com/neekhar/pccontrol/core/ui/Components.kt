@@ -1168,6 +1168,8 @@ fun PcSheetDragHandle(modifier: Modifier = Modifier) {
  * Shared adaptive sheet/dialog wrapper:
  * - On Compact phones: Material 3 [ModalBottomSheet] using `PcTheme.colors.surface` (never `#000000`
  *   black-on-black), compact [PcSheetDragHandle], and clean bottom `navigationBarsPadding()`.
+ *   Sheets whose content is itself a stack of [PcCard]s pass `containerColor = PcTheme.colors.bg` so the
+ *   `surface` cards keep their contrast.
  * - On Medium / Expanded DeX windows: centered desktop modal [Dialog] with bounded width, hairline
  *   border, close button when titled, and Escape/outside-click dismissal so sheets never stretch
  *   across the bottom of a 1080p/1440p monitor.
@@ -1180,6 +1182,7 @@ fun PcBottomSheet(
     sheetState: SheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
     title: String? = null,
     desktopMaxWidth: Dp = 540.dp,
+    containerColor: Color? = null,
     contentPadding: PaddingValues = PaddingValues(
         start = PcDimens.ScreenPad,
         end = PcDimens.ScreenPad,
@@ -1191,13 +1194,14 @@ fun PcBottomSheet(
     val colors = PcTheme.colors
     val type = PcTheme.type
     val windowInfo = LocalPcWindowInfo.current
+    val sheetColor = containerColor ?: colors.surface
 
     if (windowInfo.isCompact) {
         ModalBottomSheet(
             onDismissRequest = onDismissRequest,
             modifier = modifier,
             sheetState = sheetState,
-            containerColor = colors.surface,
+            containerColor = sheetColor,
             contentColor = colors.text,
             scrimColor = colors.overlay,
             dragHandle = { PcSheetDragHandle() },
@@ -1250,7 +1254,7 @@ fun PcBottomSheet(
                     .heightIn(max = maxHeight)
                     .fillMaxWidth()
                     .clip(dialogShape)
-                    .background(colors.surface)
+                    .background(sheetColor)
                     .border(0.5.dp, colors.hairline, dialogShape)
                     .padding(resolvedPadding),
             ) {

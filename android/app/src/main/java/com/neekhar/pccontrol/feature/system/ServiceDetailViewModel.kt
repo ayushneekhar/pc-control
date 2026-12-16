@@ -6,15 +6,16 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.network.PcApiClient
+import com.neekhar.pccontrol.core.network.SseMessage
 import com.neekhar.pccontrol.core.storage.LocalCache
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.serialization.decodeFromString
 import java.net.URLEncoder
 
 enum class ServiceAction(val pathSegment: String, val label: String) {
@@ -56,6 +57,8 @@ class ServiceDetailViewModel(
     private val _uiState = MutableStateFlow(loadCachedInitialState())
     val uiState: StateFlow<ServiceDetailUiState> = _uiState.asStateFlow()
 
+    private var sseJob: Job? = null
+
     private fun loadCachedInitialState(): ServiceDetailUiState {
         val cachedService = cache.get<HealthResponse>("health:report")
             ?.services
@@ -66,19 +69,48 @@ class ServiceDetailViewModel(
 
     fun loadAll() {
         if (unit.isBlank()) return
+        startStream()
         viewModelScope.launch {
             _uiState.update { it.copy(logsLoading = true) }
             try {
-                coroutineScope {
-                    val statusJob = async { fetchStatusInternal() }
-                    val logsJob = async { fetchLogsInternal() }
-                    statusJob.await()
-                    logsJob.await()
-                }
+                fetchLogsInternal()
             } finally {
                 _uiState.update { it.copy(logsLoading = false) }
             }
         }
+    }
+
+    fun startStream() {
+        if (unit.isBlank() || sseJob?.isActive == true) return
+        sseJob = viewModelScope.launch {
+            api.sseStatusFlow(
+                url = "/pc/api/stream?topics=services",
+                initialRetryMs = 1_500L,
+                maxRetryMs = 20_000L,
+            ).catch { /* reconnects automatically */ }.collect { msg ->
+                if (msg is SseMessage.Event) {
+                    val found = when (msg.event.event) {
+                        "services" -> runCatching {
+                            api.json.decodeFromString<ServicesListResponse>(msg.event.data)
+                                .services.firstOrNull { it.unit == unit }
+                        }.getOrNull()
+                        "health" -> runCatching {
+                            api.json.decodeFromString<HealthResponse>(msg.event.data)
+                                .services.units.firstOrNull { it.unit == unit }
+                        }.getOrNull()
+                        else -> null
+                    }
+                    if (found != null) {
+                        _uiState.update { it.copy(service = found) }
+                    }
+                }
+            }
+        }
+    }
+
+    fun stopStream() {
+        sseJob?.cancel()
+        sseJob = null
     }
 
     fun refreshLogs() {
@@ -109,28 +141,14 @@ class ServiceDetailViewModel(
                 )
             ) {
                 is ApiResult.Success -> {
-                    delay(1_500L)
-                    coroutineScope {
-                        val s = async { fetchStatusInternal() }
-                        val l = async { fetchLogsInternal() }
-                        s.await()
-                        l.await()
-                    }
+                    // systemctl action completed synchronously on server & D-Bus SSE pushes the
+                    // updated unit state immediately; refresh logs right away without delay hack.
+                    fetchLogsInternal()
                     _uiState.update { it.copy(busyAction = null) }
                 }
                 is ApiResult.Error -> {
                     _uiState.update { it.copy(busyAction = null, actionError = res.message) }
                 }
-            }
-        }
-    }
-
-    private suspend fun fetchStatusInternal() {
-        val res = api.getJson<ServicesListResponse>("/pc/api/services")
-        if (res is ApiResult.Success) {
-            val found = res.data.services.firstOrNull { it.unit == unit }
-            if (found != null) {
-                _uiState.update { it.copy(service = found) }
             }
         }
     }
@@ -145,6 +163,11 @@ class ServiceDetailViewModel(
                 _uiState.update { it.copy(logsError = res.message) }
             }
         }
+    }
+
+    override fun onCleared() {
+        stopStream()
+        super.onCleared()
     }
 
     companion object {

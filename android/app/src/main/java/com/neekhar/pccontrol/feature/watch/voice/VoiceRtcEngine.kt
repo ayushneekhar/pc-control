@@ -66,6 +66,9 @@ class VoiceRtcEngine(
     private var sessionActive = false
 
     @Volatile
+    private var foreground = true
+
+    @Volatile
     private var muted = false
 
     @Volatile
@@ -90,7 +93,27 @@ class VoiceRtcEngine(
             localAudioSource = source
             localAudioTrack = track
             sessionActive = true
-            startStatsLoopLocked()
+            if (foreground) {
+                startStatsLoopLocked()
+            }
+        }
+    }
+
+    /**
+     * Pauses 5 Hz `getStats()` speaking-meter polling while the app is backgrounded/screen-off
+     * (WebRTC audio call continues uninterrupted on native audio threads) and resumes on foreground.
+     */
+    fun setForeground(isForeground: Boolean) {
+        if (foreground == isForeground) return
+        foreground = isForeground
+        scope.launch {
+            if (!sessionActive) return@launch
+            if (foreground) {
+                startStatsLoopLocked()
+            } else {
+                statsJob?.cancel()
+                statsJob = null
+            }
         }
     }
 
@@ -391,10 +414,14 @@ class VoiceRtcEngine(
 
     private fun startStatsLoopLocked() {
         statsJob?.cancel()
+        if (!foreground) {
+            statsJob = null
+            return
+        }
         statsJob = scope.launch {
-            while (isActive && sessionActive) {
+            while (isActive && sessionActive && foreground) {
                 delay(STATS_POLL_INTERVAL_MS)
-                if (!sessionActive) break
+                if (!sessionActive || !foreground) break
                 sampleAudioLevelsLocked()
             }
         }

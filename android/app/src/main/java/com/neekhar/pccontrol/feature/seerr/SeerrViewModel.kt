@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -329,12 +330,12 @@ class SeerrViewModel(
         }
         if (syncPlayPollJob?.isActive == true) return
         syncPlayPollJob = viewModelScope.launch {
-            fetchSyncPlayGroupsInternal()
-            while (isActive && watchScreenVisible) {
-                delay(SYNCPLAY_POLL_INTERVAL_MS)
-                if (!watchScreenVisible) break
-                fetchSyncPlayGroupsInternal()
-            }
+            repository.streamSyncPlayGroups()
+                .catch { /* shared SSE reconnects automatically */ }
+                .collect { groups ->
+                    if (!watchScreenVisible) return@collect
+                    _uiState.update { it.copy(syncPlayGroups = groups) }
+                }
         }
     }
 

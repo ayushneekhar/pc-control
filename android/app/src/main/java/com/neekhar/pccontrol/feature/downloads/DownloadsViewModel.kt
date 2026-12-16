@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.network.PcApiClient
+import com.neekhar.pccontrol.core.network.SseMessage
 import com.neekhar.pccontrol.core.storage.LocalCache
 import com.neekhar.pccontrol.feature.home.CancelSpaceJobResponse
 import com.neekhar.pccontrol.feature.home.DriveStatusResponse
@@ -23,7 +24,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.decodeFromString
 import java.net.URLEncoder
@@ -63,7 +63,6 @@ class DownloadsViewModel(
     val uiState: StateFlow<DownloadsUiState> = _uiState.asStateFlow()
 
     private val driveSeq = AtomicLong(0L)
-    private var pollingJob: Job? = null
     private var sseJob: Job? = null
 
     private fun loadCachedInitialState(): DownloadsUiState {
@@ -80,14 +79,10 @@ class DownloadsViewModel(
 
     fun onResume() {
         _uiState.update { it.copy(baseUrl = api.baseUrl) }
-        startPolling()
-        startSpaceJobsStream()
-        viewModelScope.launch { fetchDriveJobs() }
+        startUnifiedStream()
     }
 
     fun onPause() {
-        pollingJob?.cancel()
-        pollingJob = null
         sseJob?.cancel()
         sseJob = null
     }
@@ -152,7 +147,7 @@ class DownloadsViewModel(
                     body = TorrentHashRequest(hash = item.hash),
                 )
             ) {
-                is ApiResult.Success -> fetchDownloadsAll()
+                is ApiResult.Success -> _uiState.update { it.copy(error = null) }
                 is ApiResult.Error -> _uiState.update { it.copy(error = res.message) }
             }
             _uiState.update { it.copy(busyTorrentHash = null) }
@@ -169,7 +164,7 @@ class DownloadsViewModel(
                     body = TorrentDeleteRequest(hash = hash, deleteFiles = deleteFiles),
                 )
             ) {
-                is ApiResult.Success -> fetchDownloadsAll()
+                is ApiResult.Success -> _uiState.update { it.copy(error = null) }
                 is ApiResult.Error -> _uiState.update { it.copy(error = res.message) }
             }
             _uiState.update { it.copy(busyTorrentHash = null) }
@@ -216,7 +211,7 @@ class DownloadsViewModel(
                     body = ArrRetryRequest(app = app),
                 )
             ) {
-                is ApiResult.Success -> fetchDownloadsAll()
+                is ApiResult.Success -> _uiState.update { it.copy(error = null) }
                 is ApiResult.Error -> _uiState.update { it.copy(error = res.message) }
             }
             _uiState.update { it.copy(retryingArrApp = null) }
@@ -245,29 +240,48 @@ class DownloadsViewModel(
         }
     }
 
-    private fun startPolling() {
-        pollingJob?.cancel()
-        pollingJob = viewModelScope.launch {
-            while (isActive) {
-                fetchDownloadsAll()
-                delay(POLL_INTERVAL_MS)
-            }
-        }
-    }
-
-    private fun startSpaceJobsStream() {
-        sseJob?.cancel()
+    private fun startUnifiedStream() {
+        if (sseJob?.isActive == true) return
         sseJob = viewModelScope.launch {
-            api.sseFlow("/pc/api/space/jobs/stream")
-                .catch { /* sseFlow reconnects automatically */ }
-                .collect { event ->
-                    if (event.event == "snapshot" || event.event == "jobs") {
-                        val payload = runCatching {
-                            api.json.decodeFromString<SpaceJobsSsePayload>(event.data)
-                        }.getOrNull() ?: return@collect
-                        driveSeq.incrementAndGet()
-                        cache.putAsync(CACHE_DRIVE_JOBS, payload.jobs)
-                        _uiState.update { it.copy(driveJobs = payload.jobs) }
+            api.sseStatusFlow(
+                url = "/pc/api/stream?topics=downloads,space_jobs",
+                initialRetryMs = 1_500L,
+                maxRetryMs = 20_000L,
+            )
+                .catch { e ->
+                    _uiState.update { it.copy(error = e.message ?: "Downloads stream disconnected") }
+                }
+                .collect { msg ->
+                    when (msg) {
+                        is SseMessage.Connected -> {
+                            _uiState.update { it.copy(error = null) }
+                        }
+                        is SseMessage.Reconnecting -> {
+                            if (!msg.error.isNullOrBlank()) {
+                                _uiState.update { cur ->
+                                    if (cur.data == null) cur.copy(error = msg.error) else cur
+                                }
+                            }
+                        }
+                        is SseMessage.Event -> {
+                            when (msg.event.event) {
+                                "downloads" -> {
+                                    val payload = runCatching {
+                                        api.json.decodeFromString<DownloadsAllResponse>(msg.event.data)
+                                    }.getOrNull() ?: return@collect
+                                    cache.putAsync(CACHE_DOWNLOADS_ALL, payload)
+                                    _uiState.update { it.copy(data = payload, error = null) }
+                                }
+                                "space_jobs", "snapshot", "jobs" -> {
+                                    val payload = runCatching {
+                                        api.json.decodeFromString<SpaceJobsSsePayload>(msg.event.data)
+                                    }.getOrNull() ?: return@collect
+                                    driveSeq.incrementAndGet()
+                                    cache.putAsync(CACHE_DRIVE_JOBS, payload.jobs)
+                                    _uiState.update { it.copy(driveJobs = payload.jobs) }
+                                }
+                            }
+                        }
                     }
                 }
         }
@@ -302,7 +316,6 @@ class DownloadsViewModel(
     }
 
     companion object {
-        private const val POLL_INTERVAL_MS = 4_000L
         private const val CACHE_DOWNLOADS_ALL = "downloads:all"
         private const val CACHE_SPACE_DRIVE = "space:drive"
         private const val CACHE_DRIVE_JOBS = "home:driveJobs"

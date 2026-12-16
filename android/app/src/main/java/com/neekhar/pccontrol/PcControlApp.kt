@@ -161,7 +161,7 @@ class AppContainer(
             prefs = prefs,
         )
     }
-    val voiceChatManager: VoiceChatManager by lazy {
+    private val voiceChatManagerLazy = lazy {
         VoiceChatManager(
             context = appContext,
             watchPlayerRepository = watchPlayerRepository,
@@ -169,6 +169,13 @@ class AppContainer(
             prefs = prefs,
             appScope = appScope,
         )
+    }
+    val voiceChatManager: VoiceChatManager get() = voiceChatManagerLazy.value
+
+    fun setVoiceForeground(foreground: Boolean) {
+        if (voiceChatManagerLazy.isInitialized()) {
+            voiceChatManagerLazy.value.setForeground(foreground)
+        }
     }
 
     init {

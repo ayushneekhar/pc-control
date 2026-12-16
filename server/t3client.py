@@ -662,6 +662,8 @@ def _resolve_mime(raw: str | None, filename: str) -> str:
 class T3Client:
     """Stateless stdlib MCP 2026-07-28 client with keep-alive HTTP pooling and SEP-3415 SSE."""
 
+    supports_multi_event_streams = True
+
     def __init__(
         self,
         mcp_url: str = T3_MCP_URL,

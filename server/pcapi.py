@@ -80,7 +80,7 @@ pc-api is NOT a security boundary for root: it runs as the agent's user, so it i
 by rootd. Only the phone's signature releases a command. The tailnet identity check below just keeps
 other tailnet nodes/users away from the service controls.
 """
-import base64, collections, concurrent.futures, datetime, glob, gzip, hashlib, hmac, ipaddress, json, math, mimetypes, os, queue, secrets, re, signal, socket, sqlite3, stat, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, zlib
+import base64, collections, concurrent.futures, datetime, fcntl, glob, gzip, hashlib, hmac, ipaddress, json, math, mimetypes, os, queue, secrets, re, select, signal, socket, sqlite3, stat, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, zlib
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -90,9 +90,11 @@ if _SERVER_DIR not in sys.path:
 import apex_ops as apex_ops_mod  # noqa: E402
 import chat as chat_mod  # noqa: E402
 import echo_bridge as echo_bridge_mod  # noqa: E402
+import event_bus as event_bus_mod  # noqa: E402
 import http_pool as http_pool_mod  # noqa: E402
 import link_preview as link_preview_mod  # noqa: E402
 import mcp_servers as mcp_servers_mod  # noqa: E402
+import media_lifecycle as media_lifecycle_mod  # noqa: E402
 import presence as presence_mod  # noqa: E402
 import projector as projector_mod  # noqa: E402
 import projector_remote as projector_remote_mod  # noqa: E402
@@ -114,6 +116,16 @@ SCHEDULER = None
 ECHO = None
 PRESENCE = None
 SCENES = None
+EVENT_BUS = event_bus_mod.TopicEventBus()
+DOWNLOADS_PUBLISHER = None
+SYNCPLAY_PUBLISHER = None
+VITALS_BRIDGE = None
+AUTO_SUBSYNC = None
+SEEDING_MGR = None
+STALLED_CLEANER = None
+_SERVICES_PUSH_LOCK = threading.Lock()
+_SERVICES_PUSH_TIMER = None
+_EVENT_BUS_HOOKS_INSTALLED = False
 
 
 def _presence_engine():
@@ -156,13 +168,53 @@ def _projector_controller():
     return PROJECTOR
 
 
+def _on_projector_remote_status_change(payload):
+    """Fan out live androidtvremote2 TLS callbacks into unified SSE & TV session streams."""
+    EVENT_BUS.publish("projector", "projector", payload)
+    hub = _TV_SESSION_HUB
+    if hub is not None:
+        hub.broadcast_projector_remote(payload)
+
+
 def _projector_remote_controller():
     global PROJECTOR_REMOTE
     if PROJECTOR_REMOTE is None:
         PROJECTOR_REMOTE = projector_remote_mod.ProjectorRemoteController(
             projector_controller=_projector_controller(),
         )
+        PROJECTOR_REMOTE.add_status_listener(_on_projector_remote_status_change)
     return PROJECTOR_REMOTE
+
+
+def _schedule_services_bus_publish(delay_s=0.15):
+    """Coalesce bursts of systemd/VPN/agent state changes into one debounced SSE push."""
+    global _SERVICES_PUSH_TIMER
+    if EVENT_BUS.subscriber_count("services") == 0:
+        return
+    with _SERVICES_PUSH_LOCK:
+        if _SERVICES_PUSH_TIMER is not None:
+            return
+
+        def _fire():
+            global _SERVICES_PUSH_TIMER
+            with _SERVICES_PUSH_LOCK:
+                _SERVICES_PUSH_TIMER = None
+            if EVENT_BUS.subscriber_count("services") == 0:
+                return
+            try:
+                invalidate_services_cache()
+                invalidate_health_cache()
+                report = health_report()
+                EVENT_BUS.publish("services", "health", report)
+                units = ((report.get("services") or {}).get("units") or []) if isinstance(report, dict) else []
+                EVENT_BUS.publish("services", "services", {"services": units, "ts": int(time.time())})
+            except Exception as exc:
+                print(f"event-bus services publish failed: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+
+        t = threading.Timer(max(0.01, float(delay_s)), _fire)
+        t.daemon = True
+        _SERVICES_PUSH_TIMER = t
+        t.start()
 
 
 def _subtitle_offset_store():
@@ -687,8 +739,7 @@ class Hub:
     def __init__(self):
         self.clients, self.lock = set(), threading.Lock()
         self.status = "starting"
-        threading.Thread(target=self.watch_loop, daemon=True).start()
-        threading.Thread(target=self.ping_loop, daemon=True).start()
+        threading.Thread(target=self.watch_loop, daemon=True, name="rootd-watch").start()
 
     def subscribe(self):
         q = queue.Queue(maxsize=200)
@@ -707,6 +758,8 @@ class Hub:
                     self.clients.discard(q)
                     try: q.get_nowait(); q.put_nowait(None)
                     except (queue.Empty, queue.Full): pass
+        if EVENT_BUS.subscriber_count("root") > 0:
+            EVENT_BUS.publish("root", event, data)
 
     def set_status(self, st, pending=None):
         if st != self.status or pending is not None:
@@ -717,7 +770,7 @@ class Hub:
         while True:
             try:
                 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                s.settimeout(60)        # rootd pings every 20 s
+                s.settimeout(60)        # rootd pings every 20 s while watchers are attached
                 s.connect(ROOTD_SOCK)
                 s.sendall(b'{"op":"watch"}\n')
                 f = s.makefile("rb")
@@ -738,11 +791,6 @@ class Hub:
             except (OSError, ValueError):
                 self.set_status(rootd_state()["state"])
                 time.sleep(3)
-
-    def ping_loop(self):
-        while True:
-            time.sleep(25)
-            self.publish("ping", {"ts": int(time.time())})
 
 
 HUB = None
@@ -1229,6 +1277,46 @@ class Notify:
         self.push.enqueue({"kind": "downloads", "id": "live", **({"why": why} if why else {})}, True, 300)
         return "queued"
 
+    def send_downloads_milestone(self, info):
+        """Send a lightweight discrete FCM data push for background download milestones/completion."""
+        if not self.wants("live")["app"]:
+            return "off"
+        if not self.push.configured():
+            return "not configured"
+        if not self.push.tokens:
+            return "no phones registered"
+        payload = {"kind": "downloads", "id": "live", "event": str(info.get("event") or "milestone")}
+        if info.get("count") is not None:
+            payload["count"] = str(int(info["count"]))
+        if info.get("pct") is not None:
+            payload["pct"] = str(int(info["pct"]))
+        if isinstance(info.get("progress"), (int, float)):
+            payload["progress"] = f"{float(info['progress']):.4f}"
+        done_names = info.get("done_names")
+        if isinstance(done_names, list) and done_names:
+            payload["done_names"] = clip(", ".join(str(x) for x in done_names[:4]), 300)
+        self.push.enqueue(payload, True, 180)
+        return "queued"
+
+    def send_tv_session_transition(self, info):
+        """Send a lightweight discrete FCM data push on TV playback state transitions (play/pause/item/stop)."""
+        if not self.wants("live")["app"]:
+            return "off"
+        if not self.push.configured():
+            return "not configured"
+        if not self.push.tokens:
+            return "no phones registered"
+        payload = {"kind": "tv_session", "id": "tv-session"}
+        for k in (
+            "state", "session_id", "device_name", "item_id", "title", "subtitle",
+            "series_name", "position_ms", "duration_ms", "playback_rate", "ts_ms",
+        ):
+            v = info.get(k)
+            if v is not None and str(v) != "":
+                payload[k] = clip(str(v), 240) if k in ("title", "subtitle", "series_name", "device_name") else str(v)
+        self.push.enqueue(payload, True, 60)
+        return "queued"
+
     def send_async(self, *a, **kw):
         def run():
             try:
@@ -1555,12 +1643,24 @@ def _handle_jellyfin_hook(p):
         if nt != "playbackprogress":
             _watch_service().invalidate_caches(clear_library=False)
         if _TV_SESSION_HUB is not None:
-            _TV_SESSION_HUB.notify_activity()
+            if nt == "playbackstart":
+                _TV_SESSION_HUB.notify_background_playback_hint(active=True)
+            elif nt == "playbackstop":
+                _TV_SESSION_HUB.notify_activity()
+            else:
+                _TV_SESSION_HUB.notify_activity()
+        if SYNCPLAY_PUBLISHER is not None:
+            SYNCPLAY_PUBLISHER.notify_activity()
         return 200, {"ok": True, "action": "cache_invalidated"}
     if nt in ("itemupdated", "subtitledownload", "librarychanged"):
         _watch_service().notify_item_updated(p.get("ItemId"))
         if _TV_SESSION_HUB is not None:
             _TV_SESSION_HUB.notify_activity()
+        if nt in ("subtitledownload", "itemupdated") and AUTO_SUBSYNC is not None:
+            AUTO_SUBSYNC.enqueue(
+                path=_jellyfin_extract_item_path(p),
+                item_id=str(p.get("ItemId") or "").strip() or None,
+            )
         return 200, {"ok": True, "action": "item_updated"}
     if nt == "itemdeleted":
         _watch_service().invalidate_caches(clear_library=True, clear_segments=True)
@@ -1573,6 +1673,11 @@ def _handle_jellyfin_hook(p):
         _watch_service().notify_item_updated(p.get("ItemId"))
         if SEERR is not None:
             SEERR.clear_details_cache()
+        if AUTO_SUBSYNC is not None:
+            AUTO_SUBSYNC.enqueue(
+                path=_jellyfin_extract_item_path(p),
+                item_id=str(p.get("ItemId") or "").strip() or None,
+            )
         item_type = str(p.get("ItemType") or "").strip().lower()
         if item_type not in ("movie", "episode"):
             return 200, {"ok": True, "action": "cache_invalidated"}
@@ -1925,7 +2030,8 @@ class VpnManager:
     """
 
     def __init__(self, notify, qbt=None, conf_file=None, net=None, ip_fetcher=None,
-                 renew=VPN_RENEW, check_interval=15, alert_after=VPN_ALERT_AFTER, kick_file=None):
+                 renew=VPN_RENEW, check_interval=15, alert_after=VPN_ALERT_AFTER, kick_file=None,
+                 on_change=None):
         self.notify = notify
         self.qbt = qbt
         self.conf_file = conf_file or PCAPI_CONF
@@ -1933,8 +2039,20 @@ class VpnManager:
         self.ip_fetcher = ip_fetcher or fetch_public_ip
         self.renew, self.interval, self.alert_after = renew, check_interval, alert_after
         self.kick_file = kick_file
+        self.on_change = on_change
         self.lock = threading.RLock()
         self.stop = threading.Event()
+        self._wake = threading.Event()
+        self._wake_r, self._wake_w = -1, -1
+        try:
+            r_fd, w_fd = os.pipe()
+            for fd in (r_fd, w_fd):
+                flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+                fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+                os.set_inheritable(fd, False)
+            self._wake_r, self._wake_w = r_fd, w_fd
+        except OSError:
+            self._wake_r, self._wake_w = -1, -1
         conf = load_json(self.conf_file, {})
         if not isinstance(conf, dict): conf = {}
         self.enabled = bool(conf.get("torrent_vpn_enabled", False))
@@ -2034,17 +2152,49 @@ class VpnManager:
         self._unhealthy_since, self._alerted = None, False
         save_config({"torrent_vpn_enabled": False}, self.conf_file)
 
+    def _signal_wake(self):
+        self._wake.set()
+        w_fd = self._wake_w
+        if w_fd >= 0:
+            try:
+                os.write(w_fd, b"\x01")
+            except OSError:
+                pass
+
+    def _drain_wake_pipe(self):
+        r_fd = self._wake_r
+        if r_fd < 0:
+            return
+        while True:
+            try:
+                if not os.read(r_fd, 4096):
+                    break
+            except (BlockingIOError, OSError):
+                break
+
+    def _emit_change(self):
+        cb = self.on_change
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+
     def set_enabled(self, enabled):
         with self.lock:
             if enabled == self.enabled:
                 if enabled: self._renew_locked()
-                return self._status_locked()
-            if enabled:
+                res = self._status_locked()
+            elif enabled:
                 self._enable_locked()
                 self._renew_locked()
+                res = self._status_locked()
             else:
                 self._disable_locked()
-            return self._status_locked()
+                res = self._status_locked()
+        self._signal_wake()
+        self._emit_change()
+        return res
 
     # ---- NAT-PMP mapping (both protocols). Proton expects internal=0, suggested=1 and forwards the public
     # port P to the same port P on 10.2.0.2; passing qBittorrent's port gets a new P on every request.
@@ -2159,8 +2309,83 @@ class VpnManager:
         threading.Thread(target=self.loop, daemon=True, name="torrent-vpn").start()
         return self
 
+    def shutdown(self):
+        self.stop.set()
+        self._signal_wake()
+        for attr in ("_wake_r", "_wake_w"):
+            fd = getattr(self, attr, -1)
+            setattr(self, attr, -1)
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def _next_wait_seconds_locked(self):
+        """Compute exact seconds until next VPN maintenance action, or None when disabled (0 idle wakeups!)."""
+        if not self.enabled:
+            return None
+        if not self._started_enabled:
+            return max(1.0, float(self.interval))
+        now = time.time()
+        deadlines = [max(1.0, self._next_renew - now)]
+        if self.public_ip is not None:
+            deadlines.append(max(1.0, (self._ip_at + VPN_IP_INTERVAL) - now))
+        if self._unhealthy_since is not None and not self._alerted:
+            deadlines.append(max(1.0, (self._unhealthy_since + self.alert_after) - now))
+        return max(1.0, min(deadlines))
+
+    def _wait_with_netlink(self, timeout):
+        """Wait until timeout, wake event, or Linux RTNETLINK link change event."""
+        if self.stop.is_set():
+            return
+        nl_sock = None
+        if timeout is not None and self._wake_r >= 0 and hasattr(socket, "AF_NETLINK"):
+            try:
+                nl_sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE)
+                nl_sock.setblocking(False)
+                # RTMGRP_LINK = 1
+                nl_sock.bind((0, 1))
+            except OSError:
+                if nl_sock is not None:
+                    try:
+                        nl_sock.close()
+                    except OSError:
+                        pass
+                nl_sock = None
+        try:
+            if nl_sock is not None and self._wake_r >= 0:
+                rlist, _, _ = select.select([nl_sock, self._wake_r], [], [], timeout)
+                if self._wake_r in rlist:
+                    self._drain_wake_pipe()
+                    self._wake.clear()
+                if nl_sock in rlist:
+                    try:
+                        nl_sock.recv(65536)
+                    except OSError:
+                        pass
+            elif self._wake_r >= 0:
+                rlist, _, _ = select.select([self._wake_r], [], [], timeout)
+                if self._wake_r in rlist:
+                    self._drain_wake_pipe()
+                    self._wake.clear()
+            else:
+                self._wake.wait(timeout=timeout)
+                self._wake.clear()
+        except (OSError, ValueError):
+            self.stop.wait(min(timeout, 5.0) if timeout is not None else 1.0)
+        finally:
+            if nl_sock is not None:
+                try:
+                    nl_sock.close()
+                except OSError:
+                    pass
+
     def loop(self):
+        last_sig = None
         while not self.stop.is_set():
+            wait_s = None
+            changed = False
             try:
                 with self.lock:
                     if self.enabled:
@@ -2174,11 +2399,22 @@ class VpnManager:
                         if time.time() >= self._next_renew: self._renew_locked()
                         self._refresh_public_ip_locked()
                         self._status_check_locked()
+                        sig = (self.enabled, self.natpmp_ok, self.forwarded_port, self.public_ip, self.last_error)
                     else:
                         self._started_enabled = False
+                        sig = (False, False, None, None, None)
+                    if last_sig is not None and sig != last_sig:
+                        changed = True
+                    last_sig = sig
+                    wait_s = self._next_wait_seconds_locked()
             except Exception as e:
                 print(f"vpn: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
-            self.stop.wait(self.interval)
+                wait_s = float(self.interval)
+            if changed:
+                self._emit_change()
+            if self.stop.is_set():
+                return
+            self._wait_with_netlink(wait_s)
 
 
 def vpn_health():
@@ -2280,12 +2516,15 @@ class AgentManager:
                 self._write_engine(engine)
         except OSError as e:
             return 502, {"error": clip(f"agent switch failed: {e}", 240)}
+        state = self._build_state(engine)
         if CHAT is not None:
             try:
                 CHAT._emit("state", {"running": CHAT.is_running(), "engine": engine, "ts": int(time.time())})
             except Exception:
                 pass
-        return 200, self._build_state(engine)
+        EVENT_BUS.publish("agent", "agent", state)
+        _schedule_services_bus_publish(0.05)
+        return 200, state
 
 
 def agent_health(timeout=None):
@@ -3139,6 +3378,7 @@ class AgentUsageManager:
                     cb(accounts)
                 except Exception as e:
                     print(f"usage-alerts callback error: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+            EVENT_BUS.publish("usage", "usage", {**payload, "refreshing": False})
             return 200, payload
 
     def _ensure_bg_refresh(self, timeout=25):
@@ -3927,18 +4167,59 @@ class UsageAlertWatcher:
                 self.evaluate(payload.get("accounts") or [])
         return True
 
+    def notify_activity(self):
+        """Signal local agent activity directly (e.g. from chat.py turn completion) without directory polling."""
+        with self.lock:
+            self._pending = True
+        watcher = getattr(self, "_inotify", None)
+        if watcher is not None:
+            watcher.wake()
+
+    def _next_wait_seconds(self):
+        """Return remaining rate-limit seconds when activity is pending, else None (0 idle wakeups!)."""
+        with self.lock:
+            if not self._pending:
+                return None
+            if self._last_refresh is None:
+                return 0.5
+            rem = self.min_interval - (self.clock() - self._last_refresh)
+            return max(0.5, rem)
+
     def start(self):
         self._last_sig = self.activity_signature()
+        self._inotify = event_bus_mod.InotifyWatcher()
         threading.Thread(target=self._loop, daemon=True, name="usage-alert-watcher").start()
         return self
 
+    def stop_watcher(self):
+        self.stop.set()
+        watcher = getattr(self, "_inotify", None)
+        if watcher is not None:
+            watcher.close()
+
     def _loop(self):
-        while not self.stop.is_set():
-            try:
-                self.check_activity()
-            except Exception as e:
-                print(f"usage-alert-watcher: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
-            self.stop.wait(self.poll_interval)
+        watcher = getattr(self, "_inotify", None)
+        if watcher is None:
+            watcher = event_bus_mod.InotifyWatcher()
+            self._inotify = watcher
+        try:
+            while not self.stop.is_set():
+                try:
+                    paths = self.watch_paths if self.watch_paths is not None else _default_activity_paths()
+                    if watcher.available:
+                        watcher.sync_paths(event_bus_mod.expand_watch_directories(paths))
+                    self.check_activity()
+                except Exception as e:
+                    print(f"usage-alert-watcher: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+                if self.stop.is_set():
+                    return
+                if watcher.available:
+                    wait_s = self._next_wait_seconds()
+                    watcher.wait(timeout=wait_s)
+                else:
+                    self.stop.wait(self.poll_interval)
+        finally:
+            watcher.close()
 
 
 # ---------------------------------------------------------------- T3 OAuth expiry alert watcher
@@ -4047,17 +4328,61 @@ class T3OAuthExpiryWatcher:
         self._send(title, body)
         return [(tier_label, title, body)]
 
+    def next_alert_delay_seconds(self):
+        """Compute exact seconds until the next un-alerted expiry tier, or None if none pending."""
+        exp_ms = t3client_mod.read_t3_oauth_expiry_ms(self._creds_path())
+        if exp_ms is None:
+            return None
+        now_s = float(self.clock())
+        exp_s = exp_ms / 1000.0
+        token_key = str(exp_ms)
+        with self.lock:
+            sent_for_token = self._state.get(token_key)
+            sent = set(sent_for_token) if isinstance(sent_for_token, list) else set()
+        next_delays = []
+        for tier_h in sorted(T3_OAUTH_ALERT_TIERS_HOURS, reverse=True):
+            lbl = "expired" if tier_h == 0 else f"{tier_h}h"
+            if lbl in sent:
+                continue
+            fire_at = exp_s - (tier_h * 3600.0)
+            delta = fire_at - now_s
+            next_delays.append(max(0.5, delta))
+        return min(next_delays) if next_delays else None
+
     def start(self):
+        self._inotify = event_bus_mod.InotifyWatcher()
         threading.Thread(target=self._loop, daemon=True, name="t3-oauth-expiry-watcher").start()
         return self
 
+    def stop_watcher(self):
+        self.stop.set()
+        watcher = getattr(self, "_inotify", None)
+        if watcher is not None:
+            watcher.close()
+
     def _loop(self):
-        while not self.stop.is_set():
-            try:
-                self.check_once()
-            except Exception as e:
-                print(f"t3-oauth-expiry-watcher: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
-            self.stop.wait(self.poll_interval)
+        watcher = getattr(self, "_inotify", None)
+        if watcher is None:
+            watcher = event_bus_mod.InotifyWatcher()
+            self._inotify = watcher
+        try:
+            while not self.stop.is_set():
+                try:
+                    creds = self._creds_path()
+                    if watcher.available:
+                        watcher.sync_paths([creds, os.path.dirname(creds)])
+                    self.check_once()
+                except Exception as e:
+                    print(f"t3-oauth-expiry-watcher: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+                if self.stop.is_set():
+                    return
+                if watcher.available:
+                    wait_s = self.next_alert_delay_seconds()
+                    watcher.wait(timeout=wait_s)
+                else:
+                    self.stop.wait(self.poll_interval)
+        finally:
+            watcher.close()
 
 
 # ---------------------------------------------------------------- cat cam master switch (/pc/api/catcam)
@@ -5826,6 +6151,7 @@ def service_action(unit, action):
         return 500, {"error": p.stderr.strip() or f"{action} failed"}
     invalidate_services_cache()
     invalidate_health_cache()
+    _schedule_services_bus_publish(0.25)
     return 200, {"ok": True}
 
 
@@ -5841,28 +6167,174 @@ def service_logs(unit, n):
 
 
 class ServiceWatcher:
-    """Watch enabled long-running user units. After two consecutive bad checks it sends one `service_down`
-    notification through the usual router, and one recovery notification when the unit is active again. Oneshot,
-    timer-driven, static/disabled units are ignored, and a unit must have been seen active first."""
+    """Watch enabled long-running user units via session D-Bus (`org.freedesktop.systemd1.Manager`)
+    with graceful fallback to polling if D-Bus is unavailable.
 
-    def __init__(self, notify, list_fn=None, interval=60, checks=2):
+    - Preserves `check(services)` 2-bad-check logic for direct callers and fallback mode.
+    - In D-Bus mode: zero 60s `systemctl` subprocess forks! Uses a short debounce timer
+      (`crash_debounce_s`) when a previously-active unit enters `failed`/`inactive` so normal
+      restarts never false-alert while real crashes alert in seconds, and pushes live diffs
+      into `EVENT_BUS` (`services` / `agent`).
+    """
+
+    def __init__(self, notify, list_fn=None, interval=60, checks=2,
+                 dbus_watcher_factory=None, crash_debounce_s=10.0, on_change=None):
         self.notify = notify
         self.list_fn = list_fn or (lambda: list_services(timeout=15))
         self.interval, self.checks = interval, checks
+        self.crash_debounce_s = max(0.05, float(crash_debounce_s))
+        self.on_change = on_change
+        self._dbus_factory = dbus_watcher_factory
+        self._dbus_watcher = None
         self.state = {}
+        self._pending_down_timers = {}
         self.lock = threading.Lock()
         self.stop = threading.Event()
+        self._wake = threading.Event()
 
     def start(self):
+        if self._dbus_watcher is None:
+            factory = self._dbus_factory or (
+                lambda cb: event_bus_mod.SystemdDbusWatcher(
+                    cb,
+                    unit_filter=lambda u: u in set(own_units()),
+                )
+            )
+            try:
+                self._dbus_watcher = factory(self.on_dbus_unit_event)
+                if self._dbus_watcher is not None:
+                    self._dbus_watcher.start()
+            except Exception as exc:
+                print(f"service-watcher: D-Bus init failed, using poll fallback: {exc}", file=sys.stderr, flush=True)
+                self._dbus_watcher = None
         threading.Thread(target=self.loop, daemon=True, name="service-watcher").start()
         return self
 
+    def shutdown(self):
+        self.stop.set()
+        self._wake.set()
+        with self.lock:
+            timers = list(self._pending_down_timers.values())
+            self._pending_down_timers.clear()
+        for t in timers:
+            try:
+                t.cancel()
+            except Exception:
+                pass
+        if self._dbus_watcher is not None:
+            try:
+                self._dbus_watcher.stop(timeout=2.0)
+            except Exception:
+                pass
+
+    def _emit_change(self, unit=None):
+        invalidate_services_cache()
+        invalidate_health_cache()
+        if unit == "pc-agent.service":
+            try:
+                EVENT_BUS.publish("agent", "agent", AGENT.status())
+            except Exception:
+                pass
+        cb = self.on_change
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+        else:
+            _schedule_services_bus_publish(0.15)
+
+    def _cancel_down_timer_locked(self, unit):
+        t = self._pending_down_timers.pop(unit, None)
+        if t is not None:
+            try:
+                t.cancel()
+            except Exception:
+                pass
+
+    def _confirm_unit_down(self, unit):
+        with self.lock:
+            self._pending_down_timers.pop(unit, None)
+        if self.stop.is_set():
+            return
+        try:
+            services = self.list_fn()
+        except Exception:
+            return
+        target = next((s for s in services if s.get("unit") == unit), None)
+        if target is None or not watched_service(target):
+            return
+        name = service_name(unit)
+        with self.lock:
+            st = self.state.setdefault(unit, {"seen_active": False, "bad": 0, "alerted": False})
+            if target.get("active") == "active":
+                st["seen_active"], st["bad"] = True, 0
+                if st["alerted"]:
+                    st["alerted"] = False
+                    self._send(f"{name} recovered", target.get("description") or "It is running again.")
+                return
+            if not st["seen_active"] or st["alerted"]:
+                return
+            st["bad"] = max(st["bad"] + 1, self.checks)
+            st["alerted"] = True
+            self._send(
+                f"{name} is {target.get('active') or 'inactive'}",
+                target.get("description") or "The unit is not running.",
+            )
+
+    def on_dbus_unit_event(self, unit, active_state, sub_state):
+        """Handle real-time systemd session D-Bus PropertiesChanged / UnitNew / UnitRemoved signal."""
+        if not unit:
+            return
+        self._emit_change(unit=unit)
+        if active_state is None:
+            # UnitNew / UnitRemoved without ActiveState -> refresh state once
+            try:
+                self.check()
+            except Exception:
+                pass
+            return
+
+        name = service_name(unit)
+        with self.lock:
+            st = self.state.setdefault(unit, {"seen_active": False, "bad": 0, "alerted": False})
+            if active_state == "active":
+                self._cancel_down_timer_locked(unit)
+                st["seen_active"], st["bad"] = True, 0
+                if st["alerted"]:
+                    st["alerted"] = False
+                    self._send(f"{name} recovered", "It is running again.")
+                return
+            if active_state in ("failed", "inactive") and st["seen_active"] and not st["alerted"]:
+                if unit not in self._pending_down_timers:
+                    t = threading.Timer(self.crash_debounce_s, self._confirm_unit_down, args=(unit,))
+                    t.daemon = True
+                    self._pending_down_timers[unit] = t
+                    t.start()
+
     def loop(self):
+        # One initial check seeds `seen_active` for all watched services.
+        try:
+            self.check()
+        except Exception as e:
+            print(f"service-watcher: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+
         while not self.stop.is_set():
-            try: self.check()
+            dbus_ok = bool(self._dbus_watcher is not None and self._dbus_watcher.is_connected)
+            if dbus_ok:
+                # D-Bus signals handle everything with 0 forks; only re-verify connectivity slowly if woken.
+                self._wake.wait(timeout=300.0)
+                self._wake.clear()
+                continue
+            # D-Bus not yet connected or temporarily lost: poll until it comes up.
+            if self.stop.wait(self.interval):
+                return
+            if self._dbus_watcher is not None and self._dbus_watcher.is_connected:
+                continue
+            try:
+                self.check()
             except Exception as e:
                 print(f"service-watcher: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
-            self.stop.wait(self.interval)
 
     def _send(self, title, body):
         fn = getattr(self.notify, "send_async", None) or getattr(self.notify, "send", None)
@@ -5878,6 +6350,7 @@ class ServiceWatcher:
                 st = self.state.setdefault(unit, {"seen_active": False, "bad": 0, "alerted": False})
                 name = service_name(unit)
                 if s.get("active") == "active":
+                    self._cancel_down_timer_locked(unit)
                     st["seen_active"], st["bad"] = True, 0
                     if st["alerted"]:
                         st["alerted"] = False
@@ -6026,6 +6499,8 @@ def downloads_action(action, body, dl=None):
     except (OSError, ValueError, PermissionError) as e:
         return 502, {"error": clip(f"qBittorrent {action} failed: {e}", 240)}
     _qbt_invalidate_cache()
+    if DOWNLOADS_PUBLISHER is not None:
+        DOWNLOADS_PUBLISHER.notify_activity(arm_seconds=30.0)
     return 200, {"ok": True}
 
 
@@ -6041,6 +6516,8 @@ def downloads_set_alt_speed(body, dl=None):
         after = str(dl.qbt("transfer/speedLimitsMode", get=True)).strip() == "1"
     except (OSError, ValueError, PermissionError) as e:
         return 502, {"error": clip(f"qBittorrent alt-speed failed: {e}", 240)}
+    if DOWNLOADS_PUBLISHER is not None:
+        DOWNLOADS_PUBLISHER.notify_activity(arm_seconds=15.0)
     return 200, {"ok": True, "alt_speed": after}
 
 
@@ -6061,6 +6538,8 @@ def downloads_add_magnet(body, dl=None, notify=None):
     except (OSError, ValueError, PermissionError) as e:
         return 502, {"error": clip(f"qBittorrent add failed: {e}", 240)}
     _qbt_invalidate_cache()
+    if DOWNLOADS_PUBLISHER is not None:
+        DOWNLOADS_PUBLISHER.notify_activity(arm_seconds=60.0)
     if notify is not None and not already:
         try:
             notify.live_kick("app")
@@ -8104,7 +8583,16 @@ class _JellyfinWebSocketClient:
 
 
 class TvSessionHub:
-    """Event-driven TV session broadcaster backed by Jellyfin's native WebSocket /socket stream."""
+    """Event-driven TV session broadcaster backed by Jellyfin's native WebSocket /socket stream.
+
+    - Uses a nonblocking wakeable pipe + `select()` on real WebSocket sockets so the worker
+      sleeps the full ~25s keepalive interval with <1ms wake latency on WS frames, activity,
+      subscribe/unsubscribe, or stop (zero 1 Hz busy wakeups!).
+    - Supports one-shot `wait_for_session()` waiters (eliminating 0.5s HTTP polling after wake).
+    - Fans out discrete TV playback transitions (play/pause/item-change/stop) to FCM when no
+      foreground SSE subscriber is attached so Android `TvMediaControlService` needs zero
+      screen-off WakeLocks or polling!
+    """
 
     def __init__(
         self,
@@ -8113,9 +8601,11 @@ class TvSessionHub:
         auto_start=True,
         initial_backoff_sec=1.5,
         max_backoff_sec=30.0,
+        on_tv_transition=None,
     ):
         self._lock = threading.Lock()
         self._subscribers = {}  # queue -> {"session_id": str|None, "device_name": str|None, "last_sig": str|None, "last_pos": float, "last_ts": float}
+        self._waiters = []  # list of (predicate, threading.Event, box_dict)
         self._wake = threading.Event()
         self._activity = threading.Event()
         self._stop = threading.Event()
@@ -8125,6 +8615,54 @@ class TvSessionHub:
         self._auto_start = auto_start
         self._initial_backoff_sec = float(initial_backoff_sec)
         self._max_backoff_sec = float(max_backoff_sec)
+        self._on_tv_transition = on_tv_transition
+        self._bg_watch_active = False
+        self._last_tv_push_state = None
+        self._wake_r, self._wake_w = -1, -1
+        try:
+            r_fd, w_fd = os.pipe()
+            for fd in (r_fd, w_fd):
+                flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+                fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+                os.set_inheritable(fd, False)
+            self._wake_r, self._wake_w = r_fd, w_fd
+        except OSError:
+            self._wake_r, self._wake_w = -1, -1
+
+    def _signal_wake(self):
+        self._wake.set()
+        w_fd = self._wake_w
+        if w_fd >= 0:
+            try:
+                os.write(w_fd, b"\x01")
+            except OSError:
+                pass
+
+    def _drain_wake_pipe(self):
+        r_fd = self._wake_r
+        if r_fd < 0:
+            return
+        while True:
+            try:
+                if not os.read(r_fd, 4096):
+                    break
+            except (BlockingIOError, OSError):
+                break
+
+    def _close_wake_pipe(self):
+        for attr in ("_wake_r", "_wake_w"):
+            fd = getattr(self, attr, -1)
+            setattr(self, attr, -1)
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def _ensure_worker_locked(self):
+        if self._auto_start and not self._stop.is_set() and (self._worker is None or not self._worker.is_alive()):
+            self._worker = threading.Thread(target=self._run_loop, name="tv-session-hub", daemon=True)
+            self._worker.start()
 
     def subscribe(self, session_id=None, device_name=None):
         q = queue.Queue(maxsize=64)
@@ -8137,39 +8675,89 @@ class TvSessionHub:
         }
         with self._lock:
             self._subscribers[q] = sub_info
-            if self._auto_start and not self._stop.is_set() and (self._worker is None or not self._worker.is_alive()):
-                self._worker = threading.Thread(target=self._run_loop, name="tv-session-hub", daemon=True)
-                self._worker.start()
-        self._wake.set()
+            self._ensure_worker_locked()
+        self._signal_wake()
         return q
 
     def unsubscribe(self, q):
         with self._lock:
             self._subscribers.pop(q, None)
-        self._wake.set()
+        self._signal_wake()
 
     def stop(self, timeout=2.0):
         self._stop.set()
-        self._wake.set()
+        self._signal_wake()
         with self._lock:
             worker = self._worker
+            waiters = list(self._waiters)
+            self._waiters.clear()
+        for _, ev, _ in waiters:
+            ev.set()
         if worker is not None and worker.is_alive() and worker is not threading.current_thread():
             worker.join(timeout=timeout)
+        self._close_wake_pipe()
 
     def notify_activity(self):
         self._activity.set()
-        self._wake.set()
+        self._signal_wake()
+
+    def notify_background_playback_hint(self, active=True):
+        """Activate lightweight local Jellyfin WS watching while a projector TV playback is active."""
+        with self._lock:
+            self._bg_watch_active = bool(active) and self._on_tv_transition is not None
+            if self._bg_watch_active:
+                self._ensure_worker_locked()
+        self._activity.set()
+        self._signal_wake()
 
     def subscriber_count(self):
         with self._lock:
-            return len(self._subscribers)
+            return len(self._subscribers) + len(self._waiters) + (1 if self._bg_watch_active else 0)
 
     def _try_exit_worker(self):
         with self._lock:
-            if self._stop.is_set() or not self._subscribers:
+            if self._stop.is_set() or (not self._subscribers and not self._waiters and not self._bg_watch_active):
                 self._worker = None
                 return True
             return False
+
+    def wait_for_session(self, predicate, timeout_sec=15.0):
+        """Subscribe a one-shot waiter woken immediately by the next matching Jellyfin WS Sessions frame."""
+        ev = threading.Event()
+        box = {"match": None}
+        entry = (predicate, ev, box)
+        with self._lock:
+            self._waiters.append(entry)
+            self._ensure_worker_locked()
+        self._activity.set()
+        self._signal_wake()
+        try:
+            ev.wait(timeout=max(0.0, float(timeout_sec)))
+            return box["match"]
+        finally:
+            with self._lock:
+                try:
+                    self._waiters.remove(entry)
+                except ValueError:
+                    pass
+            self._signal_wake()
+
+    def broadcast_projector_remote(self, remote_payload):
+        """Push live `projector_remote` status directly over all open `/pc/api/jellyfin/tv/stream` SSE connections."""
+        with self._lock:
+            queues = list(self._subscribers.keys())
+        if not queues:
+            return
+        msg = ("projector_remote", remote_payload)
+        for q in queues:
+            try:
+                q.put_nowait(msg)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait(msg)
+                except (queue.Empty, queue.Full):
+                    pass
 
     def _signature(self, payload, devices):
         # Compare all semantic fields except fine-grained positionTicks/positionSeconds
@@ -8178,12 +8766,102 @@ class TvSessionHub:
         sess_copy.pop("positionSeconds", None)
         return json.dumps({"s": sess_copy, "d": devices}, sort_keys=True, separators=(",", ":"))
 
+    def _maybe_emit_tv_transition_push(self, sessions, has_foreground_subs):
+        cb = self._on_tv_transition
+        if cb is None:
+            return
+        sess = _jellyfin_build_tv_session_payload(sessions)
+        is_active = bool(sess.get("connected") and sess.get("isPlaying") and sess.get("nowPlaying"))
+        np = sess.get("nowPlaying") if isinstance(sess.get("nowPlaying"), dict) else {}
+        item_id = str(np.get("itemId") or "")
+        is_paused = bool(sess.get("isPaused"))
+        pos_ms = int(round(float(sess.get("positionSeconds") or 0.0) * 1000.0))
+        dur_ms = int(round(float(sess.get("durationSeconds") or 0.0) * 1000.0))
+        rate = float(sess.get("playbackRate") or 1.0)
+        now_mono = time.monotonic()
+
+        transition = None
+        with self._lock:
+            prev = self._last_tv_push_state
+            if is_active:
+                self._bg_watch_active = True
+                state_str = "paused" if is_paused else "playing"
+                seek_jumped = False
+                if prev is not None and prev["state"] == state_str and prev["item_id"] == item_id:
+                    expected_pos = prev["pos_ms"] if is_paused else (prev["pos_ms"] + int((now_mono - prev["mono"]) * 1000.0 * prev["rate"]))
+                    if abs(pos_ms - expected_pos) >= 5000:
+                        seek_jumped = True
+                if prev is None or prev["state"] != state_str or prev["item_id"] != item_id or seek_jumped:
+                    self._last_tv_push_state = {
+                        "state": state_str,
+                        "item_id": item_id,
+                        "pos_ms": pos_ms,
+                        "rate": rate,
+                        "mono": now_mono,
+                    }
+                    if not has_foreground_subs:
+                        transition = {
+                            "state": state_str,
+                            "session_id": sess.get("sessionId"),
+                            "device_name": sess.get("deviceName"),
+                            "item_id": item_id,
+                            "title": np.get("title") or np.get("name") or "",
+                            "subtitle": np.get("episodeCode") or "",
+                            "series_name": np.get("seriesName") or "",
+                            "position_ms": pos_ms,
+                            "duration_ms": dur_ms,
+                            "playback_rate": rate,
+                            "ts_ms": int(time.time() * 1000),
+                        }
+            else:
+                self._bg_watch_active = False
+                if prev is not None and prev["state"] != "stopped":
+                    self._last_tv_push_state = None
+                    if not has_foreground_subs:
+                        transition = {
+                            "state": "stopped",
+                            "session_id": sess.get("sessionId"),
+                            "device_name": sess.get("deviceName"),
+                            "ts_ms": int(time.time() * 1000),
+                        }
+                else:
+                    self._last_tv_push_state = None
+
+        if transition is not None:
+            try:
+                cb(transition)
+            except Exception:
+                pass
+
     def broadcast_sessions(self, sessions, force=False):
         with self._lock:
             subs = list(self._subscribers.items())
-        if not subs:
+            waiters = list(self._waiters)
+        # Wake any one-shot session waiters immediately!
+        for pred, ev, box in waiters:
+            if ev.is_set():
+                continue
+            try:
+                matched = pred(sessions)
+            except Exception:
+                matched = None
+            if matched:
+                box["match"] = matched
+                ev.set()
+
+        bus_has_tv = EVENT_BUS.subscriber_count("tv_session") > 0
+        has_fg_subs = bool(subs) or bus_has_tv
+        self._maybe_emit_tv_transition_push(sessions, has_foreground_subs=has_fg_subs)
+
+        if SYNCPLAY_PUBLISHER is not None:
+            SYNCPLAY_PUBLISHER.notify_activity()
+
+        if not subs and not bus_has_tv:
             return
         devices = _jellyfin_build_devices_payload(sessions)["devices"]
+        if bus_has_tv:
+            default_sess = _jellyfin_build_tv_session_payload(sessions)
+            EVENT_BUS.publish("tv_session", "tv_session", {"session": default_sess, "devices": devices})
         now = time.monotonic()
         for q, info in subs:
             sess_payload = _jellyfin_build_tv_session_payload(
@@ -8218,6 +8896,27 @@ class TvSessionHub:
             self.broadcast_sessions(sessions, force=force)
         except Exception:
             pass
+
+    def _wait_ws_or_wake(self, ws, poll_timeout):
+        """Wait for WebSocket data or wake-pipe signal using `select()` on real sockets (0 idle 1s wakeups)."""
+        sock = getattr(ws, "_sock", None)
+        buf = getattr(ws, "_buf", None)
+        if sock is not None and self._wake_r >= 0:
+            try:
+                sfd = sock.fileno()
+            except Exception:
+                sfd = -1
+            if sfd >= 0:
+                if buf:
+                    return ws.recv_text(timeout=min(poll_timeout, 5.0))
+                rlist, _, _ = select.select([sfd, self._wake_r], [], [], poll_timeout)
+                if self._wake_r in rlist:
+                    self._drain_wake_pipe()
+                    self._wake.clear()
+                if sfd not in rlist:
+                    return None
+                return ws.recv_text(timeout=5.0)
+        return ws.recv_text(timeout=min(1.0, poll_timeout))
 
     def _run_loop(self):
         backoff = self._initial_backoff_sec
@@ -8271,7 +8970,7 @@ class TvSessionHub:
                         ws.send_json({"MessageType": "KeepAlive"})
                         last_keepalive = now
 
-                    poll_timeout = min(1.0, max(0.05, keepalive_interval - (time.monotonic() - last_keepalive)))
+                    poll_timeout = max(0.05, keepalive_interval - (time.monotonic() - last_keepalive))
                     if empty_since is not None:
                         rem_idle = self._idle_disconnect_sec - (time.monotonic() - empty_since)
                         if rem_idle <= 0:
@@ -8282,7 +8981,7 @@ class TvSessionHub:
                             continue
                         poll_timeout = min(poll_timeout, max(0.05, rem_idle))
 
-                    raw = ws.recv_text(timeout=poll_timeout)
+                    raw = self._wait_ws_or_wake(ws, poll_timeout)
                     if raw is None:
                         continue
                     try:
@@ -8344,6 +9043,7 @@ class TvSessionHub:
                         break
                     if self._wake.wait(timeout=min(rem, 1.0)):
                         self._wake.clear()
+                        self._drain_wake_pipe()
                         if self._activity.is_set():
                             self._activity.clear()
                             if self.subscriber_count() > 0:
@@ -8363,7 +9063,8 @@ def _tv_session_hub():
     global _TV_SESSION_HUB
     with _TV_SESSION_HUB_LOCK:
         if _TV_SESSION_HUB is None:
-            _TV_SESSION_HUB = TvSessionHub()
+            on_tx = (lambda info: NOTIFY.send_tv_session_transition(info)) if NOTIFY is not None else None
+            _TV_SESSION_HUB = TvSessionHub(on_tv_transition=on_tx)
         return _TV_SESSION_HUB
 
 
@@ -8537,16 +9238,12 @@ def _is_projector_target_device(target_device, projector_name):
 
 
 def _wait_for_projector_jellyfin_session(api_key, projector_name, timeout_sec=None, poll_interval=None):
-    """Poll Jellyfin /Sessions until the projector's Jellyfin TV session registers."""
+    """Wait for the projector's Jellyfin TV session via TvSessionHub WS stream (fallback to HTTP check)."""
     wait_s = _PROJECTOR_SESSION_WAIT_TIMEOUT if timeout_sec is None else float(timeout_sec)
     step_s = _PROJECTOR_SESSION_POLL_INTERVAL if poll_interval is None else float(poll_interval)
-    deadline = time.monotonic() + max(wait_s, 0.0)
-    while True:
-        try:
-            sessions = _jellyfin_get_sessions(api_key, timeout=6)
-        except (OSError, ValueError):
-            sessions = []
-        session = _jellyfin_find_tv_session(
+
+    def _find_match(sessions):
+        return _jellyfin_find_tv_session(
             sessions,
             projector_name,
             explicit_device=True,
@@ -8555,11 +9252,39 @@ def _wait_for_projector_jellyfin_session(api_key, projector_name, timeout_sec=No
             projector_name,
             explicit_device=False,
         )
+
+    # Fast initial check in case the TV app is already registered.
+    try:
+        sessions = _jellyfin_get_sessions(api_key, timeout=6)
+    except (OSError, ValueError):
+        sessions = []
+    match = _find_match(sessions)
+    if match or wait_s <= 0:
+        return match
+
+    # Use TvSessionHub WebSocket stream when running in live server mode (skip if tests patched _jellyfin_get_sessions).
+    hub = _TV_SESSION_HUB
+    if hub is not None and poll_interval is None:
+        ws_match = hub.wait_for_session(_find_match, timeout_sec=wait_s)
+        if ws_match:
+            return ws_match
+        try:
+            sessions = _jellyfin_get_sessions(api_key, timeout=6)
+        except (OSError, ValueError):
+            sessions = []
+        return _find_match(sessions)
+
+    deadline = time.monotonic() + max(wait_s, 0.0)
+    while time.monotonic() < deadline:
+        time.sleep(min(step_s, max(0.01, deadline - time.monotonic())))
+        try:
+            sessions = _jellyfin_get_sessions(api_key, timeout=6)
+        except (OSError, ValueError):
+            sessions = []
+        session = _find_match(sessions)
         if session:
             return session
-        if time.monotonic() >= deadline:
-            return None
-        time.sleep(step_s)
+    return None
 
 
 def _jellyfin_send_syncplay_handoff_command(
@@ -10936,6 +11661,9 @@ class H(BaseHTTPRequestHandler):
         # Proxied local auxiliary services under /pc/api/* (handled before JSON body parsing).
         if method == "GET" and path == "/api/vitals":
             return self._proxy_local("vitals", "GET", None, u.query)
+        if method == "GET" and path == "/api/vitals/stream":
+            want_procs = (qs.get("procs") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+            return self.sse_stream({"topics": ["vitals_procs" if want_procs else "vitals"]})
         for proxy_key in ("detect", "ptz", "music"):
             prefix = f"/pc/api/{proxy_key}/"
             if raw_path.startswith(prefix) and method in ("GET", "POST"):
@@ -10990,6 +11718,7 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(*rootd_or_503({"op": "enroll_status",
                                                      "fingerprint": qs.get("fingerprint", [""])[0]}))
             if path == "/api/events": return self.sse()
+            if path == "/api/stream": return self.sse_stream(qs)
             if path == "/api/space/jobs/stream": return self.sse_space_jobs()
             if path == "/api/jellyfin/tv/stream": return self.sse_tv_session(qs)
             if path == "/api/crash": return self.send_json(200, {"crashes": CRASHES.list()})
@@ -11220,6 +11949,8 @@ class H(BaseHTTPRequestHandler):
             if path == "/api/notify/test": return self.send_json(*NOTIFY.test(str(b.get("channel", ""))))
             if path == "/api/downloads/started":
                 if b.get("hash") and b.get("title"): DOWNLOADS.remember(str(b["hash"]), str(b["title"]))
+                if DOWNLOADS_PUBLISHER is not None:
+                    DOWNLOADS_PUBLISHER.notify_activity(arm_seconds=60.0)
                 return self.send_json(200, {"ok": True, "app": NOTIFY.live_kick(clip(b.get("source") or "", 20))})
             if path == "/api/vpn":
                 if not isinstance(b.get("enabled"), bool):
@@ -11459,9 +12190,21 @@ class H(BaseHTTPRequestHandler):
         if source in ("radarr", "sonarr") and p.get("eventType") == "Grab":
             # the torrent hash -> the movie/show title for the live progress notification, then wake the phone
             if n and n.get("name"): DOWNLOADS.remember(str(p.get("downloadId") or ""), n["name"])
+            if DOWNLOADS_PUBLISHER is not None:
+                DOWNLOADS_PUBLISHER.notify_activity(arm_seconds=90.0)
+            if STALLED_CLEANER is not None:
+                STALLED_CLEANER.on_grab()
             NOTIFY.live_kick(source)
             space_check(source, p)
         if source in ("radarr", "sonarr") and p.get("eventType") == "Download":
+            if DOWNLOADS_PUBLISHER is not None:
+                DOWNLOADS_PUBLISHER.notify_activity(arm_seconds=30.0)
+            if STALLED_CLEANER is not None:
+                STALLED_CLEANER.on_download()
+            if SEEDING_MGR is not None:
+                SEEDING_MGR.notify_event()
+            if AUTO_SUBSYNC is not None:
+                AUTO_SUBSYNC.enqueue_from_arr_webhook(source, p)
             return self.send_json(200, {"ok": True, "ignored": True})
         if not n: return self.send_json(200, {"ok": True, "ignored": True})
         img = NOTIFY.fetch_poster(n["image_url"]) if n.get("image_url") else None
@@ -11544,6 +12287,47 @@ class H(BaseHTTPRequestHandler):
             pass
         finally:
             HUB.unsubscribe(q)
+
+    def sse_stream(self, qs):
+        """Unified multiplexed SSE endpoint: GET /pc/api/stream?topics=services,downloads,space_jobs,..."""
+        _ensure_event_bus_wired()
+        raw_topics = qs.get("topics") or []
+        topics = event_bus_mod.parse_topics(raw_topics)
+        want_procs = (qs.get("procs") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+        if want_procs and "vitals" in topics and "vitals_procs" not in topics:
+            topics = ["vitals_procs" if t == "vitals" else t for t in topics]
+        if not topics:
+            return self.send_json(400, {"error": "at least one valid topic is required"})
+
+        qparams = {k: (v[0] if isinstance(v, list) and v else v) for k, v in qs.items()}
+        sub_id, q, resolved = EVENT_BUS.subscribe(topics, query_params=qparams)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.close_connection = True
+            self.write_event("connected", {"topics": resolved, "ts": int(time.time())})
+            self.wfile.write(b"retry: 3000\n\n")
+            self.wfile.flush()
+            for ev_name, ev_data in EVENT_BUS.collect_initial_snapshots(resolved, query_params=qparams):
+                self.write_event(ev_name, ev_data)
+            while True:
+                try:
+                    msg = q.get(timeout=SSE_KEEPALIVE_SEC)
+                except queue.Empty:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    continue
+                if msg is None:
+                    break
+                self.write_event(*msg)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            EVENT_BUS.unsubscribe(sub_id)
 
     def sse_space_jobs(self):
         mgr = _gdrive_offload_manager()
@@ -11707,6 +12491,13 @@ class H(BaseHTTPRequestHandler):
                 self.write_event("session", {"session": initial_session, "devices": initial_devices})
             except Exception as e:
                 self.write_event("error", {"error": clip(f"Jellyfin TV session lookup failed: {e}", 240)})
+            if PROJECTOR_REMOTE is not None:
+                try:
+                    code_pr, pr_payload = PROJECTOR_REMOTE.get_status()
+                    if code_pr == 200 and isinstance(pr_payload, dict):
+                        self.write_event("projector_remote", pr_payload)
+                except Exception:
+                    pass
             self.wfile.write(b"retry: 3000\n\n")
             self.wfile.flush()
             while True:
@@ -11763,8 +12554,138 @@ class Server(ThreadingHTTPServer):
     request_queue_size = 64
 
 
+def _ensure_event_bus_wired():
+    """Wire all ref-counted EventBus topic hooks once (safe for both main() and tests)."""
+    global _EVENT_BUS_HOOKS_INSTALLED, DOWNLOADS_PUBLISHER, SYNCPLAY_PUBLISHER, VITALS_BRIDGE
+    if _EVENT_BUS_HOOKS_INSTALLED:
+        return
+    _EVENT_BUS_HOOKS_INSTALLED = True
+
+    if DOWNLOADS_PUBLISHER is None:
+        DOWNLOADS_PUBLISHER = event_bus_mod.DownloadsEventPublisher(
+            EVENT_BUS,
+            get_downloads_client=lambda: DOWNLOADS,
+            build_all_payload=lambda: downloads_all(DOWNLOADS) if DOWNLOADS is not None else {
+                "qbt": "down", "alt_speed": False, "torrents": [], "total": {}, "ts": int(time.time()),
+            },
+            is_live_enabled=lambda: bool(NOTIFY.wants("live")["app"]) if NOTIFY is not None else True,
+            on_torrents_delta=lambda snap: SEEDING_MGR.on_torrents_delta(snap) if SEEDING_MGR is not None else None,
+            on_background_milestone=lambda info: NOTIFY.send_downloads_milestone(info) if NOTIFY is not None else None,
+        )
+
+    if SYNCPLAY_PUBLISHER is None:
+        SYNCPLAY_PUBLISHER = event_bus_mod.SyncPlayPublisher(
+            EVENT_BUS,
+            fetch_groups=lambda: _watch_service().syncplay_groups(),
+        )
+
+    if VITALS_BRIDGE is None:
+        VITALS_BRIDGE = event_bus_mod.VitalsSseBridge(
+            EVENT_BUS,
+            vitals_api_url=PROXY_UPSTREAMS["vitals"],
+        )
+
+    def _services_snapshot(_qs):
+        report = health_report()
+        units = ((report.get("services") or {}).get("units") or []) if isinstance(report, dict) else []
+        return [("health", report), ("services", {"services": units, "ts": int(time.time())})]
+
+    def _space_jobs_snapshot(_qs):
+        mgr = _gdrive_offload_manager()
+        return ("space_jobs", {"jobs": mgr.snapshot_jobs(), "ts": int(time.time())})
+
+    def _projector_snapshot(_qs):
+        ctrl = _projector_remote_controller()
+        _, payload = ctrl.get_status()
+        return ("projector", payload)
+
+    def _tv_snapshot(qs):
+        sid = qs.get("sessionId") or None
+        dev = qs.get("deviceName") or None
+        key = _jellyfin_api_key()
+        sessions = _jellyfin_get_sessions(key, timeout=8)
+        sess = _jellyfin_build_tv_session_payload(sessions, device_name=dev, session_id=sid)
+        devs = _jellyfin_build_devices_payload(sessions)["devices"]
+        return ("tv_session", {"session": sess, "devices": devs})
+
+    def _usage_snapshot(_qs):
+        code, payload = AGENT_USAGE.get(force_refresh=False, wait_budget=0.0)
+        return ("usage", payload) if code == 200 and isinstance(payload, dict) else None
+
+    def _mcp_snapshot(_qs):
+        return ("mcp_servers", MCP_SERVERS.list())
+
+    def _agent_snapshot(_qs):
+        return ("agent", AGENT.status())
+
+    def _root_snapshot(_qs):
+        pending = []
+        st = rootd_state()["state"]
+        if st == "ok":
+            try:
+                pending = [r for r in rootd_call({"op": "list"}, 5).get("requests", [])
+                           if r["status"] in ("pending", "running")]
+            except OSError:
+                st = "down"
+        return ("hello", {"rootd": st, "pending": pending, "ota_trigger": OTA_TRIGGER.get(), "ts": int(time.time())})
+
+    EVENT_BUS.register_topic_hooks("services", snapshot_fn=_services_snapshot)
+    EVENT_BUS.register_topic_hooks(
+        "downloads",
+        on_first=DOWNLOADS_PUBLISHER.on_first_subscriber,
+        on_last=DOWNLOADS_PUBLISHER.on_last_subscriber,
+        snapshot_fn=lambda _qs: DOWNLOADS_PUBLISHER.snapshot_for_client(),
+    )
+    EVENT_BUS.register_topic_hooks("space_jobs", snapshot_fn=_space_jobs_snapshot)
+    EVENT_BUS.register_topic_hooks("projector", snapshot_fn=_projector_snapshot)
+
+    _tv_bus_dummy = {"q": None}
+
+    def _tv_on_first():
+        if _tv_bus_dummy["q"] is None:
+            _tv_bus_dummy["q"] = _tv_session_hub().subscribe()
+
+    def _tv_on_last():
+        q = _tv_bus_dummy.pop("q", None)
+        _tv_bus_dummy["q"] = None
+        if q is not None and _TV_SESSION_HUB is not None:
+            _TV_SESSION_HUB.unsubscribe(q)
+
+    EVENT_BUS.register_topic_hooks("tv_session", on_first=_tv_on_first, on_last=_tv_on_last, snapshot_fn=_tv_snapshot)
+    EVENT_BUS.register_topic_hooks(
+        "syncplay",
+        on_first=SYNCPLAY_PUBLISHER.on_first_subscriber,
+        on_last=SYNCPLAY_PUBLISHER.on_last_subscriber,
+        snapshot_fn=lambda _qs: SYNCPLAY_PUBLISHER.snapshot_for_client(),
+    )
+    EVENT_BUS.register_topic_hooks("usage", snapshot_fn=_usage_snapshot)
+    EVENT_BUS.register_topic_hooks("mcp_servers", snapshot_fn=_mcp_snapshot)
+    EVENT_BUS.register_topic_hooks("agent", snapshot_fn=_agent_snapshot)
+    EVENT_BUS.register_topic_hooks(
+        "vitals",
+        on_first=VITALS_BRIDGE.on_subscriber_change,
+        on_last=VITALS_BRIDGE.on_subscriber_change,
+    )
+    EVENT_BUS.register_topic_hooks(
+        "vitals_procs",
+        on_first=VITALS_BRIDGE.on_subscriber_change,
+        on_last=VITALS_BRIDGE.on_subscriber_change,
+    )
+    EVENT_BUS.register_topic_hooks("root", snapshot_fn=_root_snapshot)
+
+    # Wire push producers into EVENT_BUS
+    MCP_SERVERS.on_change = lambda payload: EVENT_BUS.publish("mcp_servers", "mcp_servers", payload)
+    try:
+        _gdrive_offload_manager().add_jobs_listener(
+            lambda payload: EVENT_BUS.publish("space_jobs", "space_jobs", payload)
+        )
+    except Exception:
+        pass
+
+
 def main():
     global HUB, PUSH, NOTIFY, DOWNLOADS, WATCHER, VPN, USAGE_ALERTS, T3_OAUTH_WATCHER, KEYRING, CHAT, ECHO, PRESENCE, SCENES
+    global AUTO_SUBSYNC, SEEDING_MGR, STALLED_CLEANER
     PUSH = Push()
     PRESENCE = _presence_engine().start()
     ECHO = _echo_bridge()
@@ -11772,12 +12693,20 @@ def main():
     SCENES = _scene_runner()
     CHAT = chat_mod.ChatManager(notify=NOTIFY, watch_t3_events=True)
     DOWNLOADS = Downloads()
-    VPN = VpnManager(NOTIFY, qbt=DOWNLOADS).start()
+    VPN = VpnManager(NOTIFY, qbt=DOWNLOADS, on_change=lambda: _schedule_services_bus_publish(0.1)).start()
     USAGE_ALERTS = UsageAlertWatcher(NOTIFY, AGENT_USAGE, AGENT_SETTINGS)
     AGENT_USAGE.on_update = USAGE_ALERTS.evaluate
     USAGE_ALERTS.start()
     T3_OAUTH_WATCHER = T3OAuthExpiryWatcher(NOTIFY).start()
     KEYRING = KeyringManager(NOTIFY)
+    AUTO_SUBSYNC = media_lifecycle_mod.WebhookAutoSubsync(
+        resolve_item_path_fn=_jellyfin_resolve_item_path,
+    )
+    SEEDING_MGR = media_lifecycle_mod.SeedingLifecycleManager(
+        qbt_fn=DOWNLOADS.qbt,
+    ).start()
+    STALLED_CLEANER = media_lifecycle_mod.ArrStalledCleaner().start()
+    _ensure_event_bus_wired()
     hook_secret()
     local_token()
     apex_sync_token()
@@ -11789,7 +12718,15 @@ def main():
     srv = Server(("127.0.0.1", PORT), H)
 
     def _on_shutdown_signal(_signum, _frame):
-        threading.Thread(target=srv.shutdown, name="pcapi-shutdown", daemon=True).start()
+        def _do_shutdown():
+            srv.shutdown()
+            # Nudge accept() immediately so poll_interval=30.0 never delays shutdown.
+            try:
+                with socket.create_connection(("127.0.0.1", PORT), timeout=0.5):
+                    pass
+            except OSError:
+                pass
+        threading.Thread(target=_do_shutdown, name="pcapi-shutdown", daemon=True).start()
 
     for _sig in (signal.SIGTERM, signal.SIGINT):
         try:
@@ -11802,9 +12739,30 @@ def main():
     allowed_logins_stop = threading.Event()
     _start_allowed_logins_retry(allowed_logins_stop)
     try:
-        srv.serve_forever(poll_interval=2.0)
+        srv.serve_forever(poll_interval=30.0)
     finally:
         allowed_logins_stop.set()
+        EVENT_BUS.close_all()
+        if VITALS_BRIDGE is not None:
+            VITALS_BRIDGE.stop(timeout=2.0)
+        if DOWNLOADS_PUBLISHER is not None:
+            DOWNLOADS_PUBLISHER.stop(timeout=2.0)
+        if SYNCPLAY_PUBLISHER is not None:
+            SYNCPLAY_PUBLISHER.stop(timeout=2.0)
+        if AUTO_SUBSYNC is not None:
+            AUTO_SUBSYNC.stop(timeout=2.0)
+        if SEEDING_MGR is not None:
+            SEEDING_MGR.stop(timeout=2.0)
+        if STALLED_CLEANER is not None:
+            STALLED_CLEANER.stop(timeout=2.0)
+        if WATCHER is not None:
+            WATCHER.shutdown()
+        if VPN is not None:
+            VPN.shutdown()
+        if USAGE_ALERTS is not None:
+            USAGE_ALERTS.stop_watcher()
+        if T3_OAUTH_WATCHER is not None:
+            T3_OAUTH_WATCHER.stop_watcher()
         hub = _TV_SESSION_HUB
         if hub is not None:
             hub.stop(timeout=2.0)

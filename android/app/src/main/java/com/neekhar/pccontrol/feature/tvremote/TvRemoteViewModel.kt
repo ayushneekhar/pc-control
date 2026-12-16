@@ -192,6 +192,7 @@ class TvRemoteViewModel(
     private var streamJob: Job? = null
     private var activeStreamTarget: Pair<String?, String?>? = null
     private var tickJob: Job? = null
+    private var tickJobPlayingMode: Boolean = false
     private var resyncJob: Job? = null
     private var clearCommandErrorJob: Job? = null
     private var subtitleSearchJob: Job? = null
@@ -203,7 +204,6 @@ class TvRemoteViewModel(
     private var projectorPowerJob: Job? = null
     private var clearProjectorErrorJob: Job? = null
     private var postWakeRefreshJob: Job? = null
-    private var projectorRemotePollJob: Job? = null
     private var projectorRemoteKeyRefreshJob: Job? = null
     private var clearRemoteErrorJob: Job? = null
     private var syncPlayPollJob: Job? = null
@@ -224,18 +224,18 @@ class TvRemoteViewModel(
         if (fullScreenActive == active) return
         fullScreenActive = active
         reconcileLiveConnection(forceRestart = false)
-        reconcileProjectorRemotePoll()
         if (active) {
             refreshProjectorPower(forceRefresh = false)
-            refreshProjectorRemoteStatus()
+            if (_uiState.value.projectorRemoteStatus == null || !_uiState.value.liveConnected) {
+                refreshProjectorRemoteStatus()
+            }
         }
     }
 
     fun selectTab(tab: TvRemoteTab) {
         if (_uiState.value.activeTab == tab) return
         _uiState.update { it.copy(activeTab = tab, projectorRemoteError = null) }
-        reconcileProjectorRemotePoll()
-        if (tab == TvRemoteTab.REMOTE) {
+        if (tab == TvRemoteTab.REMOTE && (_uiState.value.projectorRemoteStatus == null || !_uiState.value.liveConnected)) {
             refreshProjectorRemoteStatus()
         }
     }
@@ -265,26 +265,6 @@ class TvRemoteViewModel(
                 _uiState.update { cur ->
                     cur.copy(projectorRemoteLoading = false)
                 }
-            }
-        }
-    }
-
-    private fun reconcileProjectorRemotePoll() {
-        val shouldPoll = fullScreenActive && _uiState.value.activeTab == TvRemoteTab.REMOTE
-        if (!shouldPoll) {
-            projectorRemotePollJob?.cancel()
-            projectorRemotePollJob = null
-            return
-        }
-        if (projectorRemotePollJob?.isActive == true) return
-        projectorRemotePollJob = viewModelScope.launch {
-            while (isActive) {
-                delay(PROJECTOR_REMOTE_POLL_MS)
-                if (!fullScreenActive || _uiState.value.activeTab != TvRemoteTab.REMOTE) {
-                    projectorRemotePollJob = null
-                    return@launch
-                }
-                fetchProjectorRemoteStatusInternal()
             }
         }
     }
@@ -399,7 +379,7 @@ class TvRemoteViewModel(
                     if (_uiState.value.projectorRemoteError != null) {
                         _uiState.update { it.copy(projectorRemoteError = null) }
                     }
-                    if (direction != "END_LONG" && (
+                    if (!_uiState.value.liveConnected && direction != "END_LONG" && (
                             key == "VOLUME_UP" ||
                                 key == "VOLUME_DOWN" ||
                                 key == "MUTE" ||
@@ -554,17 +534,17 @@ class TvRemoteViewModel(
                         )
                     }
                     if (action == "on") {
-                        postWakeRefreshJob = viewModelScope.launch {
-                            delay(2_000L)
-                            fetchDevicesInternal()
-                            fetchSessionInternal()
-                            fetchProjectorRemoteStatusInternal()
-                            delay(4_000L)
-                            fetchDevicesInternal()
-                            fetchSessionInternal()
-                            fetchProjectorRemoteStatusInternal()
+                        // When SSE is connected, server pushes live `projector_remote` and `session`
+                        // frames automatically on wake; only run fallback refresh if disconnected.
+                        if (!_uiState.value.liveConnected) {
+                            postWakeRefreshJob = viewModelScope.launch {
+                                delay(2_500L)
+                                fetchDevicesInternal()
+                                fetchSessionInternal()
+                                fetchProjectorRemoteStatusInternal()
+                            }
                         }
-                    } else {
+                    } else if (!_uiState.value.liveConnected) {
                         scheduleResync(delayMs = 1_500L)
                     }
                 }
@@ -1627,19 +1607,20 @@ class TvRemoteViewModel(
     }
 
     private fun reconcileSyncPlayPoll(active: Boolean) {
-        if (!active || watchPlayerRepository == null) {
+        val repo = watchPlayerRepository
+        if (!active || repo == null) {
             syncPlayPollJob?.cancel()
             syncPlayPollJob = null
             return
         }
         if (syncPlayPollJob?.isActive == true) return
         syncPlayPollJob = viewModelScope.launch {
-            fetchSyncPlayGroupsInternal()
-            while (isActive && (fullScreenActive || miniBarOwners.isNotEmpty())) {
-                delay(10_000L)
-                if (!fullScreenActive && miniBarOwners.isEmpty()) break
-                fetchSyncPlayGroupsInternal()
-            }
+            repo.streamSyncPlayGroups()
+                .catch { /* shared SSE reconnects automatically */ }
+                .collect { groups ->
+                    if (!fullScreenActive && miniBarOwners.isEmpty()) return@collect
+                    _uiState.update { it.copy(syncPlayGroups = groups) }
+                }
         }
     }
 
@@ -1691,6 +1672,21 @@ class TvRemoteViewModel(
                                 devices = msg.event.devices,
                             )
                         }
+                        is TvStreamMessage.ProjectorRemoteUpdate -> {
+                            val st = msg.status
+                            _uiState.update { cur ->
+                                val derivedPower = when {
+                                    st.isOn == true -> ProjectorPowerStatus.ON
+                                    st.isOn == false && st.connected -> ProjectorPowerStatus.ASLEEP
+                                    else -> cur.projectorPowerState
+                                }
+                                cur.copy(
+                                    projectorRemoteStatus = st,
+                                    projectorRemoteLoading = false,
+                                    projectorPowerState = if (cur.projectorPowerBusy) cur.projectorPowerState else derivedPower,
+                                )
+                            }
+                        }
                         is TvStreamMessage.ServerError -> {
                             _uiState.update { st ->
                                 st.copy(
@@ -1722,10 +1718,21 @@ class TvRemoteViewModel(
             tickJob = null
             return
         }
-        if (tickJob?.isActive == true) return
+        val playingMode = st.isPlaying && !st.isPaused && !st.isScrubbing
+        if (tickJob?.isActive == true && tickJobPlayingMode == playingMode) return
+        tickJob?.cancel()
+        tickJobPlayingMode = playingMode
         tickJob = viewModelScope.launch {
             while (isActive) {
-                delay(LOCAL_TICK_MS)
+                val snap = _uiState.value
+                val playingNow = snap.isPlaying && !snap.isPaused && !snap.isScrubbing
+                val sleepMs = if (playingNow) {
+                    LOCAL_TICK_MS
+                } else {
+                    val now = System.currentTimeMillis()
+                    (15_000L - (now % 15_000L)).coerceIn(250L, 15_000L)
+                }
+                delay(sleepMs)
                 val cur = _uiState.value
                 val playingUnpaused = cur.isPlaying && !cur.isPaused
                 if (!fullScreenActive && !playingUnpaused) {
@@ -1901,9 +1908,9 @@ class TvRemoteViewModel(
         projectorPowerJob?.cancel()
         clearProjectorErrorJob?.cancel()
         postWakeRefreshJob?.cancel()
-        projectorRemotePollJob?.cancel()
         projectorRemoteKeyRefreshJob?.cancel()
         clearRemoteErrorJob?.cancel()
+        syncPlayPollJob?.cancel()
         super.onCleared()
     }
 
@@ -1912,7 +1919,6 @@ class TvRemoteViewModel(
         private const val SEEK_LOCK_MS = 1_500L
         private const val SUBTITLE_OFFSET_DEBOUNCE_MS = 650L
         private const val PINNED_TRACKS_TTL_MS = 15_000L
-        private const val PROJECTOR_REMOTE_POLL_MS = 1_800L
         internal const val VOLUME_RESYNC_DELAY_MS = 250L
     }
 }

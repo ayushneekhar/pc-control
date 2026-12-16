@@ -258,6 +258,7 @@ class GDriveOffloadManager:
         self._active_proc = None
         self._cancelled_ids = set()
         self._subscribers = set()
+        self._jobs_listeners = []
         self._stop = False
 
         self._quota_cache = None
@@ -912,10 +913,23 @@ class GDriveOffloadManager:
         with self._lock:
             self._subscribers.discard(q)
 
+    def add_jobs_listener(self, fn):
+        with self._lock:
+            if fn not in self._jobs_listeners:
+                self._jobs_listeners.append(fn)
+
+    def remove_jobs_listener(self, fn):
+        with self._lock:
+            try:
+                self._jobs_listeners.remove(fn)
+            except ValueError:
+                pass
+
     def _broadcast_jobs(self):
         with self._lock:
             payload = {"jobs": [self._public_job(j) for j in self._jobs.values()], "ts": int(time.time())}
             subs = list(self._subscribers)
+            listeners = list(self._jobs_listeners)
         for q in subs:
             try:
                 q.put_nowait(("jobs", payload))
@@ -925,6 +939,11 @@ class GDriveOffloadManager:
                     q.put_nowait(("jobs", payload))
                 except Exception:
                     pass
+        for fn in listeners:
+            try:
+                fn(payload)
+            except Exception:
+                pass
 
     def _trim_history(self):
         finished = [jid for jid, j in self._jobs.items() if j["status"] in TERMINAL_STATUSES]
@@ -1295,7 +1314,7 @@ class GDriveOffloadManager:
                             self._send_batch_notification(ops, done_n, fail_n)
                         finally:
                             self._cond.acquire()
-                    self._cond.wait(timeout=5.0)
+                    self._cond.wait()
                 if self._stop:
                     return
                 if not self._queue:

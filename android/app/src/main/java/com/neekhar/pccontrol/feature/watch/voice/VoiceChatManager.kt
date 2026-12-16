@@ -90,7 +90,6 @@ class VoiceChatManager(
     @Volatile
     private var activeWebSocket: WebSocket? = null
     private var runnerJob: Job? = null
-    private var pingJob: Job? = null
 
     @Volatile
     private var lastSentMuted: Boolean? = null
@@ -199,6 +198,10 @@ class VoiceChatManager(
         audioRouter.setRoute(route)
     }
 
+    fun setForeground(foreground: Boolean) {
+        rtcEngine.setForeground(foreground)
+    }
+
     fun clearError() {
         _state.update { cur ->
             if (cur.connectionState == VoiceConnectionState.ERROR) {
@@ -288,7 +291,7 @@ class VoiceChatManager(
                         return
                     }
                     backoffMs = INITIAL_BACKOFF_MS
-                    startPingLoop(myGen, webSocket)
+                    // OkHttp wsClient already sends RFC6455 pings every 25s via pingInterval.
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
@@ -305,12 +308,10 @@ class VoiceChatManager(
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    stopPingLoop()
                     closedSignal.complete(code to reason.ifBlank { "Closed ($code)" })
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    stopPingLoop()
                     val code = response?.code
                     val reason = t.message ?: response?.let { "HTTP ${it.code}" } ?: "Voice connection failed"
                     closedSignal.complete(code to reason)
@@ -332,7 +333,6 @@ class VoiceChatManager(
                 runCatching { ws.close(1000, "cancelled") }
                 throw e
             } finally {
-                stopPingLoop()
                 synchronized(wsLock) {
                     if (activeWebSocket === ws) activeWebSocket = null
                 }
@@ -516,26 +516,7 @@ class VoiceChatManager(
         }
     }
 
-    private fun startPingLoop(myGen: Int, ws: WebSocket) {
-        stopPingLoop()
-        pingJob = appScope.launch(Dispatchers.IO) {
-            while (isActive && sessionGen.get() == myGen) {
-                delay(WS_PING_INTERVAL_MS)
-                if (sessionGen.get() != myGen) break
-                val currentWs = synchronized(wsLock) { activeWebSocket }
-                if (currentWs !== ws) break
-                runCatching { ws.send(VoiceProtocol.encodePingMessage()) }
-            }
-        }
-    }
-
-    private fun stopPingLoop() {
-        pingJob?.cancel()
-        pingJob = null
-    }
-
     private fun cancelJobsAndCloseWs() {
-        stopPingLoop()
         runnerJob?.cancel()
         runnerJob = null
         val ws = synchronized(wsLock) {
@@ -576,7 +557,6 @@ class VoiceChatManager(
 
     companion object {
         private const val TAG = "VoiceChatManager"
-        private const val WS_PING_INTERVAL_MS = 20_000L
         private const val INITIAL_BACKOFF_MS = 1_500L
         private const val MAX_BACKOFF_MS = 15_000L
     }

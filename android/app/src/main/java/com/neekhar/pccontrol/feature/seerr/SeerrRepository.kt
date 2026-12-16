@@ -6,14 +6,19 @@ import com.neekhar.pccontrol.core.storage.LocalCache
 import com.neekhar.pccontrol.feature.space.DriveRelPathItemsBody
 import com.neekhar.pccontrol.feature.space.DriveRelPathRequest
 import com.neekhar.pccontrol.feature.space.SpaceJobEnqueueResponse
+import com.neekhar.pccontrol.feature.space.TransferJob
 import com.neekhar.pccontrol.feature.tvremote.PROJECTOR_WAKE_SESSION_ID
 import com.neekhar.pccontrol.feature.watch.player.WatchSubtitleDownloadRequest
 import com.neekhar.pccontrol.feature.watch.player.WatchSubtitleDownloadResponse
 import com.neekhar.pccontrol.feature.watch.player.WatchSubtitleSearchResponse
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayGroupsResponse
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayOpenGroup
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import java.net.URLEncoder
@@ -369,6 +374,30 @@ class SeerrRepository(
             pathOrUrl = "/pc/api/space/jobs",
             timeoutMs = 10_000L,
         )
+    }
+
+    fun streamSpaceJobs(): Flow<List<TransferJob>> {
+        return api.sseFlow(
+            url = "/pc/api/space/jobs/stream",
+            initialRetryMs = 1_500L,
+            maxRetryMs = 20_000L,
+        ).mapNotNull { ev ->
+            if (ev.event != "snapshot" && ev.event != "jobs" && ev.event != "space_jobs") {
+                return@mapNotNull null
+            }
+            runCatching {
+                api.json.decodeFromString<SpaceJobsSnapshotResponse>(ev.data).jobs
+            }.getOrNull()
+        }
+    }
+
+    fun streamSyncPlayGroups(): Flow<List<SyncPlayOpenGroup>> {
+        return api.sharedSseEventFlow("/pc/api/stream?topics=syncplay").mapNotNull { ev ->
+            if (ev.event != "syncplay") return@mapNotNull null
+            runCatching {
+                api.json.decodeFromString<SyncPlayGroupsResponse>(ev.data).groups
+            }.getOrNull()
+        }
     }
 
     fun getCachedRequests(): List<SeerrRequestItem>? {

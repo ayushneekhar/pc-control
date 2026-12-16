@@ -630,11 +630,18 @@ object ChatReducer {
                 activeProgress = mergedProgress,
                 messages = reconciled,
                 queuedIds = if (event.running) event.queuedIds.toSet() else emptySet(),
+                t3QueuedRuns = event.queuedRuns ?: state.t3QueuedRuns,
                 pendingRequests = event.pendingInputs ?: state.pendingRequests,
             )
         }
 
         is ChatSseEvent.PendingInputs -> onPendingInputs(state, event.inputs, event.backgroundTasks)
+
+        is ChatSseEvent.Queue -> if (event.items == state.t3QueuedRuns) {
+            state
+        } else {
+            state.copy(t3QueuedRuns = event.items)
+        }
 
         is ChatSseEvent.Message -> {
             val existing = state.messages.firstOrNull { it.id == event.message.id }

@@ -4,6 +4,7 @@ import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import com.neekhar.pccontrol.PcControlApp
 import com.neekhar.pccontrol.feature.chat.ChatPushPayload
+import com.neekhar.pccontrol.feature.tvremote.TvMediaControlController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
@@ -55,9 +56,18 @@ class PcFirebaseMessagingService : FirebaseMessagingService() {
       }
 
       "downloads" -> {
-        // High-priority push lets Android start the dataSync foreground service from the background.
-        PushManager.emitIncoming(PushRouteEvent.DownloadsStarted(id))
-        LiveDownloadsController.start(this, fromPush = true)
+        // High-priority push either starts LiveDownloadsService (initial kick) or delivers
+        // discrete milestone/completion updates while the screen is off without polling.
+        if (d["event"].isNullOrBlank()) {
+          PushManager.emitIncoming(PushRouteEvent.DownloadsStarted(id))
+        }
+        LiveDownloadsController.onFcmEvent(this, d)
+      }
+
+      "tv_session" -> {
+        // Discrete server-pushed TV playback state transition (play/pause/item/stop) for
+        // zero-polling, zero-WakeLock screen-off MediaSession updates.
+        TvMediaControlController.onFcmTransition(this, d)
       }
 
       "notify" -> {

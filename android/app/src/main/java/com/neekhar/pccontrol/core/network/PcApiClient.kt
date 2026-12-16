@@ -4,17 +4,22 @@ import com.neekhar.pccontrol.core.storage.AppPrefs
 import com.neekhar.pccontrol.core.storage.AppPrefsSnapshot
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -76,6 +81,8 @@ class PcApiClient(
 
     val okHttpClient: OkHttpClient = okHttpClient ?: createDefaultOkHttpClient(prefs)
     private val timeoutClients = ConcurrentHashMap<Pair<Long, Long?>, OkHttpClient>()
+    private val sharedSseScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val sharedSseEventFlows = ConcurrentHashMap<String, SharedFlow<SseEvent>>()
 
     val sseOkHttpClient: OkHttpClient = this.okHttpClient.newBuilder()
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -696,6 +703,30 @@ class PcApiClient(
         initialRetryMs = initialRetryMs,
         maxRetryMs = maxRetryMs,
     ).filterIsInstance<SseMessage.Event>().map { it.event }
+
+    /**
+     * Ref-counted shared SSE event flow for topics observed simultaneously by multiple screens
+     * (e.g. `/pc/api/stream?topics=syncplay` shared by Watch and TV Remote). Keeps at most one
+     * underlying HTTP SSE socket open and tears it down automatically after the last collector stops.
+     */
+    fun sharedSseEventFlow(
+        url: String,
+        initialRetryMs: Long = 1_500L,
+        maxRetryMs: Long = 20_000L,
+    ): SharedFlow<SseEvent> = sharedSseEventFlows.computeIfAbsent(url) { key ->
+        sseFlow(
+            url = key,
+            initialRetryMs = initialRetryMs,
+            maxRetryMs = maxRetryMs,
+        ).shareIn(
+            scope = sharedSseScope,
+            started = SharingStarted.WhileSubscribed(
+                stopTimeoutMillis = 1_500L,
+                replayExpirationMillis = 0L,
+            ),
+            replay = 1,
+        )
+    }
 
     /**
      * Cold Flow emitting connection lifecycle ([SseMessage.Connected], [SseMessage.Reconnecting])

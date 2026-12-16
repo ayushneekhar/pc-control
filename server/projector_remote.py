@@ -331,9 +331,41 @@ class ProjectorRemoteController:
         self._pairing_remote: Any = None
         self._supervisor_task: asyncio.Task[None] | None = None
         self._wake_event: asyncio.Event | None = None
+        self._status_listeners: list[Callable[[dict[str, Any]], None]] = []
+        self._status_listeners_lock = threading.Lock()
+        self._last_published_sig: str | None = None
 
         if auto_start:
             self.start()
+
+    def add_status_listener(self, fn: Callable[[dict[str, Any]], None]) -> None:
+        with self._status_listeners_lock:
+            if fn not in self._status_listeners:
+                self._status_listeners.append(fn)
+
+    def remove_status_listener(self, fn: Callable[[dict[str, Any]], None]) -> None:
+        with self._status_listeners_lock:
+            try:
+                self._status_listeners.remove(fn)
+            except ValueError:
+                pass
+
+    def _notify_status_change(self, *, force: bool = False) -> None:
+        with self._status_listeners_lock:
+            listeners = list(self._status_listeners)
+        if not listeners:
+            return
+        payload = self._build_status_payload()
+        sig = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        with self._status_listeners_lock:
+            if not force and sig == self._last_published_sig:
+                return
+            self._last_published_sig = sig
+        for fn in listeners:
+            try:
+                fn(dict(payload))
+            except Exception:
+                pass
 
     # ── Certificate & pairing persistence ────────────────────────────────────
 
@@ -635,6 +667,7 @@ class ProjectorRemoteController:
         with self._state_lock:
             self._connected = False
             self._reset_ime_locked()
+        self._notify_status_change()
 
     def _disconnect_pairing_remote(self) -> None:
         prem = self._pairing_remote
@@ -680,9 +713,11 @@ class ProjectorRemoteController:
                         self._ime_hint = raw_hint.strip() if isinstance(raw_hint, str) and raw_hint.strip() else None
                         self._ime_counter = raw_counter if isinstance(raw_counter, int) else None
                         self._ime_text_sent = False
+                    self._notify_status_change()
                 else:
                     with self._state_lock:
                         self._reset_ime_locked()
+                    self._notify_status_change()
         except Exception:
             pass
 
@@ -723,12 +758,14 @@ class ProjectorRemoteController:
                 self._attach_protocol_ime_hook(remote)
             elif self._wake_event is not None:
                 self._wake_event.set()
+            self._notify_status_change()
 
         def _on_is_on(is_on: bool) -> None:
             with self._state_lock:
                 self._is_on = bool(is_on)
                 if not is_on:
                     self._reset_ime_locked()
+            self._notify_status_change()
 
         def _on_current_app(app: str) -> None:
             normalized = (app or "").strip() or None
@@ -736,6 +773,7 @@ class ProjectorRemoteController:
                 if normalized != self._current_app:
                     self._reset_ime_locked()
                 self._current_app = normalized
+            self._notify_status_change()
 
         def _on_volume(vol_info: Any) -> None:
             if not isinstance(vol_info, dict):
@@ -750,6 +788,7 @@ class ProjectorRemoteController:
                     self._max_volume = mx
                 if isinstance(muted, bool):
                     self._muted = muted
+            self._notify_status_change()
 
         if hasattr(remote, "add_is_available_updated_callback"):
             remote.add_is_available_updated_callback(_on_available)
@@ -781,6 +820,7 @@ class ProjectorRemoteController:
                     self._muted = vol["muted"]
             if connected:
                 self._last_error = None
+        self._notify_status_change()
 
     async def _connect_remote_once(self) -> bool:
         """Attempt one TLS remote connection using the persisted cert."""
@@ -846,10 +886,7 @@ class ProjectorRemoteController:
             if not self._is_paired_on_disk() or pairing:
                 delay = self._reconnect_min_delay
                 if wake is not None:
-                    try:
-                        await asyncio.wait_for(wake.wait(), timeout=5.0)
-                    except asyncio.TimeoutError:
-                        pass
+                    await wake.wait()
                 else:
                     await asyncio.sleep(5.0)
                 continue
@@ -857,10 +894,7 @@ class ProjectorRemoteController:
             if currently_connected and self._remote is not None:
                 delay = self._reconnect_min_delay
                 if wake is not None:
-                    try:
-                        await asyncio.wait_for(wake.wait(), timeout=10.0)
-                    except asyncio.TimeoutError:
-                        pass
+                    await wake.wait()
                 else:
                     await asyncio.sleep(10.0)
                 continue
@@ -922,6 +956,7 @@ class ProjectorRemoteController:
         with self._state_lock:
             self._pairing_active = True
             self._last_error = None
+        self._notify_status_change()
         return 200, {
             "ok": True,
             "pairingActive": True,
@@ -968,6 +1003,7 @@ class ProjectorRemoteController:
         connected = await self._connect_remote_once()
         if not connected and self._wake_event is not None:
             self._wake_event.set()
+        self._notify_status_change(force=True)
         return 200, self._build_status_payload()
 
     async def _async_unpair(self) -> tuple[int, dict[str, Any]]:
@@ -984,6 +1020,7 @@ class ProjectorRemoteController:
             self._pairing_active = False
             self._last_error = None
             self._reset_ime_locked()
+        self._notify_status_change(force=True)
         return 200, self._build_status_payload()
 
     async def _async_send_key(self, key: str, direction: str) -> tuple[bool, str | None]:

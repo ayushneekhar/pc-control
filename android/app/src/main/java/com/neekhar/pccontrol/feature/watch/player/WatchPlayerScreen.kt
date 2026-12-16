@@ -412,6 +412,21 @@ fun WatchPlayerScreen(
                 )
             }
 
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int,
+            ) {
+                viewModel.onPlaybackProgress(
+                    positionMs = exoPlayer.currentPosition,
+                    bufferedMs = exoPlayer.bufferedPosition,
+                    durationMs = if (exoPlayer.duration != C.TIME_UNSET) exoPlayer.duration else 0L,
+                    isPlaying = exoPlayer.isPlaying,
+                    isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING,
+                    isEnded = exoPlayer.playbackState == Player.STATE_ENDED,
+                )
+            }
+
             override fun onPlayerError(error: PlaybackException) {
                 viewModel.onPlayerError(error.message ?: error.errorCodeName)
             }
@@ -672,9 +687,12 @@ fun WatchPlayerScreen(
         }
     }
 
-    // Poll ExoPlayer position every 500ms while active
-    LaunchedEffect(exoPlayer, state.streamUri) {
+    // Poll ExoPlayer position every 500ms only while playing or buffering (0 wakeups while paused;
+    // seeks, pauses, and state changes emit immediately from Player.Listener above).
+    LaunchedEffect(exoPlayer, state.streamUri, state.isPlaying, state.isBuffering) {
         if (state.streamUri == null) return@LaunchedEffect
+        val shouldTick = state.isPlaying || state.isBuffering ||
+            exoPlayer.isPlaying || exoPlayer.playbackState == Player.STATE_BUFFERING
         while (true) {
             val dur = if (exoPlayer.duration != C.TIME_UNSET) exoPlayer.duration else 0L
             val curPos = exoPlayer.currentPosition
@@ -695,6 +713,7 @@ fun WatchPlayerScreen(
                 isBuffering = isBuf,
                 isScrubbing = isScrubbing,
             )
+            if (!shouldTick && !isPlay && !isBuf) break
             delay(500L)
         }
     }
@@ -5123,18 +5142,48 @@ private fun WatchSubtitleOverlay(
     val cues by overlayCuesFlow.collectAsStateWithLifecycle()
     val tick by playbackTickFlow.collectAsStateWithLifecycle()
     var livePosMs by remember { mutableLongStateOf(tick.positionMs) }
+    var boundarySyncVersion by remember { mutableIntStateOf(0) }
+
+    // Wake subtitle scheduler immediately on seeks or playback speed changes
+    DisposableEffect(exoPlayer) {
+        val listener = object : Player.Listener {
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int,
+            ) {
+                livePosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                boundarySyncVersion++
+            }
+
+            override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+                boundarySyncVersion++
+            }
+        }
+        exoPlayer.addListener(listener)
+        onDispose { exoPlayer.removeListener(listener) }
+    }
 
     // Keep position synced immediately on pause/seek/scrub ticks
     LaunchedEffect(tick.positionMs) {
         livePosMs = tick.positionMs
     }
 
-    // Smooth ~16fps clock while playing so cues appear & clear crisply without recomposing WatchPlayerScreen
-    LaunchedEffect(exoPlayer, isPlaying, cues.isNotEmpty()) {
+    // Exact next-cue-boundary scheduling (~40-50x fewer wakeups than 60ms polling):
+    // sleeps directly until the next cue startMs/endMs, woken immediately on seek/rate/offset/pause.
+    LaunchedEffect(exoPlayer, isPlaying, cues, offsetMs, boundarySyncVersion) {
         if (cues.isEmpty()) return@LaunchedEffect
         livePosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
         while (isPlaying) {
-            delay(60L)
+            val speed = exoPlayer.playbackParameters.speed
+            val waitMs = WebVttCueEngine.delayUntilNextBoundaryMs(
+                cues = cues,
+                positionMs = livePosMs,
+                offsetMs = offsetMs,
+                playbackSpeed = speed,
+                maxDelayMs = 5_000L,
+            )
+            delay(waitMs)
             livePosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
         }
     }

@@ -6,12 +6,16 @@ import com.neekhar.pccontrol.feature.seerr.PlayOnTvRequestBody
 import com.neekhar.pccontrol.feature.seerr.PlayOnTvResponse
 import com.neekhar.pccontrol.feature.tvremote.PROJECTOR_WAKE_SESSION_ID
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayGroupsResponse
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayOpenGroup
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlaySessionBootstrapRequest
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlaySessionBootstrapResponse
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.serialization.decodeFromString
 import okhttp3.OkHttpClient
 import java.net.URLEncoder
 import java.util.Locale
@@ -376,6 +380,15 @@ class WatchPlayerRepository(
             pathOrUrl = "/pc/api/watch/syncplay/groups",
             timeoutMs = 10_000L,
         )
+    }
+
+    fun streamSyncPlayGroups(): Flow<List<SyncPlayOpenGroup>> {
+        return api.sharedSseEventFlow("/pc/api/stream?topics=syncplay").mapNotNull { ev ->
+            if (ev.event != "syncplay") return@mapNotNull null
+            runCatching {
+                api.json.decodeFromString<SyncPlayGroupsResponse>(ev.data).groups
+            }.getOrNull()
+        }
     }
 
     suspend fun handoffToTv(

@@ -5,14 +5,16 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.network.PcApiClient
+import com.neekhar.pccontrol.core.network.SseMessage
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.decodeFromString
 
 @Serializable
 data class McpServerInfo(
@@ -125,18 +127,36 @@ class McpServersViewModel(private val api: PcApiClient) : ViewModel() {
         }
     }
 
-    /** Background probes finish within ~12 s on the PC; poll briefly so counts fill in. */
+    /** Subscribe to server-pushed `mcp_servers` SSE while background probes are running. */
     private fun pollWhileProbing(data: McpServersResponse) {
-        if (!data.probing || pollJob?.isActive == true) return
+        if (!data.probing) {
+            pollJob?.cancel()
+            pollJob = null
+            return
+        }
+        if (pollJob?.isActive == true) return
         pollJob = viewModelScope.launch {
-            repeat(10) {
-                delay(2_000L)
-                val res = api.getJson<McpServersResponse>("/pc/api/mcp")
-                if (res is ApiResult.Success) {
-                    _uiState.update { it.copy(data = res.data) }
-                    if (!res.data.probing) return@launch
+            api.sseStatusFlow(
+                url = "/pc/api/stream?topics=mcp_servers",
+                initialRetryMs = 1_500L,
+                maxRetryMs = 15_000L,
+            ).catch { /* reconnects automatically */ }.collect { msg ->
+                if (msg is SseMessage.Event && msg.event.event == "mcp_servers") {
+                    val parsed = runCatching {
+                        api.json.decodeFromString<McpServersResponse>(msg.event.data)
+                    }.getOrNull() ?: return@collect
+                    _uiState.update { it.copy(data = parsed, error = null) }
+                    if (!parsed.probing) {
+                        pollJob?.cancel()
+                        pollJob = null
+                    }
                 }
             }
         }
+    }
+
+    override fun onCleared() {
+        onPause()
+        super.onCleared()
     }
 }

@@ -77,9 +77,10 @@ export function useProjector(enabled: boolean, remoteTabActive: boolean): Projec
     setDisplayedPositionMs(posMs);
   }, []);
 
-  // 1-second local interpolation ticker while actively playing
+  // Local position interpolation ticker ONLY while actively playing (0 wakeups while paused/idle)
+  const isActivelyPlaying = Boolean(enabled && session?.connected && session?.isPlaying && !session?.isPaused);
   useEffect(() => {
-    if (!enabled) return;
+    if (!isActivelyPlaying) return;
     const id = window.setInterval(() => {
       const a = anchorRef.current;
       if (!a.playing) return;
@@ -88,9 +89,9 @@ export function useProjector(enabled: boolean, remoteTabActive: boolean): Projec
       setDisplayedPositionMs(a.durationMs > 0 ? Math.min(a.durationMs, next) : next);
     }, 500);
     return () => window.clearInterval(id);
-  }, [enabled]);
+  }, [isActivelyPlaying]);
 
-  // Live SSE for Jellyfin TV session + devices
+  // Live SSE for Jellyfin TV session + devices + live Android TV Remote status callbacks
   useEffect(() => {
     if (!enabled) return;
     const qs = new URLSearchParams();
@@ -110,6 +111,27 @@ export function useProjector(enabled: boolean, remoteTabActive: boolean): Projec
             };
             if (payload.session) applySession(payload.session);
             if (Array.isArray(payload.devices)) setDevices(payload.devices);
+          } catch {
+            // ignore malformed event
+          }
+        } else if (event === 'projector_remote') {
+          try {
+            const st = JSON.parse(data) as ProjectorRemoteStatusResponse;
+            setRemoteStatus(st);
+            if (typeof st.isOn === 'boolean') {
+              setPower((prev) =>
+                prev
+                  ? { ...prev, state: st.isOn ? 'on' : st.connected ? 'asleep' : prev.state }
+                  : {
+                      ok: true,
+                      state: st.isOn ? 'on' : st.connected ? 'asleep' : 'off',
+                      ip: st.ip ?? null,
+                      mac: null,
+                      name: null,
+                      adbReachable: Boolean(st.adbFallbackAvailable),
+                    },
+              );
+            }
           } catch {
             // ignore malformed event
           }
@@ -145,20 +167,25 @@ export function useProjector(enabled: boolean, remoteTabActive: boolean): Projec
     [enabled],
   );
 
-  // Poll projector remote status & power (faster while Remote tab is focused)
+  // One-shot initial fetch on enable; while SSE is connected `projector_remote` callbacks push
+  // live state with 0 interval polling. Fall back to slow polling ONLY when SSE is disconnected.
   useEffect(() => {
     if (!enabled) return;
     void refreshPower(false);
     void refreshRemoteStatus();
-    const remoteMs = remoteTabActive ? 2500 : 12000;
-    const powerMs = remoteTabActive ? 10000 : 30000;
+  }, [enabled, refreshPower, refreshRemoteStatus]);
+
+  useEffect(() => {
+    if (!enabled || sseConnected) return;
+    const remoteMs = remoteTabActive ? 5000 : 15000;
+    const powerMs = remoteTabActive ? 15000 : 30000;
     const t1 = window.setInterval(() => void refreshRemoteStatus(), remoteMs);
     const t2 = window.setInterval(() => void refreshPower(false), powerMs);
     return () => {
       window.clearInterval(t1);
       window.clearInterval(t2);
     };
-  }, [enabled, remoteTabActive, refreshRemoteStatus, refreshPower]);
+  }, [enabled, sseConnected, remoteTabActive, refreshRemoteStatus, refreshPower]);
 
   const refreshNow = useCallback(async () => {
     if (!enabled) return;
@@ -216,11 +243,13 @@ export function useProjector(enabled: boolean, remoteTabActive: boolean): Projec
         setLastError(msg);
         throw new Error(msg);
       }
-      // Refresh session immediately after launching
-      window.setTimeout(() => void refreshNow(), 1200);
+      // SSE pushes session updates on playback start; only schedule fallback refresh if disconnected
+      if (!sseConnected) {
+        window.setTimeout(() => void refreshNow(), 1200);
+      }
       return res;
     },
-    [selectedSessionId, selectedDeviceName, session?.connected, session?.sessionId, refreshNow],
+    [selectedSessionId, selectedDeviceName, session?.connected, session?.sessionId, sseConnected, refreshNow],
   );
 
   const sendTvCommand = useCallback(
@@ -298,14 +327,16 @@ export function useProjector(enabled: boolean, remoteTabActive: boolean): Projec
         const res = await api.setProjectorPower(action);
         setPower(res);
         if (!res.ok && res.error) setLastError(res.error);
-        window.setTimeout(() => void refreshRemoteStatus(), 1500);
+        if (!sseConnected) {
+          window.setTimeout(() => void refreshRemoteStatus(), 1500);
+        }
       } catch (err) {
         setLastError(err instanceof Error ? err.message : 'Power command failed');
       } finally {
         setPowerBusy(false);
       }
     },
-    [refreshRemoteStatus],
+    [sseConnected, refreshRemoteStatus],
   );
 
   const sendRemoteKey = useCallback(
@@ -340,12 +371,14 @@ export function useProjector(enabled: boolean, remoteTabActive: boolean): Projec
       try {
         const res = await api.launchProjectorApp(app);
         if (!res.ok && res.error) setLastError(res.error);
-        window.setTimeout(() => void refreshRemoteStatus(), 1500);
+        if (!sseConnected) {
+          window.setTimeout(() => void refreshRemoteStatus(), 1500);
+        }
       } catch (err) {
         setLastError(err instanceof Error ? err.message : 'App launch failed');
       }
     },
-    [refreshRemoteStatus],
+    [sseConnected, refreshRemoteStatus],
   );
 
   const startPairing = useCallback(async () => {

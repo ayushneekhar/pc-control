@@ -316,12 +316,20 @@ sealed interface ChatSseEvent {
         val backgroundTasks: List<ChatBackgroundTask> = emptyList(),
         /** `null` when the server predates pending-input cards (keep current state). */
         val pendingInputs: List<PendingUserRequest>? = null,
+        /** `null` when the server predates snapshot queuedRuns (keep current state). */
+        val queuedRuns: List<QueuedRunItem>? = null,
     ) : ChatSseEvent
 
     /** `pending_inputs`: question / secret cards + live background agents changed. */
     data class PendingInputs(
         val inputs: List<PendingUserRequest>,
         val backgroundTasks: List<ChatBackgroundTask>,
+        val ts: Long,
+    ) : ChatSseEvent
+
+    /** `queue`: queued T3 runs changed (pushed over Chat SSE). */
+    data class Queue(
+        val items: List<QueuedRunItem>,
         val ts: Long,
     ) : ChatSseEvent
 

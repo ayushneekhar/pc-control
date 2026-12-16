@@ -168,4 +168,72 @@ object WebVttCueEngine {
         }
         return activeReversed
     }
+
+    /**
+     * Computes the earliest future subtitle boundary (`> positionMs`, in media-timeline ms)
+     * where the active cue set can change — either the earliest `endMs` of any currently active
+     * cue or the `startMs` of the next upcoming cue, shifted into media time by `+ offsetMs`.
+     * Returns `null` when no future cue transitions remain.
+     */
+    fun nextCueBoundaryMs(
+        cues: List<ParsedSubtitleCue>,
+        positionMs: Long,
+        offsetMs: Long,
+    ): Long? {
+        if (cues.isEmpty()) return null
+        val lookupMs = positionMs - offsetMs
+
+        var lo = 0
+        var hi = cues.lastIndex
+        var rightIdx = -1
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            if (cues[mid].startMs <= lookupMs) {
+                rightIdx = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+
+        var earliestLookupBoundary = Long.MAX_VALUE
+
+        val nextIdx = rightIdx + 1
+        if (nextIdx <= cues.lastIndex) {
+            earliestLookupBoundary = minOf(earliestLookupBoundary, cues[nextIdx].startMs)
+        }
+
+        if (rightIdx >= 0) {
+            for (i in rightIdx downTo 0) {
+                val c = cues[i]
+                if (c.maxEndMsUpTo <= lookupMs) break
+                if (lookupMs >= c.startMs && lookupMs < c.endMs) {
+                    earliestLookupBoundary = minOf(earliestLookupBoundary, c.endMs)
+                }
+            }
+        }
+
+        if (earliestLookupBoundary == Long.MAX_VALUE) return null
+        return earliestLookupBoundary + offsetMs
+    }
+
+    /**
+     * Wall-clock milliseconds to sleep until the next subtitle cue boundary, scaled by
+     * [playbackSpeed] with a small 12 ms cushion so ExoPlayer's position is past the boundary
+     * when we wake. Clamped to `[minDelayMs, maxDelayMs]`.
+     */
+    fun delayUntilNextBoundaryMs(
+        cues: List<ParsedSubtitleCue>,
+        positionMs: Long,
+        offsetMs: Long,
+        playbackSpeed: Float = 1.0f,
+        minDelayMs: Long = 16L,
+        maxDelayMs: Long = 5_000L,
+    ): Long {
+        val nextBoundary = nextCueBoundaryMs(cues, positionMs, offsetMs) ?: return maxDelayMs
+        val mediaDeltaMs = (nextBoundary - positionMs).coerceAtLeast(0L)
+        val safeSpeed = if (playbackSpeed.isFinite() && playbackSpeed > 0.05f) playbackSpeed else 1.0f
+        val wallMs = ((mediaDeltaMs.toDouble() / safeSpeed.toDouble()).toLong()) + 12L
+        return wallMs.coerceIn(minDelayMs, maxDelayMs)
+    }
 }

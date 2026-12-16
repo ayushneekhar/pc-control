@@ -314,12 +314,13 @@ def _default_t3call(tool, args, timeout=30):
 
 
 class McpServers:
-    def __init__(self, settings_path=None, cache_path=None, t3call=None, prober=None, antigravity=None):
+    def __init__(self, settings_path=None, cache_path=None, t3call=None, prober=None, antigravity=None, on_change=None):
         self.settings_path = settings_path or SETTINGS_PATH
         self.cache_path = cache_path or CACHE_PATH
         self.t3call = t3call or _default_t3call
         self.prober = prober or self._probe
         self.antigravity = antigravity or antigravity_tools
+        self.on_change = on_change
         self.lock = threading.Lock()
         self.toggle_lock = threading.Lock()
         self.probing = set()
@@ -327,6 +328,15 @@ class McpServers:
         self.cache = _read_json(self.cache_path, {}) or {}
         if not isinstance(self.cache, dict):
             self.cache = {}
+
+    def _emit_change(self, payload=None):
+        cb = self.on_change
+        if cb is None:
+            return
+        try:
+            cb(self.list() if payload is None else payload)
+        except Exception:
+            pass
 
     # ---- data ----
     def _servers(self):
@@ -360,6 +370,7 @@ class McpServers:
         finally:
             with self.lock:
                 self.probing.discard(name)
+            self._emit_change()
 
     def _start_probe(self, name, transport, fp):
         # Caller holds self.lock.
@@ -414,7 +425,9 @@ class McpServers:
     def refresh(self):
         with self.lock:
             self.failed.clear()
-        return self.list(force_probe=True)
+        res = self.list(force_probe=True)
+        self._emit_change(res)
+        return res
 
     def toggle(self, name, enabled):
         if not isinstance(name, str) or not name or len(name) > NAME_MAX:
@@ -450,4 +463,6 @@ class McpServers:
             if entry is not None and (entry.get("enabled", True) is not False) == enabled:
                 break
             time.sleep(0.1)
-        return self.list()
+        res = self.list()
+        self._emit_change(res)
+        return res

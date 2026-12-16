@@ -270,7 +270,9 @@ class Watcher:
             self.close()
 
     def close(self):
-        with lock: watchers.discard(self)
+        with lock:
+            watchers.discard(self)
+            lock.notify_all()
         try: self.q.put_nowait(None)
         except queue.Full: pass
         try: self.conn.shutdown(socket.SHUT_RDWR)
@@ -383,13 +385,30 @@ def finish(req, status):
     lock.notify_all()
 
 
+def _next_housekeeping_wait_locked(now, last_ping):
+    """Compute exact seconds until the next housekeeping deadline, or None when idle with 0 watchers."""
+    deadlines = []
+    for r in requests.values():
+        if r["status"] == "pending":
+            deadlines.append(max(0.02, float(r["expires"]) + 0.02 - now))
+        elif r["status"] in TERMINAL:
+            deadlines.append(max(0.05, float(r["finished"]) + 600.0 - now))
+    for e in enroll_pending.values():
+        deadlines.append(max(0.05, float(e["created"]) + 900.0 - now))
+    for h in history:
+        if "stdout" in h or "stderr" in h:
+            ts = float(h.get("finished") or h.get("created") or 0)
+            deadlines.append(max(1.0, ts + OUTPUT_TTL - now))
+    if watchers:
+        deadlines.append(max(0.1, (last_ping + 20.0) - now))
+    return min(deadlines) if deadlines else None
+
+
 def housekeeping_loop():
-    n = 0
+    last_ping = time.time()
     while True:
-        time.sleep(1)
-        n += 1
-        now = time.time()
         with lock:
+            now = time.time()
             for r in list(requests.values()):
                 if r["status"] == "pending" and now > r["expires"]:
                     audit("expired", id=r["id"])
@@ -398,10 +417,12 @@ def housekeeping_loop():
                 del requests[rid]
             for fp in [f for f, e in enroll_pending.items() if now - e["created"] > 900]:
                 del enroll_pending[fp]
-            if n % 300 == 0:
-                prune_history_outputs(now)
-            if n % 20 == 0:
+            prune_history_outputs(now)
+            if watchers and (now - last_ping) >= 20.0:
                 emit({"type": "ping", "ts": int(now)})
+                last_ping = now
+            wait_s = _next_housekeeping_wait_locked(now, last_ping)
+            lock.wait(timeout=wait_s)
 
 
 # ---------------------------------------------------------------- running a command
@@ -643,6 +664,7 @@ def handle(msg, uid, conn=None):
             audit("submitted", id=req["id"], argv=argv, reason=reason, uid=uid, timeout=timeout,
                   **({"snap_sha256": snap_sha256} if snap_sha256 else {}))
             emit({"type": "request", "request": public(req)})
+            lock.notify_all()
             return {"ok": True, "request": public(req)}
 
     if op == "list":
@@ -740,6 +762,7 @@ def handle(msg, uid, conn=None):
             w.push((json.dumps({"type": "hello", "version": VERSION,
                                 "pending": [public(r) for r in requests.values() if r["status"] == "pending"]})
                     + "\n").encode())
+            lock.notify_all()
         return "keep"
 
     if op == "enroll_request":
@@ -772,6 +795,7 @@ def handle(msg, uid, conn=None):
                 audit("enroll_requested", fingerprint=fp, name=name, uid=uid)
             etimes.append(now_f)
             enroll_pending[fp] = {"name": name, "pubkey": pem, "created": now_f, "uid": uid}
+            lock.notify_all()
         return {"ok": True, "fingerprint": fp, "enrolled": False}
 
     if op == "enroll_status":

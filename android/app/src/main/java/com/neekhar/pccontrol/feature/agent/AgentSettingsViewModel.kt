@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.network.PcApiClient
+import com.neekhar.pccontrol.core.network.SseMessage
 import com.neekhar.pccontrol.core.storage.AppPrefs
 import com.neekhar.pccontrol.core.storage.ChatBusySendMode
 import kotlinx.coroutines.Job
@@ -12,10 +13,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.decodeFromString
 
 data class AgentSettingsUiState(
     val agentState: AgentState? = null,
@@ -71,9 +73,8 @@ class AgentSettingsViewModel(
     private var refreshSeq = 0L
     private var usageJob: Job? = null
     private var usageSeq = 0L
-    private var switchPollJob: Job? = null
-    private var staleRepollJob: Job? = null
-    private var staleAttempts = 0
+    private var sseJob: Job? = null
+    private var switchTimeoutJob: Job? = null
 
     init {
         prefs?.let { appPrefs ->
@@ -101,8 +102,82 @@ class AgentSettingsViewModel(
     }
 
     fun onScreenResume() {
+        startEventStream()
         if (refreshJob?.isActive == true) return
         refreshInternal(forceUsage = false, showPullIndicator = false)
+    }
+
+    fun onScreenPause() {
+        sseJob?.cancel()
+        sseJob = null
+    }
+
+    private fun startEventStream() {
+        if (sseJob?.isActive == true) return
+        sseJob = viewModelScope.launch {
+            api.sseStatusFlow(
+                url = "/pc/api/stream?topics=usage,agent",
+                initialRetryMs = 1_500L,
+                maxRetryMs = 20_000L,
+            ).catch { /* reconnects automatically */ }.collect { msg ->
+                if (msg !is SseMessage.Event) return@collect
+                when (msg.event.event) {
+                    "usage" -> {
+                        val parsed = runCatching {
+                            api.json.decodeFromString<AgentUsageResponse>(msg.event.data)
+                        }.getOrNull() ?: return@collect
+                        val isStillUpdating = parsed.stale == true || parsed.refreshing == true
+                        _uiState.update {
+                            it.copy(
+                                usage = parsed,
+                                usageLoading = false,
+                                usageUpdating = isStillUpdating,
+                                usageError = null,
+                            )
+                        }
+                        if (!isStillUpdating) {
+                            viewModelScope.launch { loadSettingsSuspend() }
+                        }
+                    }
+                    "agent" -> {
+                        val next = runCatching {
+                            api.json.decodeFromString<AgentState>(msg.event.data)
+                        }.getOrNull() ?: return@collect
+                        applyIncomingAgentState(next)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun isEngineActiveInState(state: AgentState, target: String): Boolean = when (target) {
+        "claude" -> state.claudeActive
+        "kiro" -> state.kiroActive
+        "codex" -> state.codexActive
+        else -> state.geminiActive
+    }
+
+    private fun applyIncomingAgentState(next: AgentState) {
+        val pending = _uiState.value.pendingEngine
+        if (pending != null) {
+            if (!next.available) {
+                switchTimeoutJob?.cancel()
+                switchTimeoutJob = null
+                _uiState.update {
+                    it.copy(agentState = next, pendingEngine = null, agentError = "Agent switch not installed")
+                }
+                return
+            }
+            if (isEngineActiveInState(next, pending)) {
+                switchTimeoutJob?.cancel()
+                switchTimeoutJob = null
+                _uiState.update {
+                    it.copy(agentState = next, pendingEngine = null, agentError = null)
+                }
+                return
+            }
+        }
+        _uiState.update { it.copy(agentState = next, agentError = null) }
     }
 
     fun refreshAll(forceUsage: Boolean = true) {
@@ -185,9 +260,7 @@ class AgentSettingsViewModel(
     private fun startUsageRefresh(force: Boolean, silent: Boolean): Job {
         val seq = ++usageSeq
         usageJob?.cancel()
-        staleRepollJob?.cancel()
         if (!silent) {
-            staleAttempts = 0
             val hasUsage = _uiState.value.usage != null
             _uiState.update {
                 it.copy(
@@ -203,31 +276,23 @@ class AgentSettingsViewModel(
                     is ApiResult.Success -> {
                         if (usageSeq != seq) return@launch
                         val isStillUpdating = res.data.stale == true || res.data.refreshing == true
-                        val shouldRepoll = isStillUpdating && staleAttempts < STALE_REPOLL_MAX
                         _uiState.update {
                             it.copy(
                                 usage = res.data,
                                 usageLoading = false,
-                                usageUpdating = shouldRepoll,
+                                usageUpdating = isStillUpdating,
                                 usageError = null,
                             )
                         }
                         // Reload settings asynchronously so newly discovered emails appear in pickers
-                        // without blocking usage completion.
+                        // without blocking usage completion. Live completion pushes over `usage` SSE.
                         viewModelScope.launch { loadSettingsSuspend() }
-                        if (shouldRepoll) {
-                            staleAttempts++
-                            staleRepollJob = viewModelScope.launch {
-                                delay(STALE_REPOLL_MS)
-                                startUsageRefresh(force = false, silent = true)
-                            }
-                        } else {
-                            staleAttempts = 0
+                        if (isStillUpdating) {
+                            startEventStream()
                         }
                     }
                     is ApiResult.Error -> {
                         if (usageSeq != seq) return@launch
-                        staleAttempts = 0
                         _uiState.update {
                             it.copy(usageLoading = false, usageUpdating = false, usageError = res.message)
                         }
@@ -248,17 +313,12 @@ class AgentSettingsViewModel(
     fun selectEngine(target: String) {
         val cur = _uiState.value.agentState ?: return
         if (!cur.available || _uiState.value.pendingEngine != null || cur.switching) return
-        val targetActive = when (target) {
-            "claude" -> cur.claudeActive
-            "kiro" -> cur.kiroActive
-            "codex" -> cur.codexActive
-            else -> cur.geminiActive
-        }
-        if (target == cur.engine && targetActive) return
+        if (target == cur.engine && isEngineActiveInState(cur, target)) return
 
-        switchPollJob?.cancel()
+        switchTimeoutJob?.cancel()
+        startEventStream()
         _uiState.update { it.copy(pendingEngine = target, agentError = null) }
-        switchPollJob = viewModelScope.launch {
+        switchTimeoutJob = viewModelScope.launch {
             when (val postRes = api.postJson<SetAgentEngineRequest, AgentState>("/pc/api/agent", SetAgentEngineRequest(target))) {
                 is ApiResult.Error -> {
                     _uiState.update {
@@ -266,47 +326,30 @@ class AgentSettingsViewModel(
                     }
                     return@launch
                 }
-                is ApiResult.Success -> Unit
-            }
-
-            var attempts = 0
-            while (isActive && attempts < AGENT_POLL_MAX_ATTEMPTS) {
-                delay(AGENT_POLL_MS)
-                attempts++
-                when (val pollRes = api.getJson<AgentState>("/pc/api/agent")) {
-                    is ApiResult.Success -> {
-                        val next = pollRes.data
-                        if (!next.available) {
-                            _uiState.update {
-                                it.copy(agentState = next, pendingEngine = null, agentError = "Agent switch not installed")
-                            }
-                            return@launch
-                        }
-                        val active = when (target) {
-                            "claude" -> next.claudeActive
-                            "kiro" -> next.kiroActive
-                            "codex" -> next.codexActive
-                            else -> next.geminiActive
-                        }
-                        if (active) {
-                            _uiState.update {
-                                it.copy(agentState = next, pendingEngine = null, agentError = null)
-                            }
-                            return@launch
-                        }
-                    }
-                    is ApiResult.Error -> Unit // transient error during switch; keep polling
+                is ApiResult.Success -> {
+                    applyIncomingAgentState(postRes.data)
+                    if (_uiState.value.pendingEngine == null) return@launch
                 }
             }
 
-            val label = when (target) {
-                "claude" -> "Claude"
-                "kiro" -> "Kiro"
-                "codex" -> "Codex"
-                else -> "Gemini"
-            }
-            _uiState.update {
-                it.copy(pendingEngine = null, agentError = "Switch to $label timed out")
+            // Wait for server-pushed `agent` SSE state transition instead of 2s REST polling.
+            delay(AGENT_SWITCH_TIMEOUT_MS)
+            if (_uiState.value.pendingEngine == target) {
+                // Single final reconciliation check before declaring timeout
+                val finalRes = api.getJson<AgentState>("/pc/api/agent")
+                if (finalRes is ApiResult.Success) {
+                    applyIncomingAgentState(finalRes.data)
+                    if (_uiState.value.pendingEngine == null) return@launch
+                }
+                val label = when (target) {
+                    "claude" -> "Claude"
+                    "kiro" -> "Kiro"
+                    "codex" -> "Codex"
+                    else -> "Gemini"
+                }
+                _uiState.update {
+                    it.copy(pendingEngine = null, agentError = "Switch to $label timed out")
+                }
             }
         }
     }
@@ -335,9 +378,8 @@ class AgentSettingsViewModel(
                 emptyMap(),
             )) {
                 is ApiResult.Success -> {
+                    // Service restart completes synchronously and D-Bus pushes `agent` state over SSE.
                     _uiState.update { it.copy(restartingClaude = false, noticeMessage = "Claude agent restarted.") }
-                    delay(1800L)
-                    loadAgentState()
                 }
                 is ApiResult.Error -> {
                     _uiState.update { it.copy(restartingClaude = false, settingsError = "Restart failed: ${res.message}") }
@@ -369,16 +411,13 @@ class AgentSettingsViewModel(
     override fun onCleared() {
         refreshJob?.cancel()
         usageJob?.cancel()
-        switchPollJob?.cancel()
-        staleRepollJob?.cancel()
+        sseJob?.cancel()
+        switchTimeoutJob?.cancel()
         super.onCleared()
     }
 
     companion object {
-        private const val AGENT_POLL_MS = 2_000L
-        private const val AGENT_POLL_MAX_ATTEMPTS = 15
-        private const val STALE_REPOLL_MS = 2_000L
-        private const val STALE_REPOLL_MAX = 20
+        private const val AGENT_SWITCH_TIMEOUT_MS = 30_000L
         private const val USAGE_TIMEOUT_MS = 20_000L
         private const val PULL_USAGE_WAIT_MS = 2_500L
         private const val PULL_USAGE_INITIAL_WAIT_MS = 6_000L

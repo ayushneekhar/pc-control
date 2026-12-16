@@ -104,7 +104,7 @@ fun ServiceDetailScreen(
 
     LifecycleResumeEffect(viewModel) {
         viewModel.loadAll()
-        onPauseOrDispose { }
+        onPauseOrDispose { viewModel.stopStream() }
     }
 
     ServiceDetailScreenContent(

@@ -377,6 +377,7 @@ class ChatViewModel(
                             hasConnectedOnce = true
                         }
                         updatePollingLoop()
+                        updatePendingQueuePollingLoop()
                     }
 
                     is ChatEventStreamItem.Event -> {
@@ -489,6 +490,7 @@ class ChatViewModel(
             is ChatSseEvent.Progress,
             is ChatSseEvent.Delta,
             is ChatSseEvent.PendingInputs,
+            is ChatSseEvent.Queue,
             -> Unit
         }
     }
@@ -508,14 +510,16 @@ class ChatViewModel(
         }
         if (pollJob?.isActive == true) return
         pollJob = viewModelScope.launch {
+            var delayMs = DISCONNECTED_POLL_MS
             while (isActive) {
                 val cur = _uiState.value
                 if (!ChatLogic.shouldPollChat(cur.messages, cur.running, isForeground, sseConnected = cur.sseConnected)) {
                     break
                 }
-                delay(DISCONNECTED_POLL_MS)
+                delay(delayMs)
                 if (!isActive || !isForeground || _uiState.value.sseConnected) break
                 refreshMessages(silent = true, preferDelta = true)
+                delayMs = (delayMs * 2L).coerceAtMost(DISCONNECTED_POLL_MAX_MS)
             }
         }
     }
@@ -1506,7 +1510,9 @@ class ChatViewModel(
 
     private fun updatePendingQueuePollingLoop() {
         val s = _uiState.value
-        val shouldPoll = isForeground && (
+        // While Chat SSE is connected, the server pushes both `pending_inputs` and `queue`
+        // directly from T3 SEP-3415 event streams — only poll as a disconnected fallback.
+        val shouldPoll = isForeground && !s.sseConnected && (
             s.running ||
                 s.pendingRequests.isNotEmpty() ||
                 s.t3QueuedRuns.isNotEmpty() ||
@@ -1522,10 +1528,12 @@ class ChatViewModel(
             while (isActive && isForeground) {
                 delay(PENDING_QUEUE_POLL_MS)
                 val cur = _uiState.value
-                val keepGoing = cur.running ||
-                    cur.pendingRequests.isNotEmpty() ||
-                    cur.t3QueuedRuns.isNotEmpty() ||
-                    cur.queuedIds.isNotEmpty()
+                val keepGoing = !cur.sseConnected && (
+                    cur.running ||
+                        cur.pendingRequests.isNotEmpty() ||
+                        cur.t3QueuedRuns.isNotEmpty() ||
+                        cur.queuedIds.isNotEmpty()
+                    )
                 if (!keepGoing) break
                 refreshPendingRequestsAndQueue()
             }
@@ -1949,6 +1957,7 @@ class ChatViewModel(
 
     companion object {
         private const val DISCONNECTED_POLL_MS = 1_500L
+        private const val DISCONNECTED_POLL_MAX_MS = 6_000L
         private const val PENDING_QUEUE_POLL_MS = 3_500L
         private const val PAUSE_SSE_GRACE_MS = 30_000L
         private const val AGENT_SETTINGS_TTL_MS = 5L * 60L * 1000L

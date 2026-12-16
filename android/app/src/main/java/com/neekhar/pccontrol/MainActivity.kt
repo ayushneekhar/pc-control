@@ -136,6 +136,16 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        (application as? PcControlApp)?.container?.setVoiceForeground(true)
+    }
+
+    override fun onStop() {
+        (application as? PcControlApp)?.container?.setVoiceForeground(false)
+        super.onStop()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)

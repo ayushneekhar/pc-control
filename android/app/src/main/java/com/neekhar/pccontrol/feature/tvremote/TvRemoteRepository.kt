@@ -13,6 +13,7 @@ import java.net.URLEncoder
 sealed interface TvStreamMessage {
     data object Connected : TvStreamMessage
     data class SessionUpdate(val event: TvStreamEvent) : TvStreamMessage
+    data class ProjectorRemoteUpdate(val status: ProjectorRemoteStatusResponse) : TvStreamMessage
     data class ServerError(val message: String) : TvStreamMessage
     data class Reconnecting(val attempt: Int, val error: String?) : TvStreamMessage
 }
@@ -72,6 +73,10 @@ class TvRemoteRepository(
                         "session" -> runCatching {
                             api.json.decodeFromString<TvStreamEvent>(msg.event.data)
                         }.getOrNull()?.let { TvStreamMessage.SessionUpdate(it) }
+
+                        "projector_remote" -> runCatching {
+                            api.json.decodeFromString<ProjectorRemoteStatusResponse>(msg.event.data)
+                        }.getOrNull()?.let { TvStreamMessage.ProjectorRemoteUpdate(it) }
 
                         "error" -> {
                             val err = runCatching {

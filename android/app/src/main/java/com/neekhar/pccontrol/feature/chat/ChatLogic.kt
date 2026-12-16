@@ -674,6 +674,8 @@ object ChatLogic {
                     val ts = (obj["ts"] as? JsonPrimitive)?.longOrNull ?: 0L
                     val pendingInputs = (obj["pendingInputs"] as? JsonArray)
                         ?.let { arr -> PendingInputParser.parseAll(arr.mapNotNull { it as? JsonObject }) }
+                    val queuedRuns = (obj["queuedRuns"] as? JsonArray)
+                        ?.mapNotNull { el -> (el as? JsonObject)?.let { QueuedRunParser.parse(it) } }
                     events.add(
                         ChatSseEvent.Snapshot(
                             engine = engine,
@@ -689,6 +691,7 @@ object ChatLogic {
                             busySince = busySince,
                             backgroundTasks = backgroundTasks,
                             pendingInputs = pendingInputs,
+                            queuedRuns = queuedRuns,
                         )
                     )
                 }
@@ -705,6 +708,18 @@ object ChatLogic {
                         ChatSseEvent.PendingInputs(
                             inputs = inputs,
                             backgroundTasks = bg,
+                            ts = (obj["ts"] as? JsonPrimitive)?.longOrNull ?: 0L,
+                        ),
+                    )
+                }
+
+                "queue" -> {
+                    val items = (obj["items"] as? JsonArray)
+                        ?.mapNotNull { el -> (el as? JsonObject)?.let { QueuedRunParser.parse(it) } }
+                        ?: emptyList()
+                    events.add(
+                        ChatSseEvent.Queue(
+                            items = items,
                             ts = (obj["ts"] as? JsonPrimitive)?.longOrNull ?: 0L,
                         ),
                     )

@@ -230,45 +230,57 @@ class SpaceViewModel(
             repository.streamSpaceJobs()
                 .catch {
                     _uiState.update { state -> state.copy(sseConnected = false) }
+                    reconcileFallbackPolling()
                 }
                 .collect { update ->
                     when (update) {
                         is SpaceJobsStreamUpdate.Connected -> {
                             _uiState.update { state -> state.copy(sseConnected = true) }
+                            cancelFallbackPolling()
                         }
                         is SpaceJobsStreamUpdate.Disconnected -> {
                             _uiState.update { state -> state.copy(sseConnected = false) }
+                            reconcileFallbackPolling()
                         }
                         is SpaceJobsStreamUpdate.Jobs -> {
                             if (!_uiState.value.sseConnected) {
                                 _uiState.update { state -> state.copy(sseConnected = true) }
                             }
+                            cancelFallbackPolling()
                             handleJobsUpdate(update.jobs)
                         }
                     }
                 }
             _uiState.update { state -> state.copy(sseConnected = false) }
+            reconcileFallbackPolling()
         }
-        ensureFallbackPolling()
     }
 
     fun stopStream() {
         sseJob?.cancel()
         sseJob = null
-        fallbackPollJob?.cancel()
-        fallbackPollJob = null
+        cancelFallbackPolling()
         _uiState.update { it.copy(sseConnected = false) }
     }
 
-    private fun ensureFallbackPolling() {
+    private fun cancelFallbackPolling() {
+        fallbackPollJob?.cancel()
+        fallbackPollJob = null
+    }
+
+    private fun reconcileFallbackPolling() {
+        val state = _uiState.value
+        if (state.sseConnected || state.activeJobs.isEmpty()) {
+            cancelFallbackPolling()
+            return
+        }
         if (fallbackPollJob?.isActive == true) return
         fallbackPollJob = viewModelScope.launch {
             while (isActive) {
                 delay(FALLBACK_POLL_MS)
-                val state = _uiState.value
-                if (!state.sseConnected && state.activeJobs.isNotEmpty()) {
-                    loadDrive(forceRefresh = false)
-                }
+                val cur = _uiState.value
+                if (cur.sseConnected || cur.activeJobs.isEmpty()) break
+                loadDrive(forceRefresh = false)
             }
         }
     }

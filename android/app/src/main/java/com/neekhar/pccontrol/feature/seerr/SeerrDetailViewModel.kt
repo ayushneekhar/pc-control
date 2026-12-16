@@ -26,6 +26,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -300,19 +301,18 @@ class SeerrDetailViewModel(
         if (relPaths.isEmpty()) return
         gdrivePollJob?.cancel()
         gdrivePollJob = viewModelScope.launch {
-            while (true) {
-                delay(2_000L)
-                val res = repository.getSpaceJobs()
-                if (res is ApiResult.Success) {
-                    val matching = res.data.jobs.filter { it.isRestore && it.relPath in relPaths }
+            repository.streamSpaceJobs()
+                .catch { /* SSE reconnects automatically */ }
+                .collect { jobs ->
+                    val matching = jobs.filter { it.isRestore && it.relPath in relPaths }
                     _uiState.update { it.copy(gdriveRestoreJobs = matching) }
                     if (matching.none { it.isActive }) {
                         // Restore finished or failed -> refresh Watch detail so Play button activates
                         refreshQuietly()
-                        break
+                        gdrivePollJob?.cancel()
+                        gdrivePollJob = null
                     }
                 }
-            }
         }
     }
 

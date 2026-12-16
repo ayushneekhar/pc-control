@@ -34,7 +34,6 @@ import com.neekhar.pccontrol.core.ui.PcSegmentedControl
 import com.neekhar.pccontrol.core.ui.PcTone
 import com.neekhar.pccontrol.core.ui.PcTwoPaneLayout
 import com.neekhar.pccontrol.core.ui.pcDesktopSegmentedWidth
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.net.URLEncoder
 
@@ -72,8 +71,6 @@ fun SystemScreen(
                         pathOrUrl = "/pc/api/services/$encoded/${action.pathSegment}",
                         bodyJson = "{}",
                     )
-                    delay(1_200L)
-                    servicesViewModel.refresh()
                 } finally {
                     restartingUnits = restartingUnits - unit
                 }
@@ -330,8 +327,6 @@ fun ServicesScreen(
                         pathOrUrl = "/pc/api/services/$encoded/${action.pathSegment}",
                         bodyJson = "{}",
                     )
-                    delay(1_200L)
-                    viewModel.refresh()
                 } finally {
                     restartingUnits = restartingUnits - unit
                 }

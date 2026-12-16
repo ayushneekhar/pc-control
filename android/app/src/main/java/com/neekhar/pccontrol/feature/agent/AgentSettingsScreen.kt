@@ -139,7 +139,7 @@ fun AgentSettingsScreen(
 
     LifecycleResumeEffect(viewModel) {
         viewModel.onScreenResume()
-        onPauseOrDispose {}
+        onPauseOrDispose { viewModel.onScreenPause() }
     }
 
     val statusText = when {

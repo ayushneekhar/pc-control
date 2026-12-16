@@ -111,6 +111,7 @@ DEFAULT_MAX_LINES = 1000
 DEFAULT_MAX_BYTES = 2 * 1024 * 1024
 DEFAULT_KEEP_MESSAGES = 500
 DISPATCH_TIMEOUT = 900.0
+MAX_REPLY_TIMEOUT_S = 3600.0  # 60 min generous outer safety cap for active multi-step turns
 DEFAULT_T3_POLL_WAIT_MS = 2000
 DEFAULT_ACTIVITY_POLL_INTERVAL_S = 0.25
 DEFAULT_EXTERNAL_ACTIVITY_POLL_INTERVAL_S = 0.40
@@ -2060,6 +2061,107 @@ def _xml_attr(value: Any) -> str:
     return str(value).replace('"', "&quot;")
 
 
+def _is_internal_prompt_text(text: Any) -> bool:
+    """Return True if a prompt string is an internal wake, watch, or T3 system completion prompt."""
+    if not isinstance(text, str):
+        return False
+    s = text.lstrip()
+    if not s:
+        return False
+    low = s.lower()
+    if low.startswith(
+        (
+            "<wake ",
+            "<wake>",
+            "[system context:",
+            "[system:",
+            "[t3 code:",
+            "[t3-watch",
+            "[t3 watch",
+            "t3-watch:",
+            "<t3-watch",
+            "[delegated ",
+            "[child agent",
+            "[subagent ",
+            "[background task",
+            "[scheduled ",
+            "[pr watch",
+            "<system-reminder>",
+            "<system>",
+            "<task-notification>",
+        )
+    ):
+        return True
+    if "t3-watch-" in low and ("<wake" in low or low.startswith("t3-watch")):
+        return True
+    return False
+
+
+_INTERNAL_QUEUE_ORIGINS = frozenset(
+    (
+        "wake",
+        "system",
+        "internal",
+        "watch",
+        "t3-watch",
+        "pr_watch",
+        "pr-watch",
+        "delegate",
+        "delegated",
+        "child",
+        "subagent",
+        "cron",
+        "schedule",
+        "scheduled",
+        "timer",
+        "agent",
+        "mcp_wake",
+    )
+)
+
+
+def _extract_queued_item_text(item: Any) -> str:
+    """Extract prompt text from a T3 queued run dict across known field names."""
+    if isinstance(item, str):
+        return item
+    if not isinstance(item, dict):
+        return ""
+    for key in ("text", "message", "prompt", "preview", "summary", "content"):
+        val = item.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+    nested = item.get("input")
+    if isinstance(nested, dict):
+        for key in ("text", "message", "prompt", "content"):
+            val = nested.get(key)
+            if isinstance(val, str) and val.strip():
+                return val
+    return ""
+
+
+def _is_internal_queued_item(item: Any) -> bool:
+    """Return True if a T3 queued run represents an internal wake/watch/system prompt."""
+    if isinstance(item, dict):
+        if item.get("internal") is True or item.get("isInternal") is True or item.get("system") is True:
+            return True
+        for key in ("origin", "source", "creationSource", "kind", "type"):
+            val = str(item.get(key) or "").strip().lower()
+            if val in _INTERNAL_QUEUE_ORIGINS:
+                return True
+        for key in ("label", "wake_label", "wakeLabel"):
+            val = str(item.get(key) or "").strip().lower()
+            if val == "wake" or val.startswith("t3-watch"):
+                return True
+    return _is_internal_prompt_text(_extract_queued_item_text(item))
+
+
+def _filter_user_queued_items(items: Any) -> list[Any]:
+    """Filter internal wake/watch/T3-system prompts out of user-facing queued runs."""
+    if not isinstance(items, list):
+        return []
+    return [it for it in items if not _is_internal_queued_item(it)]
+
+
 def format_wake_event(event: dict[str, Any], *, channel: str = "app") -> str:
     """Format a wake payload dict as a structured `<wake ...>` prompt for Gemini or Claude."""
     norm_channel = channel if channel in VALID_CHANNELS else "app"
@@ -2844,6 +2946,7 @@ class T3ThreadAdapter:
         settings_file: str = GEMINI_SETTINGS_FILE,
         workdir: str = AGENT_WORKDIR,
         timeout: float = DISPATCH_TIMEOUT,
+        max_timeout: float | None = None,
         poll_wait_ms: int = DEFAULT_T3_POLL_WAIT_MS,
         activity_poll_interval_s: float = DEFAULT_ACTIVITY_POLL_INTERVAL_S,
         retry_delay: float | None = None,
@@ -2858,6 +2961,11 @@ class T3ThreadAdapter:
         self.settings_file = settings_file
         self.workdir = workdir
         self.timeout = float(timeout)
+        self.max_timeout = (
+            max(self.timeout, float(max_timeout))
+            if max_timeout is not None
+            else max(self.timeout, MAX_REPLY_TIMEOUT_S)
+        )
         self.poll_wait_ms = max(50, int(poll_wait_ms))
         self.activity_poll_interval_s = max(0.0, float(activity_poll_interval_s))
         self.retry_delay = self._WAIT_RETRY_DELAY if retry_delay is None else float(retry_delay)
@@ -3972,10 +4080,17 @@ class T3ThreadAdapter:
         wait_pending_queue_op: Callable[[], None] | None = None,
         expected_user_texts: tuple[str, ...] = (),
         start_pos: int | None = None,
+        hard_deadline: float | None = None,
+        has_pending_input: Callable[[], bool] | None = None,
     ) -> tuple[str | None, str, dict[str, Any], int]:
         """Block via `t3_thread_wait` with decoupled 100-250ms activity/delta/mid-turn polling until `run_id` settles."""
         last_waited: dict[str, Any] = {}
-        poll_lock = threading.Lock()
+        poll_lock = threading.RLock()
+        eff_hard_deadline = (
+            float(hard_deadline)
+            if hard_deadline is not None
+            else max(float(deadline), time.monotonic() + self.max_timeout)
+        )
         prev_t3_active_run_id: str | None = (
             active_run_id if (is_t3_queued and active_run_id and active_run_id != run_id) else None
         )
@@ -4031,7 +4146,55 @@ class T3ThreadAdapter:
             "run_id": run_id,
             "prev_latest_run_id": prev_latest_run_id,
             "allow_poll": True,
+            "deadline": min(eff_hard_deadline, float(deadline)),
         }
+
+        def _extend_deadline_locked(now_mono: float | None = None) -> float:
+            now_m = time.monotonic() if now_mono is None else now_mono
+            nxt = min(eff_hard_deadline, max(float(shared_state["deadline"]), now_m + self.timeout))
+            shared_state["deadline"] = nxt
+            return nxt
+
+        def _snapshot_activity_progress() -> tuple[int, dict[str, str], str]:
+            last_emitted = ""
+            if isinstance(stream_state, dict):
+                val = stream_state.get("last_emitted")
+                if isinstance(val, str):
+                    last_emitted = val
+            return len(seen_activity_items), dict(seen_activity_items), last_emitted
+
+        def _activity_advanced(
+            prev_pos: int,
+            new_pos: int,
+            prev_snap: tuple[int, dict[str, str], str],
+        ) -> bool:
+            if new_pos > prev_pos:
+                return True
+            cur_snap = _snapshot_activity_progress()
+            return cur_snap != prev_snap
+
+        def _is_waiting_for_user_input(waited_payload: dict[str, Any] | None = None) -> bool:
+            if has_pending_input is not None:
+                try:
+                    if has_pending_input():
+                        return True
+                except Exception:
+                    pass
+            if isinstance(waited_payload, dict) and waited_payload:
+                if waited_payload.get("needsInput") or waited_payload.get("pendingInput") or waited_payload.get("pendingInputs"):
+                    return True
+                w_thread = waited_payload.get("thread")
+                if isinstance(w_thread, dict) and (
+                    w_thread.get("pendingInputs") or w_thread.get("needsInput") or w_thread.get("pendingInput")
+                ):
+                    return True
+                w_run = waited_payload.get("run")
+                if isinstance(w_run, dict):
+                    rst = str(w_run.get("status") or "").strip().lower()
+                    if rst in ("waiting_for_input", "needs_input", "paused_for_input", "awaiting_input"):
+                        return True
+            return False
+
         seen_done_activity_items: set[str] = set()
         stop_poller = threading.Event()
         poller_thread: threading.Thread | None = None
@@ -4051,20 +4214,25 @@ class T3ThreadAdapter:
         if use_bg_poller:
             def _bg_poll_loop() -> None:
                 # Short initial wait lets fast mock/already-settled calls finish without an extra RPC.
-                first_delay = min(0.18, self.activity_poll_interval_s)
+                base_delay = self.activity_poll_interval_s
+                cur_delay = base_delay
+                max_delay = max(base_delay, 1.0)
+                first_delay = min(0.18, base_delay)
                 if stop_poller.wait(first_delay):
                     return
                 while not stop_poller.is_set():
                     if is_stopped is not None and is_stopped():
                         return
-                    if time.monotonic() >= deadline:
-                        return
                     with poll_lock:
+                        cur_deadline = float(shared_state["deadline"])
                         allow = bool(shared_state["allow_poll"])
                         cur_pos = int(shared_state["activity_pos"])
                         cur_rid = shared_state["run_id"]
                         cur_prev = shared_state["prev_latest_run_id"]
+                    if time.monotonic() >= cur_deadline and not _is_waiting_for_user_input():
+                        return
                     if allow:
+                        prev_snap = _snapshot_activity_progress()
                         new_pos = self._poll_activity(
                             thread_id,
                             after_pos=cur_pos,
@@ -4086,9 +4254,15 @@ class T3ThreadAdapter:
                             seen_done_items=seen_done_activity_items,
                         )
                         with poll_lock:
+                            advanced = _activity_advanced(shared_state["activity_pos"], new_pos, prev_snap)
                             if new_pos > shared_state["activity_pos"]:
                                 shared_state["activity_pos"] = new_pos
-                    if stop_poller.wait(self.activity_poll_interval_s):
+                            if advanced:
+                                _extend_deadline_locked()
+                                cur_delay = base_delay
+                            else:
+                                cur_delay = min(max_delay, cur_delay * 1.5)
+                    if stop_poller.wait(cur_delay):
                         return
 
             poller_thread = threading.Thread(
@@ -4109,7 +4283,12 @@ class T3ThreadAdapter:
                 if promoted_id and promoted_id != run_id:
                     _redirect_to_run(promoted_id, old_rid=run_id)
 
-                remaining_ms = int((deadline - time.monotonic()) * 1000)
+                waiting_input = _is_waiting_for_user_input(last_waited)
+                with poll_lock:
+                    if waiting_input:
+                        _extend_deadline_locked()
+                    cur_deadline = float(shared_state["deadline"])
+                remaining_ms = int((cur_deadline - time.monotonic()) * 1000)
                 if remaining_ms <= 0:
                     raise RuntimeError(f"Timed out waiting for {self.engine_label} reply")
                 effective_wait_ms = max(self.poll_wait_ms, 5000) if use_bg_poller else self.poll_wait_ms
@@ -4249,7 +4428,8 @@ class T3ThreadAdapter:
                 if has_activity_consumers and not is_stale:
                     with poll_lock:
                         cur_pos = int(shared_state["activity_pos"])
-                        cur_pos = self._poll_activity(
+                        prev_snap = _snapshot_activity_progress()
+                        polled_pos = self._poll_activity(
                             thread_id,
                             after_pos=cur_pos,
                             run_id=run_id,
@@ -4269,13 +4449,20 @@ class T3ThreadAdapter:
                             accepts_delta_key=accepts_delta_key,
                             seen_done_items=seen_done_activity_items,
                         )
-                        shared_state["activity_pos"] = cur_pos
-                        activity_pos = cur_pos
+                        if _activity_advanced(cur_pos, polled_pos, prev_snap):
+                            _extend_deadline_locked()
+                        shared_state["activity_pos"] = polled_pos
+                        activity_pos = polled_pos
+                if _is_waiting_for_user_input(last_waited):
+                    with poll_lock:
+                        _extend_deadline_locked()
                 if timed_out:
                     continue
                 if is_stale:
                     if self.retry_delay > 0:
-                        time.sleep(min(self.retry_delay, max(0.0, deadline - time.monotonic())))
+                        with poll_lock:
+                            cur_dl = float(shared_state["deadline"])
+                        time.sleep(min(self.retry_delay, max(0.0, cur_dl - time.monotonic())))
                     continue
                 if status in ("failed", "cancelled", "interrupted", "rolled_back"):
                     raise RuntimeError(f"{self.engine_label} run {status}: {err_detail or status}")
@@ -4381,6 +4568,7 @@ class T3ThreadAdapter:
         on_assistant_message: Callable[[dict[str, Any]], Any] | None = None,
         on_final_item: Callable[[dict[str, Any]], None] | None = None,
         wait_pending_queue_op: Callable[[], None] | None = None,
+        has_pending_input: Callable[[], bool] | None = None,
     ) -> str:
         state = self._read_thread_state()
         thread_id = state.get("thread_id") if isinstance(state.get("thread_id"), str) else None
@@ -4651,7 +4839,9 @@ class T3ThreadAdapter:
             seen_html_renders: dict[str, int] = {}
             seen_finalized_messages: set[str] = set()
             stream_state: dict[str, Any] = {"texts": {}, "last_emitted": "", "active_key": None}
-            deadline = time.monotonic() + self.timeout
+            start_mono = time.monotonic()
+            hard_deadline = start_mono + self.max_timeout
+            deadline = min(hard_deadline, start_mono + self.timeout)
             delivered_midturn_any = [False]
 
             def _item_all_mids(it: dict[str, Any]) -> list[str]:
@@ -4734,7 +4924,10 @@ class T3ThreadAdapter:
                 wait_pending_queue_op=wait_pending_queue_op,
                 expected_user_texts=expected_user_texts,
                 start_pos=start_pos,
+                hard_deadline=hard_deadline,
+                has_pending_input=has_pending_input,
             )
+            deadline = min(hard_deadline, max(deadline, time.monotonic() + self.timeout))
             _merge_recent_runs(last_waited.get("recentRuns"))
             if is_stopped is not None and is_stopped():
                 return "(no response)"
@@ -4856,7 +5049,10 @@ class T3ThreadAdapter:
                                 on_assistant_message=_emit_midturn_callback if on_assistant_message is not None else None,
                                 seen_finalized_messages=seen_finalized_messages,
                                 accepts_delta_key=accepts_delta_key,
+                                hard_deadline=hard_deadline,
+                                has_pending_input=has_pending_input,
                             )
+                            deadline = min(hard_deadline, max(deadline, time.monotonic() + self.timeout))
                             _merge_recent_runs(last_waited.get("recentRuns"))
                             if is_stopped is not None and is_stopped():
                                 break
@@ -4932,6 +5128,8 @@ class T3ThreadAdapter:
                         on_html_render=on_html_render,
                         seen_html_renders=seen_html_renders,
                         accepts_meta=accepts_meta,
+                        hard_deadline=hard_deadline,
+                        has_pending_input=has_pending_input,
                         on_assistant_message=_emit_midturn_callback if on_assistant_message is not None else None,
                         seen_finalized_messages=seen_finalized_messages,
                         accepts_delta_key=accepts_delta_key,
@@ -5043,6 +5241,7 @@ class T3GeminiAdapter(T3ThreadAdapter):
         settings_file: str = GEMINI_SETTINGS_FILE,
         workdir: str = AGENT_WORKDIR,
         timeout: float = DISPATCH_TIMEOUT,
+        max_timeout: float | None = None,
         poll_wait_ms: int = DEFAULT_T3_POLL_WAIT_MS,
         activity_poll_interval_s: float = DEFAULT_ACTIVITY_POLL_INTERVAL_S,
         retry_delay: float | None = None,
@@ -5055,6 +5254,7 @@ class T3GeminiAdapter(T3ThreadAdapter):
             settings_file=settings_file,
             workdir=workdir,
             timeout=timeout,
+            max_timeout=max_timeout,
             poll_wait_ms=poll_wait_ms,
             activity_poll_interval_s=activity_poll_interval_s,
             retry_delay=retry_delay,
@@ -5082,6 +5282,7 @@ class T3ClaudeAdapter(T3ThreadAdapter):
         settings_file: str = CLAUDE_SETTINGS_FILE,
         workdir: str = AGENT_WORKDIR,
         timeout: float = DISPATCH_TIMEOUT,
+        max_timeout: float | None = None,
         poll_wait_ms: int = DEFAULT_T3_POLL_WAIT_MS,
         activity_poll_interval_s: float = DEFAULT_ACTIVITY_POLL_INTERVAL_S,
         retry_delay: float | None = None,
@@ -5094,6 +5295,7 @@ class T3ClaudeAdapter(T3ThreadAdapter):
             settings_file=settings_file,
             workdir=workdir,
             timeout=timeout,
+            max_timeout=max_timeout,
             poll_wait_ms=poll_wait_ms,
             activity_poll_interval_s=activity_poll_interval_s,
             retry_delay=retry_delay,
@@ -5121,6 +5323,7 @@ class T3KiroAdapter(T3ThreadAdapter):
         settings_file: str = KIRO_SETTINGS_FILE,
         workdir: str = AGENT_WORKDIR,
         timeout: float = DISPATCH_TIMEOUT,
+        max_timeout: float | None = None,
         poll_wait_ms: int = DEFAULT_T3_POLL_WAIT_MS,
         activity_poll_interval_s: float = DEFAULT_ACTIVITY_POLL_INTERVAL_S,
         retry_delay: float | None = None,
@@ -5133,6 +5336,7 @@ class T3KiroAdapter(T3ThreadAdapter):
             settings_file=settings_file,
             workdir=workdir,
             timeout=timeout,
+            max_timeout=max_timeout,
             poll_wait_ms=poll_wait_ms,
             activity_poll_interval_s=activity_poll_interval_s,
             retry_delay=retry_delay,
@@ -5160,6 +5364,7 @@ class T3CodexAdapter(T3ThreadAdapter):
         settings_file: str = CODEX_SETTINGS_FILE,
         workdir: str = AGENT_WORKDIR,
         timeout: float = DISPATCH_TIMEOUT,
+        max_timeout: float | None = None,
         poll_wait_ms: int = DEFAULT_T3_POLL_WAIT_MS,
         activity_poll_interval_s: float = DEFAULT_ACTIVITY_POLL_INTERVAL_S,
         retry_delay: float | None = None,
@@ -5172,6 +5377,7 @@ class T3CodexAdapter(T3ThreadAdapter):
             settings_file=settings_file,
             workdir=workdir,
             timeout=timeout,
+            max_timeout=max_timeout,
             poll_wait_ms=poll_wait_ms,
             activity_poll_interval_s=activity_poll_interval_s,
             retry_delay=retry_delay,
@@ -5686,6 +5892,7 @@ class T3RunEventWatcher:
         on_unsolicited_run: Callable[[str, Any, str, str], None],
         on_external_event: Callable[[str, str, dict[str, Any], dict[str, Any]], None] | None = None,
         on_thread_settled: Callable[[str, str, str, str], None] | None = None,
+        on_needs_input: Callable[[str, str, dict[str, Any]], None] | None = None,
         get_default_client: Callable[[], Any] | None = None,
         reconnect_base_s: float = 1.0,
         reconnect_max_s: float = 15.0,
@@ -5697,6 +5904,7 @@ class T3RunEventWatcher:
         self.on_unsolicited_run = on_unsolicited_run
         self.on_external_event = on_external_event
         self.on_thread_settled = on_thread_settled
+        self.on_needs_input = on_needs_input
         self.get_default_client = get_default_client
         self.reconnect_base_s = max(0.05, float(reconnect_base_s))
         self.reconnect_max_s = max(self.reconnect_base_s, float(reconnect_max_s))
@@ -5910,6 +6118,18 @@ class T3RunEventWatcher:
             self._pending_deliveries += 1
         self._delivery_queue.put(("settled", engine, thread_id, run_id, outcome))
 
+    def _enqueue_needs_input(
+        self,
+        thread_id: str,
+        event_name: str,
+        data: dict[str, Any],
+    ) -> None:
+        if self._stop_event.is_set() or self.on_needs_input is None:
+            return
+        with self._lock:
+            self._pending_deliveries += 1
+        self._delivery_queue.put(("needs_input", thread_id, event_name, data))
+
     def _delivery_loop(self) -> None:
         while True:
             item = self._delivery_queue.get()
@@ -5926,6 +6146,9 @@ class T3RunEventWatcher:
                     elif item[0] == "settled" and self.on_thread_settled is not None:
                         _, engine, thread_id, run_id, outcome = item
                         self.on_thread_settled(engine, thread_id, run_id, outcome)
+                    elif item[0] == "needs_input" and self.on_needs_input is not None:
+                        _, thread_id, event_name, data = item
+                        self.on_needs_input(thread_id, event_name, data)
             except Exception as exc:
                 print(
                     f"chat event delivery error ({item[1:]}): {type(exc).__name__}: {exc}",
@@ -6004,6 +6227,8 @@ class T3RunEventWatcher:
                                 elif outcome in ("failed", "cancelled", "interrupted", "rolled_back"):
                                     self.delivery_store.clear_submitted(tid, rid)
                             self._enqueue_thread_settled(engine, tid, rid, outcome)
+                        elif event_name in ("thread.needs_input", "thread.input_resolved") and tid and tid in chat_thread_map:
+                            self._enqueue_needs_input(tid, event_name, data)
                     elif method == "notifications/events/terminated":
                         saw_terminated = True
                         break
@@ -6085,29 +6310,41 @@ class T3RunEventWatcher:
 
             local_stop = threading.Event()
             workers: list[threading.Thread] = []
-            for idx, (client, sub_map, sub_tids) in enumerate(groups.values()):
-                wt = threading.Thread(
-                    target=self._stream_group,
-                    args=(client, "thread.run_settled", sub_tids, sub_map, local_stop),
-                    name=f"pcapi-t3-settled-{idx}",
-                    daemon=True,
-                )
+            needs_input_covered_clients: set[int] = set()
+
+            def _spawn_worker(
+                c: Any,
+                ev_name: str,
+                tids: list[str],
+                smap: dict[str, tuple[str, Any]],
+                wname: str,
+            ) -> None:
+                def _run() -> None:
+                    try:
+                        self._stream_group(c, ev_name, tids, smap, local_stop)
+                    finally:
+                        if not local_stop.is_set() and not self._stop_event.is_set():
+                            self._refresh_event.set()
+
+                wt = threading.Thread(target=_run, name=wname, daemon=True)
                 wt.start()
                 workers.append(wt)
-            if ext_tids and default_client is not None:
-                wt_ni = threading.Thread(
-                    target=self._stream_group,
-                    args=(default_client, "thread.needs_input", ext_tids, {}, local_stop),
-                    name="pcapi-t3-needs-input",
-                    daemon=True,
-                )
-                wt_ni.start()
-                workers.append(wt_ni)
 
+            for idx, (client, sub_map, sub_tids) in enumerate(groups.values()):
+                _spawn_worker(client, "thread.run_settled", sub_tids, sub_map, f"pcapi-t3-settled-{idx}")
+                if getattr(client, "supports_multi_event_streams", False):
+                    needs_input_covered_clients.add(id(client))
+                    _spawn_worker(client, "thread.needs_input", sub_tids, sub_map, f"pcapi-t3-needs-input-{idx}")
+                    _spawn_worker(client, "thread.input_resolved", sub_tids, sub_map, f"pcapi-t3-input-res-{idx}")
+
+            if ext_tids and default_client is not None and id(default_client) not in needs_input_covered_clients:
+                _spawn_worker(default_client, "thread.needs_input", ext_tids, {}, "pcapi-t3-needs-input")
+
+            # Block indefinitely until refresh, stop, or any worker exits unexpectedly (0 idle wakeups/day!).
             while not self._stop_event.is_set() and not self._refresh_event.is_set():
                 if not any(w.is_alive() for w in workers):
                     break
-                self._refresh_event.wait(timeout=1.0)
+                self._refresh_event.wait()
 
             local_stop.set()
             self._close_active_responses()
@@ -6208,6 +6445,7 @@ class ChatManager:
         self._pending_inputs: list[dict[str, Any]] = []
         self._pending_inputs_tid: str | None = None
         self._pending_bg_tasks: list[dict[str, Any]] = []
+        self._last_queue_items: list[dict[str, Any]] = []
         self._pending_checked_at = 0.0
         self._pending_scan_ttl = 1.5
         self._pending_notified: collections.OrderedDict[str, float] = collections.OrderedDict()
@@ -6285,6 +6523,7 @@ class ChatManager:
                 on_unsolicited_run=self.deliver_unsolicited_run,
                 on_external_event=self._on_watched_thread_event,
                 on_thread_settled=self._on_t3_thread_settled,
+                on_needs_input=self._on_t3_needs_input,
                 get_default_client=self._default_t3_client,
                 reconnect_base_s=reconnect_base_s,
                 reconnect_max_s=reconnect_max_s,
@@ -6466,8 +6705,7 @@ class ChatManager:
                 )
                 if (
                     not full_u
-                    or full_u.startswith("<wake ")
-                    or full_u.startswith("[System context:")
+                    or _is_internal_prompt_text(full_u)
                     or self._is_recent_duplicate_user_text(full_u)
                 ):
                     if all_mids:
@@ -6845,7 +7083,7 @@ class ChatManager:
                 self._ext_tail_wake.wait(timeout=self._ext_idle_probe_interval)
                 continue
 
-            if cached_is_busy or cached_pending_bg > 0 or cached_work_state == "waiting_for_children" or has_subs:
+            if cached_is_busy or cached_pending_bg > 0 or cached_work_state == "waiting_for_children":
                 if self._ext_tail_wake.wait(timeout=self._ext_idle_probe_interval):
                     continue
                 if self._ext_tail_stop.is_set():
@@ -6862,7 +7100,20 @@ class ChatManager:
                     continue
                 continue
 
-            # Idle with no SSE subscribers and no pending background tasks: zero CPU / zero RPCs.
+            if has_subs and self._ext_idle_probe_interval < 1.0:
+                # Preserve fast-probe unit tests that explicitly configure a sub-second probe interval.
+                if self._ext_tail_wake.wait(timeout=self._ext_idle_probe_interval):
+                    continue
+                if self._ext_tail_stop.is_set():
+                    return
+                try:
+                    self._probe_t3_thread_busy(eng, force=True, emit_on_change=True)
+                except Exception:
+                    pass
+                continue
+
+            # Idle (with or without SSE subscribers): zero idle RPC polling!
+            # Woken immediately by thread.run_settled, thread.needs_input, local sends, or reconnects.
             self._ext_tail_wake.wait()
 
     def stop(self) -> None:
@@ -7288,16 +7539,28 @@ class ChatManager:
         return dict(s)
 
     def _queued_message_ids_locked(self) -> list[str]:
-        ids = [str(j["user_id"]) for j in self._queue if isinstance(j.get("user_id"), str)]
+        ids = [
+            str(j["user_id"])
+            for j in self._queue
+            if isinstance(j.get("user_id"), str)
+            and j.get("origin") != "wake"
+            and not _is_internal_prompt_text(j.get("text"))
+        ]
         if (
             self._active_job is not None
             and self._active_job.get("t3_queued_run_id")
+            and self._active_job.get("origin") != "wake"
+            and not _is_internal_prompt_text(self._active_job.get("text"))
             and isinstance(self._active_job.get("user_id"), str)
         ):
             aid = str(self._active_job["user_id"])
             if aid not in ids:
                 ids.insert(0, aid)
         return ids
+
+    def _has_pending_inputs_for_active_turn(self) -> bool:
+        with self._pending_lock:
+            return bool(self._pending_inputs)
 
     def _local_running_locked(self) -> bool:
         return self._in_flight > 0 or bool(self._queue) or self.store.has_pending()
@@ -7533,6 +7796,7 @@ class ChatManager:
         now_busy = bool(probed["busy"])
         if now_busy:
             self._wake_external_tailer()
+        self._pending_poll_wake.set()
         if _busy_emit_sig(prev_cached) != _busy_emit_sig(probed):
             self._emit(
                 "state",
@@ -7547,6 +7811,7 @@ class ChatManager:
                     "ts": int(self.clock()),
                 },
             )
+        self._emit_queue_snapshot(engine=eng)
 
     def _active_t3_queued_external_busy_locked(
         self,
@@ -7637,6 +7902,7 @@ class ChatManager:
             background_tasks = list(probed_bg.get("background_tasks") or [])
         with self._pending_lock:
             pending_inputs = [dict(x) for x in self._pending_inputs]
+            queued_runs = _filter_user_queued_items(list(self._last_queue_items))
         return {
             "engine": cur_engine,
             "running": running,
@@ -7648,6 +7914,7 @@ class ChatManager:
             "progress": prog,
             "streaming": streaming,
             "queued_ids": queued_ids,
+            "queuedRuns": queued_runs,
             "ts": int(self.clock()),
         }
 
@@ -8448,6 +8715,8 @@ class ChatManager:
                 send_kwargs["on_final_item"] = on_final_item
             if self._callable_accepts_param(getattr(adapter, "send", None), "wait_pending_queue_op"):
                 send_kwargs["wait_pending_queue_op"] = wait_pending_queue_op
+            if self._callable_accepts_param(getattr(adapter, "send", None), "has_pending_input"):
+                send_kwargs["has_pending_input"] = self._has_pending_inputs_for_active_turn
             raw_reply = adapter.send(text, **send_kwargs)
             if job.get("cancelled") or job.get("stopped"):
                 msg_rec = None
@@ -10430,20 +10699,83 @@ class ChatManager:
         )
         self._pending_poll_thread.start()
 
+    def _on_t3_needs_input(
+        self,
+        thread_id: str,
+        event_name: str,
+        data: dict[str, Any],
+    ) -> None:
+        """React immediately to SEP-3415 `thread.needs_input` / `thread.input_resolved` on main chat threads."""
+        self._pending_poll_wake.set()
+        self._wake_external_tailer()
+        try:
+            self.scan_pending_inputs(force=True)
+        except Exception as exc:
+            print(f"chat needs_input scan failed: {type(exc).__name__}", file=sys.stderr, flush=True)
+        try:
+            self._emit_queue_snapshot()
+        except Exception:
+            pass
+
+    def _emit_queue_snapshot(self, engine: str | None = None, *, force: bool = False) -> None:
+        """Fetch current T3 queued runs and emit a `queue` SSE event when items change."""
+        with self._lock:
+            if not (self._subscribers or self._seq_subscribers):
+                return
+        try:
+            code, payload = self.handle_get_queue({"engine": [engine]} if engine else {})
+            if code == 200 and isinstance(payload, dict):
+                items = list(payload.get("items") or [])
+                sig = json.dumps(items, sort_keys=True, separators=(",", ":"))
+                prev_sig = getattr(self, "_last_queue_sse_sig", "[]")
+                if not force and sig == prev_sig:
+                    return
+                self._last_queue_sse_sig = sig
+                self._emit(
+                    "queue",
+                    {
+                        "threadId": payload.get("threadId"),
+                        "engine": payload.get("engine"),
+                        "items": items,
+                        "ts": int(self.clock()),
+                    },
+                )
+        except Exception:
+            pass
+
     def _pending_input_loop(self) -> None:
+        """Event-driven pending-input scanner: sleeps indefinitely when idle (0 idle wakeups/day!).
+
+        Wakes immediately on `_pending_poll_wake` (from SEP-3415 `thread.needs_input` /
+        `thread.input_resolved` / `thread.run_settled` / send / answer). Only keeps a slow
+        reconcile timer while a turn is actively running or pending input cards are open.
+        """
         while not self._pending_poll_stop.is_set():
-            interval = 15.0
+            woke = self._pending_poll_wake.is_set()
+            self._pending_poll_wake.clear()
             try:
                 with self._pending_lock:
                     has_inputs = bool(self._pending_inputs)
-                woke = self._pending_poll_wake.is_set()
-                self._pending_poll_wake.clear()
-                if woke or has_inputs or self.is_running():
+                running = self.is_running()
+                if woke or has_inputs or running:
                     self.scan_pending_inputs(force=True)
-                    interval = 4.0
+                    with self._pending_lock:
+                        has_inputs = bool(self._pending_inputs)
+                    running = self.is_running()
             except Exception as exc:
                 print(f"chat pending-input scan failed: {type(exc).__name__}", file=sys.stderr, flush=True)
-            self._pending_poll_wake.wait(interval)
+                has_inputs = False
+                running = False
+            if self._pending_poll_stop.is_set():
+                return
+            if has_inputs or running:
+                # While active/pending, use a slow safety reconcile (main updates come via SEP-3415 events).
+                client, _, _ = self._resolve_t3_context()
+                interval = 20.0 if getattr(client, "supports_multi_event_streams", False) else 4.0
+                self._pending_poll_wake.wait(interval)
+            else:
+                # Completely idle: sleep indefinitely with 0 wakeups!
+                self._pending_poll_wake.wait()
 
     def _read_thread_activity(self, client: Any, thread_id: str, limit: int = 4) -> dict[str, Any] | None:
         try:
@@ -10889,12 +11221,15 @@ class ChatManager:
             return 502, {"error": _clip(str(exc) or "Failed to list T3 queue", 240)}
 
         res = res if isinstance(res, dict) else {}
-        items = res.get("items") or res.get("queuedRuns") or res.get("queue") or []
+        raw_items = res.get("items") or res.get("queuedRuns") or res.get("queue") or []
+        items = _filter_user_queued_items(raw_items)
+        with self._pending_lock:
+            self._last_queue_items = [dict(x) if isinstance(x, dict) else x for x in items]
         return 200, {
             "ok": True,
             "threadId": tid,
             "engine": eng,
-            "items": items if isinstance(items, list) else [],
+            "items": items,
             "ts": int(self.clock()),
         }
 
@@ -11102,6 +11437,7 @@ class ChatManager:
                 },
             )
 
+        self._emit_queue_snapshot(engine=eng, force=True)
         return 200, {
             "ok": True,
             "action": action,

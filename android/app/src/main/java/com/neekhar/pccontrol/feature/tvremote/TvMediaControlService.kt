@@ -49,6 +49,9 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -61,6 +64,39 @@ internal data class TvMediaViewModelPush(
     val selectedDeviceName: String?,
     val elapsedRealtimeMs: Long,
 )
+
+data class TvSessionFcmTransition(
+    val state: String,
+    val sessionId: String? = null,
+    val deviceName: String? = null,
+    val itemId: String? = null,
+    val title: String? = null,
+    val subtitle: String? = null,
+    val seriesName: String? = null,
+    val positionMs: Long? = null,
+    val durationMs: Long? = null,
+    val playbackRate: Float? = null,
+    val tsMs: Long? = null,
+) {
+    companion object {
+        fun fromFcmData(data: Map<String, String>): TvSessionFcmTransition? {
+            val state = data["state"]?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+            return TvSessionFcmTransition(
+                state = state,
+                sessionId = data["session_id"]?.trim()?.takeIf { it.isNotEmpty() },
+                deviceName = data["device_name"]?.trim()?.takeIf { it.isNotEmpty() },
+                itemId = data["item_id"]?.trim()?.takeIf { it.isNotEmpty() },
+                title = data["title"]?.trim()?.takeIf { it.isNotEmpty() },
+                subtitle = data["subtitle"]?.trim()?.takeIf { it.isNotEmpty() },
+                seriesName = data["series_name"]?.trim()?.takeIf { it.isNotEmpty() },
+                positionMs = data["position_ms"]?.toLongOrNull(),
+                durationMs = data["duration_ms"]?.toLongOrNull(),
+                playbackRate = data["playback_rate"]?.toFloatOrNull(),
+                tsMs = data["ts_ms"]?.toLongOrNull(),
+            )
+        }
+    }
+}
 
 /**
  * Coordinates [TvMediaControlService] lifecycle and bidirectional session sync between
@@ -102,6 +138,9 @@ object TvMediaControlController {
     var localWatchActive: Boolean = false
         private set
 
+    private val _viewModelStreamActive = MutableStateFlow(false)
+    internal val viewModelStreamActiveFlow: StateFlow<Boolean> = _viewModelStreamActive.asStateFlow()
+
     @Volatile
     internal var viewModelStreamActive: Boolean = false
         private set
@@ -123,6 +162,9 @@ object TvMediaControlController {
 
     private val _viewModelPushes = MutableStateFlow<TvMediaViewModelPush?>(null)
     internal val viewModelPushes: StateFlow<TvMediaViewModelPush?> = _viewModelPushes.asStateFlow()
+
+    private val _fcmTransitions = MutableSharedFlow<TvSessionFcmTransition>(extraBufferCapacity = 8)
+    internal val fcmTransitions: SharedFlow<TvSessionFcmTransition> = _fcmTransitions.asSharedFlow()
 
     private val _serviceSessionUpdates = MutableSharedFlow<TvSessionResponse>(extraBufferCapacity = 8)
     val serviceSessionUpdates: SharedFlow<TvSessionResponse> = _serviceSessionUpdates.asSharedFlow()
@@ -163,6 +205,51 @@ object TvMediaControlController {
 
     fun setViewModelStreamActive(active: Boolean) {
         viewModelStreamActive = active
+        _viewModelStreamActive.value = active
+    }
+
+    /**
+     * Handles a discrete server-pushed FCM `kind="tv_session"` transition (play/pause/item/stop)
+     * so [TvMediaControlService] updates or tears down its `MediaSession` while the screen is off
+     * without running any periodic polling or acquiring periodic WakeLocks.
+     */
+    fun onFcmTransition(ctx: Context, data: Map<String, String>) {
+        val transition = TvSessionFcmTransition.fromFcmData(data) ?: return
+        if (localWatchActive) {
+            if (running) stopServiceOnly(ctx)
+            return
+        }
+        transition.sessionId?.let { targetSessionId = it }
+        transition.deviceName?.let { targetDeviceName = it }
+
+        if (transition.state == "stopped") {
+            clearDismissed()
+            if (running) {
+                _fcmTransitions.tryEmit(transition)
+                stopServiceOnly(ctx)
+            }
+            return
+        }
+
+        if (transition.state == "playing" || transition.state == "paused") {
+            val itemKey = transition.itemId ?: transition.title
+            val dismissed = dismissedItemKey
+            if (dismissed != null && itemKey != null && dismissed == itemKey) {
+                return
+            }
+            if (dismissed != null && itemKey != null && dismissed != itemKey) {
+                dismissedItemKey = null
+            }
+            _fcmTransitions.tryEmit(transition)
+            if (!running) {
+                startServiceInternal(
+                    ctx = ctx,
+                    awaitingStart = false,
+                    sessionId = transition.sessionId ?: targetSessionId,
+                    deviceName = transition.deviceName ?: targetDeviceName,
+                )
+            }
+        }
     }
 
     /**
@@ -341,12 +428,17 @@ class TvMediaControlService : Service() {
     private var pollPendingWakeLock: Boolean = false
 
     private var vmCollectJob: Job? = null
-    private var pollJob: Job? = null
+    private var fcmCollectJob: Job? = null
+    private var streamCoordinatorJob: Job? = null
+    private var sseStreamJob: Job? = null
+    private var awaitingTimeoutJob: Job? = null
     private var resyncJob: Job? = null
     private var artLoadJob: Job? = null
     private var segmentRefreshJob: Job? = null
     private var commandChannel: Channel<PendingMediaCommand>? = null
     private var commandWorkerJob: Job? = null
+    private val screenInteractive = MutableStateFlow(true)
+    private var sseConnected: Boolean = false
 
     private data class OptimisticRollbackSnapshot(
         val session: TvSessionResponse,
@@ -371,6 +463,17 @@ class TvMediaControlService : Service() {
             when (intent.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     lastScreenOffElapsedMs = SystemClock.elapsedRealtime()
+                    screenInteractive.value = false
+                    // Stop SSE and scheduled segment wakeups while screen is off;
+                    // Android MediaSession interpolates progress locally and server pushes
+                    // discrete FCM tv_session transitions for play/pause/item/stop changes.
+                    sseStreamJob?.cancel()
+                    sseStreamJob = null
+                    sseConnected = false
+                    segmentRefreshJob?.cancel()
+                    segmentRefreshJob = null
+                    resyncJob?.cancel()
+                    resyncJob = null
                 }
                 Intent.ACTION_SCREEN_ON -> {
                     val nowElapsed = SystemClock.elapsedRealtime()
@@ -382,7 +485,10 @@ class TvMediaControlService : Service() {
                         repository?.evictIdleConnections()
                     }
                     lastScreenOffElapsedMs = 0L
-                    triggerImmediatePoll(acquireWakeLock = true)
+                    screenInteractive.value = true
+                    if (currentSession != null) {
+                        scheduleNextSegmentBoundaryRefresh()
+                    }
                 }
             }
         }
@@ -443,6 +549,7 @@ class TvMediaControlService : Service() {
         lastOkElapsedMs = SystemClock.elapsedRealtime()
         targetSessionId = TvMediaControlController.targetSessionId
         targetDeviceName = TvMediaControlController.targetDeviceName
+        screenInteractive.value = getSystemService(PowerManager::class.java)?.isInteractive ?: true
 
         ensureMediaSession()
 
@@ -507,7 +614,10 @@ class TvMediaControlService : Service() {
                         initialSkipSeq = TvMediaControlController.viewModelPushes.value?.seq ?: -1L,
                     )
                 }
-                ensurePollLoopRunning()
+                if (fcmCollectJob?.isActive != true) {
+                    startCollectingFcmTransitions()
+                }
+                ensureStreamCoordinatorRunning()
 
                 when (action) {
                     TvMediaControlController.ACTION_PLAY_PAUSE -> {
@@ -584,11 +694,18 @@ class TvMediaControlService : Service() {
         if (vmCollectJob?.isActive != true) {
             startCollectingViewModelPushes(initialSkipSeq = seededSeq)
         }
+        if (fcmCollectJob?.isActive != true) {
+            startCollectingFcmTransitions()
+        }
 
-        // Kick off background polling loop (skips redundant HTTP polls while ViewModel SSE is fresh)
-        ensurePollLoopRunning()
-        if (awaitingStart || currentSession == null) {
-            triggerImmediatePoll()
+        // Coordinate event-driven SSE stream (only while screen is on and ViewModel SSE isn't active)
+        ensureStreamCoordinatorRunning()
+        if (awaitingStart) {
+            scheduleAwaitingStartTimeout()
+        }
+        if ((awaitingStart || currentSession == null) && !screenInteractive.value) {
+            // One-shot initial fetch only when started with screen already off and no snapshot yet.
+            triggerImmediatePoll(acquireWakeLock = false)
         }
 
         return START_NOT_STICKY
@@ -602,7 +719,10 @@ class TvMediaControlService : Service() {
             screenReceiverRegistered = false
         }
         vmCollectJob?.cancel()
-        pollJob?.cancel()
+        fcmCollectJob?.cancel()
+        streamCoordinatorJob?.cancel()
+        sseStreamJob?.cancel()
+        awaitingTimeoutJob?.cancel()
         resyncJob?.cancel()
         artLoadJob?.cancel()
         segmentRefreshJob?.cancel()
@@ -669,34 +789,168 @@ class TvMediaControlService : Service() {
         }
     }
 
-    private fun ensurePollLoopRunning() {
-        if (pollJob?.isActive == true) return
-        pollJob = serviceScope.launch {
-            while (isActive && !stopped) {
-                val nowElapsed = SystemClock.elapsedRealtime()
-                val interactive = getSystemService(PowerManager::class.java)?.isInteractive ?: true
-                val isPaused = currentSession?.isPaused == true
-                val awaiting = currentSession == null && nowElapsed < awaitingStartUntilMs
-                val waitMs = TvMediaControlHelpers.computePollIntervalMs(
-                    isInteractive = interactive,
-                    isPaused = isPaused,
-                    awaitingStart = awaiting,
-                    consecutiveErrors = consecutiveErrors,
-                )
-                delay(waitMs)
-                if (!isActive || stopped) break
-
-                val checkElapsed = SystemClock.elapsedRealtime()
+    private fun startCollectingFcmTransitions() {
+        fcmCollectJob?.cancel()
+        fcmCollectJob = serviceScope.launch {
+            TvMediaControlController.fcmTransitions.collect { tx ->
+                if (stopped) return@collect
                 if (TvMediaControlController.localWatchActive) {
                     tearDownAndStop()
-                    break
+                    return@collect
                 }
-                // Skip redundant REST poll while TvRemoteViewModel's SSE stream is actively delivering updates
-                if (!awaiting && TvMediaControlController.isViewModelStreamFresh(checkElapsed)) {
-                    continue
+                applyFcmTransition(tx)
+            }
+        }
+    }
+
+    private fun applyFcmTransition(tx: TvSessionFcmTransition) {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        lastOkElapsedMs = nowElapsed
+        consecutiveErrors = 0
+
+        if (tx.state == "stopped") {
+            TvMediaControlController.clearDismissed()
+            tearDownAndStop()
+            return
+        }
+
+        val isPaused = tx.state == "paused"
+        val cur = currentSession
+        val sameItem = cur != null && (tx.itemId == null || cur.nowPlaying?.itemId == tx.itemId)
+        val posMs = tx.positionMs?.coerceAtLeast(0L)
+        val durMs = tx.durationMs?.coerceAtLeast(0L)
+
+        val updated: TvSessionResponse = if (sameItem && cur != null) {
+            val effPosMs = posMs ?: currentInterpolatedPositionMs(nowElapsed)
+            val effDurSec = if (durMs != null && durMs > 0L) durMs / 1_000.0 else cur.durationSeconds
+            val effRunTicks = if (durMs != null && durMs > 0L) WatchPlayerHelpers.msToTicks(durMs) else cur.runTimeTicks
+            cur.copy(
+                connected = true,
+                sessionId = tx.sessionId ?: cur.sessionId,
+                deviceName = tx.deviceName ?: cur.deviceName,
+                isPlaying = true,
+                isPaused = isPaused,
+                playbackRate = tx.playbackRate ?: cur.playbackRate,
+                positionSeconds = effPosMs / 1_000.0,
+                positionTicks = WatchPlayerHelpers.msToTicks(effPosMs),
+                durationSeconds = effDurSec,
+                runTimeTicks = effRunTicks,
+            )
+        } else {
+            val effPosMs = posMs ?: 0L
+            val effDurMs = durMs ?: 0L
+            val itemId = tx.itemId.orEmpty()
+            val isEpisode = !tx.seriesName.isNullOrBlank()
+            val nowPlaying = TvNowPlaying(
+                itemId = itemId,
+                name = tx.title ?: "Now playing",
+                type = if (isEpisode) "Episode" else "Movie",
+                seriesName = tx.seriesName,
+                posterUrl = if (itemId.isNotBlank()) "/pc/api/jellyfin/image/$itemId/Primary" else null,
+                backdropUrl = if (itemId.isNotBlank()) "/pc/api/jellyfin/image/$itemId/Backdrop" else null,
+            )
+            TvSessionResponse(
+                connected = true,
+                sessionId = tx.sessionId ?: targetSessionId,
+                deviceName = tx.deviceName ?: targetDeviceName ?: "TV",
+                isPlaying = true,
+                isPaused = isPaused,
+                canSeek = effDurMs > 0L,
+                playbackRate = tx.playbackRate ?: 1.0f,
+                positionSeconds = effPosMs / 1_000.0,
+                positionTicks = WatchPlayerHelpers.msToTicks(effPosMs),
+                durationSeconds = effDurMs / 1_000.0,
+                runTimeTicks = if (effDurMs > 0L) WatchPlayerHelpers.msToTicks(effDurMs) else 0L,
+                nowPlaying = nowPlaying,
+            )
+        }
+
+        awaitingStartUntilMs = 0L
+        TvMediaControlController.emitServiceSession(updated)
+        applySessionInternal(session = updated, snapshotElapsedMs = nowElapsed)
+    }
+
+    private fun scheduleAwaitingStartTimeout() {
+        awaitingTimeoutJob?.cancel()
+        val delayMs = (awaitingStartUntilMs - SystemClock.elapsedRealtime()).coerceAtLeast(1_000L)
+        awaitingTimeoutJob = serviceScope.launch {
+            delay(delayMs)
+            if (!stopped && !TvMediaControlHelpers.isActivePlaybackSession(currentSession)) {
+                TvMediaControlController.clearDismissed()
+                tearDownAndStop()
+            }
+        }
+    }
+
+    private fun ensureStreamCoordinatorRunning() {
+        if (streamCoordinatorJob?.isActive == true) return
+        streamCoordinatorJob = serviceScope.launch {
+            combine(
+                screenInteractive,
+                TvMediaControlController.viewModelStreamActiveFlow,
+            ) { interactive, vmActive ->
+                interactive && !vmActive
+            }.distinctUntilChanged().collect { shouldRunServiceSse ->
+                if (stopped) return@collect
+                if (shouldRunServiceSse) {
+                    startServiceSseStream()
+                } else {
+                    sseStreamJob?.cancel()
+                    sseStreamJob = null
+                    sseConnected = false
                 }
-                if (!pollInFlight) {
-                    runPollDrain(initialWakeLock = !interactive)
+            }
+        }
+    }
+
+    private fun startServiceSseStream() {
+        if (stopped || sseStreamJob?.isActive == true) return
+        val repo = repository ?: return
+        sseStreamJob = serviceScope.launch {
+            repo.streamSession(
+                sessionId = targetSessionId?.takeIf { it.isNotBlank() },
+                deviceName = targetDeviceName?.takeIf { it.isNotBlank() },
+            ).catch {
+                sseConnected = false
+            }.collect { msg ->
+                if (stopped) return@collect
+                if (TvMediaControlController.localWatchActive) {
+                    tearDownAndStop()
+                    return@collect
+                }
+                val nowElapsed = SystemClock.elapsedRealtime()
+                when (msg) {
+                    is TvStreamMessage.Connected -> {
+                        sseConnected = true
+                        consecutiveErrors = 0
+                        lastOkElapsedMs = nowElapsed
+                    }
+                    is TvStreamMessage.SessionUpdate -> {
+                        sseConnected = true
+                        consecutiveErrors = 0
+                        lastOkElapsedMs = nowElapsed
+                        val session = msg.event.session
+                        TvMediaControlController.emitServiceSession(session)
+                        if (TvMediaControlHelpers.isActivePlaybackSession(session)) {
+                            awaitingStartUntilMs = 0L
+                            awaitingTimeoutJob?.cancel()
+                            awaitingTimeoutJob = null
+                            applySessionInternal(session = session, snapshotElapsedMs = nowElapsed)
+                        } else if (nowElapsed >= awaitingStartUntilMs) {
+                            TvMediaControlController.clearDismissed()
+                            tearDownAndStop()
+                        }
+                    }
+                    is TvStreamMessage.ProjectorRemoteUpdate -> Unit
+                    is TvStreamMessage.ServerError,
+                    is TvStreamMessage.Reconnecting,
+                    -> {
+                        sseConnected = false
+                        consecutiveErrors++
+                        if (nowElapsed - lastOkElapsedMs > TvMediaControlHelpers.UNREACHABLE_TIMEOUT_MS) {
+                            tearDownAndStop()
+                        }
+                    }
                 }
             }
         }
@@ -758,11 +1012,9 @@ class TvMediaControlService : Service() {
         val repo = repository ?: return false
         val sid = targetSessionId?.takeIf { it.isNotBlank() }
         val dev = targetDeviceName?.takeIf { it.isNotBlank() }
-        val interactive = getSystemService(PowerManager::class.java)?.isInteractive ?: true
-        val needWakeLock = acquireWakeLock || !interactive
 
-        val result = if (needWakeLock) {
-            withPartialWakeLock(applicationContext, "Poll") {
+        val result = if (acquireWakeLock) {
+            withPartialWakeLock(applicationContext, "Sync") {
                 withContext(Dispatchers.IO) {
                     repo.getSession(
                         sessionId = sid,
@@ -1134,7 +1386,10 @@ class TvMediaControlService : Service() {
                 consecutiveErrors = 0
                 lastOkElapsedMs = SystemClock.elapsedRealtime()
                 cmd.onSuccess?.invoke(res.data)
-                schedulePostCommandResync(cmd.resyncDelayMs)
+                // Only schedule a one-shot REST resync if the screen is on and no SSE stream is connected.
+                if (screenInteractive.value && !sseConnected && !TvMediaControlController.viewModelStreamActive) {
+                    schedulePostCommandResync(cmd.resyncDelayMs)
+                }
             }
             is ApiResult.Error -> {
                 Log.w(TAG, "Command ${cmd.request.command} failed (${res.statusCode}): ${res.message}")
@@ -1217,6 +1472,7 @@ class TvMediaControlService : Service() {
     private fun scheduleNextSegmentBoundaryRefresh() {
         segmentRefreshJob?.cancel()
         segmentRefreshJob = null
+        if (!screenInteractive.value) return
         val session = currentSession ?: return
         val delayMs = TvMediaControlHelpers.nextSegmentBoundaryDelayMs(
             session = session,
@@ -1534,7 +1790,11 @@ class TvMediaControlService : Service() {
         pollPending = false
         pollPendingWakeLock = false
         vmCollectJob?.cancel()
-        pollJob?.cancel()
+        fcmCollectJob?.cancel()
+        streamCoordinatorJob?.cancel()
+        sseStreamJob?.cancel()
+        awaitingTimeoutJob?.cancel()
+        sseConnected = false
         resyncJob?.cancel()
         artLoadJob?.cancel()
         segmentRefreshJob?.cancel()

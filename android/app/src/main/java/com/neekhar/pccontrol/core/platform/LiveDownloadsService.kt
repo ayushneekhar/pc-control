@@ -12,8 +12,6 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
-import android.os.Handler
-import android.os.HandlerThread
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
@@ -23,18 +21,30 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import com.neekhar.pccontrol.PcControlApp
+import com.neekhar.pccontrol.core.network.SseMessage
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import okhttp3.OkHttpClient
-import okhttp3.Request
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 enum class TransferKind { DOWNLOAD, DRIVE_OFFLOAD, DRIVE_RESTORE }
 
@@ -88,6 +98,32 @@ private data class DownloadsApiTotal(
 )
 
 @Serializable
+private data class DownloadsStreamPayload(
+  val enabled: Boolean = true,
+  val torrents: List<DownloadsStreamTorrent> = emptyList(),
+  val total: DownloadsApiTotal? = null,
+)
+
+@Serializable
+private data class DownloadsStreamTorrent(
+  val id: String = "",
+  val hash: String = "",
+  val name: String = "Download",
+  val state: String = "",
+  val progress: Double = 0.0,
+  val speed: Double = 0.0,
+  val eta: Long? = null,
+)
+
+data class LiveDownloadsFcmEvent(
+  val event: String,
+  val count: Int? = null,
+  val pct: Int? = null,
+  val progress: Double? = null,
+  val doneNames: List<String> = emptyList(),
+)
+
+@Serializable
 private data class DriveJobsApiResponse(
   val jobs: List<DriveJobApiItem> = emptyList(),
 )
@@ -124,6 +160,9 @@ object LiveDownloadsController {
 
   private val _isRunning = MutableStateFlow(false)
   val isRunningFlow: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+  private val _fcmEvents = MutableSharedFlow<LiveDownloadsFcmEvent>(extraBufferCapacity = 16)
+  internal val fcmEvents: SharedFlow<LiveDownloadsFcmEvent> = _fcmEvents.asSharedFlow()
 
   @Volatile
   var running: Boolean = false
@@ -196,6 +235,78 @@ object LiveDownloadsController {
   fun stop(ctx: Context) {
     if (running) {
       ctx.startService(Intent(ctx, LiveDownloadsService::class.java).setAction(ACTION_STOP))
+    }
+  }
+
+  /**
+   * Handles incoming FCM `kind="downloads"` pushes:
+   * - No `event` (download-started kick): starts [LiveDownloadsService].
+   * - `event="milestone" | "complete" | "idle"`: updates or finishes a screen-off foreground
+   *   notification without polling, or posts a completion notification directly if not running.
+   */
+  fun onFcmEvent(ctx: Context, data: Map<String, String>) {
+    val event = data["event"]?.trim()?.lowercase().orEmpty()
+    if (event.isEmpty()) {
+      start(ctx, fromPush = true)
+      return
+    }
+    val doneNames = data["done_names"]
+      ?.split(",")
+      ?.map { it.trim() }
+      ?.filter { it.isNotEmpty() }
+      .orEmpty()
+    val parsed = LiveDownloadsFcmEvent(
+      event = event,
+      count = data["count"]?.toIntOrNull(),
+      pct = data["pct"]?.toIntOrNull(),
+      progress = data["progress"]?.toDoubleOrNull(),
+      doneNames = doneNames,
+    )
+    if (running) {
+      _fcmEvents.tryEmit(parsed)
+      return
+    }
+    when (event) {
+      "complete" -> if (doneNames.isNotEmpty()) {
+        postCompletionNotification(ctx, doneNames)
+      }
+      "milestone" -> {
+        val interactive = ctx.getSystemService(PowerManager::class.java)?.isInteractive ?: false
+        if (interactive && (parsed.count ?: 0) > 0) {
+          start(ctx, fromPush = false)
+        }
+      }
+    }
+  }
+
+  internal fun postCompletionNotification(ctx: Context, doneNames: List<String>) {
+    if (doneNames.isEmpty()) return
+    ensureChannel(ctx)
+    val title = if (doneNames.size == 1) "Transfer finished" else "${doneNames.size} transfers finished"
+    val text = if (doneNames.size == 1) doneNames[0] else doneNames.joinToString(", ")
+    val intent = Intent(Intent.ACTION_VIEW, Uri.parse("pccontrol://routes"))
+      .setPackage(ctx.packageName)
+      .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+    val contentIntent = PendingIntent.getActivity(
+      ctx,
+      40,
+      intent,
+      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
+    try {
+      NotificationManagerCompat.from(ctx).notify(
+        ID_DONE,
+        NotificationCompat.Builder(ctx, CHANNEL)
+          .setSmallIcon(resolveNotificationIcon(ctx))
+          .setContentTitle(title)
+          .setContentText(text)
+          .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+          .setAutoCancel(true)
+          .setTimeoutAfter(15 * 60_000L)
+          .setContentIntent(contentIntent)
+          .build(),
+      )
+    } catch (_: SecurityException) {
     }
   }
 
@@ -294,11 +405,38 @@ object LiveDownloadsController {
     )
   }
 
+  internal fun mapDriveJobs(jobs: List<DriveJobApiItem>): List<ActiveDownload> {
+    val activeStatuses = setOf("queued", "copying", "verifying", "cleaning")
+    return jobs
+      .filter { it.status in activeStatuses }
+      .map { job ->
+        val total = if (job.bytesTotal > 0L) job.bytesTotal else job.sizeBytes
+        val progress = when {
+          job.status == "verifying" || job.status == "cleaning" -> 1.0
+          total > 0L -> (job.bytesDone.toDouble() / total.toDouble()).coerceIn(0.0, 1.0)
+          else -> (job.pct / 100.0).coerceIn(0.0, 1.0)
+        }
+        val kind = if (job.op == "restore") TransferKind.DRIVE_RESTORE else TransferKind.DRIVE_OFFLOAD
+        val mappedState = when (job.status) {
+          "copying" -> if (kind == TransferKind.DRIVE_RESTORE) "restoring" else "uploading"
+          else -> job.status
+        }
+        ActiveDownload(
+          id = "drive:${job.id}",
+          name = job.title.ifBlank { "Drive transfer" },
+          state = mappedState,
+          progress = progress,
+          speed = job.speedBps.coerceAtLeast(0L),
+          eta = job.etaSeconds,
+          kind = kind,
+        )
+      }
+  }
+
   private fun fetchDriveTransfersBestEffort(
     ctx: Context,
     client: OkHttpClient,
   ): List<ActiveDownload> {
-    val activeStatuses = setOf("queued", "copying", "verifying", "cleaning")
     val req = PlatformHttp.apiRequestBuilder(ctx, "/pc/api/space/jobs")
       .get()
       .header("Accept", "application/json")
@@ -308,30 +446,7 @@ object LiveDownloadsController {
         if (!resp.isSuccessful) return emptyList()
         val body = resp.body?.string().orEmpty()
         val parsed = PlatformHttp.json.decodeFromString(DriveJobsApiResponse.serializer(), body)
-        parsed.jobs
-          .filter { it.status in activeStatuses }
-          .map { job ->
-            val total = if (job.bytesTotal > 0L) job.bytesTotal else job.sizeBytes
-            val progress = when {
-              job.status == "verifying" || job.status == "cleaning" -> 1.0
-              total > 0L -> (job.bytesDone.toDouble() / total.toDouble()).coerceIn(0.0, 1.0)
-              else -> (job.pct / 100.0).coerceIn(0.0, 1.0)
-            }
-            val kind = if (job.op == "restore") TransferKind.DRIVE_RESTORE else TransferKind.DRIVE_OFFLOAD
-            val mappedState = when (job.status) {
-              "copying" -> if (kind == TransferKind.DRIVE_RESTORE) "restoring" else "uploading"
-              else -> job.status
-            }
-            ActiveDownload(
-              id = "drive:${job.id}",
-              name = job.title.ifBlank { "Drive transfer" },
-              state = mappedState,
-              progress = progress,
-              speed = job.speedBps.coerceAtLeast(0L),
-              eta = job.etaSeconds,
-              kind = kind,
-            )
-          }
+        mapDriveJobs(parsed.jobs)
       }
     } catch (_: Exception) {
       emptyList()
@@ -340,21 +455,21 @@ object LiveDownloadsController {
 }
 
 /**
- * Short-lived `dataSync` foreground service that polls `/pc/api/downloads` (and active Drive
- * transfers on `/pc/api/space/drive`) and keeps a single ongoing progress notification up to date.
+ * Short-lived `dataSync` foreground service backed by `/pc/api/stream?topics=downloads,space_jobs`
+ * while the screen is interactive, and discrete server-pushed FCM milestone/completion updates while
+ * the screen is off (zero periodic HTTP polling).
  */
 class LiveDownloadsService : Service() {
   private companion object {
     const val TAG = "PcLive"
-    const val FAST_MS = 3_000L
-    const val SLOW_MS = 30_000L
     const val GRACE_MS = 60_000L
     const val UNREACHABLE_MS = 120_000L
     const val STALLED_MS = 15 * 60_000L
+    const val SCREEN_OFF_RETRY_MS = 6_000L
+    val ACTIVE_DOWNLOAD_STATES = setOf("downloading", "stalled", "metadata", "checking", "moving", "queued")
   }
 
-  private lateinit var thread: HandlerThread
-  private lateinit var handler: Handler
+  private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
   private val pollClient: OkHttpClient by lazy {
     PlatformHttp.defaultClient.newBuilder()
       .connectTimeout(8, TimeUnit.SECONDS)
@@ -373,17 +488,36 @@ class LiveDownloadsService : Service() {
   private var lastStartId = 0
 
   private val seen = linkedMapOf<String, ActiveDownload>()
+  private var latestDownloads: List<ActiveDownload> = emptyList()
+  private var latestTotalProgress: Double? = null
+  private var latestDriveJobs: List<ActiveDownload> = emptyList()
+  private var downloadsEnabled: Boolean = true
+  private var receivedDownloadsSnapshot: Boolean = false
   private var current: Notification? = null
+  private var screenInteractive: Boolean = true
+
+  private var sseJob: Job? = null
+  private var fcmJob: Job? = null
+  private var initialCheckJob: Job? = null
+  private var graceTimeoutJob: Job? = null
 
   @Volatile
   private var finished = false
 
-  private val pollRunnable = Runnable { tick() }
   private val screenReceiver = object : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-      if (intent.action == Intent.ACTION_SCREEN_ON) {
-        handler.removeCallbacks(pollRunnable)
-        handler.post(pollRunnable)
+      if (finished) return
+      when (intent.action) {
+        Intent.ACTION_SCREEN_ON -> {
+          screenInteractive = true
+          initialCheckJob?.cancel()
+          initialCheckJob = null
+          startSseStream()
+        }
+        Intent.ACTION_SCREEN_OFF -> {
+          screenInteractive = false
+          stopSseStream()
+        }
       }
     }
   }
@@ -393,12 +527,15 @@ class LiveDownloadsService : Service() {
   override fun onCreate() {
     super.onCreate()
     LiveDownloadsController.ensureChannel(this)
-    thread = HandlerThread("live-downloads").apply { start() }
-    handler = Handler(thread.looper)
+    screenInteractive = getSystemService(PowerManager::class.java)?.isInteractive ?: true
+    val filter = IntentFilter().apply {
+      addAction(Intent.ACTION_SCREEN_ON)
+      addAction(Intent.ACTION_SCREEN_OFF)
+    }
     ContextCompat.registerReceiver(
       this,
       screenReceiver,
-      IntentFilter(Intent.ACTION_SCREEN_ON),
+      filter,
       ContextCompat.RECEIVER_NOT_EXPORTED,
     )
   }
@@ -410,7 +547,7 @@ class LiveDownloadsService : Service() {
       LiveDownloadsController.ACTION_DISMISSED,
       -> {
         PlatformPrefs.setLiveDismissed(this, lastIds.toSet())
-        handler.post { finish(null) }
+        finish(null)
         return START_NOT_STICKY
       }
     }
@@ -433,30 +570,44 @@ class LiveDownloadsService : Service() {
       return START_NOT_STICKY
     }
 
+    val now = SystemClock.elapsedRealtime()
     if (!LiveDownloadsController.running) {
       LiveDownloadsController.running = true
       finished = false
-      startedAt = SystemClock.elapsedRealtime()
-      lastOk = startedAt
-      lastMoving = startedAt
+      startedAt = now
+      lastOk = now
+      lastMoving = now
       seen.clear()
+      latestDownloads = emptyList()
+      latestTotalProgress = null
+      latestDriveJobs = emptyList()
+      downloadsEnabled = true
+      receivedDownloadsSnapshot = false
       current = notification
     } else {
-      startedAt = SystemClock.elapsedRealtime()
+      startedAt = now
     }
 
-    handler.removeCallbacks(pollRunnable)
-    handler.post(pollRunnable)
+    screenInteractive = getSystemService(PowerManager::class.java)?.isInteractive ?: true
+    ensureFcmCollector()
+    scheduleGraceTimeout()
+
+    if (screenInteractive) {
+      startSseStream()
+    } else {
+      stopSseStream()
+      runOneShotBackgroundSync()
+    }
     return START_NOT_STICKY
   }
 
   override fun onTimeout(startId: Int, fgsType: Int) {
     Log.i(TAG, "dataSync time limit reached")
-    handler.post { finish(null) }
+    finish(null)
   }
 
   override fun onTimeout(startId: Int) {
-    handler.post { finish(null) }
+    finish(null)
   }
 
   override fun onDestroy() {
@@ -465,39 +616,197 @@ class LiveDownloadsService : Service() {
       unregisterReceiver(screenReceiver)
     } catch (_: Exception) {
     }
-    handler.removeCallbacksAndMessages(null)
-    thread.quitSafely()
+    sseJob?.cancel()
+    fcmJob?.cancel()
+    initialCheckJob?.cancel()
+    graceTimeoutJob?.cancel()
+    serviceScope.cancel()
     super.onDestroy()
   }
 
-  // ---- Polling (runs on HandlerThread) ----
+  // ---- Event-driven SSE (screen ON) & FCM milestones (screen OFF) ----
 
-  private fun tick() {
+  private fun ensureFcmCollector() {
+    if (fcmJob?.isActive == true) return
+    fcmJob = serviceScope.launch {
+      LiveDownloadsController.fcmEvents.collect { ev ->
+        if (finished) return@collect
+        lastOk = SystemClock.elapsedRealtime()
+        when (ev.event) {
+          "complete" -> {
+            val done = ev.doneNames.ifEmpty {
+              seen.values.filter { it.progress >= 0.9 }.map { it.name }
+            }
+            finish(done)
+          }
+          "idle" -> {
+            val done = seen.values.filter { it.progress >= 0.9 }.map { it.name }
+            finish(done)
+          }
+          "milestone" -> {
+            if (!screenInteractive) {
+              applyMilestoneOffline(ev)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private fun applyMilestoneOffline(ev: LiveDownloadsFcmEvent) {
+    val prog = ev.progress?.coerceIn(0.0, 1.0)
+      ?: ev.pct?.let { (it / 100.0).coerceIn(0.0, 1.0) }
+    val items = latestDownloads + latestDriveJobs
+    if (items.size == 1 && prog != null) {
+      val updated = items[0].copy(progress = prog)
+      seen[updated.id] = updated
+      latestDownloads = if (updated.kind == TransferKind.DOWNLOAD) listOf(updated) else latestDownloads
+      updateNotification(buildNotification(listOf(updated), prog))
+    } else if (items.isNotEmpty() && prog != null) {
+      latestTotalProgress = prog
+      updateNotification(buildNotification(items, prog))
+    } else if (prog != null) {
+      val count = (ev.count ?: 1).coerceAtLeast(1)
+      val synthetic = ActiveDownload(
+        id = "fcm-milestone",
+        name = if (count == 1) "Downloading…" else "$count downloads",
+        state = "downloading",
+        progress = prog,
+        speed = 0L,
+        eta = null,
+        kind = TransferKind.DOWNLOAD,
+      )
+      updateNotification(buildNotification(listOf(synthetic), prog))
+    }
+  }
+
+  private fun startSseStream() {
+    if (finished || sseJob?.isActive == true) return
+    val api = (application as? PcControlApp)?.container?.api
+    if (api == null) {
+      runOneShotBackgroundSync()
+      return
+    }
+    sseJob = serviceScope.launch {
+      api.sseStatusFlow(
+        url = "/pc/api/stream?topics=downloads,space_jobs",
+        initialRetryMs = 1_500L,
+        maxRetryMs = 20_000L,
+      ).catch { e ->
+        Log.i(TAG, "downloads SSE error: ${e.message}")
+      }.collect { msg ->
+        if (finished) return@collect
+        val now = SystemClock.elapsedRealtime()
+        when (msg) {
+          is SseMessage.Connected -> {
+            lastOk = now
+          }
+          is SseMessage.Reconnecting -> {
+            if (now - lastOk > UNREACHABLE_MS) {
+              finish(null)
+            }
+          }
+          is SseMessage.Event -> {
+            lastOk = now
+            when (msg.event.event) {
+              "downloads" -> {
+                val parsed = runCatching {
+                  PlatformHttp.json.decodeFromString(DownloadsStreamPayload.serializer(), msg.event.data)
+                }.getOrNull() ?: return@collect
+                downloadsEnabled = parsed.enabled
+                latestDownloads = parsed.torrents
+                  .filter { it.state in ACTIVE_DOWNLOAD_STATES }
+                  .map { t ->
+                    ActiveDownload(
+                      id = t.id.ifBlank { t.hash },
+                      name = t.name.ifBlank { "Download" },
+                      state = t.state,
+                      progress = t.progress.coerceIn(0.0, 1.0),
+                      speed = t.speed.roundToLong().coerceAtLeast(0L),
+                      eta = t.eta,
+                      kind = TransferKind.DOWNLOAD,
+                    )
+                  }
+                latestTotalProgress = parsed.total?.progress
+                receivedDownloadsSnapshot = true
+                recomputeAndRender(now)
+              }
+              "space_jobs" -> {
+                val parsed = runCatching {
+                  PlatformHttp.json.decodeFromString(DriveJobsApiResponse.serializer(), msg.event.data)
+                }.getOrNull() ?: return@collect
+                latestDriveJobs = LiveDownloadsController.mapDriveJobs(parsed.jobs)
+                recomputeAndRender(now)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private fun stopSseStream() {
+    sseJob?.cancel()
+    sseJob = null
+  }
+
+  /**
+   * One-shot sync used only when the service starts while the screen is already off (e.g. from an
+   * FCM grab kick) so the notification displays real transfer metadata immediately and then waits
+   * passively for FCM milestones/completion or `ACTION_SCREEN_ON`.
+   */
+  private fun runOneShotBackgroundSync() {
+    initialCheckJob?.cancel()
+    initialCheckJob = serviceScope.launch {
+      repeat(2) { attempt ->
+        if (finished || screenInteractive) return@launch
+        val now = SystemClock.elapsedRealtime()
+        val snapshot = withContext(Dispatchers.IO) {
+          runCatching { LiveDownloadsController.fetchActiveTransfers(this@LiveDownloadsService, pollClient) }.getOrNull()
+        }
+        if (finished || screenInteractive) return@launch
+        if (snapshot != null) {
+          lastOk = now
+          downloadsEnabled = snapshot.enabled
+          latestDownloads = snapshot.items.filter { it.kind == TransferKind.DOWNLOAD }
+          latestDriveJobs = snapshot.items.filter { it.kind != TransferKind.DOWNLOAD }
+          latestTotalProgress = snapshot.totalProgress
+          receivedDownloadsSnapshot = true
+          recomputeAndRender(now)
+          if (snapshot.items.isNotEmpty() || finished) return@launch
+        }
+        if (attempt == 0) {
+          delay(SCREEN_OFF_RETRY_MS)
+        }
+      }
+    }
+  }
+
+  private fun scheduleGraceTimeout() {
+    graceTimeoutJob?.cancel()
+    graceTimeoutJob = serviceScope.launch {
+      delay(GRACE_MS)
+      if (!finished && seen.isEmpty() && latestDownloads.isEmpty() && latestDriveJobs.isEmpty()) {
+        finish(null)
+      }
+    }
+  }
+
+  private fun recomputeAndRender(now: Long) {
     if (finished) return
-    val now = SystemClock.elapsedRealtime()
-    val snapshot = try {
-      LiveDownloadsController.fetchActiveTransfers(this, pollClient)
-    } catch (e: Exception) {
-      Log.i(TAG, "poll failed: ${e.message}")
-      null
+    if (!downloadsEnabled) {
+      finish(null)
+      return
     }
-
-    if (snapshot == null) {
-      if (now - lastOk > UNREACHABLE_MS) return finish(null)
-      return scheduleNext()
-    }
-
-    lastOk = now
-    if (!snapshot.enabled) return finish(null)
-
-    val items = snapshot.items
+    val items = latestDownloads + latestDriveJobs
     if (items.isEmpty()) {
-      if (now - startedAt < GRACE_MS && seen.isEmpty()) {
+      if (!receivedDownloadsSnapshot || (now - startedAt < GRACE_MS && seen.isEmpty())) {
         updateNotification(buildNotification(items, null, waiting = true))
-        return scheduleNext()
+        return
       }
       val doneNames = seen.values.filter { it.progress >= 0.9 }.map { it.name }
-      return finish(doneNames)
+      finish(doneNames)
+      return
     }
 
     val anyMoving = items.any {
@@ -510,42 +819,35 @@ class LiveDownloadsService : Service() {
     if (anyMoving) {
       lastMoving = now
     } else if (now - lastMoving > STALLED_MS) {
-      return finish(null)
+      finish(null)
+      return
     }
 
+    val totalProgress = when {
+      latestDriveJobs.isEmpty() -> latestTotalProgress
+      items.isEmpty() -> null
+      else -> items.map { it.progress }.average()
+    }
     items.forEach { seen[it.id] = it }
     lastIds = items.map { it.id }
-    updateNotification(buildNotification(items, snapshot.totalProgress))
-    scheduleNext()
-  }
-
-  private fun scheduleNext() {
-    val interactive = getSystemService(PowerManager::class.java)?.isInteractive ?: true
-    handler.postDelayed(pollRunnable, if (interactive) FAST_MS else SLOW_MS)
+    updateNotification(buildNotification(items, totalProgress))
   }
 
   private fun finish(doneNames: List<String>?) {
     if (finished) return
     finished = true
-    handler.removeCallbacks(pollRunnable)
+    stopSseStream()
+    fcmJob?.cancel()
+    fcmJob = null
+    initialCheckJob?.cancel()
+    initialCheckJob = null
+    graceTimeoutJob?.cancel()
+    graceTimeoutJob = null
     ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
     NotificationManagerCompat.from(this).cancel(LiveDownloadsController.ID_LIVE)
 
     if (!doneNames.isNullOrEmpty()) {
-      val title = if (doneNames.size == 1) "Transfer finished" else "${doneNames.size} transfers finished"
-      val text = if (doneNames.size == 1) doneNames[0] else doneNames.joinToString(", ")
-      postNotification(
-        LiveDownloadsController.ID_DONE,
-        NotificationCompat.Builder(this, LiveDownloadsController.CHANNEL)
-          .setSmallIcon(resolveNotificationIcon(this))
-          .setContentTitle(title)
-          .setContentText(text)
-          .setStyle(NotificationCompat.BigTextStyle().bigText(text))
-          .setAutoCancel(true)
-          .setTimeoutAfter(15 * 60_000L)
-          .setContentIntent(openAppIntent())
-          .build(),
-      )
+      LiveDownloadsController.postCompletionNotification(this, doneNames)
     }
 
     LiveDownloadsController.running = false

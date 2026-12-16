@@ -230,6 +230,75 @@ class FakeBridge:
         return {"ok": True, "rescored": 4, "comp_aligned": 3, "by_tier": {"S": 1, "A": 3, "B": 0, "C": 0}}
 
 
+def _law_job(jid, **kw):
+    bd = {
+        "role_level": 20.0, "stack_match": 28.0, "domain_synergy": 18.0, "location_priority": 12.0,
+        "comp_adjustment": 4.0, "yoe_adjustment": 2.0, "scope_penalty": 0.0,
+        "matched_skills": kw.pop("matched_skills", ["Corporate M&A"]),
+    }
+    return _job(
+        jid,
+        domain=kw.pop("domain", "trilegal.com"),
+        company=kw.pop("company", "Trilegal"),
+        title=kw.pop("title", f"Law Intern {jid}"),
+        location=kw.pop("location", "Mumbai"),
+        meets_comp_floor=False,
+        salary_display="",
+        salary_min_lpa=None,
+        salary_max_lpa=None,
+        score_breakdown=bd,
+        firm_tier=kw.pop("firm_tier", "Tier 1"),
+        opportunity_type=kw.pop("opportunity_type", "internship"),
+        source_type=kw.pop("source_type", "live_posting"),
+        source_name=kw.pop("source_name", "Lawctopus"),
+        practice_areas=kw.pop("practice_areas", ["Corporate", "M&A"]),
+        application_deadline=kw.pop("application_deadline", "2027-01-15"),
+        contact_email=kw.pop("contact_email", "internships@trilegal.com"),
+        prior_relationship=kw.pop("prior_relationship", None),
+        stipend_display=kw.pop("stipend_display", "₹25k / month"),
+        target_months=kw.pop("target_months", ["May 2027"]),
+        **kw,
+    )
+
+
+class FakeLawBridge(FakeBridge):
+    """Same engine surface as the SWE fake, with law-shaped jobs and stats."""
+
+    def __init__(self, root):
+        super().__init__(root)
+        self.jobs = {
+            101: _law_job(101, prior_relationship={"firm": "Trilegal", "when": "Oct 2026"}),
+            102: _law_job(102, company="SAM", domain="amsshardul.com", firm_tier="tier_1",
+                          opportunity_type="assessment_internship", source_type="firm_portal",
+                          source_name="Direct Portal", location="New Delhi", practice_areas="Disputes, Arbitration",
+                          contact_email="not-an-email", fit_score=90),
+            103: _law_job(103, company="Khaitan Legal Boutique", domain="boutique.law", firm_tier="Boutique",
+                          opportunity_type="Fresher (A0)", location="Bengaluru", practice_areas=["IP", "Tech"],
+                          stipend_display="A0 ₹12–15L", fit_score=70),
+            104: _law_job(104, company="Infosys Legal", domain="infosys.com", firm_tier="in-house",
+                          opportunity_type="inhouse", source_type="live", source_name="LawBhoomi",
+                          location="Pune", practice_areas=[], matched_skills=["Contracts"], fit_score=60),
+        }
+
+    def get_stats(self):
+        return {
+            "companies": {"active": 40, "blocked": 0},
+            "jobs": {"total": 4, "top_matches": 2},
+            "jobs_by_status": {"new": 3, "shortlisted": 1},
+            "by_firm_tier": {"Tier 1": 2, "boutique": 1, "in-house": 1},
+            "by_opportunity_type": {"internship": 1, "assessment_internship": 1, "fresher": 1, "inhouse": 1},
+            "by_source_type": {"live_posting": 3, "firm_portal": 1},
+            "profile_meta": {"name": "Amrita Nandi", "subtitle": "Law · Tier 1/2 & Boutiques"},
+        }
+
+    def trigger_poll(self, *, source_type=None, domain=None):  # no use_llm_score / ats_type
+        self.calls.append(("trigger_poll", {"source_type": source_type, "domain": domain}))
+        return {"ok": True, "jobs_inserted": 1, "errors": []}
+
+    def tailor_job(self, job_id):  # no `track` kwarg: _call_compat must drop it
+        return super().tailor_job(job_id)
+
+
 class JobsServiceTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -572,20 +641,344 @@ class JobsServiceTests(unittest.TestCase):
         self.assertEqual(payload["type"], "snapshot")
 
 
+class JobsRegistryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.swe_root = os.path.join(self.tmp.name, "swe")
+        self.law_root = os.path.join(self.tmp.name, "law")
+        os.makedirs(self.swe_root)
+        os.makedirs(self.law_root)
+        self.swe = FakeBridge(self.swe_root)
+        self.law = FakeLawBridge(self.law_root)
+        self.events = []
+        pub = lambda t, p: self.events.append((t, p))  # noqa: E731
+        self.reg = jobs_mod.JobsRegistry({
+            "ayush": jobs_mod.JobsService(job_search_dir=self.swe_root, bridge_loader=lambda: self.swe,
+                                          publish=pub, spawn=lambda fn: fn()),
+            "amrita": jobs_mod.JobsService(profile="amrita", job_search_dir=self.law_root,
+                                           bridge_loader=lambda: self.law, publish=pub, spawn=lambda fn: fn()),
+        })
+
+    def get(self, path, **qs):
+        return self.reg.route_get(path, {k: [str(v)] for k, v in qs.items()})
+
+    def test_default_registry_profiles(self):
+        with mock.patch.dict(os.environ, {"PCAPI_JOB_SEARCH_DIR": "", "PCAPI_LAW_JOB_SEARCH_DIR": ""}):
+            reg = jobs_mod.JobsRegistry()
+        self.assertEqual(list(reg.services), ["ayush", "amrita"])
+        self.assertEqual(reg.service().profile_id, "ayush")
+        self.assertEqual(reg.service().job_search_dir, os.path.realpath(jobs_mod.DEFAULT_JOB_SEARCH_DIR))
+        self.assertEqual(reg.service("amrita").job_search_dir, os.path.realpath(jobs_mod.DEFAULT_LAW_JOB_SEARCH_DIR))
+        self.assertEqual(reg.service("amrita").kind, "law")
+        self.assertEqual(reg.service("amrita").profile.subtitle, "Law · Intern & Fresher")
+        self.assertEqual(reg.service("ayush").profile.subtitle, "SWE · ₹80L+ TC")
+
+    def test_default_profile_is_ayush(self):
+        code, res = self.get("/api/jobs")
+        self.assertEqual(code, 200)
+        self.assertEqual(res["profile"], "ayush")
+        self.assertEqual([j["id"] for j in res["jobs"]], [1, 2, 3, 4])
+        self.assertTrue(self.swe.calls[-1][1]["comp_aligned"])
+        self.assertEqual(self.law.calls, [])
+
+    def test_unknown_profile_is_400(self):
+        for bad in ("bob", "../x", "AYUSH!"):
+            code, res = self.get("/api/jobs", profile=bad)
+            self.assertEqual(code, 400, bad)
+            self.assertEqual(res, {"error": "unknown profile"})
+        self.assertEqual(self.reg.route_post("/api/jobs/1/status", {"status": "saved", "profile": "bob"})[0], 400)
+        self.assertEqual(self.reg.route_post("/api/jobs/poll", {}, {"profile": ["bob"]})[0], 400)
+        self.assertEqual(self.reg.pdf_file(1, None, {"profile": ["bob"]})[0], 400)
+        self.assertEqual(self.get("/api/jobs/stats", profile="AYUSH")[1]["profile"], "ayush")  # case-insensitive
+
+    def test_law_list_defaults_and_fields(self):
+        code, res = self.get("/api/jobs", profile="amrita")
+        self.assertEqual(code, 200)
+        self.assertEqual(res["profile"], "amrita")
+        self.assertEqual(res["kind"], "law")
+        self.assertFalse(self.law.calls[-1][1]["comp_aligned"])  # law never hides by SWE comp floor
+        self.assertEqual(res["total"], 4)
+        by_id = {j["id"]: j for j in res["jobs"]}
+        j = by_id[101]
+        self.assertEqual(j["firm_tier"], "tier1")
+        self.assertEqual(j["opportunity_type"], "internship")
+        self.assertEqual(j["source_type"], "live_posting")
+        self.assertEqual(j["source_name"], "Lawctopus")
+        self.assertEqual(j["practice_areas"], ["Corporate", "M&A"])
+        self.assertEqual(j["application_deadline"], "2027-01-15")
+        self.assertEqual(j["contact_email"], "internships@trilegal.com")
+        self.assertEqual(j["prior_relationship"], "Trilegal · Oct 2026")
+        self.assertEqual(j["stipend_display"], "₹25k / month")
+        self.assertEqual(j["target_months"], ["May 2027"])
+        labels = {c["key"]: c["label"] for c in j["score_components"]}
+        self.assertEqual(labels["role_level"], "Role & stage")
+        self.assertEqual(labels["stack_match"], "Practice fit")
+        self.assertEqual(labels["domain_synergy"], "Firm prestige")
+        self.assertEqual(labels["location_priority"], "Location")
+        self.assertEqual(labels["comp_adjustment"], "Stipend / A0")
+        self.assertEqual(labels["yoe_adjustment"], "Eligibility fit")
+        prestige = next(c for c in j["score_components"] if c["key"] == "domain_synergy")
+        self.assertGreaterEqual(prestige["max"], prestige["value"])  # range widened to fit
+        # Normalisation of messy engine values
+        self.assertEqual(by_id[102]["firm_tier"], "tier1")
+        self.assertEqual(by_id[102]["practice_areas"], ["Disputes", "Arbitration"])
+        self.assertIsNone(by_id[102]["contact_email"])  # invalid email dropped
+        self.assertEqual(by_id[103]["opportunity_type"], "fresher")
+        self.assertEqual(by_id[104]["firm_tier"], "inhouse")
+        self.assertEqual(by_id[104]["source_type"], "live_posting")
+        # explicit comp_aligned still honoured
+        self.get("/api/jobs", profile="amrita", comp_aligned="true")
+        self.assertTrue(self.law.calls[-1][1]["comp_aligned"])
+
+    def test_swe_jobs_keep_shape_with_null_law_fields(self):
+        _, res = self.get("/api/jobs")
+        j = res["jobs"][0]
+        self.assertEqual(j["score_components"][0]["label"], "Role & seniority")
+        self.assertIsNone(j["firm_tier"])
+        self.assertEqual(j["practice_areas"], [])
+        self.assertIsNone(j["contact_email"])
+
+    def test_law_filters(self):
+        ids = lambda res: sorted(j["id"] for j in res[1]["jobs"])  # noqa: E731
+        self.assertEqual(ids(self.get("/api/jobs", profile="amrita", firm_tier="tier1")), [101, 102])
+        self.assertEqual(ids(self.get("/api/jobs", profile="amrita", firm_tier="boutique,inhouse")), [103, 104])
+        self.assertEqual(self.law.calls[-1][1]["firm_tier"], "boutique,inhouse")  # passed through to the engine
+        self.assertEqual(ids(self.get("/api/jobs", profile="amrita", opportunity_type="assessment_internship")), [102])
+        self.assertEqual(ids(self.get("/api/jobs", profile="amrita", opportunity_type="fresher,inhouse")), [103, 104])
+        self.assertEqual(ids(self.get("/api/jobs", profile="amrita", source_type="firm_portal")), [102])
+        self.assertEqual(ids(self.get("/api/jobs", profile="amrita", source_type="live_posting")), [101, 103, 104])
+        self.assertEqual(ids(self.get("/api/jobs", profile="amrita", source_type="all")), [101, 102, 103, 104])
+        self.assertEqual(ids(self.get("/api/jobs", profile="amrita", practice="arbitration")), [102])
+        self.assertEqual(ids(self.get("/api/jobs", profile="amrita", practice="ip,contracts")), [103, 104])
+        self.assertEqual(ids(self.get("/api/jobs", profile="amrita", city="delhi ncr")), [102])
+        self.assertEqual(ids(self.get("/api/jobs", profile="amrita", city="bengaluru")), [103])
+        for bad in ({"firm_tier": "tier9"}, {"opportunity_type": "partner"}, {"source_type": "rss"}):
+            self.assertEqual(self.get("/api/jobs", profile="amrita", **bad)[0], 400, bad)
+        # SWE profile ignores law filters entirely
+        _, res = self.get("/api/jobs", firm_tier="tier9", source_type="rss")
+        self.assertEqual(res["total"], 4)
+        self.assertNotIn("firm_tier", self.swe.calls[-1][1])
+
+    def test_law_stats_breakdowns(self):
+        code, st = self.get("/api/jobs/stats", profile="amrita")
+        self.assertEqual(code, 200)
+        self.assertEqual(st["profile"], "amrita")
+        self.assertEqual(st["kind"], "law")
+        self.assertEqual(st["top_matches"], 2)
+        self.assertEqual(st["by_firm_tier"], {"tier1": 2, "boutique": 1, "inhouse": 1})
+        self.assertEqual(st["by_source_type"], {"live_posting": 3, "firm_portal": 1})
+        self.assertEqual(st["by_opportunity_type"]["assessment_internship"], 1)
+        self.assertEqual(st["profile_meta"]["name"], "Amrita Nandi")
+        code, st = self.get("/api/jobs/stats")
+        self.assertEqual((st["profile"], st["kind"]), ("ayush", "swe"))
+        self.assertNotIn("by_firm_tier", st)
+
+    def test_profiles_endpoint(self):
+        code, res = self.get("/api/jobs/profiles", profile="bob")  # profile param ignored here
+        self.assertEqual(code, 200)
+        self.assertEqual(res["default"], "ayush")
+        a, m = res["profiles"]
+        self.assertEqual((a["id"], a["label"], a["kind"], a["available"]), ("ayush", "Ayush", "swe", True))
+        self.assertEqual((a["subtitle"], a["total"], a["top_matches"]), ("SWE · ₹80L+ TC", 176, 18))
+        self.assertEqual((m["id"], m["label"], m["kind"], m["available"]), ("amrita", "Amrita", "law", True))
+        self.assertEqual(m["subtitle"], "Law · Tier 1/2 & Boutiques")  # engine profile_meta overrides
+        self.assertEqual(m["total"], 4)
+
+    def test_profiles_endpoint_with_missing_law_engine(self):
+        missing = os.path.join(self.tmp.name, "law-not-built-yet")
+        reg = jobs_mod.JobsRegistry({
+            "ayush": self.reg.service("ayush"),
+            "amrita": jobs_mod.JobsService(profile="amrita", job_search_dir=missing),
+        })
+        code, res = reg.route_get("/api/jobs/profiles", {})
+        self.assertEqual(code, 200)
+        self.assertTrue(res["profiles"][0]["available"])
+        self.assertFalse(res["profiles"][1]["available"])
+        self.assertEqual(res["profiles"][1]["subtitle"], "Law · Intern & Fresher")
+        code, res = reg.route_get("/api/jobs", {"profile": ["amrita"]})
+        self.assertEqual(code, 503)
+        self.assertFalse(res["available"])
+        self.assertEqual(reg.route_post("/api/jobs/poll", {"profile": "amrita"})[0], 503)
+        self.assertEqual(reg.pdf_file(1, None, {"profile": ["amrita"]})[0], 503)
+        # Ayush is unaffected
+        self.assertEqual(reg.route_get("/api/jobs", {})[0], 200)
+
+    def test_missing_engine_activates_as_soon_as_file_appears(self):
+        root = os.path.join(self.tmp.name, "law-late")
+        os.makedirs(root)
+        svc = jobs_mod.JobsService(profile="amrita", job_search_dir=root, clock=lambda: 1000.0)
+        self.assertEqual(svc.route_get("/api/jobs/stats", {})[0], 503)
+        with open(os.path.join(root, "api_bridge.py"), "w") as f:
+            f.write("def get_stats():\n    return {'jobs': {'total': 3}}\n")
+        code, st = svc.route_get("/api/jobs/stats", {})  # same clock: no 30 s cooldown for a newly created file
+        self.assertEqual(code, 200)
+        self.assertEqual(st["total"], 3)
+
+    def test_post_profile_from_query_or_body(self):
+        self.reg.route_post("/api/jobs/101/status", {"status": "saved", "profile": "amrita"})
+        self.assertEqual(self.law.calls[-1], ("update_status", 101, "shortlisted"))
+        self.assertEqual(self.events[-1][1]["profile"], "amrita")
+        self.reg.route_post("/api/jobs/102/status", {"status": "applied"}, {"profile": ["amrita"]})
+        self.assertEqual(self.law.calls[-1], ("update_status", 102, "applied"))
+        # query string wins over body
+        self.reg.route_post("/api/jobs/1/status", {"status": "applied", "profile": "amrita"}, {"profile": ["ayush"]})
+        self.assertEqual(self.swe.calls[-1], ("update_status", 1, "applied"))
+        self.assertEqual(self.events[-1][1]["profile"], "ayush")
+        self.assertEqual(self.reg.route_post("/api/jobs/1/status", {"status": "saved"}, {"profile": ["amrita"]})[0], 404)
+
+    def test_law_detail_tailor_pdf_and_confinement(self):
+        code, res = self.reg.route_post("/api/jobs/101/tailor", {}, {"profile": ["amrita"]})
+        self.assertEqual(code, 200, res)
+        self.assertEqual(res["pdf_url"], f"/pc/api/jobs/101/pdf?resume_id={res['resume_id']}&profile=amrita")
+        self.assertEqual(self.events[-1][1], {**self.events[-1][1], "type": "tailored", "profile": "amrita"})
+        code, d = self.get("/api/jobs/101", profile="amrita")
+        self.assertEqual(code, 200)
+        self.assertEqual(d["profile"], "amrita")
+        self.assertTrue(d["latest_pdf"]["pdf_url"].endswith("&profile=amrita"))
+        self.assertEqual(self.reg.pdf_file(101, None, {"profile": ["amrita"]})[0], 200)
+        # The SWE profile has no job 101 PDF and can't reach the law resumes dir
+        self.assertEqual(self.reg.pdf_file(101, None, {})[0], 404)
+        # A SWE DB row pointing into the *law* resumes dir is outside ayush's confinement root
+        law_pdf = os.path.join(self.law.DEFAULT_RESUMES_DIR, "acme_101.pdf")
+        self.swe.add_resume(1, law_pdf)
+        self.assertEqual(self.reg.pdf_file(1, None, {})[0], 403)
+        # ...and vice versa
+        swe_pdf = os.path.join(self.swe.DEFAULT_RESUMES_DIR, "acme_1.pdf")
+        with open(swe_pdf, "wb") as f:
+            f.write(b"%PDF-1.5")
+        self.law.add_resume(103, swe_pdf)
+        self.assertEqual(self.reg.pdf_file(103, None, {"profile": ["amrita"]})[0], 403)
+        # ayush tailor URLs stay exactly as before (no profile param)
+        code, res = self.reg.route_post("/api/jobs/1/tailor", {})
+        self.assertEqual(res["pdf_url"], f"/pc/api/jobs/1/pdf?resume_id={res['resume_id']}")
+
+    def test_law_outreach_roles(self):
+        ok = {"recipient_name": "HR Team", "recipient_email": "internships@trilegal.com", "profile": "amrita"}
+        self.assertEqual(self.reg.route_post("/api/jobs/101/draft-outreach", {**ok, "role_type": "hr"})[0], 200)
+        self.assertEqual(self.reg.route_post("/api/jobs/101/draft-outreach", {**ok, "role_type": "partner"})[0], 200)
+        self.assertEqual(self.reg.route_post("/api/jobs/101/draft-outreach", {**ok, "role_type": "hm"})[0], 400)
+        swe = {**ok, "profile": "ayush", "role_type": "hr"}
+        self.assertEqual(self.reg.route_post("/api/jobs/1/draft-outreach", swe)[0], 400)
+
+    def test_poll_state_isolated_per_profile(self):
+        code, res = self.reg.route_post("/api/jobs/poll", {"source_type": "firm_portal", "ats_type": "ashby"},
+                                        {"profile": ["amrita"]})
+        self.assertEqual(code, 202)
+        self.assertTrue(res["started"])
+        # law engine's trigger_poll has no use_llm_score/ats_type: dropped by signature, no TypeError
+        self.assertEqual(self.law.calls[-1], ("trigger_poll", {"source_type": "firm_portal", "domain": None}))
+        self.assertEqual([e[1]["profile"] for e in self.events], ["amrita", "amrita"])
+        self.assertEqual(self.events[-1][1]["type"], "poll_done")
+        self.assertIsNotNone(self.reg.service("amrita").poll_state()["finished_at"])
+        self.assertIsNone(self.reg.service("ayush").poll_state()["finished_at"])
+        self.assertFalse(any(c[0] == "trigger_poll" for c in self.swe.calls))
+        _, snap = self.reg.sse_snapshot({})
+        self.assertEqual(set(snap["polls"]), {"ayush", "amrita"})
+
+    def test_single_flight_lock_is_per_profile(self):
+        reg = jobs_mod.JobsRegistry({
+            "ayush": jobs_mod.JobsService(job_search_dir=self.swe_root, bridge_loader=lambda: self.swe),
+            "amrita": jobs_mod.JobsService(profile="amrita", job_search_dir=self.law_root,
+                                           bridge_loader=lambda: self.law, spawn=lambda fn: fn()),
+        })
+        self.swe.poll_gate = threading.Event()
+        self.assertTrue(reg.route_post("/api/jobs/poll", {})[1]["started"])
+        # ayush is mid-poll; amrita can still poll and rescore
+        self.assertTrue(reg.route_post("/api/jobs/poll", {"profile": "amrita"})[1]["started"])
+        self.assertEqual(reg.route_post("/api/jobs/rescore", {"profile": "amrita"})[0], 200)
+        self.assertEqual(reg.route_post("/api/jobs/rescore", {})[0], 409)
+        self.swe.poll_gate.set()
+
+    def test_shared_db_between_profiles_is_refused(self):
+        reg = jobs_mod.JobsRegistry({
+            "ayush": jobs_mod.JobsService(job_search_dir=self.swe_root, bridge_loader=lambda: self.swe),
+            "amrita": jobs_mod.JobsService(profile="amrita", job_search_dir=self.law_root,
+                                           bridge_loader=lambda: self.swe),
+        })
+        self.assertEqual(reg.route_get("/api/jobs", {})[0], 200)
+        code, res = reg.route_get("/api/jobs", {"profile": ["amrita"]})
+        self.assertEqual(code, 503)
+        self.assertIn("shares its jobs DB", res["error"])
+
+    def test_spa_paths(self):
+        paths = self.reg.spa_paths()
+        for p in ("/jobs", "/jobs/", "/pc/jobs", "/pc/jobs/", "/jobs/amrita", "/pc/jobs/amrita/", "/jobs/ayush"):
+            self.assertIn(p, paths)
+        self.assertNotIn("/jobs/bob", paths)
+
+
+class EngineIsolationTests(unittest.TestCase):
+    """Two real engines on disk with same-named sibling modules must not share them."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def _engine(self, name, tag):
+        root = os.path.join(self.tmp.name, name)
+        os.makedirs(root)
+        with open(os.path.join(root, "db.py"), "w") as f:
+            f.write(f"TAG = {tag!r}\n")
+        with open(os.path.join(root, "api_bridge.py"), "w") as f:
+            f.write(
+                "import os\nfrom db import TAG\n"
+                "DEFAULT_DB_PATH = os.path.join(os.path.dirname(__file__), 'jobs.db')\n"
+                "def get_stats():\n    return {'jobs': {'total': 1}, 'tag': TAG}\n"
+            )
+        return root
+
+    def test_same_named_siblings_stay_separate(self):
+        a = self._engine("swe", "swe")
+        b = self._engine("law", "law")
+        path_before = list(sys.path)
+        had_db = sys.modules.get("db")
+        mod_a = jobs_mod.load_engine_isolated(a, "iso_test_a")
+        mod_b = jobs_mod.load_engine_isolated(b, "iso_test_b")
+        self.assertEqual(mod_a.get_stats()["tag"], "swe")
+        self.assertEqual(mod_b.get_stats()["tag"], "law")
+        self.assertEqual(sys.path, path_before)
+        self.assertIs(sys.modules.get("db"), had_db)
+
+    def test_registry_loads_real_engines(self):
+        a = self._engine("swe", "swe")
+        b = self._engine("law", "law")
+        reg = jobs_mod.JobsRegistry({
+            "ayush": jobs_mod.JobsService(job_search_dir=a),
+            "amrita": jobs_mod.JobsService(profile="amrita", job_search_dir=b),
+        })
+        self.assertEqual(reg.service("ayush").bridge().get_stats()["tag"], "swe")
+        self.assertEqual(reg.service("amrita").bridge().get_stats()["tag"], "law")
+        self.assertNotEqual(reg.service("ayush").db_realpath(), reg.service("amrita").db_realpath())
+
+
 class JobsHttpTests(unittest.TestCase):
     """End-to-end through pcapi.H: auth, JSON routes, PDF headers, and the /jobs SPA shell."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.bridge = FakeBridge(self.tmp.name)
+        ayush_root = os.path.join(self.tmp.name, "swe")
+        law_root = os.path.join(self.tmp.name, "law")
+        os.makedirs(ayush_root)
+        os.makedirs(law_root)
+        self.bridge = FakeBridge(ayush_root)
+        self.law_bridge = FakeLawBridge(law_root)
         self.published = []
         svc = jobs_mod.JobsService(
-            job_search_dir=self.tmp.name,
+            job_search_dir=ayush_root,
             bridge_loader=lambda: self.bridge,
             publish=lambda t, p: self.published.append((t, p)),
             spawn=lambda fn: fn(),
         )
+        law_svc = jobs_mod.JobsService(
+            profile="amrita",
+            job_search_dir=law_root,
+            bridge_loader=lambda: self.law_bridge,
+            publish=lambda t, p: self.published.append((t, p)),
+            spawn=lambda fn: fn(),
+        )
+        registry = jobs_mod.JobsRegistry({"ayush": svc, "amrita": law_svc})
         self.local_tok_file = os.path.join(self.tmp.name, "local-token")
         self.api_tok_file = os.path.join(self.tmp.name, "api-token")
         with open(self.api_tok_file, "w") as f:
@@ -596,7 +989,7 @@ class JobsHttpTests(unittest.TestCase):
             f.write("<!doctype html><div id=root></div>")
 
         patches = [
-            mock.patch.object(pcapi, "JOBS", svc),
+            mock.patch.object(pcapi, "JOBS", registry),
             mock.patch.object(pcapi, "LOCAL_TOKEN_FILE", self.local_tok_file),
             mock.patch.object(pcapi, "API_TOKEN_FILE", self.api_tok_file),
             mock.patch.object(pcapi, "ALLOWED_LOGINS", {"owner@example.com"}),
@@ -697,6 +1090,54 @@ class JobsHttpTests(unittest.TestCase):
             self.assertIn("text/html", hdrs.get("Content-Type", ""))
             self.assertIn(b"id=root", body)
         code, _, _ = self._req("GET", "/jobs/../etc/passwd")
+        self.assertNotEqual(code, 200)
+
+
+    def test_amrita_http_routes(self):
+        code, _, raw = self._req("GET", "/pc/api/jobs/profiles", headers=self.auth())
+        self.assertEqual(code, 200)
+        self.assertEqual([p["id"] for p in json.loads(raw)["profiles"]], ["ayush", "amrita"])
+        code, _, _ = self._req("GET", "/pc/api/jobs/profiles")
+        self.assertEqual(code, 403)
+
+        code, _, raw = self._req("GET", "/pc/api/jobs?profile=amrita&firm_tier=tier1", headers=self.auth())
+        self.assertEqual(code, 200)
+        self.assertEqual(sorted(j["id"] for j in json.loads(raw)["jobs"]), [101, 102])
+        code, _, raw = self._req("GET", "/pc/api/jobs?profile=nobody", headers=self.auth())
+        self.assertEqual(code, 400)
+        self.assertEqual(json.loads(raw), {"error": "unknown profile"})
+
+        code, _, raw = self._req("POST", "/pc/api/jobs/101/status?profile=amrita", {"status": "saved"}, headers=self.auth())
+        self.assertEqual(code, 200)
+        self.assertEqual(self.published[-1][1]["profile"], "amrita")
+        code, _, raw = self._req("POST", "/pc/api/jobs/102/status", {"status": "applied", "profile": "amrita"},
+                                 headers=self.auth())
+        self.assertEqual(code, 200)
+        code, _, _ = self._req("POST", "/pc/api/jobs/poll?profile=nobody", {}, headers=self.auth())
+        self.assertEqual(code, 400)
+
+        code, _, raw = self._req("POST", "/pc/api/jobs/101/tailor?profile=amrita", {}, headers=self.auth())
+        self.assertEqual(code, 200)
+        pdf_url = json.loads(raw)["pdf_url"]
+        self.assertIn("profile=amrita", pdf_url)
+        code, hdrs, body = self._req("GET", pdf_url, headers=self.auth())
+        self.assertEqual(code, 200)
+        self.assertEqual(hdrs.get("Content-Type"), "application/pdf")
+        # Same job id under the default profile does not exist there
+        code, _, _ = self._req("GET", "/pc/api/jobs/101/pdf", headers=self.auth())
+        self.assertEqual(code, 404)
+        code, _, _ = self._req("GET", "/pc/api/jobs/101/pdf?profile=nobody", headers=self.auth())
+        self.assertEqual(code, 400)
+        code, _, _ = self._req("GET", "/pc/api/jobs/101/pdf?profile=amrita")
+        self.assertEqual(code, 403)
+
+    def test_profile_spa_shells(self):
+        for path in ("/jobs/amrita", "/jobs/amrita/", "/pc/jobs/amrita", "/jobs/ayush", "/pc/jobs/ayush/"):
+            code, hdrs, body = self._req("GET", path)
+            self.assertEqual(code, 200, path)
+            self.assertIn("text/html", hdrs.get("Content-Type", ""))
+            self.assertIn(b"id=root", body)
+        code, _, _ = self._req("GET", "/jobs/nobody")
         self.assertNotEqual(code, 200)
 
 

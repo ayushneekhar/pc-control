@@ -149,7 +149,8 @@ def _echo_bridge():
 def _jobs_service():
     global JOBS
     if JOBS is None:
-        JOBS = jobs_mod.JobsService(publish=lambda topic, payload: EVENT_BUS.publish(topic, topic, payload))
+        # One isolated JobsService per profile (ayush = SWE default, amrita = law), routed by ?profile=.
+        JOBS = jobs_mod.JobsRegistry(publish=lambda topic, payload: EVENT_BUS.publish(topic, topic, payload))
     return JOBS
 
 
@@ -10888,8 +10889,8 @@ def route_round4_get(path, qs):
     return None
 
 
-def route_round4_post(path, b):
-    jobs_res = _jobs_service().route_post(path, b)
+def route_round4_post(path, b, qs=None):
+    jobs_res = _jobs_service().route_post(path, b, qs)
     if jobs_res is not None:
         return jobs_res
     m = re.fullmatch(r"/api/scenes/([A-Za-z0-9_-]{1,64})", path)
@@ -11509,9 +11510,10 @@ class H(BaseHTTPRequestHandler):
         # all /pc/api/* endpoints keep full Tailscale / Bearer token enforcement.
         if method in ("GET", "HEAD") and (raw_path == "/pc/watch" or raw_path.startswith("/pc/watch/")):
             return self.send_watch_web(raw_path, query=u.query, head_only=(method == "HEAD"))
-        # Jobs desktop webapp: same SPA shell at /jobs (Cloudflare host root) and /pc/jobs (tailnet /pc mount).
+        # Jobs desktop webapp: same SPA shell at /jobs (Cloudflare host root) and /pc/jobs (tailnet /pc mount),
+        # plus per-profile deep links (/jobs/amrita, /pc/jobs/ayush, ...).
         # The shell is static; every /pc/api/jobs/* call it makes stays behind normal API auth.
-        if method in ("GET", "HEAD") and raw_path in ("/jobs", "/jobs/", "/pc/jobs", "/pc/jobs/"):
+        if method in ("GET", "HEAD") and raw_path in _jobs_service().spa_paths():
             return self.send_watch_web("/pc/watch/jobs", query=u.query, head_only=(method == "HEAD"))
 
         is_hook = method == "POST" and bool(re.fullmatch(r"/pc/api/hook/(radarr|sonarr|seerr|jellyfin)", path))
@@ -11894,7 +11896,7 @@ class H(BaseHTTPRequestHandler):
                 )
             pdf_job_id = jobs_mod.JobsService.match_pdf_path(path)
             if pdf_job_id is not None:
-                return self.send_job_pdf(pdf_job_id, (qs.get("resume_id") or [None])[0])
+                return self.send_job_pdf(pdf_job_id, (qs.get("resume_id") or [None])[0], qs)
             r4 = route_round4_get(path, qs)
             if r4 is not None:
                 return self.send_json(*r4)
@@ -12047,7 +12049,7 @@ class H(BaseHTTPRequestHandler):
                     return self.send_json(201, {"ok": True, "schedule": sched})
                 except scheduler_mod.ScheduleError as e:
                     return self.send_json(e.status, {"error": e.message})
-            r4 = route_round4_post(path, b)
+            r4 = route_round4_post(path, b, qs)
             if r4 is not None:
                 return self.send_json(*r4)
         elif method == "PATCH":
@@ -12084,9 +12086,9 @@ class H(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(data)
 
-    def send_job_pdf(self, job_id, resume_id):
-        """GET /pc/api/jobs/<id>/pdf: tailored resume PDF, realpath-confined to the engine's resumes dir."""
-        code, res = _jobs_service().pdf_file(job_id, resume_id)
+    def send_job_pdf(self, job_id, resume_id, qs=None):
+        """GET /pc/api/jobs/<id>/pdf[?profile=]: tailored PDF, realpath-confined to that profile's resumes dir."""
+        code, res = _jobs_service().pdf_file(job_id, resume_id, qs)
         if code != 200:
             return self.send_json(code, res)
         pdf_path, filename = res

@@ -371,8 +371,136 @@ class UnifiedThreadsOriginWakeWatchTests(unittest.TestCase):
                 self.assertTrue(mgr.wait_idle(timeout=3.0))
                 self.assertEqual(len(adapter.prompts), 3)
                 self.assertIn('event="thread.needs_input"', adapter.prompts[2])
+
+                # 5. Thread waiting on pendingBackgroundTasks stays watched (not prematurely settled)
+                client.thread_states["mcp:bg-1"] = {
+                    "status": "waiting",
+                    "activeRunId": None,
+                    "pendingRequestCount": 0,
+                    "pendingBackgroundTasks": [{"taskId": "t1", "kind": "command", "description": "pytest"}],
+                }
+                code, body = mgr.handle_watch_thread({"thread_id": "mcp:bg-1", "label": "bg-job"})
+                self.assertEqual(code, 200)
+                self.assertTrue(body["watching"])
+                self.assertFalse(body["already_settled"])
+                mgr._event_watcher.unregister_external_watch("mcp:bg-1")
             finally:
                 mgr.stop()
+
+    def test_watch_thread_persists_across_restart_and_reconciles_settled(self):
+        """Watches survive pc-api restart and immediately wake if settled while pc-api was restarting."""
+        class FakeClient:
+            def __init__(self) -> None:
+                self.thread_states: dict[str, dict] = {}
+                self.streams_lock = threading.Lock()
+                self.queues: list[tuple[str, list[str], queue.Queue]] = []
+
+            def stream_events(self, event_name: str, *, thread_ids=None, **kw):
+                q: queue.Queue = queue.Queue()
+                with self.streams_lock:
+                    self.queues.append((event_name, list(thread_ids or []), q))
+
+                class _Resp:
+                    def close(self) -> None:
+                        q.put(None)
+
+                def _gen():
+                    while True:
+                        ev = q.get()
+                        if ev is None:
+                            return
+                        yield ev
+
+                return _Resp(), _gen()
+
+            def call_tool(self, name: str, args: dict):
+                if name == "t3_thread_read":
+                    tid = args["threadId"]
+                    st = self.thread_states[tid]
+                    return {"thread": dict(st, threadId=tid)}
+                return {}
+
+        class FakeAdapter:
+            def __init__(self, client) -> None:
+                self.client = client
+                self.prompts: list[str] = []
+
+            def active_thread_id(self) -> str:
+                return "mcp:main-chat"
+
+            def send(self, text: str, **kw) -> str:
+                self.prompts.append(text)
+                return "ok"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            delivery_file = os.path.join(tmp, "delivery.json")
+            hist_file = os.path.join(tmp, "h.jsonl")
+            ch_file = os.path.join(tmp, "ch.json")
+
+            c1 = FakeClient()
+            c1.thread_states["mcp:job-finished-during-restart"] = {
+                "status": "running",
+                "activeRunId": "r1",
+                "pendingRequestCount": 0,
+            }
+            c1.thread_states["mcp:job-still-running"] = {
+                "status": "running",
+                "activeRunId": "r2",
+                "pendingRequestCount": 0,
+            }
+            a1 = FakeAdapter(c1)
+            mgr1 = chat_mod.ChatManager(
+                store=chat_mod.ChatHistoryStore(hist_file),
+                engine_fn=lambda: "gemini",
+                gemini_adapter=a1,
+                claude_adapter=a1,
+                last_channel_file=ch_file,
+                delivery_state_file=delivery_file,
+                watch_t3_events=True,
+            )
+            try:
+                code1, b1 = mgr1.handle_watch_thread({"thread_id": "mcp:job-finished-during-restart", "label": "sniper"})
+                code2, b2 = mgr1.handle_watch_thread({"thread_id": "mcp:job-still-running", "label": "opus"})
+                self.assertEqual((code1, b1["watching"]), (200, True))
+                self.assertEqual((code2, b2["watching"]), (200, True))
+            finally:
+                mgr1.stop()
+
+            # Simulate pc-api restart: first thread settled while pc-api was down; second still running.
+            c2 = FakeClient()
+            c2.thread_states["mcp:job-finished-during-restart"] = {
+                "status": "completed",
+                "activeRunId": None,
+                "pendingRequestCount": 0,
+            }
+            c2.thread_states["mcp:job-still-running"] = {
+                "status": "running",
+                "activeRunId": "r2",
+                "pendingRequestCount": 0,
+            }
+            a2 = FakeAdapter(c2)
+            mgr2 = chat_mod.ChatManager(
+                store=chat_mod.ChatHistoryStore(hist_file),
+                engine_fn=lambda: "gemini",
+                gemini_adapter=a2,
+                claude_adapter=a2,
+                last_channel_file=ch_file,
+                delivery_state_file=delivery_file,
+                watch_t3_events=True,
+            )
+            try:
+                deadline = time.monotonic() + 4.0
+                while not a2.prompts and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(mgr2.wait_idle(timeout=3.0))
+                self.assertEqual(len(a2.prompts), 1)
+                self.assertIn('thread_id="mcp:job-finished-during-restart"', a2.prompts[0])
+                self.assertIn('label="sniper"', a2.prompts[0])
+                remaining = mgr2._event_watcher.list_external_watches()
+                self.assertNotIn("mcp:job-finished-during-restart", remaining)
+                self.assertIn("mcp:job-still-running", remaining)
+            finally:
+                mgr2.stop()
 
 
 class T3OAuthExpiryWatcherTests(unittest.TestCase):

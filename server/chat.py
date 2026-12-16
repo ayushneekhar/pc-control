@@ -1237,6 +1237,7 @@ class T3DeliveryStateStore:
         self._cursor_save_interval_s = max(0.0, float(cursor_save_interval_s))
         self._lock = threading.Lock()
         self._threads: dict[str, dict[str, Any]] = {}
+        self._external_watches: dict[str, dict[str, Any]] = {}
         self._stream_cursor: str | None = None
         self._stream_thread_ids: list[str] = []
         self._cursor_dirty = False
@@ -1278,6 +1279,11 @@ class T3DeliveryStateStore:
             self._stream_thread_ids = sorted(
                 str(t).strip() for t in raw_tids if isinstance(t, str) and t.strip()
             )
+        raw_ext = raw.get("external_watches")
+        if isinstance(raw_ext, dict):
+            for tid, meta in raw_ext.items():
+                if isinstance(tid, str) and tid.strip() and isinstance(meta, dict):
+                    self._external_watches[tid.strip()] = dict(meta)
         threads = raw.get("threads")
         if not isinstance(threads, dict):
             return
@@ -1327,6 +1333,7 @@ class T3DeliveryStateStore:
         payload = {
             "stream_cursor": self._stream_cursor,
             "stream_thread_ids": list(self._stream_thread_ids),
+            "external_watches": {tid: dict(meta) for tid, meta in self._external_watches.items()},
             "threads": {
                 tid: {
                     "last_position": entry["last_position"],
@@ -1358,6 +1365,34 @@ class T3DeliveryStateStore:
             raise
         self._cursor_dirty = False
         self._last_cursor_save_mono = time.monotonic()
+
+    def get_external_watches(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return {tid: dict(meta) for tid, meta in self._external_watches.items()}
+
+    def set_external_watch(self, thread_id: str, meta: dict[str, Any]) -> None:
+        tid = (thread_id or "").strip()
+        if not tid or not isinstance(meta, dict):
+            return
+        with self._lock:
+            self._external_watches[tid] = dict(meta)
+            try:
+                self._save_locked()
+            except OSError:
+                pass
+
+    def pop_external_watch(self, thread_id: str) -> dict[str, Any] | None:
+        tid = (thread_id or "").strip()
+        if not tid:
+            return None
+        with self._lock:
+            meta = self._external_watches.pop(tid, None)
+            if meta is not None:
+                try:
+                    self._save_locked()
+                except OSError:
+                    pass
+            return dict(meta) if meta is not None else None
 
     def has_message(self, thread_id: str, message_id: str) -> bool:
         if not thread_id or not message_id:
@@ -5915,7 +5950,9 @@ class T3RunEventWatcher:
         self._refresh_event = threading.Event()
         self._active_resps: set[Any] = set()
         self._watched_keys: tuple[str, ...] = ()
-        self._external_watches: dict[str, dict[str, Any]] = {}
+        self._external_watches: dict[str, dict[str, Any]] = (
+            delivery_store.get_external_watches() if hasattr(delivery_store, "get_external_watches") else {}
+        )
         self._external_keys: tuple[str, ...] = ()
         self._external_ready_waiters: list[tuple[set[str], threading.Event]] = []
         self._open_settled_tids: set[str] = set()
@@ -6039,6 +6076,8 @@ class T3RunEventWatcher:
                 and tid in self._open_needs_input_tids
             )
             self._external_watches[tid] = dict(meta)
+            if hasattr(self.delivery_store, "set_external_watch"):
+                self.delivery_store.set_external_watch(tid, meta)
             if already_open:
                 ready_evt.set()
             else:
@@ -6056,6 +6095,8 @@ class T3RunEventWatcher:
             return None
         with self._lock:
             meta = self._external_watches.pop(tid, None)
+        if hasattr(self.delivery_store, "pop_external_watch"):
+            self.delivery_store.pop_external_watch(tid)
         if meta is not None:
             self._refresh_event.set()
             self._close_active_responses()
@@ -6532,7 +6573,56 @@ class ChatManager:
         self._event_watcher.start()
         self._start_external_tailer()
         self._start_pending_input_poller()
+        if self._event_watcher.list_external_watches():
+            threading.Thread(
+                target=self._reconcile_persisted_external_watches,
+                args=(self._event_watcher,),
+                name="pcapi-t3-watch-reconcile",
+                daemon=True,
+            ).start()
         return self._event_watcher
+
+    def _reconcile_persisted_external_watches(self, watcher: T3RunEventWatcher) -> None:
+        """Re-check persisted t3-watch entries after pc-api restarts so no settled thread is ever missed."""
+        # Wait briefly so SSE streams attach first (zero TOCTOU).
+        time.sleep(0.6)
+        watches = watcher.list_external_watches()
+        for tid in list(watches.keys()):
+            if self._stop:
+                return
+            try:
+                client, _, _ = self._resolve_t3_context(thread_id=tid)
+                if not hasattr(client, "call_tool"):
+                    continue
+                res = client.call_tool("t3_thread_read", {"threadId": tid, "limit": 1})
+            except Exception as exc:
+                if _is_thread_missing_error(exc):
+                    watcher.unregister_external_watch(tid)
+                continue
+            res = res if isinstance(res, dict) else {}
+            thread_obj = res.get("thread") if isinstance(res.get("thread"), dict) else {}
+            status = str(thread_obj.get("status") or res.get("status") or "").strip().lower()
+            pending_count = int(thread_obj.get("pendingRequestCount") or 0)
+            if pending_count > 0:
+                claimed = watcher.consume_external_watch(tid)
+                if claimed is not None:
+                    self._on_watched_thread_event(
+                        tid,
+                        "thread.needs_input",
+                        {"threadId": tid, "status": status or "waiting", "pendingRequestCount": pending_count},
+                        claimed,
+                    )
+                continue
+            busy_info = _extract_t3_thread_busy_info(res)
+            if not busy_info["busy"] and status:
+                claimed = watcher.consume_external_watch(tid)
+                if claimed is not None:
+                    self._on_watched_thread_event(
+                        tid,
+                        "thread.run_settled",
+                        {"threadId": tid, "status": status},
+                        claimed,
+                    )
 
     def _start_external_tailer(self) -> None:
         with self._lock:
@@ -10303,7 +10393,8 @@ class ChatManager:
                 "pending_requests": pending_count,
             }
 
-        is_active = bool(active_run_id) or (status in _T3_IN_PROGRESS_STATUSES)
+        busy_info = _extract_t3_thread_busy_info(res)
+        is_active = bool(busy_info["busy"]) or bool(active_run_id) or (status in _T3_IN_PROGRESS_STATUSES)
         if not is_active and status:
             claimed = watcher.consume_external_watch(tid)
             if claimed is not None:

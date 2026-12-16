@@ -808,7 +808,7 @@ class Hub:
                 raise OSError("watch closed")
             except (OSError, ValueError):
                 self.set_status(rootd_state()["state"])
-                time.sleep(3)
+                time.sleep(float(os.environ.get("PCAPI_ROOTD_RETRY_SEC", "3")))
 
 
 HUB = None
@@ -13071,13 +13071,18 @@ def main():
 
     def _on_shutdown_signal(_signum, _frame):
         def _do_shutdown():
-            srv.shutdown()
-            # Nudge accept() immediately so poll_interval=30.0 never delays shutdown.
-            try:
-                with socket.create_connection(("127.0.0.1", PORT), timeout=0.5):
+            # Nudge accept() right after srv.shutdown() sets the shutdown flag so
+            # poll_interval=30.0 never delays shutdown (connecting after srv.shutdown()
+            # returns is too late because srv.shutdown() blocks until select() wakes).
+            def _nudge():
+                time.sleep(0.01)
+                try:
+                    with socket.create_connection(("127.0.0.1", PORT), timeout=0.5):
+                        pass
+                except OSError:
                     pass
-            except OSError:
-                pass
+            threading.Thread(target=_nudge, name="pcapi-shutdown-nudge", daemon=True).start()
+            srv.shutdown()
         threading.Thread(target=_do_shutdown, name="pcapi-shutdown", daemon=True).start()
 
     for _sig in (signal.SIGTERM, signal.SIGINT):

@@ -470,6 +470,20 @@ def test_ime_show_request_toggles_ime_active(tmp_path):
         assert st["imeHint"] is None
         assert st["imeCounter"] is None
 
+        # Pause the background reconnect supervisor while we synchronously drive
+        # active.avail_cbs to simulate androidtvremote2's in-place reconnect; otherwise
+        # cb(False) wakes the supervisor and races _disconnect_active_remote() against step 8.
+        async def _pause_supervisor():
+            if ctrl._supervisor_task is not None:
+                ctrl._supervisor_task.cancel()
+                try:
+                    await ctrl._supervisor_task
+                except BaseException:
+                    pass
+                ctrl._supervisor_task = None
+
+        ctrl._run_coro(_pause_supervisor())
+
         active = FakeAndroidTVRemote.instances[-1]
         proto = active._remote_message_protocol
         assert proto is not None

@@ -392,26 +392,36 @@ class UnifiedThreadsOriginWakeWatchTests(unittest.TestCase):
         class FakeClient:
             def __init__(self) -> None:
                 self.thread_states: dict[str, dict] = {}
-                self.streams_lock = threading.Lock()
-                self.queues: list[tuple[str, list[str], queue.Queue]] = []
+                self._lock = threading.Lock()
+                self._cond = threading.Condition(self._lock)
+                self._queues: list[tuple[str, set[str], list]] = []
 
-            def stream_events(self, event_name: str, *, thread_ids=None, **kw):
-                q: queue.Queue = queue.Queue()
-                with self.streams_lock:
-                    self.queues.append((event_name, list(thread_ids or []), q))
+            def stream_events(self, event_name, arguments, *, cursor=None, stop_event=None, timeout=90.0, on_open=None):
+                tids = set((arguments or {}).get("threadIds") or [])
+                buf: list = []
+                entry = (event_name, tids, buf)
+                with self._lock:
+                    self._queues.append(entry)
+                if on_open is not None:
+                    on_open(self)
+                yield "notifications/events/active", {}
+                try:
+                    while stop_event is None or not stop_event.is_set():
+                        with self._lock:
+                            if not buf:
+                                self._cond.wait(timeout=0.05)
+                            items = list(buf)
+                            buf.clear()
+                        for it in items:
+                            yield it
+                finally:
+                    with self._lock:
+                        if entry in self._queues:
+                            self._queues.remove(entry)
 
-                class _Resp:
-                    def close(self) -> None:
-                        q.put(None)
-
-                def _gen():
-                    while True:
-                        ev = q.get()
-                        if ev is None:
-                            return
-                        yield ev
-
-                return _Resp(), _gen()
+            def close(self) -> None:
+                with self._lock:
+                    self._cond.notify_all()
 
             def call_tool(self, name: str, args: dict):
                 if name == "t3_thread_read":

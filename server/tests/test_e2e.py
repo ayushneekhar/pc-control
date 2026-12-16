@@ -21,22 +21,48 @@ class SSE(threading.Thread):
     def __init__(self, url, headers=None):
         super().__init__(daemon=True)
         self.url, self.headers, self.events, self.cond = url, headers or {}, [], threading.Condition()
+        self._stop = threading.Event()
+        self._resp = None
         self.start()
 
+    def stop(self):
+        self._stop.set()
+        resp = self._resp
+        if resp is not None:
+            try:
+                raw = getattr(getattr(resp, "fp", None), "raw", None)
+                sock = getattr(raw, "_sock", None)
+                if sock is not None:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+            except Exception:
+                pass
+            try:
+                resp.close()
+            except Exception:
+                pass
+
     def run(self):
-        while True:
+        while not self._stop.is_set():
             try:
                 req = urllib.request.Request(self.url, headers=self.headers)
                 with urllib.request.urlopen(req, timeout=60) as r:
+                    self._resp = r
                     ev = None
                     for raw in r:
+                        if self._stop.is_set():
+                            return
                         line = raw.decode().rstrip("\n")
                         if line.startswith("event: "): ev = line[7:]
                         elif line.startswith("data: ") and ev:
                             with self.cond:
                                 self.events.append((ev, json.loads(line[6:]))); self.cond.notify_all()
             except Exception:
-                time.sleep(0.5)
+                if self._stop.is_set():
+                    return
+                self._stop.wait(0.05)
 
     def wait_for(self, pred, timeout=15):
         end = time.time() + timeout
@@ -58,9 +84,10 @@ class EndToEnd(unittest.TestCase):
             api = f"http://127.0.0.1:{port}"
             tok_file = os.path.join(d, "local-token")
             env = {**os.environ, "ROOTD_SOCK": sock, "PCAPI_PORT": str(port), "PCAPI_DATA": os.path.join(d, "data"),
-                   "PCAPI_LOCAL_TOKEN": tok_file,
+                   "PCAPI_LOCAL_TOKEN": tok_file, "PCAPI_ROOTD_RETRY_SEC": "0.05",
                    "ROOTD_INSTALLED_MARK": os.path.join(d, "nope"), "PCAPI_FCM_SA": os.path.join(d, "no-fcm.json")}
             procs = []
+            sse = None
             old_tok_env = os.environ.get("PCAPI_LOCAL_TOKEN")
             os.environ["PCAPI_LOCAL_TOKEN"] = tok_file
             try:
@@ -68,11 +95,11 @@ class EndToEnd(unittest.TestCase):
                 pcapi = subprocess.Popen([sys.executable, "-I", os.path.join(SERVER, "pcapi.py")], env=env,
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 procs.append(pcapi)
-                for _ in range(100):
+                for _ in range(500):
                     if os.path.exists(tok_file):
                         try: http(api, "GET", "/pc/api/info"); break
                         except OSError: pass
-                    time.sleep(0.1)
+                    time.sleep(0.02)
                 ltok = open(tok_file).read().strip()
                 self.assertEqual(http(api, "GET", "/pc/api/info")[1]["rootd"]["state"], "not_installed")
                 self.assertEqual(http(api, "GET", "/pc/api/root/pending")[0], 503)
@@ -103,8 +130,8 @@ class EndToEnd(unittest.TestCase):
                 sse.wait_for(lambda e: e[0] == "rootd" and e[1]["state"] == "down")
 
                 # ---- phase B: the agent (our uid, not admin) uses rootctl; phone approves via pc-api
-                rootd_b, _ = start_daemon(d, allowed_uid=me, admin_uid=other); procs.append(rootd_b)
                 n_ok = len([e for e in sse.events if e[0] == "rootd" and e[1]["state"] == "ok"])
+                rootd_b, _ = start_daemon(d, allowed_uid=me, admin_uid=other); procs.append(rootd_b)
                 sse.wait_for(lambda e: len([x for x in sse.events if x[0] == "rootd" and x[1]["state"] == "ok"]) > n_ok)
                 self.assertIn("forbidden", raw_call(sock, {"op": "enroll_confirm", "fingerprint": phone.fingerprint})["error"])
                 # a second key the agent proposes stays unenrolled and can't approve
@@ -190,6 +217,8 @@ class EndToEnd(unittest.TestCase):
                 self.assertEqual(sum(a["event"] == "bad_signature" for a in audit), 4)
                 self.assertEqual(sum(a["event"] == "enrolled" for a in audit), 1)
             finally:
+                if sse is not None:
+                    sse.stop()
                 if old_tok_env is None: os.environ.pop("PCAPI_LOCAL_TOKEN", None)
                 else: os.environ["PCAPI_LOCAL_TOKEN"] = old_tok_env
                 for p in procs:

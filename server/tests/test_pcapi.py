@@ -1484,12 +1484,16 @@ class AgentUsageAndSettingsHttpTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertTrue(r4["cached"])
         self.assertTrue(r4["stale"])
-        # Wait briefly for background refresh thread to finish
+        # Wait briefly for background refresh thread to finish and commit fresh cache
         deadline = time.monotonic() + 3.0
-        while self.usage_calls < 3 and time.monotonic() < deadline:
+        code, r5 = 0, {"cached": False, "stale": True}
+        while time.monotonic() < deadline:
+            if self.usage_calls >= 3:
+                code, r5 = self.call("GET", "/pc/api/agent/usage")
+                if code == 200 and r5.get("cached") and not r5.get("stale"):
+                    break
             time.sleep(0.02)
         self.assertEqual(self.usage_calls, 3)
-        code, r5 = self.call("GET", "/pc/api/agent/usage")
         self.assertEqual(code, 200)
         self.assertTrue(r5["cached"])
         self.assertFalse(r5["stale"])

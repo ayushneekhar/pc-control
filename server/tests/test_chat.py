@@ -2757,8 +2757,16 @@ class _FakeEventStreamT3Client:
         self.calls: list[tuple[str, dict]] = []
         self.stream_subscriptions: list[tuple[str, dict, str | None]] = []
         self.stream_connected = threading.Event()
-        self._event_q: queue.Queue[tuple[str, dict] | None] = queue.Queue()
+        self._event_queues: dict[str, queue.Queue[tuple[str, dict] | None]] = {}
         self._tool_handler = None
+
+    def _queue_for(self, event_name: str) -> queue.Queue[tuple[str, dict] | None]:
+        with self.lock:
+            q = self._event_queues.get(event_name)
+            if q is None:
+                q = queue.Queue()
+                self._event_queues[event_name] = q
+            return q
 
     def set_tool_handler(self, fn):
         self._tool_handler = fn
@@ -2771,8 +2779,13 @@ class _FakeEventStreamT3Client:
             return self._tool_handler(name, args)
         return {}
 
-    def push_event(self, method: str, params: dict) -> None:
-        self._event_q.put((method, params))
+    def push_event(self, method: str, params: dict, *, event_name: str | None = None) -> None:
+        target = event_name
+        if target is None:
+            data = params.get("data") if isinstance(params, dict) else None
+            ev_type = data.get("type") if isinstance(data, dict) else None
+            target = ev_type if isinstance(ev_type, str) and ev_type else "thread.run_settled"
+        self._queue_for(target).put((method, params))
 
     def push_run_settled(self, thread_id: str, run_id: str, outcome: str = "completed", cursor: str | None = None) -> None:
         params: dict = {
@@ -2785,9 +2798,10 @@ class _FakeEventStreamT3Client:
         }
         if cursor is not None:
             params["cursor"] = cursor
-        self._event_q.put(("notifications/events/event", params))
+        self._queue_for("thread.run_settled").put(("notifications/events/event", params))
 
     def stream_events(self, event_name, arguments, *, cursor=None, stop_event=None, timeout=90.0, on_open=None):
+        ev_q = self._queue_for(event_name)
         with self.lock:
             self.stream_subscriptions.append((event_name, dict(arguments), cursor))
         closed = threading.Event()
@@ -2795,15 +2809,16 @@ class _FakeEventStreamT3Client:
         class _CloseHandle:
             def close(self_inner):
                 closed.set()
-                self._event_q.put(None)
+                ev_q.put(None)
 
         if on_open is not None:
             on_open(_CloseHandle())
-        self.stream_connected.set()
+        if event_name == "thread.run_settled":
+            self.stream_connected.set()
         yield "notifications/events/active", {"cursor": cursor or "cur-init-1"}
         while not closed.is_set() and (stop_event is None or not stop_event.is_set()):
             try:
-                item = self._event_q.get(timeout=0.05)
+                item = ev_q.get(timeout=0.05)
             except queue.Empty:
                 continue
             if item is None:
@@ -3446,7 +3461,9 @@ class T3RunChainAndUnsolicitedDeliveryTests(unittest.TestCase):
         # Replay exact same run AND a different run sharing the same T3 messageId.
         client1.push_run_settled(tid, "run-30", "completed", cursor="cur-30")
         client1.push_run_settled(tid, "run-30-alias", "completed", cursor="cur-30b")
-        time.sleep(0.08)
+        self.assertTrue(
+            self._wait_for(lambda: mgr1.delivery_store.get_stream_cursor([tid]) == "cur-30b")
+        )
         self.assertTrue(mgr1.wait_idle(timeout=2.0))
         self.assertEqual(len(mgr1.store.get_messages()[0]), 1)
         self.assertEqual(len(notify1.calls), 1)
@@ -3475,7 +3492,9 @@ class T3RunChainAndUnsolicitedDeliveryTests(unittest.TestCase):
         self.addCleanup(mgr2.stop)
         self.assertTrue(client2.stream_connected.wait(timeout=2.0))
         # Stream should resume with persisted cursor from instance 1.
-        self.assertEqual(client2.stream_subscriptions[0][2], "cur-30b")
+        settled_subs = [s for s in client2.stream_subscriptions if s[0] == "thread.run_settled"]
+        self.assertTrue(settled_subs)
+        self.assertEqual(settled_subs[0][2], "cur-30b")
 
         # Replaying run-30 or same messageId after restart must NOT duplicate!
         client2.push_run_settled(tid, "run-30", "completed", cursor="cur-30")

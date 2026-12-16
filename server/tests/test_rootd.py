@@ -337,9 +337,10 @@ def start_daemon(tmpdir, allowed_uid, admin_uid):
     p = subprocess.Popen([sys.executable, "-I", os.path.join(SERVER, "rootd.py"), "serve"], env=env,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     sock = os.path.join(tmpdir, "run", "rootd.sock")
-    for _ in range(100):
+    for _ in range(500):
         if os.path.exists(sock): break
-        time.sleep(0.05)
+        if p.poll() is not None: break
+        time.sleep(0.01)
     return p, sock
 
 
@@ -364,8 +365,17 @@ class Socket(unittest.TestCase):
             p, sock = start_daemon(d, allowed_uid=os.getuid() + 7777, admin_uid=os.getuid() + 7778)
             try:
                 self.assertIsNone(raw_call(sock, {"op": "ping"}))   # connection closed, no reply
-                time.sleep(0.2)
-                self.assertIn("rejected_peer", open(os.path.join(d, "log", "audit.jsonl")).read())
+                audit_path = os.path.join(d, "log", "audit.jsonl")
+                deadline = time.monotonic() + 2.0
+                audit_txt = ""
+                while time.monotonic() < deadline:
+                    if os.path.exists(audit_path):
+                        with open(audit_path) as af:
+                            audit_txt = af.read()
+                        if "rejected_peer" in audit_txt:
+                            break
+                    time.sleep(0.01)
+                self.assertIn("rejected_peer", audit_txt)
                 self.assertEqual(oct(os.stat(sock).st_mode & 0o777), "0o600")
             finally:
                 p.terminate(); p.wait(5)

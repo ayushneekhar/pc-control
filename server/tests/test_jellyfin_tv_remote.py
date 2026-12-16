@@ -869,6 +869,7 @@ class JellyfinTvRemoteTests(unittest.TestCase):
     def test_tv_session_hub_force_keepalive_and_periodic_keepalive(self):
         sent = []
         closed = threading.Event()
+        stop_sentinel = object()
         incoming = queue.Queue()
         incoming.put(json.dumps({"MessageType": "ForceKeepAlive", "Data": 2}))
 
@@ -885,12 +886,14 @@ class JellyfinTvRemoteTests(unittest.TestCase):
 
             def recv_text(self, timeout=1.0):
                 try:
-                    return incoming.get(timeout=timeout)
+                    item = incoming.get(timeout=timeout)
+                    return None if item is stop_sentinel else item
                 except queue.Empty:
                     return None
 
             def close(self):
                 closed.set()
+                incoming.put(stop_sentinel)
 
         hub = pcapi.TvSessionHub(ws_factory=FakeWs, idle_disconnect_sec=0.5, auto_start=True)
         q = hub.subscribe(device_name="Lumio Arc 7")
@@ -924,6 +927,7 @@ class JellyfinTvRemoteTests(unittest.TestCase):
         """A server that echoes every client KeepAlive with KeepAlive must not cause a ping-pong loop."""
         sent = []
         echoed = []
+        stop_sentinel = object()
         incoming = queue.Queue()
         incoming.put(json.dumps({"MessageType": "ForceKeepAlive", "Data": 2}))
 
@@ -942,12 +946,13 @@ class JellyfinTvRemoteTests(unittest.TestCase):
 
             def recv_text(self, timeout=1.0):
                 try:
-                    return incoming.get(timeout=timeout)
+                    item = incoming.get(timeout=timeout)
+                    return None if item is stop_sentinel else item
                 except queue.Empty:
                     return None
 
             def close(self):
-                pass
+                incoming.put(stop_sentinel)
 
         hub = pcapi.TvSessionHub(ws_factory=EchoKeepAliveWs, idle_disconnect_sec=0.5, auto_start=True)
         q = hub.subscribe(device_name="Lumio Arc 7")

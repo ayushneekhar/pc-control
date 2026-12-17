@@ -1,18 +1,11 @@
 package com.neekhar.pccontrol
 
 import android.Manifest
-import android.app.PendingIntent
 import android.app.PictureInPictureParams
-import android.app.RemoteAction
-import android.content.BroadcastReceiver
-import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color as AndroidColor
-import android.graphics.Rect
-import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -28,7 +21,6 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.neekhar.pccontrol.core.platform.PcNotifier
-import com.neekhar.pccontrol.core.platform.PipHostActivity
 import com.neekhar.pccontrol.core.platform.ShareIntentParser
 import com.neekhar.pccontrol.core.platform.SharePayload
 import com.neekhar.pccontrol.core.theme.PcControlTheme
@@ -45,7 +37,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
  * (`pccontrol://...`, `https://app.t3.codes/threads/...`), and `ACTION_SEND` /
  * `ACTION_SEND_MULTIPLE` share intents.
  */
-class MainActivity : FragmentActivity(), PipHostActivity {
+class MainActivity : FragmentActivity() {
 
     private val pendingDeepLink = MutableStateFlow<DeepLinkTarget?>(null)
     private val pendingShare = MutableStateFlow<SharePayload?>(null)
@@ -56,25 +48,6 @@ class MainActivity : FragmentActivity(), PipHostActivity {
 
     @Volatile
     private var pipAspectRatio: Rational = Rational(16, 9)
-
-    @Volatile
-    private var pipSourceRectHint: Rect? = null
-
-    @Volatile
-    private var pipIsPlaying: Boolean? = null
-
-    @Volatile
-    private var pipPlayPauseCallback: (() -> Unit)? = null
-
-    private var pipReceiverRegistered: Boolean = false
-
-    private val pipActionReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == ACTION_PIP_TOGGLE_PLAY_PAUSE) {
-                pipPlayPauseCallback?.invoke()
-            }
-        }
-    }
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -92,16 +65,6 @@ class MainActivity : FragmentActivity(), PipHostActivity {
 
         val app = application as PcControlApp
         val container = app.container
-
-        runCatching {
-            ContextCompat.registerReceiver(
-                this,
-                pipActionReceiver,
-                IntentFilter(ACTION_PIP_TOGGLE_PLAY_PAUSE),
-                ContextCompat.RECEIVER_NOT_EXPORTED,
-            )
-            pipReceiverRegistered = true
-        }
 
         setContent {
             val themeMode by container.prefs.themeMode.collectAsStateWithLifecycle(initialValue = ThemeMode.System)
@@ -137,29 +100,10 @@ class MainActivity : FragmentActivity(), PipHostActivity {
         }
     }
 
-    override fun onStart() {
-        super.onStart()
-        (application as? PcControlApp)?.container?.setVoiceForeground(true)
-    }
-
-    override fun onStop() {
-        (application as? PcControlApp)?.container?.setVoiceForeground(false)
-        super.onStop()
-    }
-
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         consumeIntent(intent)
-    }
-
-    override fun onDestroy() {
-        if (pipReceiverRegistered) {
-            runCatching { unregisterReceiver(pipActionReceiver) }
-            pipReceiverRegistered = false
-        }
-        pipPlayPauseCallback = null
-        super.onDestroy()
     }
 
     override fun onPictureInPictureModeChanged(
@@ -172,18 +116,13 @@ class MainActivity : FragmentActivity(), PipHostActivity {
 
     /**
      * Configures automatic Picture-in-Picture when leaving the app while a Live/Replay camera
-     * stream or Watch video is active. Uses `setAutoEnterEnabled` on Android 12+ (API 31+) and
-     * falls back to [onUserLeaveHint] on Android 11 (API 30).
-     *
-     * When [isPlaying] is non-null, attaches Play/Pause [RemoteAction] controls to the PiP window.
+     * stream is active. Uses `setAutoEnterEnabled` on Android 12+ (API 31+) and falls back to
+     * [onUserLeaveHint] on Android 11 (API 30).
      */
-    override fun updateAutoPip(
+    fun updateAutoPip(
         enabled: Boolean,
-        aspectWidth: Int,
-        aspectHeight: Int,
-        isPlaying: Boolean?,
-        sourceRectHint: Rect?,
-        onTogglePlayPause: (() -> Unit)?,
+        aspectWidth: Int = 16,
+        aspectHeight: Int = 9,
     ) {
         autoPipEnabled = enabled
         val w = aspectWidth.coerceAtLeast(1)
@@ -195,9 +134,6 @@ class MainActivity : FragmentActivity(), PipHostActivity {
             else -> Rational(w, h)
         }
         pipAspectRatio = safeRational
-        pipIsPlaying = isPlaying
-        pipSourceRectHint = sourceRectHint?.takeIf { !it.isEmpty }
-        pipPlayPauseCallback = if (isPlaying != null) onTogglePlayPause else null
 
         if (packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
             runCatching {
@@ -206,53 +142,9 @@ class MainActivity : FragmentActivity(), PipHostActivity {
         }
     }
 
-    /**
-     * Enters Picture-in-Picture immediately using the current aspect ratio, source rect hint,
-     * and remote play/pause action (if active).
-     */
-    override fun enterPipNow(): Boolean {
-        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
-            return false
-        }
-        return runCatching {
-            enterPictureInPictureMode(buildPipParams(autoEnter = autoPipEnabled))
-        }.getOrDefault(false)
-    }
-
     private fun buildPipParams(autoEnter: Boolean): PictureInPictureParams {
         val builder = PictureInPictureParams.Builder()
             .setAspectRatio(pipAspectRatio)
-
-        pipSourceRectHint?.let { rect ->
-            if (!rect.isEmpty) {
-                builder.setSourceRectHint(rect)
-            }
-        }
-
-        val playing = pipIsPlaying
-        if (playing != null) {
-            val iconRes = if (playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
-            val title = if (playing) "Pause" else "Play"
-            val intent = Intent(ACTION_PIP_TOGGLE_PLAY_PAUSE).setPackage(packageName)
-            val pendingIntent = PendingIntent.getBroadcast(
-                this,
-                PIP_PLAY_PAUSE_REQ_CODE,
-                intent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
-            builder.setActions(
-                listOf(
-                    RemoteAction(
-                        Icon.createWithResource(this, iconRes),
-                        title,
-                        title,
-                        pendingIntent,
-                    ),
-                ),
-            )
-        } else {
-            builder.setActions(emptyList())
-        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             builder.setAutoEnterEnabled(autoEnter)
@@ -272,11 +164,6 @@ class MainActivity : FragmentActivity(), PipHostActivity {
                 enterPictureInPictureMode(buildPipParams(autoEnter = false))
             }
         }
-    }
-
-    companion object {
-        private const val ACTION_PIP_TOGGLE_PLAY_PAUSE = "com.neekhar.pccontrol.ACTION_PIP_TOGGLE_PLAY_PAUSE"
-        private const val PIP_PLAY_PAUSE_REQ_CODE = 4201
     }
 
     private fun consumeIntent(intent: Intent?) {

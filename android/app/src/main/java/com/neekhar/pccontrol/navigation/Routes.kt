@@ -43,18 +43,6 @@ sealed interface PcRoute {
     ) : PcRoute
 
     @Serializable
-    data object Seerr : PcRoute
-
-    @Serializable
-    data class SeerrDetail(
-        val mediaType: String,
-        val id: Int,
-    ) : PcRoute
-
-    @Serializable
-    data class SeerrPerson(val id: Int) : PcRoute
-
-    @Serializable
     data object Space : PcRoute
 
     @Serializable
@@ -93,21 +81,6 @@ sealed interface PcRoute {
 
     @Serializable
     data object RootApprovals : PcRoute
-
-    @Serializable
-    data object TvRemote : PcRoute
-
-    @Serializable
-    data class WatchPlayer(
-        val jellyfinItemId: String? = null,
-        val tmdbId: Int? = null,
-        val mediaType: String? = null,
-        val season: Int? = null,
-        val episode: Int? = null,
-        val preferOffline: Boolean = false,
-        val syncPlayGroupId: String? = null,
-        val mediaSourceId: String? = null,
-    ) : PcRoute
 }
 
 /**
@@ -117,6 +90,7 @@ sealed interface DeepLinkTarget {
     data class Route(val route: PcRoute) : DeepLinkTarget
     data class Invite(val rawInput: String) : DeepLinkTarget
     data class BrowserHandoff(val handoffId: String) : DeepLinkTarget
+    data class WatchAppHandoff(val rawUri: String) : DeepLinkTarget
     data class T3Thread(
         val environmentId: String,
         val threadId: String,
@@ -170,6 +144,7 @@ object DeepLinkParser {
                     DeepLinkTarget.Invite(trimmed)
                 } else {
                     parsePcControlHandoffTarget(uri)
+                        ?: parseWatchHandoffTarget(uri, trimmed)
                         ?: parsePcControlUri(uri)?.let { DeepLinkTarget.Route(it) }
                 }
             }
@@ -195,6 +170,20 @@ object DeepLinkParser {
         }?.trim()?.takeIf { it.isNotEmpty() }
         return handoffId?.let { DeepLinkTarget.BrowserHandoff(it) }
     }
+
+    private fun parseWatchHandoffTarget(uri: URI, raw: String): DeepLinkTarget.WatchAppHandoff? {
+        val host = uri.host?.takeIf { it.isNotBlank() }
+        val first = (host ?: pathSegments(uri.rawPath).firstOrNull())
+            ?.let { decodeSegment(it).lowercase() }
+            ?: return null
+        return if (first in WATCH_HANDOFF_HOSTS) {
+            DeepLinkTarget.WatchAppHandoff(rawUri = raw)
+        } else {
+            null
+        }
+    }
+
+    private val WATCH_HANDOFF_HOSTS = setOf("watch", "seerr", "tv-remote", "tv", "remote")
 
     private fun parseHttpUri(uri: URI, raw: String): DeepLinkTarget? {
         val host = uri.host?.lowercase() ?: return null
@@ -249,22 +238,6 @@ object DeepLinkParser {
                 replayCam = query["cam"],
                 replayTsMs = query["ts"]?.toLongOrNull(),
             )
-            "seerr", "watch" -> when {
-                segments.size >= 3 && segments[1].equals("person", ignoreCase = true) -> {
-                    val id = segments[2].toIntOrNull()
-                    if (id != null) PcRoute.SeerrPerson(id = id) else PcRoute.Seerr
-                }
-                segments.size >= 3 -> {
-                    val mediaType = segments[1].lowercase()
-                    val id = segments[2].toIntOrNull()
-                    if (id != null && mediaType in setOf("movie", "tv", "collection")) {
-                        PcRoute.SeerrDetail(mediaType = mediaType, id = id)
-                    } else {
-                        PcRoute.Seerr
-                    }
-                }
-                else -> PcRoute.Seerr
-            }
             "space" -> PcRoute.Space
             "downloads" -> PcRoute.Downloads
             "jobs" -> {
@@ -291,7 +264,6 @@ object DeepLinkParser {
                 url = query["url"],
             )
             "connection-settings", "connection" -> PcRoute.ConnectionSettings
-            "tv-remote", "tv", "remote" -> PcRoute.TvRemote
             else -> null
         }
     }

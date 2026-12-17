@@ -32,19 +32,19 @@ class DeepLinkParserTest {
             DeepLinkParser.parseUri("pccontrol://root/req-42"),
         )
         assertEquals(
-            DeepLinkTarget.Route(PcRoute.SeerrDetail(mediaType = "movie", id = 550)),
+            DeepLinkTarget.WatchAppHandoff("pccontrol://seerr/movie/550"),
             DeepLinkParser.parseUri("pccontrol://seerr/movie/550"),
         )
         assertEquals(
-            DeepLinkTarget.Route(PcRoute.Seerr),
+            DeepLinkTarget.WatchAppHandoff("pccontrol://watch"),
             DeepLinkParser.parseUri("pccontrol://watch"),
         )
         assertEquals(
-            DeepLinkTarget.Route(PcRoute.SeerrDetail(mediaType = "tv", id = 95480)),
+            DeepLinkTarget.WatchAppHandoff("pccontrol://watch/tv/95480"),
             DeepLinkParser.parseUri("pccontrol://watch/tv/95480"),
         )
         assertEquals(
-            DeepLinkTarget.Route(PcRoute.SeerrPerson(id = 287)),
+            DeepLinkTarget.WatchAppHandoff("pccontrol://seerr/person/287"),
             DeepLinkParser.parseUri("pccontrol://seerr/person/287"),
         )
         assertEquals(
@@ -65,8 +65,14 @@ class DeepLinkParserTest {
             DeepLinkTarget.Route(PcRoute.AgentRule(ruleId = "r-1")),
             DeepLinkParser.parseUri("pccontrol://agent-rule/r-1"),
         )
-        assertEquals(DeepLinkTarget.Route(PcRoute.TvRemote), DeepLinkParser.parseUri("pccontrol://tv-remote"))
-        assertEquals(DeepLinkTarget.Route(PcRoute.TvRemote), DeepLinkParser.parseUri("pccontrol://tv"))
+        assertEquals(
+            DeepLinkTarget.WatchAppHandoff("pccontrol://tv-remote"),
+            DeepLinkParser.parseUri("pccontrol://tv-remote"),
+        )
+        assertEquals(
+            DeepLinkTarget.WatchAppHandoff("pccontrol://tv"),
+            DeepLinkParser.parseUri("pccontrol://tv"),
+        )
     }
 
     @Test

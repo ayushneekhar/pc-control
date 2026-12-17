@@ -36,17 +36,14 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.Movie
-import androidx.compose.material.icons.rounded.Videocam
-import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Storage
-import androidx.compose.material.icons.rounded.Tv
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.VideocamOff
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material.icons.rounded.Work
@@ -106,7 +103,6 @@ import com.neekhar.pccontrol.core.ui.PcDesktopTwoColumnRow
 import com.neekhar.pccontrol.core.ui.PcListCard
 import com.neekhar.pccontrol.core.ui.PcListRow
 import com.neekhar.pccontrol.core.ui.PcMotion
-import com.neekhar.pccontrol.core.ui.PcProgressBar
 import com.neekhar.pccontrol.core.ui.PcScaffold
 import com.neekhar.pccontrol.core.ui.PcSectionLabel
 import com.neekhar.pccontrol.core.ui.PcStatItem
@@ -121,16 +117,7 @@ import com.neekhar.pccontrol.feature.cams.LinkKind
 import com.neekhar.pccontrol.feature.cams.WebRtcCamLink
 import com.neekhar.pccontrol.feature.cams.WebRtcLivePlayer
 import com.neekhar.pccontrol.feature.cams.WebRtcRuntime
-import com.neekhar.pccontrol.feature.seerr.WatchContinueItem
 import com.neekhar.pccontrol.feature.system.ServiceHelpers
-import com.neekhar.pccontrol.feature.tvremote.TvNowPlayingBar
-import com.neekhar.pccontrol.feature.tvremote.TvRemoteUiState
-import com.neekhar.pccontrol.feature.tvremote.TvRemoteViewModel
-import com.neekhar.pccontrol.feature.watch.player.WatchMediaSegment
-import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayOpenGroup
-import com.neekhar.pccontrol.feature.watch.voice.VoiceCallUiState
-import com.neekhar.pccontrol.feature.watch.voice.VoiceChatManager
-import com.neekhar.pccontrol.feature.watch.voice.rememberVoiceJoinAction
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.isActive
@@ -152,19 +139,13 @@ fun HomeScreen(
     onOpenConnection: () -> Unit,
     onOpenControls: () -> Unit,
     onOpenServiceDetail: (String) -> Unit,
-    continueWatching: WatchContinueItem?,
-    onResumeWatch: (WatchContinueItem) -> Unit,
     onOpenCams: (initialTab: String?) -> Unit,
-    onOpenSeerr: () -> Unit,
     onOpenSpace: () -> Unit,
     onOpenDownloads: () -> Unit,
     onOpenAgentView: () -> Unit,
     onOpenSettings: () -> Unit,
     onUnlockKeyring: () -> Unit = onOpenSettings,
     onOpenJobs: () -> Unit = {},
-    tvRemoteViewModel: TvRemoteViewModel? = null,
-    onOpenTvRemote: () -> Unit = {},
-    voiceChatManager: VoiceChatManager? = null,
     isMember: Boolean = false,
     displayName: String = "",
     modifier: Modifier = Modifier,
@@ -175,27 +156,14 @@ fun HomeScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val activeTransport by api.activeTransport.collectAsStateWithLifecycle()
-    val tvState: TvRemoteUiState? = if (tvRemoteViewModel != null) {
-        tvRemoteViewModel.uiState.collectAsStateWithLifecycle().value
-    } else {
-        null
-    }
-    val voiceState: VoiceCallUiState? = if (voiceChatManager != null) {
-        voiceChatManager.state.collectAsStateWithLifecycle().value
-    } else {
-        null
-    }
-    val joinVoiceWithPermission = rememberVoiceJoinAction(voiceChatManager)
     var isResumed by remember { mutableStateOf(false) }
 
-    LifecycleResumeEffect(viewModel, tvRemoteViewModel) {
+    LifecycleResumeEffect(viewModel) {
         isResumed = true
         viewModel.onResume()
-        tvRemoteViewModel?.setMiniBarOwnerActive("home", true)
         onPauseOrDispose {
             isResumed = false
             viewModel.onPause()
-            tvRemoteViewModel?.setMiniBarOwnerActive("home", false)
         }
     }
 
@@ -204,40 +172,15 @@ fun HomeScreen(
         okHttpClient = api.okHttpClient,
         isResumed = isResumed,
         isTailscale = activeTransport == ApiTransport.TAILSCALE,
-        tvState = tvState,
-        resolveTvImageUrl = { path -> tvRemoteViewModel?.resolveImageUrl(path) },
-        resolveWatchImageUrl = { path ->
-            path?.trim()?.takeIf { it.isNotEmpty() }?.let { api.resolveUrl(it) }
-        },
-        onToggleTvPlayPause = { tvRemoteViewModel?.togglePlayPause() },
-        onSkipTvSegment = { seg -> tvRemoteViewModel?.seekToPositionMs(seg.endMs) },
-        onOpenTvRemote = onOpenTvRemote,
-        voiceState = voiceState,
-        onToggleTvVoice = if (voiceChatManager != null) {
-            { group: SyncPlayOpenGroup ->
-                if (voiceState?.isActive != true) {
-                    joinVoiceWithPermission(
-                        group.groupId,
-                        group.nowPlayingTitle ?: group.groupName,
-                    )
-                }
-            }
-        } else {
-            null
-        },
         onRefresh = {
             viewModel.refresh(isPullToRefresh = true)
-            tvRemoteViewModel?.refreshNow(userInitiated = false)
         },
         onOpenVitals = onOpenVitals,
         onOpenServices = onOpenServices,
         onOpenConnection = onOpenConnection,
         onOpenControls = onOpenControls,
         onOpenServiceDetail = onOpenServiceDetail,
-        continueWatching = continueWatching,
-        onResumeWatch = onResumeWatch,
         onOpenCams = onOpenCams,
-        onOpenSeerr = onOpenSeerr,
         onOpenSpace = onOpenSpace,
         onOpenDownloads = onOpenDownloads,
         onOpenJobs = onOpenJobs,
@@ -260,10 +203,7 @@ fun HomeScreenContent(
     onOpenConnection: () -> Unit,
     onOpenControls: () -> Unit,
     onOpenServiceDetail: (String) -> Unit,
-    continueWatching: WatchContinueItem?,
-    onResumeWatch: (WatchContinueItem) -> Unit,
     onOpenCams: (initialTab: String?) -> Unit,
-    onOpenSeerr: () -> Unit,
     onOpenSpace: () -> Unit,
     onOpenDownloads: () -> Unit,
     onOpenAgentView: () -> Unit,
@@ -274,14 +214,6 @@ fun HomeScreenContent(
     okHttpClient: OkHttpClient? = null,
     isResumed: Boolean = false,
     isTailscale: Boolean = true,
-    tvState: TvRemoteUiState? = null,
-    resolveTvImageUrl: (String?) -> String? = { null },
-    resolveWatchImageUrl: (String?) -> String? = { it },
-    onToggleTvPlayPause: () -> Unit = {},
-    onSkipTvSegment: ((WatchMediaSegment) -> Unit)? = null,
-    onOpenTvRemote: () -> Unit = {},
-    voiceState: VoiceCallUiState? = null,
-    onToggleTvVoice: ((SyncPlayOpenGroup) -> Unit)? = null,
     isMember: Boolean = false,
     displayName: String = "",
 ) {
@@ -506,56 +438,15 @@ fun HomeScreenContent(
                                 .padding(horizontal = PcDimens.ScreenPad)
                                 .padding(top = 20.dp),
                         ) {
-                            PcDesktopTwoColumnRow(
-                                useTwoColumns = true,
-                                leftWeight = 1.15f,
-                                rightWeight = 1f,
-                                horizontalGap = 20.dp,
-                                verticalGap = 18.dp,
-                                left = {
-                                    // Watch section
-                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        PcSectionLabel(label = "Watch", prominent = true) {
-                                            if (!state.isOffline && (tvState?.isPlaying == true || continueWatching != null)) {
-                                                HomeSectionActionButton("Browse", onClick = onOpenSeerr)
-                                            }
-                                        }
-                                        if (!state.isOffline && tvState?.isPlaying == true) {
-                                            TvNowPlayingBar(
-                                                state = tvState,
-                                                resolveImageUrl = resolveTvImageUrl,
-                                                onTogglePlayPause = onToggleTvPlayPause,
-                                                onOpenRemote = onOpenTvRemote,
-                                                onSkipSegment = onSkipTvSegment,
-                                                voiceState = voiceState,
-                                                onToggleVoice = onToggleTvVoice,
-                                            )
-                                        } else {
-                                            val resume = continueWatching?.takeUnless { state.isOffline }
-                                            if (resume != null) {
-                                                HomeWatchResumeCard(
-                                                    resume = resume,
-                                                    artUrl = resolveWatchImageUrl(
-                                                        resume.backdrop?.takeIf { it.isNotBlank() } ?: resume.poster,
-                                                    ),
-                                                    onClick = { onResumeWatch(resume) },
-                                                )
-                                            } else {
-                                                PcListCard {
-                                                    PcListRow(
-                                                        title = "Browse Watch",
-                                                        subtitle = "Movies, TV & offline downloads",
-                                                        icon = Icons.Rounded.Movie,
-                                                        showDivider = false,
-                                                        onClick = onOpenSeerr,
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    // Cameras mosaic card (admin only)
-                                    if (!isMember && state.catCamEnabled) {
+                            val showCamerasBento = !isMember && state.catCamEnabled
+                            if (showCamerasBento) {
+                                PcDesktopTwoColumnRow(
+                                    useTwoColumns = true,
+                                    leftWeight = 1.15f,
+                                    rightWeight = 1f,
+                                    horizontalGap = 20.dp,
+                                    verticalGap = 18.dp,
+                                    left = {
                                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                             Row(
                                                 modifier = Modifier.fillMaxWidth(),
@@ -587,90 +478,56 @@ fun HomeScreenContent(
                                                 onClick = { onOpenCams(null) },
                                             )
                                         }
-                                    }
-                                },
-                                right = {
-                                    HomeRoutes(
-                                        state = state,
-                                        tvState = tvState,
-                                        desktopBento = true,
-                                        isMember = isMember,
-                                        onOpenSeerr = onOpenSeerr,
-                                        onOpenTvRemote = onOpenTvRemote,
-                                        onOpenSpace = onOpenSpace,
-                                        onOpenDownloads = onOpenDownloads,
-                                        onOpenJobs = onOpenJobs,
-                                        onOpenAgentView = onOpenAgentView,
-                                        onOpenCams = onOpenCams,
-                                        onOpenServices = onOpenServices,
-                                        onOpenVitals = onOpenVitals,
-                                        onOpenSettings = onOpenSettings,
-                                    )
-                                },
-                            )
+                                    },
+                                    right = {
+                                        HomeRoutes(
+                                            state = state,
+                                            desktopBento = true,
+                                            isMember = isMember,
+                                            onOpenSpace = onOpenSpace,
+                                            onOpenDownloads = onOpenDownloads,
+                                            onOpenJobs = onOpenJobs,
+                                            onOpenAgentView = onOpenAgentView,
+                                            onOpenCams = onOpenCams,
+                                            onOpenServices = onOpenServices,
+                                            onOpenVitals = onOpenVitals,
+                                            onOpenSettings = onOpenSettings,
+                                        )
+                                    },
+                                )
+                            } else {
+                                HomeRoutes(
+                                    state = state,
+                                    desktopBento = true,
+                                    isMember = isMember,
+                                    onOpenSpace = onOpenSpace,
+                                    onOpenDownloads = onOpenDownloads,
+                                    onOpenJobs = onOpenJobs,
+                                    onOpenAgentView = onOpenAgentView,
+                                    onOpenCams = onOpenCams,
+                                    onOpenServices = onOpenServices,
+                                    onOpenVitals = onOpenVitals,
+                                    onOpenSettings = onOpenSettings,
+                                )
+                            }
                         }
                     }
                 } else {
-                item(key = "activity") {
-                    Column(
-                        modifier = Modifier.padding(horizontal = PcDimens.ScreenPad).padding(top = 20.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        PcSectionLabel(label = "Watch", prominent = true) {
-                            if (!state.isOffline && (tvState?.isPlaying == true || continueWatching != null)) {
-                                HomeSectionActionButton("Browse", onClick = onOpenSeerr)
-                            }
-                        }
-                        if (!state.isOffline && tvState?.isPlaying == true) {
-                            TvNowPlayingBar(
-                                state = tvState,
-                                resolveImageUrl = resolveTvImageUrl,
-                                onTogglePlayPause = onToggleTvPlayPause,
-                                onOpenRemote = onOpenTvRemote,
-                                onSkipSegment = onSkipTvSegment,
-                                voiceState = voiceState,
-                                onToggleVoice = onToggleTvVoice,
-                            )
-                        } else {
-                            val resume = continueWatching?.takeUnless { state.isOffline }
-                            if (resume != null) {
-                                HomeWatchResumeCard(
-                                    resume = resume,
-                                    artUrl = resolveWatchImageUrl(
-                                        resume.backdrop?.takeIf { it.isNotBlank() } ?: resume.poster,
-                                    ),
-                                    onClick = { onResumeWatch(resume) },
-                                )
-                            } else {
-                                PcListCard {
-                                    PcListRow(
-                                        title = "Browse Watch",
-                                        subtitle = "Movies, TV & offline downloads",
-                                        icon = Icons.Rounded.Movie,
-                                        showDivider = false,
-                                        onClick = onOpenSeerr,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
                 item(key = "routes") {
-                    HomeRoutes(
-                        state = state,
-                        tvState = tvState,
-                        isMember = isMember,
-                        onOpenSeerr = onOpenSeerr,
-                        onOpenTvRemote = onOpenTvRemote,
-                        onOpenSpace = onOpenSpace,
-                        onOpenDownloads = onOpenDownloads,
-                        onOpenJobs = onOpenJobs,
-                        onOpenAgentView = onOpenAgentView,
-                        onOpenCams = onOpenCams,
-                        onOpenServices = onOpenServices,
-                        onOpenVitals = onOpenVitals,
-                        onOpenSettings = onOpenSettings,
-                    )
+                    Box(modifier = Modifier.padding(top = 20.dp)) {
+                        HomeRoutes(
+                            state = state,
+                            isMember = isMember,
+                            onOpenSpace = onOpenSpace,
+                            onOpenDownloads = onOpenDownloads,
+                            onOpenJobs = onOpenJobs,
+                            onOpenAgentView = onOpenAgentView,
+                            onOpenCams = onOpenCams,
+                            onOpenServices = onOpenServices,
+                            onOpenVitals = onOpenVitals,
+                            onOpenSettings = onOpenSettings,
+                        )
+                    }
                 }
 
                 // Cameras section: rendered only for admin when Cat Cams are enabled in Settings
@@ -721,102 +578,6 @@ fun HomeScreenContent(
                     }
                 }
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun HomeWatchResumeCard(
-    resume: WatchContinueItem,
-    artUrl: String?,
-    onClick: () -> Unit,
-) {
-    val colors = LocalPcColors.current
-    val type = LocalPcType.current
-    val subtitle = listOfNotNull(
-        resume.episodeLabel?.takeIf { it.isNotBlank() },
-        resume.remainingMinutes?.takeIf { it > 0 }?.let { "$it min left" },
-        if (resume.isNextUp) "Play next on phone" else "Resume on phone",
-    ).joinToString(" · ")
-    val progress = (resume.progressPct / 100.0).toFloat().takeIf { it.isFinite() && it > 0f }?.coerceIn(0.03f, 1f)
-
-    PcCard(
-        contentPadding = PaddingValues(10.dp),
-        onClick = onClick,
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .width(112.dp)
-                    .aspectRatio(16f / 9f)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(colors.surfaceRaised),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (!artUrl.isNullOrBlank()) {
-                    AsyncImage(
-                        model = artUrl,
-                        contentDescription = resume.title,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                } else {
-                    Icon(
-                        imageVector = if (resume.isTv) Icons.Rounded.Tv else Icons.Rounded.Movie,
-                        contentDescription = null,
-                        tint = colors.textFaint,
-                        modifier = Modifier.size(24.dp),
-                    )
-                }
-            }
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Text(
-                    text = resume.title,
-                    color = colors.text,
-                    style = type.cardTitle,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (subtitle.isNotEmpty()) {
-                    Text(
-                        text = subtitle,
-                        color = colors.textDim,
-                        style = type.micro,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                if (progress != null) {
-                    PcProgressBar(
-                        progress = progress,
-                        modifier = Modifier.fillMaxWidth(),
-                        color = colors.accent,
-                        height = 3.dp,
-                    )
-                }
-            }
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(CircleShape)
-                    .background(colors.accentSoft)
-                    .border(0.75.dp, colors.accent.copy(alpha = 0.45f), CircleShape),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.PlayArrow,
-                    contentDescription = "Resume",
-                    tint = colors.accent,
-                    modifier = Modifier.size(22.dp),
-                )
             }
         }
     }
@@ -1331,18 +1092,15 @@ private data class HomeRoute(
     val open: () -> Unit,
 )
 
-private val defaultShortcuts = listOf("remote", "downloads", "space", "services")
-private val defaultMemberShortcuts = listOf("jobs", "watch", "remote", "downloads")
+private val defaultShortcuts = listOf("downloads", "space", "jobs", "services")
+private val defaultMemberShortcuts = listOf("jobs", "downloads", "settings")
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun HomeRoutes(
     state: HomeUiState,
-    tvState: TvRemoteUiState?,
     desktopBento: Boolean = false,
     isMember: Boolean = false,
-    onOpenSeerr: () -> Unit,
-    onOpenTvRemote: () -> Unit,
     onOpenSpace: () -> Unit,
     onOpenDownloads: () -> Unit,
     onOpenJobs: () -> Unit,
@@ -1362,9 +1120,6 @@ private fun HomeRoutes(
     var editing by remember { mutableStateOf(false) }
     val transfers = state.transfersSummary
     val routes = buildList<HomeRoute> {
-        add(HomeRoute("watch", "Watch", Icons.Rounded.Movie, "Movies & TV", onOpenSeerr))
-        val remoteStatus = if (tvState?.connected == true) "${tvState.deviceName} · Connected" else "Jellyfin remote"
-        add(HomeRoute("remote", "TV Remote", Icons.Rounded.Tv, remoteStatus, onOpenTvRemote))
         val downloadStatus = transfers.subtitle ?: if (isMember) "Download status" else "qBittorrent & Drive transfers"
         add(HomeRoute("downloads", "Downloads", Icons.Rounded.Download, downloadStatus, onOpenDownloads))
         if (!isMember) {

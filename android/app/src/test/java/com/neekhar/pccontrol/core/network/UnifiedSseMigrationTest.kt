@@ -12,9 +12,6 @@ import com.neekhar.pccontrol.feature.chat.ChatLogic
 import com.neekhar.pccontrol.feature.chat.ChatReducer
 import com.neekhar.pccontrol.feature.chat.ChatSseEvent
 import com.neekhar.pccontrol.feature.chat.ChatUiState
-import com.neekhar.pccontrol.feature.tvremote.TvRemoteRepository
-import com.neekhar.pccontrol.feature.tvremote.TvSessionFcmTransition
-import com.neekhar.pccontrol.feature.tvremote.TvStreamMessage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -41,8 +38,6 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -156,14 +151,14 @@ class UnifiedSseMigrationTest {
                         connectCount.incrementAndGet()
                         sseResponse(
                             chain,
-                            "event: syncplay\ndata: {\"groups\":[{\"groupId\":\"g1\",\"groupName\":\"Movie Night\"}],\"ts\":1}\n\n",
+                            "event: services\ndata: {\"services\":[],\"ts\":1}\n\n",
                         )
                     }
                     .build(),
             )
 
             val shared = client.sharedSseEventFlow(
-                url = "/pc/api/stream?topics=syncplay",
+                url = "/pc/api/stream?topics=services",
                 initialRetryMs = 500L,
             )
 
@@ -172,44 +167,9 @@ class UnifiedSseMigrationTest {
             val e1 = d1.await()
             val e2 = d2.await()
 
-            assertEquals("syncplay", e1.event)
-            assertEquals("syncplay", e2.event)
+            assertEquals("services", e1.event)
+            assertEquals("services", e2.event)
             assertEquals(1, connectCount.get())
-        } finally {
-            prefsScope.cancel()
-        }
-    }
-
-    @Test
-    fun tvRemoteRepositoryDecodesProjectorRemoteSseEvents() = runBlocking {
-        val prefsScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        try {
-            val prefs = AppPrefs(
-                dataStore = FakePreferencesDataStore(
-                    preferencesOf(stringPreferencesKey("server_url") to "https://host.ts.net"),
-                ),
-                scope = prefsScope,
-            )
-            val client = PcApiClient(
-                prefs = prefs,
-                okHttpClient = OkHttpClient.Builder()
-                    .addInterceptor { chain ->
-                        sseResponse(
-                            chain,
-                            "event: projector_remote\n" +
-                                "data: {\"ok\":true,\"paired\":true,\"connected\":true,\"isOn\":true,\"volume\":12,\"currentApp\":\"org.jellyfin.androidtv\"}\n\n",
-                        )
-                    }
-                    .build(),
-            )
-            val repo = TvRemoteRepository(client)
-            val update = withTimeout(3_000L) {
-                repo.streamSession().filterIsInstance<TvStreamMessage.ProjectorRemoteUpdate>().first()
-            }
-            assertTrue(update.status.connected)
-            assertEquals(true, update.status.isOn)
-            assertEquals(12, update.status.volume)
-            assertEquals("org.jellyfin.androidtv", update.status.currentApp)
         } finally {
             prefsScope.cancel()
         }
@@ -347,38 +307,5 @@ class UnifiedSseMigrationTest {
         val s2 = ChatReducer.onSseEvent(s1, qEv)
         assertEquals(listOf("q-2"), s2.t3QueuedRuns.map { it.id })
         assertEquals("Follow up 2", s2.t3QueuedRuns.first().text)
-    }
-
-    @Test
-    fun parsesDiscreteTvSessionFcmTransitionPayloads() {
-        val playing = TvSessionFcmTransition.fromFcmData(
-            mapOf(
-                "kind" to "tv_session",
-                "id" to "tv-session",
-                "state" to "playing",
-                "session_id" to "sid-42",
-                "device_name" to "Lumio Arc 7",
-                "item_id" to "ep-99",
-                "title" to "Hello, Ms. Cobel",
-                "series_name" to "Severance",
-                "position_ms" to "125000",
-                "duration_ms" to "3000000",
-                "playback_rate" to "1.25",
-            ),
-        )
-        assertNotNull(playing)
-        assertEquals("playing", playing!!.state)
-        assertEquals("sid-42", playing.sessionId)
-        assertEquals("Lumio Arc 7", playing.deviceName)
-        assertEquals("ep-99", playing.itemId)
-        assertEquals(125_000L, playing.positionMs)
-        assertEquals(3_000_000L, playing.durationMs)
-        assertEquals(1.25f, playing.playbackRate!!, 0.0001f)
-
-        val stopped = TvSessionFcmTransition.fromFcmData(mapOf("state" to "STOPPED"))
-        assertNotNull(stopped)
-        assertEquals("stopped", stopped!!.state)
-
-        assertNull(TvSessionFcmTransition.fromFcmData(mapOf("kind" to "tv_session")))
     }
 }

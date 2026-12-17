@@ -14,8 +14,6 @@ import android.os.Bundle
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.RemoteInput
-import com.neekhar.pccontrol.feature.tvremote.TvMediaControlController
-import com.neekhar.pccontrol.feature.watch.voice.VoiceChatService
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
 
@@ -60,6 +58,10 @@ object PcNotifier {
   private const val EXTRA_CATEGORY = "pc_control_cat"
   private const val TAG_CHAT_PREFIX = "chat_"
   private const val TAG_HANDOFF_PREFIX = "handoff_"
+  internal const val WATCH_APP_PACKAGE = "com.neekhar.watch"
+
+  private val WATCH_ROUTE_HOSTS = setOf("watch", "seerr", "tv-remote", "tv", "remote")
+  private val WATCH_CATEGORIES = setOf("available", "media", "jellyfin", "watch", "syncplay")
 
   private val IMAGE_PATH_RE = Regex("^/pc/api/notify/image/[0-9a-f]{16}$")
 
@@ -102,8 +104,6 @@ object PcNotifier {
       },
     )
     LiveDownloadsController.ensureChannel(ctx)
-    TvMediaControlController.ensureChannel(ctx)
-    VoiceChatService.ensureChannel(ctx)
     for ((catId, meta) in CATEGORY_CHANNELS) {
       nm.createNotificationChannel(NotificationChannel("cat_$catId", meta.first, meta.second))
     }
@@ -119,6 +119,31 @@ object PcNotifier {
       intent,
       PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
+  }
+
+  private fun watchHandoffIntent(ctx: Context, requestCode: Int): PendingIntent {
+    val watchLaunch = runCatching {
+      ctx.packageManager.getLaunchIntentForPackage(WATCH_APP_PACKAGE)
+    }.getOrNull()
+    if (watchLaunch != null) {
+      watchLaunch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+      return PendingIntent.getActivity(
+        ctx,
+        requestCode,
+        watchLaunch,
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+      )
+    }
+    return deepLinkIntent(ctx, "routes", requestCode)
+  }
+
+  private fun isWatchRouteLink(link: String): Boolean {
+    val uri = runCatching { Uri.parse(link) }.getOrNull() ?: return false
+    if (!uri.scheme.equals("pccontrol", ignoreCase = true)) return false
+    val first = uri.host?.takeIf { it.isNotBlank() }
+      ?: uri.pathSegments.firstOrNull()
+      ?: return false
+    return first.lowercase() in WATCH_ROUTE_HOSTS
   }
 
   private fun post(ctx: Context, tag: String, id: Int, builder: NotificationCompat.Builder) {
@@ -260,6 +285,7 @@ object PcNotifier {
     }
 
     val tapIntent = when {
+      link != null && isWatchRouteLink(link) -> watchHandoffIntent(ctx, id.hashCode())
       link != null && isAllowedLink(ctx, link) -> {
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(link))
           .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -274,6 +300,7 @@ object PcNotifier {
         )
       }
       sightingPath != null -> deepLinkIntent(ctx, sightingPath, id.hashCode())
+      category != null && category in WATCH_CATEGORIES -> watchHandoffIntent(ctx, id.hashCode())
       category == "usage_limits" -> deepLinkIntent(ctx, "agent-settings", id.hashCode())
       category == "keyring" -> deepLinkIntent(ctx, "routes?unlockKeyring=1", id.hashCode())
       category == "chat" -> deepLinkIntent(ctx, "chat", id.hashCode())

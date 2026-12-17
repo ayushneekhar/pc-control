@@ -76,9 +76,10 @@ sealed interface PushRouteEvent {
 }
 
 @Serializable
-private data class PushRegisterBody(
+internal data class PushRegisterBody(
   val token: String,
   val name: String,
+  val app: String,
 )
 
 /**
@@ -87,6 +88,7 @@ private data class PushRegisterBody(
  */
 object PushManager {
   private const val TAG = "PcPush"
+  internal const val PUSH_APP_ID = "pccontrol"
   private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
   private val _incomingEvents = MutableSharedFlow<PushRouteEvent>(extraBufferCapacity = 32)
@@ -141,6 +143,12 @@ object PushManager {
     fetchTokenBlocking(ctx)
   }
 
+  internal fun encodeRegisterPayload(token: String, name: String): String =
+    PlatformHttp.json.encodeToString(
+      PushRegisterBody.serializer(),
+      PushRegisterBody(token = token, name = name, app = PUSH_APP_ID),
+    )
+
   /**
    * Blocking `POST /pc/api/push/register`. Records the result in [PlatformPrefs] for Settings.
    * Retries once on transient transport or gateway errors (the endpoint is an idempotent upsert).
@@ -151,10 +159,7 @@ object PushManager {
     token: String,
     client: OkHttpClient = PlatformHttp.defaultClient,
   ): Boolean {
-    val payload = PlatformHttp.json.encodeToString(
-      PushRegisterBody.serializer(),
-      PushRegisterBody(token = token, name = PlatformPrefs.deviceName()),
-    )
+    val payload = encodeRegisterPayload(token = token, name = PlatformPrefs.deviceName())
     var lastError: String? = null
     for (attempt in 0..1) {
       var retryable = false

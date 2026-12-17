@@ -1,6 +1,7 @@
 package com.neekhar.pccontrol.navigation
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
@@ -50,14 +51,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Home
-import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.WorkOutline
 import androidx.compose.material.icons.rounded.ChatBubble
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Work
@@ -68,7 +67,6 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -104,11 +102,8 @@ import androidx.compose.ui.unit.sp
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
-import androidx.lifecycle.ViewModelStore
-import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination
 import androidx.navigation.NavDestination.Companion.hasRoute
@@ -121,8 +116,6 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import com.neekhar.pccontrol.AppContainer
-import com.neekhar.pccontrol.BuildConfig
-import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.platform.PcNotifier
 import com.neekhar.pccontrol.core.platform.ShareDestination
 import com.neekhar.pccontrol.core.platform.SharePayload
@@ -165,13 +158,6 @@ import com.neekhar.pccontrol.feature.home.HomeScreen
 import com.neekhar.pccontrol.feature.root.RootApprovalsScreen
 import com.neekhar.pccontrol.feature.root.RootScreen
 import com.neekhar.pccontrol.feature.root.RootViewModel
-import com.neekhar.pccontrol.feature.seerr.SeerrDetailScreen
-import com.neekhar.pccontrol.feature.seerr.SeerrDetailViewModel
-import com.neekhar.pccontrol.feature.seerr.SeerrItem
-import com.neekhar.pccontrol.feature.seerr.SeerrPersonScreen
-import com.neekhar.pccontrol.feature.seerr.SeerrPersonViewModel
-import com.neekhar.pccontrol.feature.seerr.SeerrScreen
-import com.neekhar.pccontrol.feature.seerr.SeerrViewModel
 import com.neekhar.pccontrol.feature.settings.ConnectionSettingsScreen
 import com.neekhar.pccontrol.feature.settings.SettingsScreen
 import com.neekhar.pccontrol.feature.settings.SettingsViewModel
@@ -181,12 +167,6 @@ import com.neekhar.pccontrol.feature.system.ServiceDetailScreen
 import com.neekhar.pccontrol.feature.system.ServicesScreen
 import com.neekhar.pccontrol.feature.system.SystemScreen
 import com.neekhar.pccontrol.feature.system.VitalsScreen
-import com.neekhar.pccontrol.feature.tvremote.TvMediaControlController
-import com.neekhar.pccontrol.feature.tvremote.TvRemoteScreen
-import com.neekhar.pccontrol.feature.tvremote.TvRemoteViewModel
-import com.neekhar.pccontrol.feature.watch.player.WatchPlayerScreen
-import com.neekhar.pccontrol.feature.watch.player.WatchPlayerViewModel
-import com.neekhar.pccontrol.feature.watch.voice.PersistentVoiceCallBar
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -196,7 +176,7 @@ import kotlin.reflect.KClass
 /**
  * Material 3 Expressive bottom navigation / rail destinations.
  * - Admin (`ayush`): Home, System, Chat, Root, Settings
- * - Member (`amrita`): Home, Jobs, Watch, Settings
+ * - Member (`amrita`): Home, Jobs, Settings
  */
 enum class PcBottomTab(
     val label: String,
@@ -210,13 +190,12 @@ enum class PcBottomTab(
     Chat("Chat", Icons.Outlined.ChatBubbleOutline, Icons.Rounded.ChatBubble, PcRoute.Chat, PcRoute.Chat::class),
     Root("Root", Icons.Outlined.Shield, Icons.Rounded.Shield, PcRoute.Root(), PcRoute.Root::class),
     Jobs("Jobs", Icons.Outlined.WorkOutline, Icons.Rounded.Work, PcRoute.Jobs(), PcRoute.Jobs::class),
-    Watch("Watch", Icons.Outlined.Movie, Icons.Rounded.Movie, PcRoute.Seerr, PcRoute.Seerr::class),
     Settings("Settings", Icons.Outlined.Settings, Icons.Rounded.Settings, PcRoute.Settings, PcRoute.Settings::class),
     ;
 
     companion object {
         val ADMIN_TABS: List<PcBottomTab> = listOf(Home, System, Chat, Root, Settings)
-        val MEMBER_TABS: List<PcBottomTab> = listOf(Home, Jobs, Watch, Settings)
+        val MEMBER_TABS: List<PcBottomTab> = listOf(Home, Jobs, Settings)
     }
 }
 
@@ -233,9 +212,6 @@ class PcScreenRegistry(
     val root: @Composable (NavHostController, PcRoute.Root) -> Unit,
     val settings: @Composable (NavHostController) -> Unit,
     val cams: @Composable (NavHostController, PcRoute.Cams) -> Unit,
-    val seerr: @Composable (NavHostController) -> Unit,
-    val seerrDetail: @Composable (NavHostController, PcRoute.SeerrDetail) -> Unit,
-    val seerrPerson: @Composable (NavHostController, PcRoute.SeerrPerson) -> Unit,
     val space: @Composable (NavHostController) -> Unit,
     val downloads: @Composable (NavHostController) -> Unit,
     val jobs: @Composable (NavHostController, PcRoute.Jobs) -> Unit,
@@ -246,8 +222,6 @@ class PcScreenRegistry(
     val agentRule: @Composable (NavHostController, PcRoute.AgentRule) -> Unit,
     val rootApprovals: @Composable (NavHostController) -> Unit,
     val connectionSettings: @Composable (NavHostController) -> Unit,
-    val tvRemote: @Composable (NavHostController) -> Unit,
-    val watchPlayer: @Composable (NavHostController, PcRoute.WatchPlayer) -> Unit,
 )
 
 @Serializable
@@ -359,18 +333,6 @@ fun PcAppShell(
         key = "pc_agent_view_vm",
         factory = simpleViewModelFactory { AgentViewViewModel(container.apiClient, autoLoad = false) },
     )
-    val seerrViewModel: SeerrViewModel = viewModel(
-        key = "pc_seerr_vm",
-        factory = simpleViewModelFactory {
-            SeerrViewModel(
-                repository = container.seerrRepository,
-                autoLoad = false,
-                downloadManager = container.watchDownloadManager,
-                transportManager = container.transportManager,
-                prefs = container.prefs,
-            )
-        },
-    )
     val spaceViewModel: SpaceViewModel = viewModel(
         key = "pc_space_vm",
         factory = simpleViewModelFactory { SpaceViewModel(container.spaceRepository, autoLoad = false) },
@@ -379,17 +341,6 @@ fun PcAppShell(
         key = "pc_jobs_vm",
         factory = simpleViewModelFactory {
             JobsViewModel(container.jobsRepository)
-        },
-    )
-    val tvRemoteViewModel: TvRemoteViewModel = viewModel(
-        key = "pc_tv_remote_vm",
-        factory = simpleViewModelFactory {
-            TvRemoteViewModel(
-                repository = container.tvRemoteRepository,
-                prefs = container.prefs,
-                watchPlayerRepository = container.watchPlayerRepository,
-                appContext = context.applicationContext,
-            )
         },
     )
 
@@ -439,11 +390,6 @@ fun PcAppShell(
     }
 
     val rootPendingCount by rootViewModel.waitingCount.collectAsStateWithLifecycle()
-    val voiceState by container.voiceChatManager.state.collectAsStateWithLifecycle()
-
-    // Bounded 64-entry LRU in-memory seeds for instant Seerr detail & person headers
-    val seerrItemSeeds = remember { createBoundedSeedMap<String, SeerrItem>(maxEntries = 64) }
-    val seerrPersonSeeds = remember { createBoundedSeedMap<Int, Pair<String, String?>>(maxEntries = 64) }
     val latestInPip = rememberUpdatedState(isInPictureInPictureMode)
 
     var focusPcControls by remember { mutableStateOf(false) }
@@ -455,29 +401,14 @@ fun PcAppShell(
         agentSettingsViewModel,
         mcpServersViewModel,
         agentViewViewModel,
-        seerrViewModel,
         spaceViewModel,
         jobsViewModel,
-        tvRemoteViewModel,
         onOpenExternalUrl,
         authSession,
     ) {
         PcScreenRegistry(
             home = { nav ->
-                val watch by seerrViewModel.uiState.collectAsStateWithLifecycle()
                 HomeScreen(
-                    continueWatching = watch.watchHome?.continueWatching?.firstOrNull { it.jellyfinItemId.isNotBlank() },
-                    onResumeWatch = { item ->
-                        nav.navigate(
-                            PcRoute.WatchPlayer(
-                                jellyfinItemId = item.jellyfinItemId,
-                                tmdbId = item.id.takeIf { it > 0 },
-                                mediaType = if (item.isTv) "episode" else "movie",
-                                season = item.seasonNumber,
-                                episode = item.episodeNumber,
-                            ),
-                        )
-                    },
                     onOpenServiceDetail = { unit -> nav.navigate(PcRoute.ServiceDetail(unit)) },
                     onOpenConnection = { nav.navigate(PcRoute.ConnectionSettings) },
                     onOpenControls = {
@@ -489,13 +420,6 @@ fun PcAppShell(
                     onOpenVitals = { nav.navigateToTopTab(PcRoute.System(initialTab = "vitals")) },
                     onOpenServices = { nav.navigateToTopTab(PcRoute.System(initialTab = "services")) },
                     onOpenCams = { tab -> nav.navigate(PcRoute.Cams(initialTab = tab)) { launchSingleTop = true } },
-                    onOpenSeerr = {
-                        if (authSession.isMember) {
-                            nav.navigateToTopTab(PcRoute.Seerr)
-                        } else {
-                            nav.navigate(PcRoute.Seerr) { launchSingleTop = true }
-                        }
-                    },
                     onOpenSpace = { nav.navigate(PcRoute.Space) { launchSingleTop = true } },
                     onOpenDownloads = { nav.navigate(PcRoute.Downloads) { launchSingleTop = true } },
                     onOpenJobs = {
@@ -512,9 +436,6 @@ fun PcAppShell(
                         nav.navigateToTopTab(PcRoute.Settings)
                         settingsViewModel.unlockKeyringWithBiometricsOrPrompt()
                     },
-                    tvRemoteViewModel = tvRemoteViewModel,
-                    onOpenTvRemote = { nav.navigate(PcRoute.TvRemote) { launchSingleTop = true } },
-                    voiceChatManager = container.voiceChatManager,
                     isMember = authSession.isMember,
                     displayName = authSession.displayName,
                 )
@@ -633,238 +554,6 @@ fun PcAppShell(
                     onBack = { nav.popBackStack() },
                 )
             },
-            seerr = { nav ->
-                SeerrScreen(
-                    viewModel = seerrViewModel,
-                    onBack = if (authSession.isMember) null else ({ nav.popBackStack() }),
-                    onOpenDetail = { mediaType, id, seed ->
-                        if (seed != null) seerrItemSeeds["$mediaType:$id"] = seed
-                        nav.navigate(PcRoute.SeerrDetail(mediaType = mediaType, id = id))
-                    },
-                    onPlayOnPhone = { jfId, tmdbId, mediaType, season, episode, preferOffline ->
-                        nav.navigate(
-                            PcRoute.WatchPlayer(
-                                jellyfinItemId = jfId,
-                                tmdbId = tmdbId,
-                                mediaType = mediaType,
-                                season = season,
-                                episode = episode,
-                                preferOffline = preferOffline,
-                            ),
-                        )
-                    },
-                    onJoinSyncPlayOnPhone = { groupId, jfId, mediaType ->
-                        nav.navigate(
-                            PcRoute.WatchPlayer(
-                                jellyfinItemId = jfId,
-                                mediaType = mediaType,
-                                syncPlayGroupId = groupId,
-                            ),
-                        )
-                    },
-                    tvRemoteViewModel = tvRemoteViewModel,
-                    onOpenTvRemote = { nav.navigate(PcRoute.TvRemote) { launchSingleTop = true } },
-                    voiceChatManager = container.voiceChatManager,
-                    mediaDetailPane = { mediaType, id, seed, onClosePane, onSelectMedia, onSelectPerson ->
-                        if (seed != null) seerrItemSeeds["$mediaType:$id"] = seed
-                        val resolvedSeed = seed ?: seerrItemSeeds["$mediaType:$id"]
-                        val paneStoreOwner = rememberScopedViewModelStoreOwner("seerr_pane_detail_${mediaType}_${id}")
-                        CompositionLocalProvider(LocalViewModelStoreOwner provides paneStoreOwner) {
-                            val detailVm: SeerrDetailViewModel = viewModel(
-                                viewModelStoreOwner = paneStoreOwner,
-                                key = "seerr_pane_detail_${mediaType}_${id}",
-                                factory = simpleViewModelFactory {
-                                    SeerrDetailViewModel(
-                                        repository = container.seerrRepository,
-                                        mediaType = mediaType,
-                                        tmdbId = id,
-                                        seed = resolvedSeed,
-                                        downloadManager = container.watchDownloadManager,
-                                        transportManager = container.transportManager,
-                                        watchPlayerRepository = container.watchPlayerRepository,
-                                        prefs = container.prefs,
-                                    )
-                                },
-                            )
-                            SeerrDetailScreen(
-                                viewModel = detailVm,
-                                onBack = onClosePane,
-                                onOpenDetail = { nextType, nextId, nextSeed ->
-                                    if (nextSeed != null) seerrItemSeeds["$nextType:$nextId"] = nextSeed
-                                    onSelectMedia(nextType, nextId, nextSeed)
-                                },
-                                onOpenPerson = { personId, name, profilePath ->
-                                    seerrPersonSeeds[personId] = name to profilePath
-                                    onSelectPerson(personId, name, profilePath)
-                                },
-                                onPlayOnPhone = { jfId, tmdbId, mType, season, episode, preferOffline ->
-                                    nav.navigate(
-                                        PcRoute.WatchPlayer(
-                                            jellyfinItemId = jfId,
-                                            tmdbId = tmdbId,
-                                            mediaType = mType,
-                                            season = season,
-                                            episode = episode,
-                                            preferOffline = preferOffline,
-                                        ),
-                                    )
-                                },
-                                onJoinSyncPlay = { groupId, jfId, tmdbId, mType, preferOffline ->
-                                    nav.navigate(
-                                        PcRoute.WatchPlayer(
-                                            jellyfinItemId = jfId,
-                                            tmdbId = tmdbId,
-                                            mediaType = mType,
-                                            preferOffline = preferOffline,
-                                            syncPlayGroupId = groupId,
-                                        ),
-                                    )
-                                },
-                                tvRemoteViewModel = tvRemoteViewModel,
-                                onOpenTvRemote = { nav.navigate(PcRoute.TvRemote) { launchSingleTop = true } },
-                                embeddedInPane = true,
-                                onExpandFullScreen = {
-                                    nav.navigate(PcRoute.SeerrDetail(mediaType = mediaType, id = id))
-                                },
-                                onPlayOnPhoneVersion = { jfId, tmdbId, mType, season, episode, preferOffline, mediaSourceId ->
-                                    nav.navigate(
-                                        PcRoute.WatchPlayer(
-                                            jellyfinItemId = jfId,
-                                            tmdbId = tmdbId,
-                                            mediaType = mType,
-                                            season = season,
-                                            episode = episode,
-                                            preferOffline = preferOffline,
-                                            mediaSourceId = mediaSourceId,
-                                        ),
-                                    )
-                                },
-                            )
-                        }
-                    },
-                    personDetailPane = { personId, seedName, seedProfile, onClosePane, onSelectMedia ->
-                        if (seedName != null) seerrPersonSeeds[personId] = seedName to seedProfile
-                        val resolvedSeed = seerrPersonSeeds[personId]
-                        val paneStoreOwner = rememberScopedViewModelStoreOwner("seerr_pane_person_$personId")
-                        CompositionLocalProvider(LocalViewModelStoreOwner provides paneStoreOwner) {
-                            val personVm: SeerrPersonViewModel = viewModel(
-                                viewModelStoreOwner = paneStoreOwner,
-                                key = "seerr_pane_person_$personId",
-                                factory = simpleViewModelFactory {
-                                    SeerrPersonViewModel(
-                                        repository = container.seerrRepository,
-                                        personId = personId,
-                                        seedName = seedName ?: resolvedSeed?.first,
-                                        seedProfilePath = seedProfile ?: resolvedSeed?.second,
-                                    )
-                                },
-                            )
-                            SeerrPersonScreen(
-                                viewModel = personVm,
-                                onBack = onClosePane,
-                                onOpenDetail = { nextType, nextId, nextSeed ->
-                                    if (nextSeed != null) seerrItemSeeds["$nextType:$nextId"] = nextSeed
-                                    onSelectMedia(nextType, nextId, nextSeed)
-                                },
-                                embeddedInPane = true,
-                                onExpandFullScreen = {
-                                    nav.navigate(PcRoute.SeerrPerson(id = personId))
-                                },
-                            )
-                        }
-                    },
-                )
-            },
-            seerrDetail = { nav, route ->
-                val seed = seerrItemSeeds["${route.mediaType}:${route.id}"]
-                val detailVm: SeerrDetailViewModel = viewModel(
-                    key = "seerr_detail_${route.mediaType}_${route.id}",
-                    factory = simpleViewModelFactory {
-                        SeerrDetailViewModel(
-                            repository = container.seerrRepository,
-                            mediaType = route.mediaType,
-                            tmdbId = route.id,
-                            seed = seed,
-                            downloadManager = container.watchDownloadManager,
-                            transportManager = container.transportManager,
-                            watchPlayerRepository = container.watchPlayerRepository,
-                            prefs = container.prefs,
-                        )
-                    },
-                )
-                SeerrDetailScreen(
-                    viewModel = detailVm,
-                    onBack = { nav.popBackStack() },
-                    onOpenDetail = { mediaType, id, nextSeed ->
-                        if (nextSeed != null) seerrItemSeeds["$mediaType:$id"] = nextSeed
-                        nav.navigate(PcRoute.SeerrDetail(mediaType = mediaType, id = id))
-                    },
-                    onOpenPerson = { id, name, profilePath ->
-                        seerrPersonSeeds[id] = name to profilePath
-                        nav.navigate(PcRoute.SeerrPerson(id = id))
-                    },
-                    onPlayOnPhone = { jfId, tmdbId, mediaType, season, episode, preferOffline ->
-                        nav.navigate(
-                            PcRoute.WatchPlayer(
-                                jellyfinItemId = jfId,
-                                tmdbId = tmdbId,
-                                mediaType = mediaType,
-                                season = season,
-                                episode = episode,
-                                preferOffline = preferOffline,
-                            ),
-                        )
-                    },
-                    onJoinSyncPlay = { groupId, jfId, tmdbId, mediaType, preferOffline ->
-                        nav.navigate(
-                            PcRoute.WatchPlayer(
-                                jellyfinItemId = jfId,
-                                tmdbId = tmdbId,
-                                mediaType = mediaType,
-                                preferOffline = preferOffline,
-                                syncPlayGroupId = groupId,
-                            ),
-                        )
-                    },
-                    tvRemoteViewModel = tvRemoteViewModel,
-                    onOpenTvRemote = { nav.navigate(PcRoute.TvRemote) { launchSingleTop = true } },
-                    onPlayOnPhoneVersion = { jfId, tmdbId, mediaType, season, episode, preferOffline, mediaSourceId ->
-                        nav.navigate(
-                            PcRoute.WatchPlayer(
-                                jellyfinItemId = jfId,
-                                tmdbId = tmdbId,
-                                mediaType = mediaType,
-                                season = season,
-                                episode = episode,
-                                preferOffline = preferOffline,
-                                mediaSourceId = mediaSourceId,
-                            ),
-                        )
-                    },
-                )
-            },
-            seerrPerson = { nav, route ->
-                val seed = seerrPersonSeeds[route.id]
-                val personVm: SeerrPersonViewModel = viewModel(
-                    key = "seerr_person_${route.id}",
-                    factory = simpleViewModelFactory {
-                        SeerrPersonViewModel(
-                            repository = container.seerrRepository,
-                            personId = route.id,
-                            seedName = seed?.first,
-                            seedProfilePath = seed?.second,
-                        )
-                    },
-                )
-                SeerrPersonScreen(
-                    viewModel = personVm,
-                    onBack = { nav.popBackStack() },
-                    onOpenDetail = { mediaType, id, nextSeed ->
-                        if (nextSeed != null) seerrItemSeeds["$mediaType:$id"] = nextSeed
-                        nav.navigate(PcRoute.SeerrDetail(mediaType = mediaType, id = id))
-                    },
-                )
-            },
             space = { nav ->
                 SpaceScreen(
                     viewModel = spaceViewModel,
@@ -957,56 +646,6 @@ fun PcAppShell(
                     onBack = { nav.popBackStack() },
                 )
             },
-            tvRemote = { nav ->
-                TvRemoteScreen(
-                    viewModel = tvRemoteViewModel,
-                    onBack = { nav.popBackStack() },
-                    onOpenSeerr = { nav.navigate(PcRoute.Seerr) { launchSingleTop = true } },
-                    httpClient = container.apiClient.mediaStreamingClient(),
-                    onOpenDetail = { mediaType, id, seed ->
-                        if (seed != null) seerrItemSeeds["$mediaType:$id"] = seed
-                        nav.navigate(PcRoute.SeerrDetail(mediaType = mediaType, id = id))
-                    },
-                    voiceChatManager = container.voiceChatManager,
-                )
-            },
-            watchPlayer = { nav, route ->
-                val playerKey = "watch_player_${route.jellyfinItemId.orEmpty()}_${route.tmdbId ?: 0}_${route.season ?: -1}_${route.episode ?: -1}_${route.preferOffline}_${route.syncPlayGroupId.orEmpty()}_${route.mediaSourceId.orEmpty()}"
-                val playerVm: WatchPlayerViewModel = viewModel(
-                    key = playerKey,
-                    factory = simpleViewModelFactory {
-                        WatchPlayerViewModel(
-                            playerRepo = container.watchPlayerRepository,
-                            downloadManager = container.watchDownloadManager,
-                            transportManager = container.transportManager,
-                            initialJellyfinItemId = route.jellyfinItemId,
-                            initialTmdbId = route.tmdbId,
-                            initialMediaType = route.mediaType,
-                            initialSeason = route.season,
-                            initialEpisode = route.episode,
-                            preferOffline = route.preferOffline,
-                            prefs = container.prefs,
-                            initialSyncPlayGroupId = route.syncPlayGroupId,
-                            initialMediaSourceId = route.mediaSourceId,
-                            appVersion = BuildConfig.VERSION_NAME,
-                        )
-                    },
-                )
-                WatchPlayerScreen(
-                    viewModel = playerVm,
-                    activityProvider = activityProvider,
-                    isInPictureInPictureMode = latestInPip.value,
-                    mediaStreamingClient = container.apiClient.mediaStreamingClient(),
-                    tvRemoteViewModel = tvRemoteViewModel,
-                    onBack = { nav.popBackStack() },
-                    onHandedOffToTv = {
-                        TvMediaControlController.setLocalWatchActive(context.applicationContext, false)
-                        tvRemoteViewModel.notifyPlaybackStarted()
-                        nav.popBackStack()
-                        nav.navigate(PcRoute.TvRemote) { launchSingleTop = true }
-                    },
-                )
-            },
         )
     }
 
@@ -1023,10 +662,9 @@ fun PcAppShell(
     }
 
     val isOnChat = activeTab == PcBottomTab.Chat
-    val isOnWatchPlayer = currentDestination?.hierarchy?.any { it.hasRoute(PcRoute.WatchPlayer::class) } == true
     val isImeVisible = WindowInsets.isImeVisible
     val useRail = windowInfo.useNavigationRail
-    val showNavRail = useRail && !isInPictureInPictureMode && !isOnWatchPlayer
+    val showNavRail = useRail && !isInPictureInPictureMode
     val showBottomBar = !useRail && !isInPictureInPictureMode && activeTab != null && !(isOnChat && isImeVisible)
 
     var pendingMagnet by remember { mutableStateOf<SharedTarget.Magnet?>(null) }
@@ -1070,6 +708,11 @@ fun PcAppShell(
                     navController.navigateToTopTab(PcRoute.Home)
                 }
             }
+            is DeepLinkTarget.WatchAppHandoff -> {
+                if (!launchWatchApp(context)) {
+                    navController.navigateToTopTab(PcRoute.Home)
+                }
+            }
         }
         onDeepLinkConsumed()
     }
@@ -1097,30 +740,12 @@ fun PcAppShell(
             ShareDestination.MEDIA_REQUEST -> {
                 val mediaUrl = (payload.target as? SharedTarget.Media)?.url
                 onShareConsumed()
-                if (!mediaUrl.isNullOrBlank()) {
-                    when (val resolved = container.seerrRepository.resolveUrl(mediaUrl)) {
-                        is ApiResult.Success -> {
-                            val item = resolved.data
-                            seerrItemSeeds["${item.mediaType}:${item.id}"] = item
-                            navController.navigate(PcRoute.SeerrDetail(mediaType = item.mediaType, id = item.id)) {
-                                launchSingleTop = true
-                            }
-                        }
-                        is ApiResult.Error -> {
-                            seerrViewModel.onQueryChange(mediaUrl)
-                            if (authSession.isMember) {
-                                navController.navigateToTopTab(PcRoute.Seerr)
-                            } else {
-                                navController.navigate(PcRoute.Seerr) { launchSingleTop = true }
-                            }
-                        }
-                    }
-                } else {
-                    if (authSession.isMember) {
-                        navController.navigateToTopTab(PcRoute.Seerr)
-                    } else {
-                        navController.navigate(PcRoute.Seerr) { launchSingleTop = true }
-                    }
+                val handedOff = launchWatchApp(context, sharedMediaUrl = mediaUrl)
+                if (!handedOff && authSession.capabilities.chat && !mediaUrl.isNullOrBlank()) {
+                    navController.navigateToDeepLink(PcRoute.Chat, visibleTabs)
+                    val existing = chatViewModel.draftState.text.toString().trim()
+                    val nextText = if (existing.isNotEmpty()) "$existing\n$mediaUrl" else mediaUrl
+                    chatViewModel.setDraftText(nextText)
                 }
             }
 
@@ -1190,7 +815,6 @@ fun PcAppShell(
                                 defaultProfile = next.effectiveJobProfile,
                                 canSwitchProfiles = next.capabilities.jobsAllProfiles,
                             )
-                            seerrViewModel.refreshHomeQuietly()
                             if (navController.currentDestination != null) {
                                 runCatching {
                                     navController.navigate(PcRoute.Home) {
@@ -1219,7 +843,7 @@ fun PcAppShell(
                 .fillMaxSize()
                 .background(colors.bg)
                 .then(
-                    if (!windowInfo.isCompact && !isOnWatchPlayer) {
+                    if (!windowInfo.isCompact) {
                         Modifier.onPreviewKeyEvent { event ->
                             if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                             when {
@@ -1276,40 +900,6 @@ fun PcAppShell(
                 containerColor = colors.bg,
                 contentColor = colors.text,
                 contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                topBar = {
-                    androidx.compose.animation.AnimatedVisibility(
-                        visible = voiceState.isActive && !isInPictureInPictureMode && !isOnWatchPlayer,
-                        enter = expandVertically(
-                            expandFrom = Alignment.Top,
-                            animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
-                        ) + fadeIn(
-                            animationSpec = tween(durationMillis = 160, easing = LinearOutSlowInEasing),
-                        ),
-                        exit = shrinkVertically(
-                            shrinkTowards = Alignment.Top,
-                            animationSpec = tween(durationMillis = 160, easing = FastOutLinearInEasing),
-                        ) + fadeOut(
-                            animationSpec = tween(durationMillis = 120, easing = FastOutLinearInEasing),
-                        ),
-                    ) {
-                        PersistentVoiceCallBar(
-                            state = voiceState,
-                            onToggleMute = container.voiceChatManager::toggleMute,
-                            onCycleRoute = container.voiceChatManager::cycleAudioRoute,
-                            onLeave = container.voiceChatManager::leaveRoom,
-                            onOpenWatch = {
-                                val tvGroupId = tvRemoteViewModel.uiState.value.activeSyncPlayGroup?.groupId
-                                if (!voiceState.roomId.isNullOrBlank() && tvGroupId == voiceState.roomId) {
-                                    navController.navigate(PcRoute.TvRemote) { launchSingleTop = true }
-                                } else if (authSession.isMember) {
-                                    navController.navigateToTopTab(PcRoute.Seerr)
-                                } else {
-                                    navController.navigate(PcRoute.Seerr) { launchSingleTop = true }
-                                }
-                            },
-                        )
-                    }
-                },
                 bottomBar = {
                     androidx.compose.animation.AnimatedVisibility(
                         visible = showBottomBar,
@@ -1422,33 +1012,34 @@ private fun NavHostController.navigateToTopTab(route: PcRoute) {
     }
 }
 
-@Composable
-private fun rememberScopedViewModelStoreOwner(key: Any): ViewModelStoreOwner {
-    val owner = remember(key) {
-        object : ViewModelStoreOwner {
-            override val viewModelStore: ViewModelStore = ViewModelStore()
+private fun launchWatchApp(context: Context, sharedMediaUrl: String? = null): Boolean {
+    if (!sharedMediaUrl.isNullOrBlank()) {
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, sharedMediaUrl)
+            setPackage(PcNotifier.WATCH_APP_PACKAGE)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val canHandleSend = runCatching {
+            sendIntent.resolveActivity(context.packageManager) != null
+        }.getOrDefault(false)
+        if (canHandleSend && runCatching { context.startActivity(sendIntent); true }.getOrDefault(false)) {
+            return true
         }
     }
-    DisposableEffect(owner) {
-        onDispose { owner.viewModelStore.clear() }
-    }
-    return owner
+    val launchIntent = runCatching {
+        context.packageManager.getLaunchIntentForPackage(PcNotifier.WATCH_APP_PACKAGE)
+    }.getOrNull() ?: return false
+    launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+    return runCatching {
+        context.startActivity(launchIntent)
+        true
+    }.getOrDefault(false)
 }
-
-private fun <K, V> createBoundedSeedMap(maxEntries: Int): MutableMap<K, V> =
-    object : LinkedHashMap<K, V>(maxEntries, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<K, V>?): Boolean =
-            size > maxEntries
-    }
 
 private fun coerceMemberRoute(route: PcRoute, jobProfile: String): PcRoute = when (route) {
     is PcRoute.Home,
-    is PcRoute.Seerr,
-    is PcRoute.SeerrDetail,
-    is PcRoute.SeerrPerson,
     is PcRoute.Downloads,
-    is PcRoute.TvRemote,
-    is PcRoute.WatchPlayer,
     is PcRoute.Settings,
     -> route
     is PcRoute.Jobs -> PcRoute.Jobs(
@@ -1568,9 +1159,6 @@ fun AppNavHost(
         composable<PcRoute.Root> { entry -> screens.root(navController, entry.toRoute()) }
         composable<PcRoute.Settings> { screens.settings(navController) }
         composable<PcRoute.Cams> { entry -> screens.cams(navController, entry.toRoute()) }
-        composable<PcRoute.Seerr> { screens.seerr(navController) }
-        composable<PcRoute.SeerrDetail> { entry -> screens.seerrDetail(navController, entry.toRoute()) }
-        composable<PcRoute.SeerrPerson> { entry -> screens.seerrPerson(navController, entry.toRoute()) }
         composable<PcRoute.Space> { screens.space(navController) }
         composable<PcRoute.Downloads> { screens.downloads(navController) }
         composable<PcRoute.Jobs> { entry -> screens.jobs(navController, entry.toRoute()) }
@@ -1581,8 +1169,6 @@ fun AppNavHost(
         composable<PcRoute.AgentRule> { entry -> screens.agentRule(navController, entry.toRoute()) }
         composable<PcRoute.RootApprovals> { screens.rootApprovals(navController) }
         composable<PcRoute.ConnectionSettings> { screens.connectionSettings(navController) }
-        composable<PcRoute.TvRemote> { screens.tvRemote(navController) }
-        composable<PcRoute.WatchPlayer> { entry -> screens.watchPlayer(navController, entry.toRoute()) }
     }
 }
 

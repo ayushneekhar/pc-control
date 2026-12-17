@@ -4,7 +4,6 @@ import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import com.neekhar.pccontrol.PcControlApp
 import com.neekhar.pccontrol.feature.chat.ChatPushPayload
-import com.neekhar.pccontrol.feature.tvremote.TvMediaControlController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
@@ -65,9 +64,7 @@ class PcFirebaseMessagingService : FirebaseMessagingService() {
       }
 
       "tv_session" -> {
-        // Discrete server-pushed TV playback state transition (play/pause/item/stop) for
-        // zero-polling, zero-WakeLock screen-off MediaSession updates.
-        TvMediaControlController.onFcmTransition(this, d)
+        // Owned by the standalone Watch app (com.neekhar.watch); ignore safely if delivered here.
       }
 
       "browser_handoff" -> {

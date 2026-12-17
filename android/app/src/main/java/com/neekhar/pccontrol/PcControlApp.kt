@@ -2,8 +2,6 @@ package com.neekhar.pccontrol
 
 import android.app.Application
 import android.content.Context
-import android.content.Intent
-import android.net.Uri
 import android.util.Log
 import androidx.fragment.app.FragmentActivity
 import coil3.ImageLoader
@@ -11,10 +9,8 @@ import coil3.PlatformContext
 import coil3.SingletonImageLoader
 import coil3.disk.DiskCache
 import coil3.disk.directory
-import coil3.intercept.Interceptor
 import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
-import coil3.request.ImageResult
 import coil3.request.crossfade
 import com.neekhar.pccontrol.core.network.ApiTransportManager
 import com.neekhar.pccontrol.core.network.PcApiClient
@@ -52,18 +48,11 @@ import com.neekhar.pccontrol.feature.root.RootRequest
 import com.neekhar.pccontrol.feature.root.EnrollmentKey
 import com.neekhar.pccontrol.feature.root.RootSignerBridge
 import com.neekhar.pccontrol.feature.root.SignOutcome
-import com.neekhar.pccontrol.feature.seerr.SeerrRepository
 import com.neekhar.pccontrol.feature.settings.CrashReportEntry
 import com.neekhar.pccontrol.feature.settings.FcmDiagnostics
 import com.neekhar.pccontrol.feature.settings.SettingsPlatformBridge
 import com.neekhar.pccontrol.feature.settings.VaultResult
 import com.neekhar.pccontrol.feature.space.SpaceRepository
-import com.neekhar.pccontrol.feature.tvremote.TvRemoteRepository
-import com.neekhar.pccontrol.feature.watch.WatchHostApplication
-import com.neekhar.pccontrol.feature.watch.WatchNotificationDestination
-import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadManager
-import com.neekhar.pccontrol.feature.watch.player.WatchPlayerRepository
-import com.neekhar.pccontrol.feature.watch.voice.VoiceChatManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -164,34 +153,7 @@ class AppContainer(
     val browserHandoffRepository: BrowserHandoffRepository = BrowserHandoffRepository(apiClient)
     val jobsRepository: JobsRepository = JobsRepository(apiClient, appContext.cacheDir)
     val camsRepository: CamsRepository = CamsRepository(apiClient, cache)
-    val seerrRepository: SeerrRepository = SeerrRepository(apiClient, cache)
     val spaceRepository: SpaceRepository = SpaceRepository(apiClient, cache)
-    val tvRemoteRepository: TvRemoteRepository = TvRemoteRepository(apiClient)
-    val watchPlayerRepository: WatchPlayerRepository = WatchPlayerRepository(apiClient)
-    val watchDownloadManager: WatchDownloadManager by lazy {
-        WatchDownloadManager(
-            context = appContext,
-            api = apiClient,
-            transportManager = transportManager,
-            prefs = prefs,
-        )
-    }
-    private val voiceChatManagerLazy = lazy {
-        VoiceChatManager(
-            context = appContext,
-            watchPlayerRepository = watchPlayerRepository,
-            baseOkHttpClient = sharedOkHttpClient,
-            prefs = prefs,
-            appScope = appScope,
-        )
-    }
-    val voiceChatManager: VoiceChatManager get() = voiceChatManagerLazy.value
-
-    fun setVoiceForeground(foreground: Boolean) {
-        if (voiceChatManagerLazy.isInitialized()) {
-            voiceChatManagerLazy.value.setForeground(foreground)
-        }
-    }
 
     init {
         installPlatformPrefHooks()
@@ -282,12 +244,6 @@ class AppContainer(
             runCatching {
                 prefs.awaitLoaded()
                 LiveDownloadsController.startIfDownloading(appContext, apiClient.okHttpClient)
-            }
-        }
-        appScope.launch(Dispatchers.IO) {
-            runCatching {
-                prefs.awaitLoaded()
-                watchDownloadManager.syncDirtyResumePositions()
             }
         }
     }
@@ -441,7 +397,7 @@ class AppContainer(
 /**
  * Application entry point holding [container] and configuring Coil 3 to share [PcApiClient.okHttpClient].
  */
-class PcControlApp : Application(), SingletonImageLoader.Factory, WatchHostApplication {
+class PcControlApp : Application(), SingletonImageLoader.Factory {
 
     lateinit var container: AppContainer
         private set
@@ -454,32 +410,6 @@ class PcControlApp : Application(), SingletonImageLoader.Factory, WatchHostAppli
 
     val apiClient: PcApiClient
         get() = container.apiClient
-
-    override val watchDownloadManager: WatchDownloadManager
-        get() = container.watchDownloadManager
-
-    override val voiceChatManager: VoiceChatManager
-        get() = container.voiceChatManager
-
-    override val tvRemoteRepository: TvRemoteRepository
-        get() = container.tvRemoteRepository
-
-    override val appScope: CoroutineScope
-        get() = container.appScope
-
-    override val watchNotificationSmallIconRes: Int
-        get() = R.drawable.ic_stat_pc
-
-    override fun createWatchLaunchIntent(destination: WatchNotificationDestination): Intent {
-        val uri = when (destination) {
-            WatchNotificationDestination.WATCH_HOME -> "pccontrol://seerr"
-            WatchNotificationDestination.OFFLINE_DOWNLOADS -> "pccontrol://watch"
-            WatchNotificationDestination.TV_REMOTE -> "pccontrol://tv-remote"
-        }
-        return Intent(Intent.ACTION_VIEW, Uri.parse(uri))
-            .setPackage(packageName)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-    }
 
     override fun onCreate() {
         super.onCreate()
@@ -504,7 +434,6 @@ class PcControlApp : Application(), SingletonImageLoader.Factory, WatchHostAppli
                     .build()
             }
             .components {
-                add(JellyfinImageCacheKeyInterceptor())
                 add(
                     OkHttpNetworkFetcherFactory(
                         callFactory = { container.apiClient.okHttpClient },
@@ -513,41 +442,6 @@ class PcControlApp : Application(), SingletonImageLoader.Factory, WatchHostAppli
             }
             .crossfade(true)
             .build()
-
-    /**
-     * Normalizes Jellyfin image proxy URLs to path+query (stripping Cloudflare vs Tailscale origin)
-     * so posters, backdrops, and ClearLogos stay cached across Wi-Fi / Tailscale transport switches.
-     */
-    private class JellyfinImageCacheKeyInterceptor : Interceptor {
-        override suspend fun intercept(chain: Interceptor.Chain): ImageResult {
-            val req = chain.request
-            val normalizedKey = normalizeJellyfinImageCacheKey(req.data)
-            val effectiveReq = if (
-                normalizedKey != null &&
-                (req.memoryCacheKey == null || req.diskCacheKey == null)
-            ) {
-                req.newBuilder()
-                    .memoryCacheKey(req.memoryCacheKey ?: normalizedKey)
-                    .diskCacheKey(req.diskCacheKey ?: normalizedKey)
-                    .build()
-            } else {
-                req
-            }
-            return chain.withRequest(effectiveReq).proceed()
-        }
-
-        private fun normalizeJellyfinImageCacheKey(data: Any): String? {
-            val raw = when (data) {
-                is String -> data
-                is coil3.Uri -> data.toString()
-                is android.net.Uri -> data.toString()
-                else -> return null
-            }
-            val idx = raw.indexOf("/pc/api/jellyfin/image/")
-            if (idx < 0) return null
-            return "jf:${raw.substring(idx)}"
-        }
-    }
 
     companion object {
         lateinit var instance: PcControlApp

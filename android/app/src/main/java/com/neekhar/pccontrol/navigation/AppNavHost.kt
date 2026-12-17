@@ -121,6 +121,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import com.neekhar.pccontrol.AppContainer
+import com.neekhar.pccontrol.BuildConfig
 import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.platform.PcNotifier
 import com.neekhar.pccontrol.core.platform.ShareDestination
@@ -987,6 +988,7 @@ fun PcAppShell(
                             prefs = container.prefs,
                             initialSyncPlayGroupId = route.syncPlayGroupId,
                             initialMediaSourceId = route.mediaSourceId,
+                            appVersion = BuildConfig.VERSION_NAME,
                         )
                     },
                 )

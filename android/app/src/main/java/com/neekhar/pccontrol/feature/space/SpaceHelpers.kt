@@ -65,8 +65,6 @@ data class SpaceJobsSseParseResult(
     val rest: String,
 )
 
-val ACTIVE_JOB_STATUSES: Set<String> = setOf("queued", "copying", "verifying", "cleaning")
-
 private val ACTIVE_STATUS_PRIORITY: Map<String, Int> = mapOf(
     "cleaning" to 4,
     "verifying" to 3,

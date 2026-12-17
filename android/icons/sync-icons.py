@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Vendor the material-icons-extended icons that :app imports into :icons.
+"""Vendor the material-icons-extended icons imported by Android modules into :icons.
 
 material-icons-extended is a 36 MB AAR that dominated dexing/R8 time, so it is not a
-dependency. This script finds every `androidx.compose.material.icons.*` import in :app,
+dependency. This script finds every `androidx.compose.material.icons.*` import across all
+Android modules (`:app`, `:core`, `:feature-watch`, and any sibling app/library modules),
 and copies the unmodified upstream source of each icon that material-icons-core lacks.
-Packages are kept as upstream, so app code imports icons exactly as documented by Google.
+Packages are kept as upstream, so module code imports icons exactly as documented by Google.
 
 Run after adding or removing an icon import (no Gradle needed):
 
@@ -26,7 +27,7 @@ SHA1 = {
     "material-icons-extended-android": "fd5e20a9a49831a8c9ce04b7012d1ea5ff755a7c",
 }
 HERE = Path(__file__).resolve().parent
-APP_SRC = HERE.parent / "app" / "src"
+ANDROID_ROOT = HERE.parent
 OUT = HERE / "src" / "main" / "kotlin"
 CORE_LIST = HERE / "core-icons.txt"
 PKG = "androidx/compose/material/icons/"
@@ -37,13 +38,22 @@ IMPORT = re.compile(
 )
 
 
+def module_src_dirs() -> list[Path]:
+    return [
+        mod / "src"
+        for mod in sorted(ANDROID_ROOT.iterdir())
+        if mod.is_dir() and mod.name != HERE.name and (mod / "src").is_dir()
+    ]
+
+
 def used_icons() -> set[str]:
     used = set()
-    for path in APP_SRC.rglob("*.kt"):
-        for name in IMPORT.findall(path.read_text(encoding="utf-8")):
-            if name.endswith("*"):
-                sys.exit(f"{path}: wildcard icon imports are not supported ({name})")
-            used.add(name.replace(".", "/"))
+    for src_dir in module_src_dirs():
+        for path in src_dir.rglob("*.kt"):
+            for name in IMPORT.findall(path.read_text(encoding="utf-8")):
+                if name.endswith("*"):
+                    sys.exit(f"{path}: wildcard icon imports are not supported ({name})")
+                used.add(name.replace(".", "/"))
     return used
 
 

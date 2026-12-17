@@ -2,6 +2,8 @@ package com.neekhar.pccontrol
 
 import android.app.Application
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.util.Log
 import androidx.fragment.app.FragmentActivity
 import coil3.ImageLoader
@@ -57,6 +59,8 @@ import com.neekhar.pccontrol.feature.settings.SettingsPlatformBridge
 import com.neekhar.pccontrol.feature.settings.VaultResult
 import com.neekhar.pccontrol.feature.space.SpaceRepository
 import com.neekhar.pccontrol.feature.tvremote.TvRemoteRepository
+import com.neekhar.pccontrol.feature.watch.WatchHostApplication
+import com.neekhar.pccontrol.feature.watch.WatchNotificationDestination
 import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadManager
 import com.neekhar.pccontrol.feature.watch.player.WatchPlayerRepository
 import com.neekhar.pccontrol.feature.watch.voice.VoiceChatManager
@@ -437,7 +441,7 @@ class AppContainer(
 /**
  * Application entry point holding [container] and configuring Coil 3 to share [PcApiClient.okHttpClient].
  */
-class PcControlApp : Application(), SingletonImageLoader.Factory {
+class PcControlApp : Application(), SingletonImageLoader.Factory, WatchHostApplication {
 
     lateinit var container: AppContainer
         private set
@@ -450,6 +454,32 @@ class PcControlApp : Application(), SingletonImageLoader.Factory {
 
     val apiClient: PcApiClient
         get() = container.apiClient
+
+    override val watchDownloadManager: WatchDownloadManager
+        get() = container.watchDownloadManager
+
+    override val voiceChatManager: VoiceChatManager
+        get() = container.voiceChatManager
+
+    override val tvRemoteRepository: TvRemoteRepository
+        get() = container.tvRemoteRepository
+
+    override val appScope: CoroutineScope
+        get() = container.appScope
+
+    override val watchNotificationSmallIconRes: Int
+        get() = R.drawable.ic_stat_pc
+
+    override fun createWatchLaunchIntent(destination: WatchNotificationDestination): Intent {
+        val uri = when (destination) {
+            WatchNotificationDestination.WATCH_HOME -> "pccontrol://seerr"
+            WatchNotificationDestination.OFFLINE_DOWNLOADS -> "pccontrol://watch"
+            WatchNotificationDestination.TV_REMOTE -> "pccontrol://tv-remote"
+        }
+        return Intent(Intent.ACTION_VIEW, Uri.parse(uri))
+            .setPackage(packageName)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+    }
 
     override fun onCreate() {
         super.onCreate()

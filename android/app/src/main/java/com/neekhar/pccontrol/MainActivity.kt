@@ -28,6 +28,7 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.neekhar.pccontrol.core.platform.PcNotifier
+import com.neekhar.pccontrol.core.platform.PipHostActivity
 import com.neekhar.pccontrol.core.platform.ShareIntentParser
 import com.neekhar.pccontrol.core.platform.SharePayload
 import com.neekhar.pccontrol.core.theme.PcControlTheme
@@ -44,7 +45,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
  * (`pccontrol://...`, `https://app.t3.codes/threads/...`), and `ACTION_SEND` /
  * `ACTION_SEND_MULTIPLE` share intents.
  */
-class MainActivity : FragmentActivity() {
+class MainActivity : FragmentActivity(), PipHostActivity {
 
     private val pendingDeepLink = MutableStateFlow<DeepLinkTarget?>(null)
     private val pendingShare = MutableStateFlow<SharePayload?>(null)
@@ -176,13 +177,13 @@ class MainActivity : FragmentActivity() {
      *
      * When [isPlaying] is non-null, attaches Play/Pause [RemoteAction] controls to the PiP window.
      */
-    fun updateAutoPip(
+    override fun updateAutoPip(
         enabled: Boolean,
-        aspectWidth: Int = 16,
-        aspectHeight: Int = 9,
-        isPlaying: Boolean? = null,
-        sourceRectHint: Rect? = null,
-        onTogglePlayPause: (() -> Unit)? = null,
+        aspectWidth: Int,
+        aspectHeight: Int,
+        isPlaying: Boolean?,
+        sourceRectHint: Rect?,
+        onTogglePlayPause: (() -> Unit)?,
     ) {
         autoPipEnabled = enabled
         val w = aspectWidth.coerceAtLeast(1)
@@ -209,7 +210,7 @@ class MainActivity : FragmentActivity() {
      * Enters Picture-in-Picture immediately using the current aspect ratio, source rect hint,
      * and remote play/pause action (if active).
      */
-    fun enterPipNow(): Boolean {
+    override fun enterPipNow(): Boolean {
         if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
             return false
         }

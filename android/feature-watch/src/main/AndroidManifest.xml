@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+
+    <queries>
+        <package android:name="org.jellyfin.mobile" />
+    </queries>
+
+    <application>
+        <!-- Offline Watch movie & episode download foreground service -->
+        <service
+            android:name="com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <!-- Native lock screen & notification media controls for TV / projector playback -->
+        <service
+            android:name="com.neekhar.pccontrol.feature.tvremote.TvMediaControlService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+
+        <!-- Ongoing SyncPlay WebRTC voice chat microphone foreground service -->
+        <service
+            android:name="com.neekhar.pccontrol.feature.watch.voice.VoiceChatService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+    </application>
+</manifest>

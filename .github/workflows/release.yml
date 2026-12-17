@@ -148,7 +148,7 @@ jobs:
         working-directory: android
         run: |
           chmod +x ./gradlew
-          ./gradlew :app:testReleaseUnitTest :app:assembleRelease \
+          ./gradlew :core:testReleaseUnitTest :feature-watch:testReleaseUnitTest :app:testReleaseUnitTest :app:assembleRelease \
             -x lintVitalRelease \
             -Ppcc.minify=${{ inputs.minify == true }} \
             --stacktrace
@@ -165,7 +165,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: unit-test-reports
-          path: android/app/build/reports/tests/
+          path: |
+            android/app/build/reports/tests/
+            android/core/build/reports/tests/
+            android/feature-watch/build/reports/tests/
           if-no-files-found: ignore
 
       - name: Publish GitHub Release

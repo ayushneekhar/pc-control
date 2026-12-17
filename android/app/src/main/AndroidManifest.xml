@@ -138,24 +138,6 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
-        <!-- Offline Watch movie & episode download foreground service -->
-        <service
-            android:name=".feature.watch.downloads.WatchDownloadService"
-            android:exported="false"
-            android:foregroundServiceType="dataSync" />
-
-        <!-- Native lock screen & notification media controls for TV / projector playback -->
-        <service
-            android:name=".feature.tvremote.TvMediaControlService"
-            android:exported="false"
-            android:foregroundServiceType="mediaPlayback" />
-
-        <!-- Ongoing SyncPlay WebRTC voice chat microphone foreground service -->
-        <service
-            android:name=".feature.watch.voice.VoiceChatService"
-            android:exported="false"
-            android:foregroundServiceType="microphone" />
-
         <!-- FileProvider for self-updating APK installs -->
         <provider
             android:name="androidx.core.content.FileProvider"

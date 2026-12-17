@@ -91,8 +91,9 @@ class ChatJobAttachmentTest {
         assertEquals(1, parsed.jobAttachments?.size)
         assertEquals(job, parsed.jobAttachments?.first())
 
-        // SSE message block preserves job_attachments
-        val sse = "event: message\ndata: {\"message\":$rawMsg,\"running\":true,\"engine\":\"claude\",\"ts\":1700000100}\n\n"
+        // SSE message block preserves job_attachments (SSE data: lines must be single-line)
+        val compactMsg = rawMsg.lines().joinToString("") { it.trim() }
+        val sse = "event: message\ndata: {\"message\":$compactMsg,\"running\":true,\"engine\":\"claude\",\"ts\":1700000100}\n\n"
         val sseResult = ChatLogic.parseChatSseBlocks(sse, json)
         assertEquals(1, sseResult.events.size)
         val msgEvent = sseResult.events.first() as ChatSseEvent.Message

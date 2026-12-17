@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Crisp monochrome status-bar cinema/play icon -->
+    <path
+        android:pathData="M5.2,4.5 L18.8,4.5 Q21.5,4.5 21.5,7.2 L21.5,16.8 Q21.5,19.5 18.8,19.5 L5.2,19.5 Q2.5,19.5 2.5,16.8 L2.5,7.2 Q2.5,4.5 5.2,4.5 Z"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.9"
+        android:strokeLineJoin="round" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M10.1,8.7 L15.9,11.6 Q16.6,12.0 15.9,12.4 L10.1,15.3 Q9.3,15.7 9.3,14.8 L9.3,9.2 Q9.3,8.3 10.1,8.7 Z" />
+</vector>

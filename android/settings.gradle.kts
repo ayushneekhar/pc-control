@@ -21,4 +21,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "PCControl"
-include(":app", ":icons", ":core", ":feature-watch")
+include(":app", ":watch-app", ":icons", ":core", ":feature-watch")

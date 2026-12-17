@@ -21,4 +21,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "PCControl"
-include(":app")
+include(":app", ":icons")

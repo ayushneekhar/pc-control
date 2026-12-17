@@ -192,8 +192,8 @@ triggers, cat detection snapshots, and WireGuard watchdogs.
 
 ### Android builds & GitHub Releases (GitHub Actions)
 
-All Android unit tests (`./gradlew testDebugUnitTest`), signed release APK builds
-(`./gradlew assembleRelease`), and GitHub Releases are executed in GitHub Actions via
+All Android unit tests and signed release APK builds (one
+`./gradlew :app:testReleaseUnitTest :app:assembleRelease` invocation), and GitHub Releases are executed in GitHub Actions via
 [`.github/workflows/release.yml`](.github/workflows/release.yml):
 
 - **CI on push to `main`**: runs automatically whenever `android/**` or the workflow changes,
@@ -211,6 +211,12 @@ All Android unit tests (`./gradlew testDebugUnitTest`), signed release APK build
      `PCC_STORE_PASSWORD`, `PCC_KEY_PASSWORD`, `GOOGLE_SERVICES_JSON`), runs tests + release build,
      computes SHA-256 + size, and publishes `v<versionName>` with `pc-control.apk` and
      `version.json` attached.
+- **R8**: builds skip minification by default to keep CI fast. Add `-f minify=true` to the
+  `gh workflow run` command (`-Ppcc.minify=true` in Gradle) for a smaller, R8-optimized milestone
+  release. Both kinds are signed with the same key and upgrade each other in place.
+- **Icons**: `material-icons-extended` is deliberately not a dependency. `android/icons/` holds
+  unmodified upstream sources of only the icons in use. After importing a new Material icon, run
+  `python3 android/icons/sync-icons.py`.
 
 ---
 

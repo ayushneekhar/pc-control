@@ -52,6 +52,10 @@ val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank() &&
     !releaseStorePassword.isNullOrBlank() &&
     !releaseKeyPassword.isNullOrBlank()
 
+// R8 is opt-in (-Ppcc.minify=true) for milestone releases; everyday release builds skip it.
+// Both variants are non-debuggable and signed with the same key, so they upgrade each other.
+val minifyRelease = (findProperty("pcc.minify") as? String)?.toBooleanStrict() ?: false
+
 android {
     namespace = "com.neekhar.pccontrol"
     compileSdk = 35
@@ -88,8 +92,9 @@ android {
             isMinifyEnabled = false
         }
         release {
-            isMinifyEnabled = true
-            isShrinkResources = true
+            isDebuggable = false
+            isMinifyEnabled = minifyRelease
+            isShrinkResources = minifyRelease
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -141,7 +146,7 @@ dependencies {
     implementation(libs.androidx.compose.ui.graphics)
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.compose.foundation)
-    implementation(libs.androidx.compose.material.icons.extended)
+    implementation(project(":icons"))
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.material3.adaptive)
     debugImplementation(libs.androidx.compose.ui.tooling)

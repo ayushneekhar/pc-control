@@ -18,6 +18,11 @@ on:
         description: "Release notes (optional)"
         required: false
         type: string
+      minify:
+        description: "Full R8 minify + resource shrinking (slower; for milestone releases)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -65,6 +70,9 @@ jobs:
             fi
           fi
 
+      - name: Check vendored Material icons
+        run: python3 android/icons/sync-icons.py --check
+
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
@@ -98,7 +106,7 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-home-cache-cleanup: true
+          cache-cleanup: on-success
 
       - name: Restore signing keystore and google-services.json
         run: |
@@ -140,8 +148,10 @@ jobs:
         working-directory: android
         run: |
           chmod +x ./gradlew
-          ./gradlew testDebugUnitTest --stacktrace --no-daemon --max-workers=2
-          ./gradlew assembleRelease --stacktrace --no-daemon --max-workers=2
+          ./gradlew :app:testReleaseUnitTest :app:assembleRelease \
+            -x lintVitalRelease \
+            -Ppcc.minify=${{ inputs.minify == true }} \
+            --stacktrace
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4

@@ -1,7 +1,8 @@
 #!/usr/bin/python3 -I
 """pc-api: the pc-control app's backend (user service, 127.0.0.1:1990, tailnet via `tailscale serve /pc`).
 
-GET  /pc/api/info                     host, rootd status, latest APK info
+GET  /pc/api/info                     host, rootd status, latest APK/GitHub release info
+GET  /pc/api/watch/info               standalone Watch app release info (strictly watch-v* / neekhar-watch.apk)
 GET  /pc/api/routes[?all=1]           tailscale serve routes + app tiles as friendly cards (API-only/HIDDEN hidden)
 GET  /pc/api/services                 user systemd units from ~/.config/systemd/user
 POST /pc/api/services/<unit>/restart
@@ -16,10 +17,10 @@ POST /pc/api/root/approve|deny        {id, device, signature}: relayed to rootd,
 POST /pc/api/enroll                   {name, pubkey}: proposes a phone key; only `sudo rootd-admin enroll` confirms
 GET  /pc/api/enroll/status?fingerprint=...
 GET  /pc/api/events                   SSE for the open app (live Root tab): hello, request, update, rootd, enrolled, ping
-POST /pc/api/push/register            {token, name}: store the phone's FCM token (re-sent on token refresh)
+POST /pc/api/push/register            {token, name, app?}: store the phone's FCM token (app: pccontrol|watch)
 POST /pc/api/push/unregister          {token}
-GET  /pc/api/push/status?token=...    {configured, registered, devices}
-POST /pc/api/push/test                {token?}: send a test notification through FCM now, report per-token results
+GET  /pc/api/push/status?token=...    {configured, registered, devices, by_app, registered_devices}
+POST /pc/api/push/test                {token?, app?}: send a test notification through FCM now, report per-token results
 POST /pc/api/notify                   {category, title, body, image_b64?, link?, cam?, ts?}: the
                                       notification router: sends to the app (FCM) per category settings.
                                       cam/ts (a sighting's camera key and epoch ms) ride in the app push,
@@ -842,6 +843,90 @@ FCM_SCOPE = "https://www.googleapis.com/auth/firebase.messaging"
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_:\-]{20,4096}$")
 MAX_TOKENS = 10
 
+PUSH_APPS = frozenset({"pccontrol", "watch"})
+DEFAULT_PUSH_APP = "pccontrol"
+DEFAULT_PUSH_USER = "ayush"
+
+# Categories and payload kinds owned by the standalone Watch app (com.neekhar.watch).
+# Everything else belongs to PC Control (com.neekhar.pccontrol) and NEVER routes to Watch tokens.
+WATCH_PUSH_CATEGORIES = frozenset({
+    "available",
+    "grabbed",
+    "problems",
+    "qwen_done",
+    "live",
+    "media",
+    "jellyfin",
+    "watch",
+    "downloads",
+    "syncplay",
+})
+
+WATCH_PUSH_KINDS = frozenset({
+    "downloads",
+    "tv_session",
+    "tv_remote",
+    "watch",
+    "jellyfin",
+    "syncplay",
+    "media_ready",
+    "media",
+})
+
+
+def _normalize_push_app(raw):
+    """Normalize optional push app ('pccontrol' | 'watch'). None/empty -> 'pccontrol'; invalid -> None."""
+    if raw is None:
+        return DEFAULT_PUSH_APP
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip().lower()
+    if not val:
+        return DEFAULT_PUSH_APP
+    return val if val in PUSH_APPS else None
+
+
+def _token_app(meta):
+    """Return normalized app ('pccontrol' | 'watch') for a stored token record; legacy records default to 'pccontrol'."""
+    if isinstance(meta, dict):
+        raw = meta.get("app")
+        if isinstance(raw, str):
+            val = raw.strip().lower()
+            if val in PUSH_APPS:
+                return val
+    return DEFAULT_PUSH_APP
+
+
+def _token_user(meta):
+    """Return normalized user_id owner for a stored token record; legacy records default to admin ('ayush')."""
+    if isinstance(meta, dict):
+        raw = meta.get("user_id")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip().lower()
+    return DEFAULT_PUSH_USER
+
+
+def resolve_push_target_app(data, target_app=None):
+    """Determine which app ('watch' or 'pccontrol') owns a given FCM data payload."""
+    if target_app is not None:
+        norm = _normalize_push_app(target_app)
+        if norm is not None:
+            return norm
+    if not isinstance(data, dict):
+        return DEFAULT_PUSH_APP
+    explicit = data.get("target_app")
+    if explicit is not None:
+        norm = _normalize_push_app(explicit)
+        if norm is not None:
+            return norm
+    kind = str(data.get("kind") or "").strip().lower()
+    if kind in WATCH_PUSH_KINDS:
+        return "watch"
+    cat = str(data.get("cat") or "").strip().lower()
+    if cat in WATCH_PUSH_CATEGORIES:
+        return "watch"
+    return DEFAULT_PUSH_APP
+
 
 def b64url(b):
     return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
@@ -882,17 +967,30 @@ class Push:
         with os.fdopen(fd, "w") as f: json.dump(self.tokens, f, indent=1)
         os.replace(tmp, self.tokens_file)
 
-    def register(self, token, name):
+    def register(self, token, name, app=None, user_id=None):
         if not isinstance(token, str) or not TOKEN_RE.match(token): return 400, {"error": "bad token"}
+        app_val = _normalize_push_app(app)
+        if app_val is None:
+            return 400, {"error": "invalid app (must be pccontrol or watch)"}
+        uid = str(user_id).strip().lower() if isinstance(user_id, str) and user_id.strip() else None
         now = int(time.time())
         with self.lock:
             old = self.tokens.get(token) or {}
-            self.tokens[token] = {"name": clip(name, 80) or "phone", "added": old.get("added", now), "seen": now}
+            rec = {
+                "name": clip(name, 80) or "phone",
+                "app": app_val,
+                "added": old.get("added", now),
+                "seen": now,
+            }
+            eff_uid = uid or (old.get("user_id") if isinstance(old.get("user_id"), str) and old.get("user_id").strip() else None)
+            if eff_uid:
+                rec["user_id"] = eff_uid
+            self.tokens[token] = rec
             while len(self.tokens) > MAX_TOKENS:     # keep the most recently seen phones
                 del self.tokens[min(self.tokens, key=lambda k: self.tokens[k].get("seen", 0))]
             self.save()
             n = len(self.tokens)
-        return 200, {"ok": True, "registered": True, "devices": n, "configured": self.configured()}
+        return 200, {"ok": True, "registered": True, "app": app_val, "devices": n, "configured": self.configured()}
 
     def unregister(self, token):
         with self.lock:
@@ -902,8 +1000,33 @@ class Push:
 
     def status(self, token=None):
         with self.lock:
-            return {"configured": self.configured(), "devices": len(self.tokens),
-                    **({"registered": token in self.tokens} if token is not None else {})}
+            devices_list = []
+            by_app = {a: 0 for a in sorted(PUSH_APPS)}
+            for tok, meta in self.tokens.items():
+                app_name = _token_app(meta)
+                by_app[app_name] = by_app.get(app_name, 0) + 1
+                entry = {
+                    "token": short(tok),
+                    "name": meta.get("name") or "phone",
+                    "app": app_name,
+                    "added": meta.get("added"),
+                    "seen": meta.get("seen"),
+                }
+                if meta.get("user_id"):
+                    entry["user_id"] = meta["user_id"]
+                devices_list.append(entry)
+            out = {
+                "configured": self.configured(),
+                "devices": len(self.tokens),
+                "by_app": by_app,
+                "registered_devices": devices_list,
+            }
+            if token is not None:
+                reg = token in self.tokens
+                out["registered"] = reg
+                if reg:
+                    out["app"] = _token_app(self.tokens[token])
+            return out
 
     # ---- OAuth2 (service-account JWT -> access token, cached until shortly before it expires)
     def service_account(self):
@@ -968,28 +1091,67 @@ class Push:
                 return False, code, dead
         return False, "UNAUTHENTICATED", False
 
-    def send_all(self, data, high=True, ttl=3600, only=None):
-        with self.lock: targets = [t for t in self.tokens if only is None or t == only]
+    def _select_targets_locked(self, data, only=None, target_app=None, user_id=None):
+        """Select (token, meta) pairs respecting explicit `only`, per-user ownership, and smart app routing.
+
+        Routing policy:
+        - `watch` alerts: for each matching user, send ONLY to that user's 'watch' tokens if any exist;
+          otherwise fall back to that user's 'pccontrol' tokens (zero dropped alerts on single-app phones).
+        - `pccontrol` alerts: send ONLY to 'pccontrol' tokens (never leak chat/root/system/handoff to 'watch').
+        """
+        if only is not None:
+            return [(only, self.tokens[only])] if only in self.tokens else []
+        resolved_app = resolve_push_target_app(data, target_app=target_app)
+        raw_uid = user_id if user_id is not None else (data.get("user_id") if isinstance(data, dict) else None)
+        target_uid = str(raw_uid).strip().lower() if isinstance(raw_uid, str) and raw_uid.strip() else None
+
+        by_owner = {}
+        for tok, meta in self.tokens.items():
+            owner = _token_user(meta)
+            if target_uid is not None and owner != target_uid:
+                continue
+            by_owner.setdefault(owner, []).append((tok, meta))
+
+        selected = []
+        for owner_items in by_owner.values():
+            if resolved_app == "watch":
+                watch_items = [(t, m) for t, m in owner_items if _token_app(m) == "watch"]
+                if watch_items:
+                    selected.extend(watch_items)
+                else:
+                    selected.extend((t, m) for t, m in owner_items if _token_app(m) == "pccontrol")
+            else:
+                selected.extend((t, m) for t, m in owner_items if _token_app(m) == "pccontrol")
+        return selected
+
+    def send_all(self, data, high=True, ttl=3600, only=None, target_app=None, user_id=None):
+        with self.lock:
+            targets = self._select_targets_locked(data, only=only, target_app=target_app, user_id=user_id)
         results = []
-        for t in targets:
+        for t, meta in targets:
             try: ok, code, dead = self.send_one(t, data, high, ttl)
             except Exception as e:  # network, OAuth, bad key file: report the kind, never the key
                 ok, code, dead = False, clip(f"{type(e).__name__}: {e}", 200), False
             if dead: self.unregister(t)
             if not ok: print(f"push: {data.get('kind')} to {short(t)} failed: {code}{' (token dropped)' if dead else ''}",
                              file=sys.stderr, flush=True)
-            results.append({"token": short(t), "ok": ok, "error": code, "dropped": dead})
+            results.append({"token": short(t), "app": _token_app(meta), "ok": ok, "error": code, "dropped": dead})
         return results
 
-    def enqueue(self, data, high=True, ttl=3600):
+    def enqueue(self, data, high=True, ttl=3600, target_app=None, user_id=None):
         if not self.configured() or not self.tokens: return
-        try: self.q.put_nowait((data, high, ttl))
+        try: self.q.put_nowait((data, high, ttl, target_app, user_id))
         except queue.Full: pass
 
     def send_loop(self):
         while True:
-            data, high, ttl = self.q.get()
-            try: self.send_all(data, high, ttl)
+            item = self.q.get()
+            if len(item) == 3:
+                data, high, ttl = item
+                target_app, user_id = None, None
+            else:
+                data, high, ttl, target_app, user_id = item
+            try: self.send_all(data, high, ttl, target_app=target_app, user_id=user_id)
             except Exception as e: print(f"push: send failed: {type(e).__name__}", file=sys.stderr, flush=True)
 
     # ---- what gets pushed. Only notification text + ids: never the command, output or anything secret.
@@ -1255,8 +1417,8 @@ class Notify:
         if not title: return 400, {"error": "title required"}
         if image is not None and (len(image) > 10 * 1024 * 1024 or not image_type(image)):
             return 400, {"error": "image must be a JPEG, PNG or WebP under 10 MB"}
-        if link is not None and not re.fullmatch(r"(?:https?|pccontrol)://[^\s]{1,500}", str(link)):
-            return 400, {"error": "link must be an http(s) or pccontrol URL"}
+        if link is not None and not re.fullmatch(r"(?:https?|pccontrol|neekharwatch)://[^\s]{1,500}", str(link)):
+            return 400, {"error": "link must be an http(s), pccontrol, or neekharwatch URL"}
         w, nid, res = self.wants(cat), secrets.token_hex(8), {"ok": True, "category": cat}
         res["id"] = nid
         if w["app"]:
@@ -5156,6 +5318,331 @@ def _ota_default_open(url, timeout):
     return urllib.request.urlopen(req, timeout=timeout)
 
 
+def _github_api_default_open(url, timeout):
+    headers = {
+        "User-Agent": "pc-api/1",
+        "Accept": "application/vnd.github+json",
+    }
+    gh_tok = os.environ.get("PCAPI_GITHUB_TOKEN") or ""
+    if gh_tok.strip():
+        headers["Authorization"] = f"Bearer {gh_tok.strip()}"
+    req = urllib.request.Request(url, headers=headers)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+GITHUB_RELEASES_API_URL = os.environ.get("PCAPI_GITHUB_RELEASES_API_URL") or ""
+GITHUB_RELEASES_TTL = float(os.environ.get("PCAPI_GITHUB_RELEASES_TTL", "300"))
+GITHUB_RELEASES_TIMEOUT = float(os.environ.get("PCAPI_GITHUB_RELEASES_TIMEOUT", "8"))
+
+WATCH_RELEASE_TAG_RE = re.compile(r"^watch-v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$")
+PCCONTROL_RELEASE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$")
+WATCH_APK_ASSET_NAME = "neekhar-watch.apk"
+PCCONTROL_APK_ASSET_NAME = "pc-control.apk"
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_VERSION_CODE_BODY_RE = re.compile(r"\bversion[_\s]?code\s*[:=]\s*(\d+)\b", re.IGNORECASE)
+_VERSION_CODE_TITLE_RE = re.compile(r"\(\s*(\d+)\s*\)\s*$")
+
+
+def _extract_version_code_from_release(rel):
+    """Extract an integer Android versionCode from release metadata, body, or title if present."""
+    for key in ("version_code", "versionCode"):
+        raw = rel.get(key)
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+            return raw
+    body = str(rel.get("body") or "")
+    m = _VERSION_CODE_BODY_RE.search(body)
+    if m:
+        try:
+            v = int(m.group(1))
+            if v > 0:
+                return v
+        except ValueError:
+            pass
+    title = str(rel.get("name") or "").strip()
+    m = _VERSION_CODE_TITLE_RE.search(title)
+    if m:
+        try:
+            v = int(m.group(1))
+            if v > 0:
+                return v
+        except ValueError:
+            pass
+    return None
+
+
+def _parse_github_release_for_app(rel, app):
+    """Parse one GitHub Release JSON object for `app` ('watch' | 'pccontrol').
+
+    Strictly separates tag namespaces and APK asset names so PC Control (`v*` / `pc-control.apk`)
+    and Watch (`watch-v*` / `neekhar-watch.apk`) can never cross-contaminate each other.
+    Returns `(sort_key, info_dict, manifest_url_or_None)` or None if not a match.
+    """
+    if not isinstance(rel, dict):
+        return None
+    if rel.get("draft") or rel.get("prerelease"):
+        return None
+    tag = str(rel.get("tag_name") or "").strip()
+    if app == "watch":
+        m = WATCH_RELEASE_TAG_RE.fullmatch(tag)
+        expected_apk = WATCH_APK_ASSET_NAME
+        manifest_names = ("watch-version.json", "version.json")
+    elif app == "pccontrol":
+        m = PCCONTROL_RELEASE_TAG_RE.fullmatch(tag)
+        expected_apk = PCCONTROL_APK_ASSET_NAME
+        manifest_names = ("version.json",)
+    else:
+        return None
+    if not m:
+        return None
+
+    assets = rel.get("assets")
+    if not isinstance(assets, list):
+        return None
+
+    apk_asset = None
+    manifest_url = None
+    for a in assets:
+        if not isinstance(a, dict):
+            continue
+        aname = str(a.get("name") or "").strip().lower()
+        dl_url = str(a.get("browser_download_url") or "").strip()
+        if aname == expected_apk and dl_url.startswith(("https://", "http://")):
+            apk_asset = a
+        elif manifest_url is None and aname in manifest_names and dl_url.startswith(("https://", "http://")):
+            manifest_url = dl_url
+
+    if apk_asset is None:
+        return None
+
+    major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    pre = m.group(4) or ""
+    version = f"{major}.{minor}.{patch}" + (f"-{pre}" if pre else "")
+    published_at = str(rel.get("published_at") or "").strip() or None
+    notes = str(rel.get("body") or "").strip() or None
+    raw_size = apk_asset.get("size")
+    size = int(raw_size) if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0 else 0
+    raw_digest = str(apk_asset.get("digest") or "").strip()
+    sha256_cand = raw_digest.removeprefix("sha256:")
+    sha256 = sha256_cand if _SHA256_HEX_RE.fullmatch(sha256_cand) else None
+
+    info = {
+        "version": version,
+        "version_code": _extract_version_code_from_release(rel),
+        "tag": tag,
+        "apk_url": str(apk_asset.get("browser_download_url") or "").strip(),
+        "sha256": sha256,
+        "size": size,
+        "notes": notes,
+        "published_at": published_at,
+    }
+    # Stable release outranks prerelease of the same major.minor.patch.
+    sort_key = (major, minor, patch, 0 if pre else 1, pre, published_at or "")
+    return sort_key, info, manifest_url
+
+
+def select_latest_github_release(releases, app):
+    """Select the highest-version matching GitHub release dict for `app` ('watch' | 'pccontrol')."""
+    if not isinstance(releases, list):
+        return None
+    best = None
+    for rel in releases:
+        parsed = _parse_github_release_for_app(rel, app)
+        if parsed is None:
+            continue
+        if best is None or parsed[0] > best[0]:
+            best = parsed
+    return best[1] if best is not None else None
+
+
+def _is_watch_version_manifest(raw_bytes):
+    """Return True if a fetched version.json payload belongs to Watch rather than PC Control."""
+    try:
+        d = json.loads(raw_bytes)
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(d, dict):
+        return False
+    app_field = str(d.get("app") or "").strip().lower()
+    if app_field == "watch":
+        return True
+    tag = str(d.get("tag") or "").strip().lower()
+    if tag.startswith("watch-v"):
+        return True
+    dl = str(d.get("downloadUrl") or d.get("apk_url") or "").strip().lower()
+    if WATCH_APK_ASSET_NAME in dl:
+        return True
+    return False
+
+
+def _synthesize_version_json_bytes(release_info):
+    """Convert a parsed GitHub release dict into PC Control's `version.json` schema."""
+    payload = {
+        "versionName": release_info["version"],
+        "versionCode": int(release_info["version_code"]) if release_info.get("version_code") else 0,
+        "sha256": release_info.get("sha256") or "",
+        "size": int(release_info.get("size") or 0),
+        "downloadUrl": release_info["apk_url"],
+        "tag": release_info["tag"],
+    }
+    if release_info.get("notes"):
+        payload["releaseNotes"] = release_info["notes"]
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
+class GitHubReleaseCatalog:
+    """Cached, tag-filtered GitHub Releases catalog separating PC Control (`v*`) and Watch (`watch-v*`)."""
+
+    def __init__(self, repo=None, api_url=None, opener=None, ttl=None, timeout=None, auto_refresh=False):
+        self._repo = repo
+        self._api_url = api_url
+        self._opener = opener
+        self._ttl = ttl
+        self._timeout = timeout
+        self.auto_refresh = bool(auto_refresh)
+        self._lock = threading.Lock()
+        self._cache_ts = 0.0
+        self._last_attempt_ts = 0.0
+        self._latest = {"pccontrol": None, "watch": None}
+        self._bg_inflight = False
+
+    def _get_repo(self):
+        return self._repo or OTA_GITHUB_REPO
+
+    def _get_api_url(self):
+        if self._api_url:
+            return self._api_url
+        if GITHUB_RELEASES_API_URL:
+            return GITHUB_RELEASES_API_URL
+        return f"https://api.github.com/repos/{self._get_repo()}/releases?per_page=30"
+
+    def _get_ttl(self):
+        return GITHUB_RELEASES_TTL if self._ttl is None else float(self._ttl)
+
+    def _get_timeout(self):
+        return GITHUB_RELEASES_TIMEOUT if self._timeout is None else float(self._timeout)
+
+    def _open(self, url, timeout):
+        fn = self._opener or _github_api_default_open
+        return fn(url, timeout)
+
+    def clear_cache(self):
+        with self._lock:
+            self._cache_ts = 0.0
+            self._last_attempt_ts = 0.0
+            self._latest = {"pccontrol": None, "watch": None}
+
+    def _enrich_from_manifest(self, info, manifest_url):
+        if not manifest_url:
+            return info
+        try:
+            with self._open(manifest_url, min(5.0, self._get_timeout())) as r:
+                raw = r.read(256 * 1024)
+            m = json.loads(raw)
+        except Exception:
+            return info
+        if not isinstance(m, dict):
+            return info
+        out = dict(info)
+        vc = m.get("versionCode") if "versionCode" in m else m.get("version_code")
+        if isinstance(vc, int) and not isinstance(vc, bool) and vc > 0:
+            out["version_code"] = vc
+        sha = str(m.get("sha256") or "").strip()
+        if _SHA256_HEX_RE.fullmatch(sha) and not out.get("sha256"):
+            out["sha256"] = sha
+        rn = str(m.get("releaseNotes") or m.get("notes") or "").strip()
+        if rn and not out.get("notes"):
+            out["notes"] = rn
+        return out
+
+    def refresh(self):
+        """Fetch GitHub Releases list and update cached latest releases for both apps."""
+        url = self._get_api_url()
+        timeout = self._get_timeout()
+        with self._lock:
+            self._last_attempt_ts = time.monotonic()
+        try:
+            with self._open(url, timeout) as r:
+                raw = r.read(2 * 1024 * 1024)
+            releases = json.loads(raw)
+        except Exception:
+            return False
+        if not isinstance(releases, list):
+            return False
+
+        parsed = {}
+        for app_name in ("pccontrol", "watch"):
+            best = None
+            for rel in releases:
+                cand = _parse_github_release_for_app(rel, app_name)
+                if cand is None:
+                    continue
+                if best is None or cand[0] > best[0]:
+                    best = cand
+            if best is not None:
+                info = self._enrich_from_manifest(best[1], best[2])
+                parsed[app_name] = info
+            else:
+                parsed[app_name] = None
+
+        with self._lock:
+            self._latest = parsed
+            self._cache_ts = time.monotonic()
+        return True
+
+    def _schedule_bg_refresh(self):
+        with self._lock:
+            if self._bg_inflight:
+                return
+            now = time.monotonic()
+            if self._last_attempt_ts > 0 and (now - self._last_attempt_ts) < 30.0:
+                return
+            self._bg_inflight = True
+
+        def _run():
+            try:
+                self.refresh()
+            finally:
+                with self._lock:
+                    self._bg_inflight = False
+
+        threading.Thread(target=_run, name="pcapi-gh-releases", daemon=True).start()
+
+    def get_latest(self, app, refresh=False, blocking=True):
+        app_norm = _normalize_push_app(app)
+        if app_norm is None:
+            return None
+        ttl = self._get_ttl()
+        now = time.monotonic()
+        with self._lock:
+            is_fresh = self._cache_ts > 0 and ttl > 0 and (now - self._cache_ts) < ttl
+            cached = dict(self._latest[app_norm]) if isinstance(self._latest.get(app_norm), dict) else None
+        if not refresh and is_fresh:
+            return cached
+        if not blocking:
+            if self.auto_refresh or self._opener is not None:
+                self._schedule_bg_refresh()
+            return cached
+        ok = self.refresh()
+        with self._lock:
+            cur = self._latest.get(app_norm)
+            if ok:
+                return dict(cur) if isinstance(cur, dict) else None
+            return dict(cur) if isinstance(cur, dict) else None
+
+    def watch_info(self, refresh=False):
+        latest = self.get_latest("watch", refresh=refresh, blocking=True)
+        return {
+            "app": "watch",
+            "host": socket.gethostname(),
+            "server_version": VERSION,
+            "repo": self._get_repo(),
+            "latest": latest,
+        }
+
+
+RELEASE_CATALOG = GitHubReleaseCatalog()
+
+
 class OtaProxy:
     """Live GitHub Releases proxy for /pc/api/ota/* with short-TTL in-memory caching for small JSON manifests
     and chunked streaming (zero RAM buffering) for binary assets (bundle.zip, patch-*.zip, apk/pc-control.apk)."""
@@ -5192,10 +5679,24 @@ class OtaProxy:
             with self._open(url, 15) as r:
                 data = r.read(1024 * 1024)
         except urllib.error.HTTPError as e:
+            if filename == "apk/version.json" and e.code == 404 and (RELEASE_CATALOG._opener is not None or RELEASE_CATALOG.auto_refresh):
+                rel = RELEASE_CATALOG.get_latest("pccontrol", refresh=refresh, blocking=True)
+                if rel is not None:
+                    data = _synthesize_version_json_bytes(rel)
+                    if ttl > 0:
+                        with self._lock:
+                            self._manifest_cache[filename] = (time.monotonic(), data)
+                    return 200, data
             code = 404 if e.code == 404 else 502
             return code, {"error": f"upstream GitHub returned HTTP {e.code} for {filename}"}
         except (OSError, ValueError) as e:
             return 502, {"error": clip(f"upstream GitHub fetch failed for {filename}: {type(e).__name__}: {e}", 240)}
+        # Guard against GitHub `/releases/latest` accidentally pointing at a Watch (`watch-v*`) release.
+        if filename == "apk/version.json" and _is_watch_version_manifest(data):
+            rel = RELEASE_CATALOG.get_latest("pccontrol", refresh=refresh, blocking=True)
+            if rel is None:
+                return 404, {"error": "latest GitHub release is not a pc-control release"}
+            data = _synthesize_version_json_bytes(rel)
         if ttl > 0:
             with self._lock:
                 self._manifest_cache[filename] = (time.monotonic(), data)
@@ -5209,6 +5710,16 @@ class OtaProxy:
             resp = self._open(url, 30)
             return 200, resp
         except urllib.error.HTTPError as e:
+            if filename == "apk/pc-control.apk" and e.code == 404 and (RELEASE_CATALOG._opener is not None or RELEASE_CATALOG.auto_refresh):
+                rel = RELEASE_CATALOG.get_latest("pccontrol", blocking=True)
+                if rel is not None and rel.get("apk_url"):
+                    try:
+                        return 200, self._open(rel["apk_url"], 30)
+                    except urllib.error.HTTPError as e2:
+                        code2 = 404 if e2.code == 404 else 502
+                        return code2, {"error": f"upstream GitHub returned HTTP {e2.code} for {filename}"}
+                    except (OSError, ValueError) as e2:
+                        return 502, {"error": clip(f"upstream GitHub fetch failed for {filename}: {type(e2).__name__}: {e2}", 240)}
             code = 404 if e.code == 404 else 502
             return code, {"error": f"upstream GitHub returned HTTP {e.code} for {filename}"}
         except (OSError, ValueError) as e:
@@ -12028,14 +12539,23 @@ class H(BaseHTTPRequestHandler):
                 if img is None: return self.send_json(404, {"error": "no such image"})
                 return self.send_bytes(img, image_type(img) or "application/octet-stream")
             if path == "/api/info":
+                refresh = qs.get("refresh", [""])[0] in ("1", "true", "yes")
                 info_payload = {
                     "host": socket.gethostname(),
                     "version": VERSION,
                     "rootd": rootd_state(),
                     "apk": apk_info(),
+                    "latest_release": RELEASE_CATALOG.get_latest("pccontrol", refresh=refresh, blocking=refresh),
+                    "latest_watch_release": RELEASE_CATALOG.get_latest("watch", refresh=refresh, blocking=refresh),
                     "push": PUSH.status(),
                 }
                 return self.send_json(200, auth_users_mod.sanitize_info_for_principal(principal, info_payload))
+            if path == "/api/watch/info":
+                refresh = qs.get("refresh", [""])[0] in ("1", "true", "yes")
+                return self.send_json(200, RELEASE_CATALOG.watch_info(refresh=refresh))
+            if path == "/api/watch/apk":
+                refresh = qs.get("refresh", [""])[0] in ("1", "true", "yes")
+                return self.send_watch_apk(refresh=refresh)
             if path == "/api/push/status":
                 return self.send_json(200, PUSH.status(qs.get("token", [""])[0]))
             if path in ("/api/whoami", "/api/auth/me"):
@@ -12355,7 +12875,12 @@ class H(BaseHTTPRequestHandler):
                                                      "device": str(b.get("device", "")),
                                                      "signature": str(b.get("signature", ""))}))
             if path == "/api/push/register":
-                return self.send_json(*PUSH.register(b.get("token"), b.get("name")))
+                return self.send_json(*PUSH.register(
+                    b.get("token"),
+                    b.get("name"),
+                    app=b.get("app"),
+                    user_id=principal.user_id if principal is not None else None,
+                ))
             if path == "/api/push/unregister":
                 return self.send_json(200, {"ok": True, "removed": PUSH.unregister(str(b.get("token", "")))})
             if path == "/api/push/test":
@@ -12363,9 +12888,16 @@ class H(BaseHTTPRequestHandler):
                 only = b.get("token") or None
                 if only and not PUSH.status(only)["registered"]:
                     return self.send_json(404, {"error": "this phone's token is not registered"})
+                raw_app = b.get("app")
+                test_target_app = None
+                if raw_app is not None and str(raw_app).strip() != "":
+                    test_target_app = _normalize_push_app(raw_app)
+                    if test_target_app is None:
+                        return self.send_json(400, {"error": "invalid app (must be pccontrol or watch)"})
                 res = PUSH.send_all({"kind": "notify", "id": "test-" + secrets.token_hex(6),
                                      "title": "Test notification",
-                                     "body": f"Push from {socket.gethostname()} works."}, True, 300, only)
+                                     "body": f"Push from {socket.gethostname()} works."}, True, 300, only,
+                                    target_app=test_target_app)
                 return self.send_json(200, {"sent": sum(r["ok"] for r in res), "results": res})
             if path == "/api/notify":
                 img = None
@@ -12709,6 +13241,35 @@ class H(BaseHTTPRequestHandler):
                     self.send_header("Content-Length", str(clen))
                 if filename == "apk/pc-control.apk":
                     self.send_header("Content-Disposition", 'attachment; filename="pc-control.apk"')
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def send_watch_apk(self, refresh=False):
+        rel = RELEASE_CATALOG.get_latest("watch", refresh=refresh, blocking=True)
+        if not rel or not rel.get("apk_url"):
+            return self.send_json(404, {"error": "no Watch APK release found"})
+        try:
+            resp = OTA_PROXY._open(rel["apk_url"], 30)
+        except urllib.error.HTTPError as e:
+            code = 404 if e.code == 404 else 502
+            return self.send_json(code, {"error": f"upstream GitHub returned HTTP {e.code} for {WATCH_APK_ASSET_NAME}"})
+        except (OSError, ValueError) as e:
+            return self.send_json(502, {"error": clip(f"upstream GitHub fetch failed for {WATCH_APK_ASSET_NAME}: {type(e).__name__}: {e}", 240)})
+        try:
+            with resp:
+                clen = resp.headers.get("Content-Length") if hasattr(resp, "headers") and resp.headers else None
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.android.package-archive")
+                if clen and str(clen).isdigit():
+                    self.send_header("Content-Length", str(clen))
+                self.send_header("Content-Disposition", f'attachment; filename="{WATCH_APK_ASSET_NAME}"')
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 while True:
@@ -13249,6 +13810,7 @@ def main():
         except (ValueError, OSError):
             pass
 
+    RELEASE_CATALOG.auto_refresh = True
     print(f"pc-api on 127.0.0.1:{PORT}, allowed tailnet logins: {sorted(ALLOWED_LOGINS) or 'NONE'}, "
           f"FCM {'configured' if PUSH.configured() else 'NOT configured'}, {len(PUSH.tokens)} push token(s)", flush=True)
     allowed_logins_stop = threading.Event()

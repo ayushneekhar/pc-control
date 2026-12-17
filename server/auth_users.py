@@ -1122,6 +1122,8 @@ def sanitize_info_for_principal(principal: Principal, info: dict[str, Any]) -> d
         "host": info.get("host"),
         "version": info.get("version"),
         "apk": info.get("apk"),
+        "latest_release": info.get("latest_release"),
+        "latest_watch_release": info.get("latest_watch_release"),
     }
 
 

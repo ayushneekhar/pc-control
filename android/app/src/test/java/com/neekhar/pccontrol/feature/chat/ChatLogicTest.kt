@@ -393,9 +393,9 @@ class ChatLogicTest {
         assertEquals(1, escapedLinks.size)
         assertEquals("Quant & systems audit" to "https://app.t3.codes/threads/env-1/thr-4", escapedLinks[0])
         val parsed = ChatLogic.parseInlineTokens("See [A \\& B](https://example.com) and `A \\& B`")
-        val linkTok = parsed.filterIsInstance<ChatLogic.InlineToken.Link>().single()
+        val linkTok = parsed.filterIsInstance<InlineToken.Link>().single()
         assertEquals("A & B", linkTok.plainText())
-        val codeTok = parsed.filterIsInstance<ChatLogic.InlineToken.Code>().single()
+        val codeTok = parsed.filterIsInstance<InlineToken.Code>().single()
         assertEquals("A \\& B", codeTok.code)
     }
 

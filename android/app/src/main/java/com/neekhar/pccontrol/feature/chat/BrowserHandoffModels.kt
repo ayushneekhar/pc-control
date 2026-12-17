@@ -30,7 +30,7 @@ data class ViewportRect(
 
 /**
  * Shared contract with `helium-pilot` (`HandoffSessionSummary`) via `pc-api`
- * (`/pc/api/browser-handoff/*` and SSE `browser_handoff` events).
+ * (`/pc/api/browser-handoff/...` and SSE `browser_handoff` events).
  */
 @Immutable
 @Serializable

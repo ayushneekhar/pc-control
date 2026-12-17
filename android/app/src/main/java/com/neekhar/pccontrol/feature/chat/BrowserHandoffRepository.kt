@@ -30,7 +30,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.min
 
 /**
- * Authenticated network repository for Remote Browser Handoff (`/pc/api/browser-handoff/*`).
+ * Authenticated network repository for Remote Browser Handoff (`/pc/api/browser-handoff/...`).
  *
  * Uses [PcApiClient] so Tailscale / Cloudflare Access (`api.neekhar.dev`) transport resolution,
  * Bearer auth, and failover work identically to Chat.

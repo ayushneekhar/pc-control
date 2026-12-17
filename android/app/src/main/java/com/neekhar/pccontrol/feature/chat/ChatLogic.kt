@@ -1042,6 +1042,10 @@ object ChatLogic {
         while (k < text.length) {
             val ch = text[k]
             if (ch == '\n') return null
+            if (ch == '\\' && k + 1 < text.length && isAsciiPunctuation(text[k + 1])) {
+                k += 2
+                continue
+            }
             if (ch == '`') {
                 val code = matchCodeSpan(text, k)
                 if (code != null) {
@@ -1082,6 +1086,10 @@ object ChatLogic {
         while (k < text.length) {
             val ch = text[k]
             if (ch == '\n') return null
+            if (ch == '\\' && k + 1 < text.length && isAsciiPunctuation(text[k + 1])) {
+                k += 2
+                continue
+            }
             if (ch == '`') {
                 val code = matchCodeSpan(text, k)
                 if (code != null) {
@@ -1117,6 +1125,10 @@ object ChatLogic {
         while (k < text.length) {
             val ch = text[k]
             if (ch == '\n') return null
+            if (ch == '\\' && k + 1 < text.length && isAsciiPunctuation(text[k + 1])) {
+                k += 2
+                continue
+            }
             if (ch == '`') {
                 val code = matchCodeSpan(text, k)
                 if (code != null) {
@@ -1164,6 +1176,9 @@ object ChatLogic {
         val labelRaw = text.substring(openBracket + 1, closeBracket)
         return Triple(labelRaw, url, closeParen + 1)
     }
+
+    private fun isAsciiPunctuation(ch: Char): Boolean =
+        (ch in '!'..'/') || (ch in ':'..'@') || (ch in '['..'`') || (ch in '{'..'~')
 
     /**
      * Tokenize inline code (including CommonMark multi-backtick spans), Markdown links, bare
@@ -1221,6 +1236,13 @@ object ChatLogic {
                 while (tickEnd < text.length && text[tickEnd] == '`') tickEnd += 1
                 pushRange(i, tickEnd)
                 i = tickEnd
+                continue
+            }
+
+            // 1b. CommonMark ASCII punctuation backslash escape (e.g. \&, \*, \[, \], \\)
+            if (ch == '\\' && i + 1 < text.length && isAsciiPunctuation(text[i + 1])) {
+                textBuf.append(text[i + 1])
+                i += 2
                 continue
             }
 
@@ -1320,7 +1342,7 @@ object ChatLogic {
             i += 1
             while (i < text.length) {
                 val c = text[i]
-                if (c == '`' || c == '[' || c == '*' || c == '~' || c == 'h' || c == 'H') break
+                if (c == '`' || c == '\\' || c == '[' || c == '*' || c == '~' || c == 'h' || c == 'H') break
                 i += 1
             }
             pushRange(plainStart, i)

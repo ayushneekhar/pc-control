@@ -21,7 +21,7 @@ object MarkdownStripper {
     private val strikeRe = Regex("""~~([^\n]+?)~~""")
     private val italicStarRe = Regex("""(?<!\*)\*([^\s*\n](?:[^\n]*?[^\s*\n])?)\*(?!\*)""")
     private val italicUnderRe = Regex("""(?<![A-Za-z0-9_])_([^\s_\n](?:[^\n]*?[^\s_\n])?)_(?![A-Za-z0-9_])""")
-    private val escapeRe = Regex("""\\([\\`*_{}\[\]()#+\-.!~|>])""")
+    private val escapeRe = Regex("""\\([!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~])""")
     private val multiNewlineRe = Regex("""\n{3,}""")
     private val whitespaceRe = Regex("""\s+""")
 

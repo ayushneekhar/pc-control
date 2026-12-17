@@ -386,6 +386,17 @@ class ChatLogicTest {
         assertEquals(2, links.size)
         assertEquals("Native Chat" to "https://app.t3.codes/threads/env-1/thr-2", links[0])
         assertEquals("Open T3 thread" to "https://app.t3.codes/threads/env-1/thr-3", links[1])
+
+        val escapedLinks = ChatLogic.extractT3ThreadLinks(
+            "Check [Quant \\& systems audit](t3-thread://v2/env-1/thr-4) and `C:\\temp\\&raw`"
+        )
+        assertEquals(1, escapedLinks.size)
+        assertEquals("Quant & systems audit" to "https://app.t3.codes/threads/env-1/thr-4", escapedLinks[0])
+        val parsed = ChatLogic.parseInlineTokens("See [A \\& B](https://example.com) and `A \\& B`")
+        val linkTok = parsed.filterIsInstance<ChatLogic.InlineToken.Link>().single()
+        assertEquals("A & B", linkTok.plainText())
+        val codeTok = parsed.filterIsInstance<ChatLogic.InlineToken.Code>().single()
+        assertEquals("A \\& B", codeTok.code)
     }
 
     @Test

@@ -112,4 +112,13 @@ class MarkdownStripperTest {
             MarkdownStripper.stripToSingleLine(raw),
         )
     }
+
+    @Test
+    fun unescapesCommonMarkPunctuationInLinks() {
+        val raw = "Check [Quant \\& systems audit](t3-thread://v2/env/id)"
+        assertEquals(
+            "Check Quant & systems audit",
+            MarkdownStripper.stripToSingleLine(raw),
+        )
+    }
 }

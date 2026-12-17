@@ -50,8 +50,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -68,8 +70,6 @@ import com.neekhar.pccontrol.core.ui.PcBottomSheet
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcFilterChip
-import com.neekhar.pccontrol.core.ui.PcListCard
-import com.neekhar.pccontrol.core.ui.PcListRow
 import com.neekhar.pccontrol.core.ui.pcHorizontalWheelScroll
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import com.neekhar.pccontrol.core.ui.pcPointerHand
@@ -376,66 +376,120 @@ fun ChatAttachPickerSheet(
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
+    val attachLimitNote = "Max $MAX_ATTACHMENTS attachments reached"
+    // Mirrors ChatScreen's message action sheet: 18.dp sheet gutter + 6.dp row inset, so the
+    // "Attach" title, icon tiles and chevrons share one left/right edge. No nested PcListCard:
+    // its `surface` fill is invisible on the `surface` sheet and double-indents the rows.
     PcBottomSheet(
         onDismissRequest = onDismiss,
-        contentPadding = PaddingValues(start = PcDimens.ScreenPad, end = PcDimens.ScreenPad, top = 6.dp, bottom = 22.dp),
+        contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 2.dp, bottom = 14.dp),
     ) {
         Column(
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Text(
                 text = "Attach",
                 style = type.collapsedTitle,
                 color = colors.text,
+                modifier = Modifier.padding(start = 6.dp, end = 6.dp, bottom = 6.dp),
             )
-            PcListCard {
-                PcListRow(
-                    title = "Photos",
-                    subtitle = if (canAddFileAttachment) "Pick images from gallery" else "Max $MAX_ATTACHMENTS attachments reached",
-                    icon = Icons.Rounded.PhotoLibrary,
-                    showDivider = true,
-                    onClick = if (canAddFileAttachment) {
-                        {
-                            onDismiss()
-                            onPickPhotos()
-                        }
+            AttachPickerRow(
+                icon = Icons.Rounded.PhotoLibrary,
+                title = "Photos",
+                subtitle = if (canAddFileAttachment) "Pick images from gallery" else attachLimitNote,
+                enabled = canAddFileAttachment,
+                onClick = {
+                    onDismiss()
+                    onPickPhotos()
+                },
+            )
+            AttachPickerRow(
+                icon = Icons.Rounded.Description,
+                title = "File",
+                subtitle = if (canAddFileAttachment) "PDFs, code, or documents" else attachLimitNote,
+                enabled = canAddFileAttachment,
+                onClick = {
+                    onDismiss()
+                    onPickFile()
+                },
+            )
+            if (showJobOption) {
+                AttachPickerRow(
+                    icon = Icons.Rounded.Work,
+                    title = "Job",
+                    subtitle = if (attachedJobCount > 0) {
+                        "$attachedJobCount attached · pick from Jobs board"
                     } else {
-                        null
+                        "Attach a role with full JD & fit signals"
+                    },
+                    onClick = {
+                        onDismiss()
+                        onPickJob()
                     },
                 )
-                PcListRow(
-                    title = "File",
-                    subtitle = if (canAddFileAttachment) "PDFs, code, or documents" else "Max $MAX_ATTACHMENTS attachments reached",
-                    icon = Icons.Rounded.Description,
-                    showDivider = showJobOption,
-                    onClick = if (canAddFileAttachment) {
-                        {
-                            onDismiss()
-                            onPickFile()
-                        }
-                    } else {
-                        null
-                    },
-                )
-                if (showJobOption) {
-                    PcListRow(
-                        title = "Job",
-                        subtitle = if (attachedJobCount > 0) {
-                            "$attachedJobCount attached · pick from Jobs board"
-                        } else {
-                            "Attach a role with full JD & fit signals"
-                        },
-                        icon = Icons.Rounded.Work,
-                        showDivider = false,
-                        onClick = {
-                            onDismiss()
-                            onPickJob()
-                        },
-                    )
-                }
             }
         }
+    }
+}
+
+/** `MessageActionRow`-style row: 38.dp `surfaceRaised` icon tile, title/caption, faint chevron. */
+@Composable
+private fun AttachPickerRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val colors = LocalPcColors.current
+    val type = LocalPcType.current
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .alpha(if (enabled) 1f else 0.45f)
+            .clip(RoundedCornerShape(12.dp))
+            .pcHoverHighlight(enabled = enabled)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 9.dp),
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(38.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(colors.surfaceRaised),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = colors.textDim,
+                modifier = Modifier.size(19.dp),
+            )
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(1.dp), modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                color = colors.text,
+                style = type.cardTitle,
+                maxLines = 1,
+            )
+            Text(
+                text = subtitle,
+                color = colors.textFaint,
+                style = type.caption,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Icon(
+            imageVector = Icons.Rounded.ChevronRight,
+            contentDescription = null,
+            tint = colors.textFaint,
+            modifier = Modifier.size(18.dp),
+        )
     }
 }
 

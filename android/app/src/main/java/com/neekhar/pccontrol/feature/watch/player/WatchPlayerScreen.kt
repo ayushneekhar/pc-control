@@ -2419,7 +2419,7 @@ private fun applySubtitleSelection(
     val textGroups = player.currentTracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
     val effectiveSidecarIds = attachedSidecarIds.ifEmpty {
         subtitleTracks
-            .filter { it.isExternal || it.uri.startsWith("file://", ignoreCase = true) }
+            .filter { it.isExternal || WatchPlayerHelpers.isLocalFileUri(it.uri) }
             .map { it.id }
             .toSet()
     }
@@ -2492,7 +2492,7 @@ private fun applySubtitleSelection(
     // 4. Native embedded MKV/MP4 text tracks demuxed by ExoPlayer (Direct Play / fallback)
     if (!matched && selectedEntry != null && !selectedEntry.isExternal) {
         val embeddedEntries = subtitleTracks.filter {
-            !it.isExternal && !it.uri.startsWith("file://", ignoreCase = true)
+            !it.isExternal && !WatchPlayerHelpers.isLocalFileUri(it.uri)
         }
         val embeddedPos = embeddedEntries.indexOfFirst { it.id == selectedSubtitleId }
 

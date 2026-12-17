@@ -35,7 +35,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Request
 import java.io.File
-import java.net.URI
 
 data class PlayerSubtitleEntry(
     val id: String,
@@ -442,7 +441,7 @@ class WatchPlayerViewModel(
                         .ifBlank { sub.language.uppercase().ifBlank { "Subtitle ${sub.index}" } }
                 },
                 language = sub.language,
-                uri = f.toURI().toString(),
+                uri = WatchPlayerHelpers.toLocalFileUri(f),
                 format = sub.format,
                 isExternal = true,
                 isDefault = sub.isDefault,
@@ -485,7 +484,7 @@ class WatchPlayerViewModel(
                 mediaType = item.mediaType,
                 title = item.title,
                 subtitle = item.subtitle,
-                streamUri = File(item.localVideoPath).toURI().toString(),
+                streamUri = WatchPlayerHelpers.toLocalFileUri(File(item.localVideoPath)),
                 isHls = false,
                 streamVersion = cur.streamVersion + 1,
                 autoPlayOnLoad = autoPlayOnLoad,
@@ -1077,8 +1076,8 @@ class WatchPlayerViewModel(
         overlaySubtitleJob = viewModelScope.launch {
             try {
                 val rawText = withContext(Dispatchers.IO) {
-                    if (entry.uri.startsWith("file://", ignoreCase = true)) {
-                        val file = File(URI(entry.uri))
+                    if (WatchPlayerHelpers.isLocalFileUri(entry.uri)) {
+                        val file = WatchPlayerHelpers.resolveLocalFile(entry.uri)
                         file.readText(Charsets.UTF_8)
                     } else {
                         val fetchUrl = WatchPlayerHelpers.withSubtitleQueryParams(

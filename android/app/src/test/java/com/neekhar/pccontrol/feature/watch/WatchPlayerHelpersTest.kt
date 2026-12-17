@@ -14,6 +14,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class WatchPlayerHelpersTest {
 
@@ -532,6 +533,54 @@ class WatchPlayerHelpersTest {
             "file:///offline/sub.vtt",
             WatchPlayerHelpers.withSubtitleQueryParams("file:///offline/sub.vtt", 500L, 101L),
         )
+        assertEquals(
+            "file:/data/user/0/offline/sub.vtt",
+            WatchPlayerHelpers.withSubtitleQueryParams("file:/data/user/0/offline/sub.vtt", 500L, 101L),
+        )
+    }
+
+    @Test
+    fun `isLocalFileUri detects single-slash and triple-slash file URIs case-insensitively`() {
+        assertTrue(WatchPlayerHelpers.isLocalFileUri("file:/data/foo.vtt"))
+        assertTrue(WatchPlayerHelpers.isLocalFileUri("file:///data/foo.vtt"))
+        assertTrue(WatchPlayerHelpers.isLocalFileUri("FILE:/data/foo.vtt"))
+        assertTrue(WatchPlayerHelpers.isLocalFileUri("  FILE:///data/foo.vtt  "))
+        assertFalse(WatchPlayerHelpers.isLocalFileUri("https://example.com/sub.vtt"))
+        assertFalse(WatchPlayerHelpers.isLocalFileUri("http://example.com/sub.vtt"))
+        assertFalse(WatchPlayerHelpers.isLocalFileUri(""))
+        assertFalse(WatchPlayerHelpers.isLocalFileUri("   "))
+        assertFalse(WatchPlayerHelpers.isLocalFileUri(null))
+    }
+
+    @Test
+    fun `toLocalFileUri emits canonical triple-slash URI and round-trips special characters`() {
+        val tricky = File("/data/user/0/My Movie (2024)/sub [eng+cc] #1 100% caf\u00e9.vtt")
+        val canonical = WatchPlayerHelpers.toLocalFileUri(tricky)
+        assertTrue("Expected canonical file:/// URI, got: $canonical", canonical.startsWith("file:///"))
+        assertTrue(WatchPlayerHelpers.isLocalFileUri(canonical))
+        assertEquals(tricky.absolutePath, WatchPlayerHelpers.resolveLocalFile(canonical).absolutePath)
+
+        // Legacy single-slash URI produced by File.toURI().toString()
+        val legacy = tricky.toURI().toString()
+        assertTrue(WatchPlayerHelpers.isLocalFileUri(legacy))
+        assertEquals(tricky.absolutePath, WatchPlayerHelpers.resolveLocalFile(legacy).absolutePath)
+
+        // Fallback for unescaped spaces in file: URI
+        val unescapedTriple = "file:///data/user/0/My Movie/sub 1+2.vtt"
+        assertEquals("/data/user/0/My Movie/sub 1+2.vtt", WatchPlayerHelpers.resolveLocalFile(unescapedTriple).path)
+        val unescapedSingle = "file:/data/user/0/My Movie/sub 1+2.vtt"
+        assertEquals("/data/user/0/My Movie/sub 1+2.vtt", WatchPlayerHelpers.resolveLocalFile(unescapedSingle).path)
+    }
+
+    @Test
+    fun `subtitlesToAttach attaches both single-slash and triple-slash local file URIs`() {
+        val tracks = listOf(
+            PlayerSubtitleEntry(id = "sub:1", label = "Single Slash", language = "eng", uri = "file:/data/sub1.vtt", isExternal = false),
+            PlayerSubtitleEntry(id = "sub:2", label = "Triple Slash", language = "eng", uri = "file:///data/sub2.vtt", isExternal = false),
+            PlayerSubtitleEntry(id = "sub:3", label = "Remote Embedded", language = "eng", uri = "https://host/sub/3.vtt", isExternal = false),
+        )
+        val attached = WatchPlayerHelpers.subtitlesToAttach(tracks, isHls = false, hlsAttachedSubtitleId = null)
+        assertEquals(listOf("sub:1", "sub:2"), attached.map { it.id })
     }
 
     @Test

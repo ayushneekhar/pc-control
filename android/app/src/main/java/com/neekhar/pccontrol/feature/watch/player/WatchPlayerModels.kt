@@ -4,6 +4,9 @@ import com.neekhar.pccontrol.feature.seerr.WatchMediaSourceOption
 import com.neekhar.pccontrol.feature.tvremote.TvSubtitleTrack
 import com.neekhar.pccontrol.feature.watch.downloads.WatchOfflineHelpers
 import kotlinx.serialization.Serializable
+import java.io.File
+import java.net.URI
+import java.net.URLDecoder
 import java.util.Locale
 
 data class ExoEmbeddedTextTrack(
@@ -412,12 +415,41 @@ object WatchPlayerHelpers {
         return (currentPlaybackMs - cueStartMs).coerceIn(SUBTITLE_OFFSET_MIN_MS, SUBTITLE_OFFSET_MAX_MS)
     }
 
+    fun isLocalFileUri(uri: String?): Boolean {
+        if (uri.isNullOrBlank()) return false
+        return uri.trim().startsWith("file:", ignoreCase = true)
+    }
+
+    fun toLocalFileUri(file: File): String {
+        val rawPath = file.absolutePath.replace('\\', '/')
+        val normalizedPath = if (rawPath.startsWith("/")) rawPath else "/$rawPath"
+        return URI("file", "", normalizedPath, null, null).toASCIIString()
+    }
+
+    fun resolveLocalFile(uri: String): File {
+        val trimmed = uri.trim()
+        runCatching {
+            val parsed = URI(trimmed)
+            if (parsed.scheme.equals("file", ignoreCase = true) && !parsed.path.isNullOrEmpty()) {
+                return File(parsed.path)
+            }
+        }
+        val withoutScheme = trimmed
+            .replaceFirst(Regex("^file:(?://)?", RegexOption.IGNORE_CASE), "")
+            .substringBefore('?')
+            .substringBefore('#')
+        val decoded = runCatching {
+            URLDecoder.decode(withoutScheme.replace("+", "%2B"), Charsets.UTF_8.name())
+        }.getOrDefault(withoutScheme)
+        return File(decoded)
+    }
+
     fun withSubtitleQueryParams(
         url: String,
         offsetMs: Long = 0L,
         cacheBust: Long = 0L,
     ): String {
-        if (url.isBlank() || url.startsWith("file://", ignoreCase = true)) return url
+        if (url.isBlank() || isLocalFileUri(url)) return url
         val qIdx = url.indexOf('?')
         val base = if (qIdx >= 0) url.substring(0, qIdx) else url
         val existingParams = if (qIdx >= 0) {
@@ -494,7 +526,7 @@ object WatchPlayerHelpers {
     ): List<PlayerSubtitleEntry> {
         return tracks.filter { sub ->
             if (sub.uri.isBlank()) return@filter false
-            if (sub.isExternal || sub.uri.startsWith("file://", ignoreCase = true)) {
+            if (sub.isExternal || isLocalFileUri(sub.uri)) {
                 true
             } else if (forceAttachSubtitleId != null && sub.id == forceAttachSubtitleId) {
                 true

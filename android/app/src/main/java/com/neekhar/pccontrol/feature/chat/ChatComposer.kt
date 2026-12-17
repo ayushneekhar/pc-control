@@ -1304,24 +1304,6 @@ fun PendingAttachmentsOverlay(
             }
         }
     }
-
-    if (showAttachSheet && onOpenJobPicker != null) {
-        ChatAttachPickerSheet(
-            canAddFileAttachment = canAddAttachment,
-            showJobOption = true,
-            attachedJobCount = pendingJobAttachments.size,
-            onPickPhotos = {
-                photoPickerLauncher.launch(
-                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
-                )
-            },
-            onPickFile = {
-                filePickerLauncher.launch("*/*")
-            },
-            onPickJob = onOpenJobPicker,
-            onDismiss = { showAttachSheet = false },
-        )
-    }
 }
 
 @Composable

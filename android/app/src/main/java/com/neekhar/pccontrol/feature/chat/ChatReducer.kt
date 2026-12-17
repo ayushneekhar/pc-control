@@ -60,6 +60,10 @@ data class ChatUiState(
     val dismissedQuotaBannerKey: String? = null,
     val redactedSecretClientIds: Set<String> = emptySet(),
     val busySendMode: ChatBusySendMode = ChatBusySendMode.QUEUE,
+    // Remote Browser Handoff state
+    val browserHandoffs: List<BrowserHandoffSession> = emptyList(),
+    val activeBrowserHandoffId: String? = null,
+    val handoffActionBusyIds: Set<String> = emptySet(),
 ) {
     val activeSearchMessageId: String?
         get() = searchHits.getOrNull(activeSearchHitIndex)?.messageId
@@ -146,6 +150,14 @@ data class ChatUiState(
     /** A question hidden via `Later` / `×` that is still unanswered (drives the reopen pill). */
     val dismissedPendingQuestion: PendingUserRequest?
         get() = pendingRequests.firstOrNull { it.kind == PendingRequestKind.QUESTION && it.key in dismissedRequestIds }
+
+    /** First active remote browser handoff session to show as an inline card above the composer. */
+    val visibleBrowserHandoff: BrowserHandoffSession?
+        get() = browserHandoffs.firstOrNull { it.isActive }
+
+    /** Currently opened full-screen remote browser handoff session (when user tapped Take Control). */
+    val activeBrowserHandoff: BrowserHandoffSession?
+        get() = activeBrowserHandoffId?.let { id -> browserHandoffs.firstOrNull { it.id == id && it.isActive } }
 
     val displayQueuedRuns: List<QueuedRunItem> by lazy(LazyThreadSafetyMode.NONE) {
         if (t3QueuedRuns.isEmpty() && (!running || queuedIds.isEmpty())) {
@@ -332,6 +344,8 @@ object ChatReducer {
             response.hasMore
         }
         val nextProgress = if (response.running) ChatLogic.mergeProgress(state.activeProgress, response.progress) else null
+        val nextHandoffs = response.browserHandoffs?.filter { it.isActive } ?: state.browserHandoffs
+        val nextActiveHandoffId = state.activeBrowserHandoffId?.takeIf { id -> nextHandoffs.any { it.id == id } }
         return state.copy(
             messages = merged,
             queuedIds = deriveQueuedIds(merged, response.running),
@@ -348,6 +362,8 @@ object ChatReducer {
             ),
             backgroundTasks = if (response.running) response.backgroundTasks else emptyList(),
             activeProgress = nextProgress,
+            browserHandoffs = nextHandoffs,
+            activeBrowserHandoffId = nextActiveHandoffId,
             hasMore = nextHasMore,
             loadingInitial = false,
             error = null,
@@ -657,6 +673,8 @@ object ChatReducer {
                 running = event.running,
                 optimisticSteeredIds = optimisticSteeredIds,
             )
+            val nextHandoffs = event.browserHandoffs?.filter { it.isActive } ?: state.browserHandoffs
+            val nextActiveHandoffId = state.activeBrowserHandoffId?.takeIf { id -> nextHandoffs.any { it.id == id } }
             state.copy(
                 engine = ChatEngines.normalize(event.engine),
                 running = event.running,
@@ -675,8 +693,12 @@ object ChatReducer {
                 queuedIds = if (event.running) event.queuedIds.toSet() else emptySet(),
                 t3QueuedRuns = event.queuedRuns ?: state.t3QueuedRuns,
                 pendingRequests = event.pendingInputs ?: state.pendingRequests,
+                browserHandoffs = nextHandoffs,
+                activeBrowserHandoffId = nextActiveHandoffId,
             )
         }
+
+        is ChatSseEvent.BrowserHandoff -> onBrowserHandoffsLoaded(state, event.sessions)
 
         is ChatSseEvent.PendingInputs -> onPendingInputs(state, event.inputs, event.backgroundTasks)
 
@@ -867,6 +889,28 @@ object ChatReducer {
     fun reopenPendingRequest(state: ChatUiState, requestKey: String): ChatUiState =
         if (requestKey !in state.dismissedRequestIds) state
         else state.copy(dismissedRequestIds = state.dismissedRequestIds - requestKey)
+
+    fun onBrowserHandoffsLoaded(
+        state: ChatUiState,
+        sessions: List<BrowserHandoffSession>,
+    ): ChatUiState {
+        val active = sessions.filter { it.id.isNotBlank() && it.isActive }
+        val activeIds = active.mapTo(HashSet()) { it.id }
+        val nextActiveId = state.activeBrowserHandoffId?.takeIf { it in activeIds }
+        val nextBusy = state.handoffActionBusyIds.filterTo(HashSet()) { it in activeIds }
+        return if (active == state.browserHandoffs &&
+            nextActiveId == state.activeBrowserHandoffId &&
+            nextBusy == state.handoffActionBusyIds
+        ) {
+            state
+        } else {
+            state.copy(
+                browserHandoffs = active,
+                activeBrowserHandoffId = nextActiveId,
+                handoffActionBusyIds = nextBusy,
+            )
+        }
+    }
 
     fun onNewChatSuccess(
         state: ChatUiState,

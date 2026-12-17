@@ -70,6 +70,38 @@ class PcFirebaseMessagingService : FirebaseMessagingService() {
         TvMediaControlController.onFcmTransition(this, d)
       }
 
+      "browser_handoff" -> {
+        val handoffId = d["handoff_id"]?.takeIf { it.isNotBlank() } ?: id
+        val domain = d["domain"].orEmpty()
+        val expiresAt = d["expires_at"]?.toLongOrNull() ?: 0L
+        val resolvedTitle = title.ifEmpty { "Browser action needed" }
+        val resolvedBody = body.ifEmpty { if (domain.isNotBlank()) domain else "Action needed in browser" }
+        PushManager.emitIncoming(
+          PushRouteEvent.BrowserHandoff(
+            handoffId = handoffId,
+            domain = domain,
+            title = resolvedTitle,
+            body = resolvedBody,
+            expiresAt = expiresAt,
+          ),
+        )
+        if (!ChatForegroundState.visible) {
+          PcNotifier.showBrowserHandoff(
+            ctx = this,
+            handoffId = handoffId,
+            title = resolvedTitle,
+            body = resolvedBody,
+            expiresAtMs = expiresAt,
+          )
+        }
+      }
+
+      "browser_handoff_dismiss" -> {
+        val handoffId = d["handoff_id"]?.takeIf { it.isNotBlank() } ?: id
+        PushManager.emitIncoming(PushRouteEvent.BrowserHandoffDismiss(handoffId))
+        PcNotifier.dismissBrowserHandoff(this, handoffId)
+      }
+
       "notify" -> {
         val cat = d["cat"]?.takeIf { it.isNotEmpty() }
         val image = d["image"]?.takeIf { it.isNotEmpty() }

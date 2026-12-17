@@ -178,7 +178,17 @@ fun ChatScreen(
     val latestReducedMotion by rememberUpdatedState(reducedMotion)
 
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val handoffPreviews by viewModel.handoffPreviews.collectAsStateWithLifecycle()
     val listItems = state.listItems
+
+    val visibleBrowserHandoff = state.visibleBrowserHandoff
+    val activeBrowserHandoff = state.activeBrowserHandoff
+    LaunchedEffect(visibleBrowserHandoff?.id, activeBrowserHandoff?.id) {
+        val cardSession = visibleBrowserHandoff
+        if (cardSession != null && activeBrowserHandoff == null) {
+            viewModel.ensureHandoffPreviewFrame(cardSession.id)
+        }
+    }
     val activeBackgroundThreadIds = remember(state.backgroundTasks) {
         ChatLogic.activeBackgroundThreadIds(state.backgroundTasks)
     }
@@ -1555,6 +1565,17 @@ fun ChatScreen(
                 onEditQueuedRun = viewModel::editQueuedRun,
                 onCancelQueuedRun = viewModel::cancelQueuedRun,
                 onSteerQueuedRun = viewModel::steerQueuedRun,
+                browserHandoff = visibleBrowserHandoff,
+                browserHandoffCount = state.browserHandoffs.size,
+                browserHandoffBusy = visibleBrowserHandoff?.id?.let { it in state.handoffActionBusyIds } == true,
+                browserHandoffPreview = visibleBrowserHandoff?.id?.let { handoffPreviews[it] },
+                onTakeBrowserHandoffControl = { ho ->
+                    keyboard?.hide()
+                    viewModel.openBrowserHandoff(ho.id)
+                },
+                onCancelBrowserHandoff = { ho ->
+                    viewModel.completeBrowserHandoff(ho.id, "cancelled")
+                },
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .widthIn(max = composerMaxWidth)
@@ -1873,6 +1894,23 @@ fun ChatScreen(
             },
             onDismiss = { annotatingAttachment = null },
         )
+    }
+
+    // Full-screen interactive Remote Browser Handoff sheet
+    activeBrowserHandoff?.let { ho ->
+        val streamFlow = remember(ho.id) { viewModel.streamBrowserHandoff(ho.id) }
+        if (streamFlow != null) {
+            BrowserHandoffSheet(
+                session = ho,
+                streamFlow = streamFlow,
+                initialFrame = handoffPreviews[ho.id],
+                submittingComplete = ho.id in state.handoffActionBusyIds,
+                onSendInput = { events -> viewModel.sendBrowserHandoffInput(ho.id, events) },
+                onComplete = { status -> viewModel.completeBrowserHandoff(ho.id, status) },
+                onMinimize = viewModel::minimizeBrowserHandoff,
+                onFrameCaptured = { bmp -> viewModel.updateHandoffPreview(ho.id, bmp) },
+            )
+        }
     }
 
     // Searchable "Attach Job" picker bottom sheet

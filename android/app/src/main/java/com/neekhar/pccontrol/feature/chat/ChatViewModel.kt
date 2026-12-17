@@ -3,28 +3,35 @@ package com.neekhar.pccontrol.feature.chat
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.neekhar.pccontrol.core.platform.PushManager
+import com.neekhar.pccontrol.core.platform.PushRouteEvent
 import com.neekhar.pccontrol.core.storage.AppPrefs
 import com.neekhar.pccontrol.core.storage.ChatBusySendMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -43,6 +50,7 @@ sealed interface ChatUiEvent {
 class ChatViewModel(
     private val repository: ChatRepository,
     private val appPrefs: AppPrefs? = null,
+    private val browserHandoffRepository: BrowserHandoffRepository? = null,
 ) : ViewModel() {
 
     private val stashJson = Json { ignoreUnknownKeys = true }
@@ -61,6 +69,13 @@ class ChatViewModel(
 
     private val _events = MutableSharedFlow<ChatUiEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<ChatUiEvent> = _events.asSharedFlow()
+
+    private val _handoffPreviews = MutableStateFlow<Map<String, ImageBitmap>>(emptyMap())
+    val handoffPreviews: StateFlow<Map<String, ImageBitmap>> = _handoffPreviews.asStateFlow()
+
+    private val handoffInputQueue = Channel<Pair<String, List<BrowserHandoffInputEvent>>>(capacity = 64)
+    private var handoffPreviewJob: Job? = null
+    private var handoffPreviewTargetId: String? = null
 
     private val optimisticSteeredIds: MutableSet<String> =
         Collections.synchronizedSet(HashSet())
@@ -100,6 +115,21 @@ class ChatViewModel(
         viewModelScope.launch {
             repository.backgroundSyncEvents.collect { event ->
                 onBackgroundSyncEvent(event)
+            }
+        }
+        viewModelScope.launch {
+            PushManager.incomingEvents.collect { pushEv ->
+                when (pushEv) {
+                    is PushRouteEvent.BrowserHandoff,
+                    is PushRouteEvent.BrowserHandoffDismiss,
+                    -> refreshBrowserHandoffs()
+                    else -> Unit
+                }
+            }
+        }
+        viewModelScope.launch {
+            for ((handoffId, events) in handoffInputQueue) {
+                runCatching { browserHandoffRepository?.sendInput(handoffId, events) }
             }
         }
         appPrefs?.let { prefs ->
@@ -280,6 +310,7 @@ class ChatViewModel(
             refreshAgentSettings(force = false)
             refreshAgentUsage(force = false)
             refreshPendingRequestsAndQueue()
+            refreshBrowserHandoffs()
             if (sseJob?.isActive != true) {
                 startSseStream()
             }
@@ -331,6 +362,7 @@ class ChatViewModel(
             val hasAuthoritativeMessages = ChatLogic.latestAuthoritativeMessageId(_uiState.value.messages) != null
             refreshMessages(silent = true, preferDelta = hasAuthoritativeMessages)
             refreshPendingRequestsAndQueue()
+            refreshBrowserHandoffs()
         } else {
             pendingScrollToBottomOnResume = true
         }
@@ -491,6 +523,7 @@ class ChatViewModel(
             is ChatSseEvent.Delta,
             is ChatSseEvent.PendingInputs,
             is ChatSseEvent.Queue,
+            is ChatSseEvent.BrowserHandoff,
             -> Unit
         }
     }
@@ -1972,7 +2005,132 @@ class ChatViewModel(
         _events.tryEmit(ChatUiEvent.ShowToast(label))
     }
 
+    // ---------------------------------------------------------------- Remote Browser Handoff
+
+    fun refreshBrowserHandoffs() {
+        val repo = browserHandoffRepository ?: return
+        viewModelScope.launch {
+            val active = runCatching { repo.getActiveHandoffs() }.getOrNull() ?: return@launch
+            _uiState.update { state -> ChatReducer.onBrowserHandoffsLoaded(state, active) }
+            pruneStaleHandoffPreviews(active)
+        }
+    }
+
+    fun openBrowserHandoff(handoffId: String) {
+        val cleanId = handoffId.trim()
+        if (cleanId.isEmpty()) return
+        val existing = _uiState.value.browserHandoffs.firstOrNull { it.id == cleanId && it.isActive }
+        if (existing != null) {
+            _uiState.update { it.copy(activeBrowserHandoffId = cleanId) }
+            return
+        }
+        val repo = browserHandoffRepository ?: return
+        viewModelScope.launch {
+            val active = runCatching { repo.getActiveHandoffs() }.getOrDefault(emptyList())
+            val direct = active.firstOrNull { it.id == cleanId && it.isActive }
+                ?: runCatching { repo.getHandoff(cleanId) }.getOrNull()?.takeIf { it.isActive }
+            val merged = if (direct != null && active.none { it.id == direct.id }) active + direct else active
+            _uiState.update { state ->
+                val updated = ChatReducer.onBrowserHandoffsLoaded(state, merged)
+                if (direct != null) {
+                    updated.copy(activeBrowserHandoffId = direct.id)
+                } else {
+                    updated
+                }
+            }
+            pruneStaleHandoffPreviews(merged)
+            if (direct == null) {
+                _events.tryEmit(ChatUiEvent.ShowToast("Browser handoff already ended"))
+            }
+        }
+    }
+
+    fun minimizeBrowserHandoff() {
+        _uiState.update { it.copy(activeBrowserHandoffId = null) }
+    }
+
+    fun streamBrowserHandoff(handoffId: String): Flow<HandoffStreamEvent>? =
+        browserHandoffRepository?.streamHandoff(handoffId)
+
+    fun sendBrowserHandoffInput(handoffId: String, events: List<BrowserHandoffInputEvent>) {
+        if (handoffId.isBlank() || events.isEmpty() || browserHandoffRepository == null) return
+        handoffInputQueue.trySend(handoffId to events)
+    }
+
+    fun updateHandoffPreview(handoffId: String, bitmap: ImageBitmap) {
+        if (handoffId.isBlank()) return
+        _handoffPreviews.update { it + (handoffId to bitmap) }
+    }
+
+    fun ensureHandoffPreviewFrame(handoffId: String) {
+        val cleanId = handoffId.trim()
+        val repo = browserHandoffRepository ?: return
+        if (cleanId.isEmpty() || _handoffPreviews.value.containsKey(cleanId)) return
+        if (handoffPreviewTargetId == cleanId && handoffPreviewJob?.isActive == true) return
+        handoffPreviewJob?.cancel()
+        handoffPreviewTargetId = cleanId
+        handoffPreviewJob = viewModelScope.launch {
+            try {
+                val frame = withTimeoutOrNull(6_000L) {
+                    repo.streamHandoff(cleanId).firstOrNull { it is HandoffStreamEvent.Frame } as? HandoffStreamEvent.Frame
+                }
+                if (frame != null) {
+                    _handoffPreviews.update { it + (cleanId to frame.bitmap) }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun completeBrowserHandoff(handoffId: String, status: String) {
+        val cleanId = handoffId.trim()
+        val repo = browserHandoffRepository ?: return
+        if (cleanId.isEmpty() || cleanId in _uiState.value.handoffActionBusyIds) return
+        _uiState.update { it.copy(handoffActionBusyIds = it.handoffActionBusyIds + cleanId) }
+        viewModelScope.launch {
+            try {
+                val ok = repo.completeHandoff(cleanId, status)
+                _uiState.update { state ->
+                    val remaining = state.browserHandoffs.filterNot { it.id == cleanId }
+                    state.copy(
+                        browserHandoffs = if (ok) remaining else state.browserHandoffs,
+                        activeBrowserHandoffId = if (ok && state.activeBrowserHandoffId == cleanId) null else state.activeBrowserHandoffId,
+                        handoffActionBusyIds = state.handoffActionBusyIds - cleanId,
+                    )
+                }
+                if (ok) {
+                    _handoffPreviews.update { it - cleanId }
+                    _events.tryEmit(
+                        ChatUiEvent.ShowToast(
+                            if (status == "done") "Browser handoff complete" else "Browser handoff cancelled",
+                        ),
+                    )
+                } else {
+                    _events.tryEmit(ChatUiEvent.ShowToast("Could not update browser handoff"))
+                    refreshBrowserHandoffs()
+                }
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(handoffActionBusyIds = it.handoffActionBusyIds - cleanId) }
+                throw e
+            } catch (_: Exception) {
+                _uiState.update { it.copy(handoffActionBusyIds = it.handoffActionBusyIds - cleanId) }
+                refreshBrowserHandoffs()
+            }
+        }
+    }
+
+    private fun pruneStaleHandoffPreviews(active: List<BrowserHandoffSession>) {
+        val activeIds = active.mapTo(HashSet()) { it.id }
+        _handoffPreviews.update { map ->
+            if (map.keys.all { it in activeIds }) map else map.filterKeys { it in activeIds }
+        }
+    }
+
     override fun onCleared() {
+        handoffPreviewJob?.cancel()
+        handoffInputQueue.close()
         pauseGraceJob?.cancel()
         sseJob?.cancel()
         pollJob?.cancel()
@@ -2003,6 +2161,7 @@ class ChatViewModel(
         fun factory(
             repository: ChatRepository,
             appPrefs: AppPrefs? = null,
+            browserHandoffRepository: BrowserHandoffRepository? = null,
         ): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
@@ -2010,7 +2169,7 @@ class ChatViewModel(
                     require(modelClass.isAssignableFrom(ChatViewModel::class.java)) {
                         "Unknown ViewModel class: ${modelClass.name}"
                     }
-                    return ChatViewModel(repository, appPrefs) as T
+                    return ChatViewModel(repository, appPrefs, browserHandoffRepository) as T
                 }
             }
     }

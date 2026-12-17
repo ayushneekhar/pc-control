@@ -89,6 +89,7 @@ if _SERVER_DIR not in sys.path:
     sys.path.insert(0, _SERVER_DIR)
 import apex_ops as apex_ops_mod  # noqa: E402
 import auth_users as auth_users_mod  # noqa: E402
+import browser_handoff as browser_handoff_mod  # noqa: E402
 import chat as chat_mod  # noqa: E402
 import echo_bridge as echo_bridge_mod  # noqa: E402
 import event_bus as event_bus_mod  # noqa: E402
@@ -109,6 +110,7 @@ import usage as usage_mod  # noqa: E402
 import watch as watch_mod  # noqa: E402
 
 CHAT = None
+BROWSER_HANDOFF = None
 WATCH = None
 SUBTITLE_OFFSETS = None
 PROJECTOR = None
@@ -242,10 +244,27 @@ def _subtitle_offset_store():
     return SUBTITLE_OFFSETS
 
 
+def _browser_handoff():
+    global BROWSER_HANDOFF
+    if BROWSER_HANDOFF is None:
+        BROWSER_HANDOFF = browser_handoff_mod.BrowserHandoffManager(
+            push_notify_fn=lambda sess, ev: NOTIFY.send_browser_handoff(sess, ev) if NOTIFY is not None else None,
+            hub_publish_fn=lambda ev_name, payload: HUB.publish(ev_name, payload) if HUB is not None else None,
+            chat_emit_fn=lambda _ev_name, payload: CHAT.emit_browser_handoff(payload) if CHAT is not None else None,
+            wake_fn=lambda payload: _chat_manager().handle_wake(payload),
+        )
+    return BROWSER_HANDOFF
+
+
 def _chat_manager():
     global CHAT
     if CHAT is None:
-        CHAT = chat_mod.ChatManager(notify=NOTIFY, watch_t3_events=True, jobs_fn=_jobs_service)
+        CHAT = chat_mod.ChatManager(
+            notify=NOTIFY,
+            watch_t3_events=True,
+            jobs_fn=_jobs_service,
+            browser_handoffs_fn=lambda: _browser_handoff().list_active_cached(),
+        )
     return CHAT
 
 
@@ -1334,6 +1353,47 @@ class Notify:
                 payload[k] = clip(str(v), 240) if k in ("title", "subtitle", "series_name", "device_name") else str(v)
         self.push.enqueue(payload, True, 60)
         return "queued"
+
+    def send_browser_handoff(self, session, event="created"):
+        """Send high-priority FCM push when helium-pilot creates a remote browser handoff,
+        or silent dismissal when the handoff completes/cancels/expires."""
+        if not isinstance(session, dict):
+            return "ignored"
+        sid = str(session.get("id") or "").strip()
+        if not sid:
+            return "ignored"
+        if not self.push.configured():
+            return "not configured"
+        if not self.push.tokens:
+            return "no phones registered"
+        if event == "created":
+            if not self.wants("chat")["app"]:
+                return "off"
+            domain = clip(session.get("domain") or "", 120)
+            reason = clip(session.get("reason") or "", 300)
+            body = f"{domain} — {reason}" if (domain and reason) else (domain or reason or "Action needed in browser")
+            expires_at = int(session.get("expires_at") or 0)
+            now_ms = int(time.time() * 1000)
+            ttl = max(60, min(3600, int((expires_at - now_ms) / 1000))) if expires_at > now_ms else 600
+            payload = {
+                "kind": "browser_handoff",
+                "id": sid,
+                "handoff_id": sid,
+                "domain": domain,
+                "title": "Browser action needed",
+                "body": body,
+                "expires_at": str(expires_at),
+            }
+            self.push.enqueue(payload, True, ttl)
+            return "queued"
+        if event in ("completed", "cancelled", "expired"):
+            self.push.enqueue(
+                {"kind": "browser_handoff_dismiss", "id": sid, "handoff_id": sid, "event": event},
+                False,
+                300,
+            )
+            return "queued"
+        return "ignored"
 
     def send_async(self, *a, **kw):
         def run():
@@ -11605,6 +11665,17 @@ class H(BaseHTTPRequestHandler):
             or (method == "GET" and path == "/pc/api/chat/watch-thread")
         )
         is_ota_trigger = method == "POST" and path == "/pc/api/ota/trigger"
+        is_browser_handoff_notify = method == "POST" and path == "/pc/api/local/browser-handoff/notify"
+        is_browser_handoff = (
+            path == "/pc/api/browser-handoff" or path.startswith("/pc/api/browser-handoff/")
+        ) and not has_traversal
+        _ho_match = (
+            re.fullmatch(r"/pc/api/browser-handoff/([A-Za-z0-9_-]{3,80})(?:/(view|stream|input|complete))?", path)
+            if is_browser_handoff
+            else None
+        )
+        handoff_sub_id = _ho_match.group(1) if (_ho_match and _ho_match.group(1) != "active") else None
+        handoff_sub_action = _ho_match.group(2) if (_ho_match and handoff_sub_id) else None
         is_public_config = method == "GET" and path == "/pc/api/public-config"
         is_apex = (
             path in (
@@ -11622,7 +11693,13 @@ class H(BaseHTTPRequestHandler):
         cookie_tok = auth_users_mod.extract_session_cookie(self.headers)
         query_tok = (
             (qs.get("token") or [None])[0]
-            if (method == "GET" and path in ("/pc/api/stream", "/pc/api/jellyfin/tv/stream"))
+            if (
+                method == "GET"
+                and (
+                    path in ("/pc/api/stream", "/pc/api/jellyfin/tv/stream")
+                    or handoff_sub_action in ("view", "stream")
+                )
+            )
             else None
         )
         bearer_is_user = bool(bearer_tok and bearer_tok.startswith(auth_users_mod.SESSION_TOKEN_PREFIX))
@@ -11652,6 +11729,15 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(401, {"error": "bad or missing apex sync token"})
             auth_mode = "apex_token"
             principal = auth_users_mod.admin_principal("apex_token")
+        elif is_browser_handoff_notify:
+            if bearer_is_user or cookie_tok:
+                return self.send_json(403, {"error": "local token required"})
+            if not self._is_plain_local():
+                return self.send_json(403, {"error": "localhost required"})
+            if not local_token_authorized(self.headers):
+                return self.send_json(401, {"error": "bad or missing local token"})
+            auth_mode = "local"
+            principal = auth_users_mod.admin_principal("local")
         elif is_chat_push or is_chat_local_ctrl or is_ota_trigger:
             if bearer_is_user or cookie_tok:
                 return self.send_json(403, {"error": "local token required"})
@@ -11745,11 +11831,31 @@ class H(BaseHTTPRequestHandler):
                     if not login and is_api_path and api_token_authorized(self.headers):
                         auth_mode = "api_token"
                         principal = auth_users_mod.admin_principal("api_token")
-                    elif not login and is_chat and chat_mod.chat_token_authorized(self.headers):
+                    elif not login and (is_chat or is_browser_handoff) and chat_mod.chat_token_authorized(self.headers):
                         auth_mode = "chat_token"
                         principal = auth_users_mod.admin_principal("chat_token")
+                    elif not login and is_browser_handoff and handoff_sub_id is not None:
+                        vt = (
+                            (self.headers.get("X-Handoff-Token") or "").strip()
+                            or str((qs.get("ht") or [""])[0] or "").strip()
+                            or str((qs.get("token") or [""])[0] or "").strip()
+                        )
+                        if vt and _browser_handoff().validate_view_token(vt, handoff_sub_id):
+                            auth_mode = "handoff_view_token"
+                            principal = auth_users_mod.admin_principal("handoff_view_token")
+                        elif method == "GET" and handoff_sub_action == "view" and vt:
+                            api_tok = load_api_token()
+                            chat_tok = chat_mod.load_chat_token() if hasattr(chat_mod, "load_chat_token") else None
+                            if api_tok and secrets.compare_digest(vt, api_tok):
+                                auth_mode = "api_token"
+                                principal = auth_users_mod.admin_principal("api_token")
+                            elif chat_tok and secrets.compare_digest(vt, chat_tok):
+                                auth_mode = "chat_token"
+                                principal = auth_users_mod.admin_principal("chat_token")
 
                 if auth_mode is None or principal is None:
+                    if is_browser_handoff and not login:
+                        return self.send_json(401, {"error": "unauthorized"})
                     return self.send_json(403, {"error": "not allowed for this tailnet identity"})
 
         if not path.startswith("/pc"):
@@ -12055,6 +12161,39 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(*_chat_manager().handle_get_queue(qs))
             if path == "/api/chat/watch-thread":
                 return self.send_json(*_chat_manager().handle_list_watched_threads())
+            if path == "/api/browser-handoff/active":
+                return self.send_json(*_browser_handoff().list_active())
+            m = re.fullmatch(r"/api/browser-handoff/([A-Za-z0-9_-]{3,80})/stream", path)
+            if m:
+                return _browser_handoff().proxy_stream(m.group(1), self)
+            m = re.fullmatch(r"/api/browser-handoff/([A-Za-z0-9_-]{3,80})/view", path)
+            if m:
+                ho_id = m.group(1)
+                mgr = _browser_handoff()
+                existing_vt = (
+                    (self.headers.get("X-Handoff-Token") or "").strip()
+                    or str((qs.get("ht") or [""])[0] or "").strip()
+                )
+                view_tok = existing_vt if (existing_vt and mgr.validate_view_token(existing_vt, ho_id)) else mgr.mint_view_token(ho_id)
+                sess = mgr.get_cached(ho_id)
+                if sess is None:
+                    sc, sd = mgr.get_session(ho_id)
+                    if sc == 200 and isinstance(sd, dict):
+                        sess = sd
+                html_doc = mgr.render_viewer_html(ho_id, view_tok, session=sess).encode("utf-8")
+                return self.send_bytes(
+                    html_doc,
+                    "text/html; charset=utf-8",
+                    extra=[
+                        ("X-Content-Type-Options", "nosniff"),
+                        ("X-Frame-Options", "DENY"),
+                        ("Referrer-Policy", "no-referrer"),
+                    ],
+                    cache_control="no-store",
+                )
+            m = re.fullmatch(r"/api/browser-handoff/([A-Za-z0-9_-]{3,80})", path)
+            if m and m.group(1) != "active":
+                return self.send_json(*_browser_handoff().get_session(m.group(1)))
             m = re.fullmatch(r"/api/chat/file/([0-9a-f]{16})", path)
             if m:
                 att_id = m.group(1)
@@ -12138,9 +12277,10 @@ class H(BaseHTTPRequestHandler):
                 "/api/apex/ops": 1024 * 1024,
                 "/api/apex/ops/ack": 1024 * 1024,
             }.get(path, 64 * 1024)
+            is_handoff_input = bool(re.fullmatch(r"/api/browser-handoff/[^/]+/input", path))
             try: b = self.body(limit)
             except ValueError as e:
-                return self.send_json(400, {"error": "invalid request body" if path in ("/api/keyring/unlock", "/api/chat/pending-input/answer", "/api/auth/change-password") else str(e)})
+                return self.send_json(400, {"error": "invalid request body" if (is_handoff_input or path in ("/api/keyring/unlock", "/api/chat/pending-input/answer", "/api/auth/change-password")) else str(e)})
             if path == "/api/jobs" or path.startswith("/api/jobs/"):
                 jp_ok, jp_err = auth_users_mod.check_jobs_profile_access(principal, qs=qs, body=b, path=path)
                 if not jp_ok:
@@ -12308,6 +12448,19 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(*_chat_manager().handle_answer_pending_input(b))
             if path == "/api/chat/queue/action":
                 return self.send_json(*_chat_manager().handle_queue_action(b))
+            if path == "/api/local/browser-handoff/notify":
+                return self.send_json(*_browser_handoff().handle_notify(b))
+            m = re.fullmatch(r"/api/browser-handoff/([A-Za-z0-9_-]{3,80})/input", path)
+            if m:
+                try:
+                    code_ho, res_ho = _browser_handoff().send_input(m.group(1), b)
+                finally:
+                    if isinstance(b, dict):
+                        b.clear()
+                return self.send_json(code_ho, res_ho)
+            m = re.fullmatch(r"/api/browser-handoff/([A-Za-z0-9_-]{3,80})/complete", path)
+            if m:
+                return self.send_json(*_browser_handoff().complete_session(m.group(1), b))
             if path == "/api/schedules":
                 try:
                     sched = _scheduler().create_schedule(b)
@@ -12597,7 +12750,7 @@ class H(BaseHTTPRequestHandler):
                 try: pending = [r for r in rootd_call({"op": "list"}, 5).get("requests", [])
                                 if r["status"] in ("pending", "running")]
                 except OSError: st = "down"
-            self.write_event("hello", {"rootd": st, "pending": pending, "ota_trigger": OTA_TRIGGER.get(), "ts": int(time.time())})
+            self.write_event("hello", {"rootd": st, "pending": pending, "ota_trigger": OTA_TRIGGER.get(), "browser_handoffs": _browser_handoff().list_active_cached(), "ts": int(time.time())})
             self.wfile.write(b"retry: 3000\n\n"); self.wfile.flush()
             while True:
                 try:
@@ -12891,7 +13044,7 @@ class H(BaseHTTPRequestHandler):
             "/pc/api/auth/login",
             "/pc/api/auth/invite/redeem",
             "/pc/api/auth/change-password",
-        ):
+        ) or re.fullmatch(r"/pc/api/browser-handoff/[^/]+/input", clean_path):
             print(f"pc-api error on {self.command} {clean_path}: {type(e).__name__}", file=sys.stderr)
         else:
             print(f"pc-api error on {self.command} {self.path}: {type(e).__name__}: {e}", file=sys.stderr)
@@ -13042,7 +13195,12 @@ def main():
     ECHO = _echo_bridge()
     NOTIFY = Notify(PUSH, echo=ECHO)
     SCENES = _scene_runner()
-    CHAT = chat_mod.ChatManager(notify=NOTIFY, watch_t3_events=True)
+    CHAT = chat_mod.ChatManager(
+        notify=NOTIFY,
+        watch_t3_events=True,
+        jobs_fn=_jobs_service,
+        browser_handoffs_fn=lambda: _browser_handoff().list_active_cached(),
+    )
     DOWNLOADS = Downloads()
     VPN = VpnManager(NOTIFY, qbt=DOWNLOADS, on_change=lambda: _schedule_services_bus_publish(0.1)).start()
     USAGE_ALERTS = UsageAlertWatcher(NOTIFY, AGENT_USAGE, AGENT_SETTINGS)

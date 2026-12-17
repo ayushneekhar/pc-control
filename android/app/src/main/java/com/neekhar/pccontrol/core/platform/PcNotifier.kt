@@ -51,12 +51,15 @@ object PcNotifier {
   const val CH_PROBLEMS = "cat_problems"
   const val CH_QWEN_DONE = "cat_qwen_done"
   const val CH_USAGE_LIMITS = "cat_usage_limits"
+  const val CH_BROWSER_HANDOFF = "cat_browser_handoff"
 
   private const val ID_REQUEST = 2
   private const val ID_RESULT = 3
   private const val ID_MESSAGE = 4
+  private const val ID_BROWSER_HANDOFF = 5
   private const val EXTRA_CATEGORY = "pc_control_cat"
   private const val TAG_CHAT_PREFIX = "chat_"
+  private const val TAG_HANDOFF_PREFIX = "handoff_"
 
   private val IMAGE_PATH_RE = Regex("^/pc/api/notify/image/[0-9a-f]{16}$")
 
@@ -90,6 +93,12 @@ object PcNotifier {
     nm.createNotificationChannel(
       NotificationChannel(CH_MESSAGES, "Messages", NotificationManager.IMPORTANCE_HIGH).apply {
         description = "Notifications from the laptop, including test notifications"
+      },
+    )
+    nm.createNotificationChannel(
+      NotificationChannel(CH_BROWSER_HANDOFF, "Browser handoff", NotificationManager.IMPORTANCE_HIGH).apply {
+        description = "Live browser takeover requests for CAPTCHA, 2FA, or login walls"
+        enableVibration(true)
       },
     )
     LiveDownloadsController.ensureChannel(ctx)
@@ -166,6 +175,42 @@ object PcNotifier {
   /** Drops an active root request notification when decided, expired, or cancelled elsewhere. */
   fun dismissRootRequest(ctx: Context, id: String) {
     NotificationManagerCompat.from(ctx).cancel(id, ID_REQUEST)
+  }
+
+  /** High-priority browser handoff alert: tapping opens Chat and immediately launches the live sheet. */
+  fun showBrowserHandoff(
+    ctx: Context,
+    handoffId: String,
+    title: String,
+    body: String,
+    expiresAtMs: Long,
+  ) {
+    val cleanId = handoffId.trim()
+    if (cleanId.isEmpty()) return
+    val builder = baseBuilder(ctx, CH_BROWSER_HANDOFF, title, body)
+      .setPriority(NotificationCompat.PRIORITY_HIGH)
+      .setCategory(NotificationCompat.CATEGORY_REMINDER)
+      .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+      .setContentIntent(
+        deepLinkIntent(
+          ctx = ctx,
+          path = "chat?handoff=${Uri.encode(cleanId)}",
+          requestCode = ("handoff_$cleanId").hashCode(),
+        ),
+      )
+    if (expiresAtMs > 0L) {
+      val remainingMs = expiresAtMs - System.currentTimeMillis()
+      if (remainingMs <= 0L) return
+      builder.setTimeoutAfter(remainingMs)
+    }
+    post(ctx, "$TAG_HANDOFF_PREFIX$cleanId", ID_BROWSER_HANDOFF, builder)
+  }
+
+  /** Cancels a browser handoff notification once completed, cancelled, or expired. */
+  fun dismissBrowserHandoff(ctx: Context, handoffId: String) {
+    val cleanId = handoffId.trim()
+    if (cleanId.isEmpty()) return
+    NotificationManagerCompat.from(ctx).cancel("$TAG_HANDOFF_PREFIX$cleanId", ID_BROWSER_HANDOFF)
   }
 
   internal fun isAllowedLink(ctx: Context, link: String): Boolean {

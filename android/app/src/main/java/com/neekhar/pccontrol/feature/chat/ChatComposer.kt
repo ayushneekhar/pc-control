@@ -86,6 +86,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
@@ -222,6 +223,13 @@ fun ChatComposer(
     onEditQueuedRun: (QueuedRunItem, String?) -> Unit = { _, _ -> },
     onCancelQueuedRun: (QueuedRunItem) -> Unit = {},
     onSteerQueuedRun: (QueuedRunItem) -> Unit = {},
+    // Remote Browser Handoff inline card
+    browserHandoff: BrowserHandoffSession? = null,
+    browserHandoffCount: Int = 0,
+    browserHandoffBusy: Boolean = false,
+    browserHandoffPreview: ImageBitmap? = null,
+    onTakeBrowserHandoffControl: (BrowserHandoffSession) -> Unit = {},
+    onCancelBrowserHandoff: (BrowserHandoffSession) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalPcColors.current
@@ -414,6 +422,9 @@ fun ChatComposer(
     var lastPendingSecret by remember { mutableStateOf(pendingSecret) }
     if (pendingSecret != null) lastPendingSecret = pendingSecret
 
+    var lastBrowserHandoff by remember { mutableStateOf(browserHandoff) }
+    if (browserHandoff != null) lastBrowserHandoff = browserHandoff
+
     var lastDismissedQuestion by remember { mutableStateOf(dismissedQuestion) }
     if (dismissedQuestion != null) lastDismissedQuestion = dismissedQuestion
 
@@ -470,6 +481,23 @@ fun ChatComposer(
                 commands = lastSlashCommands,
                 onSelect = { if (matchedSlashCommands.isNotEmpty()) onSelectSlashCommand(it) },
             )
+        }
+
+        // Remote Browser Handoff card (CAPTCHA / 2FA / login wall takeover)
+        ComposerTrayVisibility(
+            visible = browserHandoff != null,
+            label = "composerBrowserHandoffCard",
+        ) {
+            lastBrowserHandoff?.let { ho ->
+                BrowserHandoffCard(
+                    session = ho,
+                    busy = browserHandoffBusy,
+                    previewBitmap = browserHandoffPreview,
+                    activeCount = browserHandoffCount.coerceAtLeast(1),
+                    onTakeControl = onTakeBrowserHandoffControl,
+                    onCancel = onCancelBrowserHandoff,
+                )
+            }
         }
 
         // Wave 2: Private secret input card (highest priority interactive card)

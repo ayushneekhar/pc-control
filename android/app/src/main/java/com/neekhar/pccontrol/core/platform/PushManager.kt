@@ -61,6 +61,18 @@ sealed interface PushRouteEvent {
     val cam: String?,
     val ts: Long?,
   ) : PushRouteEvent
+
+  data class BrowserHandoff(
+    val handoffId: String,
+    val domain: String,
+    val title: String,
+    val body: String,
+    val expiresAt: Long,
+  ) : PushRouteEvent
+
+  data class BrowserHandoffDismiss(
+    val handoffId: String,
+  ) : PushRouteEvent
 }
 
 @Serializable

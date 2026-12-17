@@ -278,6 +278,7 @@ data class ChatMessagesResponse(
     @SerialName("busy_reason") val busyReason: String? = null,
     @SerialName("busy_since") val busySince: Double? = null,
     @SerialName("background_tasks") val backgroundTasks: List<ChatBackgroundTask> = emptyList(),
+    @SerialName("browser_handoffs") val browserHandoffs: List<BrowserHandoffSession>? = null,
     val progress: ChatProgress? = null,
     val streaming: ChatMessage? = null,
     @SerialName("queued_ids") val queuedIds: List<String> = emptyList(),
@@ -376,6 +377,16 @@ sealed interface ChatSseEvent {
         val pendingInputs: List<PendingUserRequest>? = null,
         /** `null` when the server predates snapshot queuedRuns (keep current state). */
         val queuedRuns: List<QueuedRunItem>? = null,
+        /** `null` when the server predates remote browser handoffs (keep current state). */
+        val browserHandoffs: List<BrowserHandoffSession>? = null,
+    ) : ChatSseEvent
+
+    /** `browser_handoff`: live remote browser handoff created/updated/completed/cancelled/expired. */
+    data class BrowserHandoff(
+        val event: String,
+        val session: BrowserHandoffSession?,
+        val sessions: List<BrowserHandoffSession>,
+        val ts: Long,
     ) : ChatSseEvent
 
     /** `pending_inputs`: question / secret cards + live background agents changed. */

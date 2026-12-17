@@ -6499,9 +6499,11 @@ class ChatManager:
         external_idle_probe_interval: float = DEFAULT_EXTERNAL_IDLE_PROBE_INTERVAL_S,
         native_client_factory: Callable[[], Any] | None = None,
         jobs_fn: Callable[[], Any] | None = None,
+        browser_handoffs_fn: Callable[[], list[dict[str, Any]]] | None = None,
     ) -> None:
         self.store = store or ChatHistoryStore()
         self.jobs_fn = jobs_fn
+        self.browser_handoffs_fn = browser_handoffs_fn
         self.engine_fn = engine_fn or active_engine
         shared_client = (
             get_shared_client()
@@ -7736,9 +7738,26 @@ class ChatManager:
                 ids.insert(0, aid)
         return ids
 
+    def _active_browser_handoffs(self) -> list[dict[str, Any]]:
+        fn = self.browser_handoffs_fn
+        if fn is None:
+            return []
+        try:
+            items = fn()
+            return [dict(x) for x in items] if isinstance(items, list) else []
+        except Exception:
+            return []
+
+    def emit_browser_handoff(self, payload: dict[str, Any]) -> None:
+        """Broadcast a live browser_handoff SSE event to all connected chat streams."""
+        if isinstance(payload, dict):
+            self._emit("browser_handoff", payload)
+
     def _has_pending_inputs_for_active_turn(self) -> bool:
         with self._pending_lock:
-            return bool(self._pending_inputs)
+            if self._pending_inputs:
+                return True
+        return bool(self._active_browser_handoffs())
 
     def _local_running_locked(self) -> bool:
         return self._in_flight > 0 or bool(self._queue) or self.store.has_pending()
@@ -8089,6 +8108,7 @@ class ChatManager:
             "busy_since": busy_since,
             "background_tasks": background_tasks,
             "pendingInputs": pending_inputs,
+            "browser_handoffs": self._active_browser_handoffs(),
             "progress": prog,
             "streaming": streaming,
             "queued_ids": queued_ids,
@@ -9386,6 +9406,7 @@ class ChatManager:
             "busy_reason": busy_reason,
             "busy_since": busy_since,
             "background_tasks": background_tasks,
+            "browser_handoffs": self._active_browser_handoffs(),
             "progress": prog,
             "streaming": streaming,
             "queued_ids": queued_ids,

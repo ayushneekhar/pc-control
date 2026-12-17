@@ -122,6 +122,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import com.neekhar.pccontrol.AppContainer
 import com.neekhar.pccontrol.core.network.ApiResult
+import com.neekhar.pccontrol.core.platform.PcNotifier
 import com.neekhar.pccontrol.core.platform.ShareDestination
 import com.neekhar.pccontrol.core.platform.SharePayload
 import com.neekhar.pccontrol.core.platform.SharedAttachment
@@ -317,7 +318,11 @@ fun PcAppShell(
 
     val chatViewModel: ChatViewModel = viewModel(
         key = "pc_chat_vm",
-        factory = ChatViewModel.factory(container.chatRepository, container.prefs),
+        factory = ChatViewModel.factory(
+            repository = container.chatRepository,
+            appPrefs = container.prefs,
+            browserHandoffRepository = container.browserHandoffRepository,
+        ),
     )
     val rootViewModel: RootViewModel = viewModel(
         key = "pc_root_vm",
@@ -1048,6 +1053,16 @@ fun PcAppShell(
                 if (authSession.isAdmin) {
                     onOpenExternalUrl(target.originalUrl)
                     chatViewModel.onNotificationTapped()
+                    navController.navigateToDeepLink(PcRoute.Chat, visibleTabs)
+                } else {
+                    navController.navigateToTopTab(PcRoute.Home)
+                }
+            }
+            is DeepLinkTarget.BrowserHandoff -> {
+                if (authSession.isAdmin) {
+                    PcNotifier.dismissBrowserHandoff(context, target.handoffId)
+                    chatViewModel.onNotificationTapped()
+                    chatViewModel.openBrowserHandoff(target.handoffId)
                     navController.navigateToDeepLink(PcRoute.Chat, visibleTabs)
                 } else {
                     navController.navigateToTopTab(PcRoute.Home)

@@ -677,6 +677,11 @@ object ChatLogic {
                         ?.let { arr -> PendingInputParser.parseAll(arr.mapNotNull { it as? JsonObject }) }
                     val queuedRuns = (obj["queuedRuns"] as? JsonArray)
                         ?.mapNotNull { el -> (el as? JsonObject)?.let { QueuedRunParser.parse(it) } }
+                    val browserHandoffs = (obj["browser_handoffs"] as? JsonArray)
+                        ?.mapNotNull { el ->
+                            runCatching { json.decodeFromJsonElement<BrowserHandoffSession>(el) }.getOrNull()
+                        }
+                        ?.filter { it.id.isNotBlank() && it.isActive }
                     events.add(
                         ChatSseEvent.Snapshot(
                             engine = engine,
@@ -693,7 +698,29 @@ object ChatLogic {
                             backgroundTasks = backgroundTasks,
                             pendingInputs = pendingInputs,
                             queuedRuns = queuedRuns,
+                            browserHandoffs = browserHandoffs,
                         )
+                    )
+                }
+
+                "browser_handoff" -> {
+                    val hoEvent = (obj["event"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                    val session = obj["session"]?.takeIf { it !is JsonNull }?.let {
+                        runCatching { json.decodeFromJsonElement<BrowserHandoffSession>(it) }.getOrNull()
+                    }
+                    val sessions = (obj["sessions"] as? JsonArray)
+                        ?.mapNotNull { el ->
+                            runCatching { json.decodeFromJsonElement<BrowserHandoffSession>(el) }.getOrNull()
+                        }
+                        ?.filter { it.id.isNotBlank() && it.isActive }
+                        ?: emptyList()
+                    events.add(
+                        ChatSseEvent.BrowserHandoff(
+                            event = hoEvent,
+                            session = session,
+                            sessions = sessions,
+                            ts = (obj["ts"] as? JsonPrimitive)?.longOrNull ?: 0L,
+                        ),
                     )
                 }
 

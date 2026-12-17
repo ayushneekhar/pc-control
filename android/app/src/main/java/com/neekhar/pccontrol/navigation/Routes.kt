@@ -116,6 +116,7 @@ sealed interface PcRoute {
 sealed interface DeepLinkTarget {
     data class Route(val route: PcRoute) : DeepLinkTarget
     data class Invite(val rawInput: String) : DeepLinkTarget
+    data class BrowserHandoff(val handoffId: String) : DeepLinkTarget
     data class T3Thread(
         val environmentId: String,
         val threadId: String,
@@ -168,12 +169,31 @@ object DeepLinkParser {
                 ) {
                     DeepLinkTarget.Invite(trimmed)
                 } else {
-                    parsePcControlUri(uri)?.let { DeepLinkTarget.Route(it) }
+                    parsePcControlHandoffTarget(uri)
+                        ?: parsePcControlUri(uri)?.let { DeepLinkTarget.Route(it) }
                 }
             }
             "https", "http" -> parseHttpUri(uri, trimmed)
             else -> null
         }
+    }
+
+    private fun parsePcControlHandoffTarget(uri: URI): DeepLinkTarget.BrowserHandoff? {
+        val host = uri.host?.takeIf { it.isNotBlank() }
+        val extraSegments = pathSegments(uri.rawPath)
+        val segments = buildList {
+            if (host != null) add(host)
+            addAll(extraSegments)
+        }.map { decodeSegment(it) }.filter { it.isNotEmpty() }
+        if (segments.isEmpty()) return null
+        val query = parseQueryParams(uri.rawQuery)
+        val first = segments[0].lowercase()
+        val handoffId = when (first) {
+            "chat" -> query["handoff"] ?: query["handoffId"] ?: query["handoff_id"]
+            "browser-handoff", "handoff" -> segments.getOrNull(1) ?: query["id"] ?: query["handoff"]
+            else -> null
+        }?.trim()?.takeIf { it.isNotEmpty() }
+        return handoffId?.let { DeepLinkTarget.BrowserHandoff(it) }
     }
 
     private fun parseHttpUri(uri: URI, raw: String): DeepLinkTarget? {

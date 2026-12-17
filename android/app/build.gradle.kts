@@ -118,6 +118,10 @@ android {
     }
 
     packaging {
+        // Un-minified dex is ~46 MB; store it compressed to keep OTA downloads small.
+        dex {
+            useLegacyPackaging = !minifyRelease
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }

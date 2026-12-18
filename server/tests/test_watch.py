@@ -843,6 +843,72 @@ class WatchEndpointsTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(ep["jellyfinItemId"], EP1_JF_ID)
 
+    def test_explicit_end_and_back_in_credits_use_exact_positions(self):
+        self._install_phase2_mocks()
+        path = f"/UserItems/{EP1_JF_ID}/UserData"
+        self.jf_srv.routes[("POST", path)] = (200, {})
+        for ended, expected in [(False, 950), (True, 1000)]:
+            code, result = self.service.report_progress({
+                "event": "stop", "jellyfinItemId": EP1_JF_ID, "completed": ended,
+                "positionTicks": 950, "runtimeTicks": 1000,
+            })
+            self.assertEqual(code, 200)
+            self.assertEqual(result["markedPlayed"], ended)
+            stopped = [r for r in self.jf_srv.requests if r[1] == "/Sessions/Playing/Stopped"][-1]
+            self.assertEqual(json.loads(stopped[-1])["PositionTicks"], expected)
+            update = [r for r in self.jf_srv.requests if r[1] == path][-1]
+            self.assertEqual(update[2]["userId"], [USER_AYUSH_ID])
+            self.assertEqual(json.loads(update[-1]), {
+                "Played": ended, "PlaybackPositionTicks": 0 if ended else expected,
+            })
+
+    def test_home_in_flight_cannot_repopulate_cache_after_stop(self):
+        self._install_phase2_mocks()
+        def stop_during_home(*args):
+            code, _ = self.service.report_progress({
+                "event": "stop", "jellyfinItemId": EP1_JF_ID, "positionTicks": 123,
+            })
+            self.assertEqual(code, 200)
+            return []
+
+        with mock.patch.object(self.service, "_enrich_rails", side_effect=stop_during_home):
+            self.assertEqual(self.service.home(force_refresh=True)[0], 200)
+        self.assertIsNone(self.service._home_cache[1])
+
+    def test_merge_episode_played_clears_stale_resume_position_and_stop_clears_tv_meta_cache(self):
+        merged = self.service._merge_episode(
+            season_num=1,
+            ep_num=1,
+            seerr_ep={"name": "Pilot"},
+            jf_ep={
+                "Id": EP1_JF_ID,
+                "Name": "Pilot",
+                "RunTimeTicks": 30_000_000_000,
+                "UserData": {
+                    "Played": True,
+                    "PlaybackPositionTicks": 18_000_000_000,
+                    "PlayedPercentage": 60.0,
+                },
+            },
+            series_jf_id=None,
+        )
+        self.assertTrue(merged["played"])
+        self.assertEqual(merged["positionTicks"], 0)
+        self.assertEqual(merged["progressPct"], 0.0)
+
+        self._install_phase2_mocks()
+        base_key = self.service._jellyfin_url_fn().rstrip("/")
+        self.service._tv_meta_cache[(base_key, EP1_JF_ID, "", "")] = (time.time(), {"id": EP1_JF_ID})
+        code, _ = self.service.report_progress({
+            "event": "stop",
+            "jellyfinItemId": EP1_JF_ID,
+            "positionTicks": 420_000_000,
+            "runtimeTicks": 30_000_000_000,
+            "completed": False,
+        })
+        self.assertEqual(code, 200)
+        self.assertEqual(self.service._tv_meta_cache, {})
+
     def test_progress_forwards_to_jellyfin_marks_played_and_invalidates_cache(self):
         self._install_phase2_mocks()
         # Prime home cache

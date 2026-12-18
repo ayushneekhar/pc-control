@@ -799,6 +799,7 @@ class WatchService:
         self._user_name_cache: dict[str, str] = {}
         self._transcoder_health_cache = (0.0, False)
         self._home_caches: dict[str, tuple[float, dict]] = {}
+        self._home_generations: dict[str, int] = {}
         self._home_inflight_events: dict[str, threading.Event] = {}
         self._rails_cache = (0.0, None)  # (ts, raw_rails_list)
         self._rails_inflight_event = None
@@ -848,11 +849,14 @@ class WatchService:
             if user is not None:
                 ukey = str(user).strip().lower() or "ayush"
                 self._home_caches.pop(ukey, None)
+                self._home_generations[ukey] = self._home_generations.get(ukey, 0) + 1
                 if clear_library:
                     self._library_index_caches.pop(ukey, None)
                     self._tv_meta_cache.clear()
             else:
                 self._home_caches.clear()
+                for key in self._home_generations:
+                    self._home_generations[key] += 1
                 if clear_library:
                     self._library_index_caches.clear()
                     self._tv_meta_cache.clear()
@@ -2066,6 +2070,12 @@ class WatchService:
                 "played": bool(series_ud.get("Played")),
                 "logoUrl": logo_url,
                 "mediaBadges": media_badges,
+                "resumePositionTicks": 0,
+                "resumeRuntimeTicks": 0,
+                "resumeJellyfinItemId": None,
+                "resumeEpisodeLabel": None,
+                "resumeSeasonNumber": None,
+                "resumeEpisodeNumber": None,
             }
             if ep is not None and is_resume_or_nextup:
                 ep_id = normalize_jf_id(ep.get("Id"))
@@ -2126,6 +2136,8 @@ class WatchService:
                         self._home_inflight_events[user_key] = my_event
 
         try:
+            with self._lock:
+                generation = self._home_generations.setdefault(user_key, 0)
             watchlist_ids = self.watchlist.id_set(user=user_key)
             degraded = []
 
@@ -2241,7 +2253,9 @@ class WatchService:
                 "degraded": degraded,
             }
             with self._lock:
-                self._home_caches[user_key] = (time.time(), payload)
+                # A stop may have invalidated this user's resume data during the upstream calls.
+                if self._home_generations[user_key] == generation:
+                    self._home_caches[user_key] = (time.time(), payload)
             return 200, payload
         finally:
             if my_event is not None:
@@ -2661,9 +2675,9 @@ class WatchService:
                 jf_id = raw_id
             ud = jf_ep.get("UserData") if isinstance(jf_ep.get("UserData"), dict) else {}
             played = bool(ud.get("Played"))
-            pos_ticks = max(0, _safe_int(ud.get("PlaybackPositionTicks")) or 0)
+            pos_ticks = 0 if played else max(0, _safe_int(ud.get("PlaybackPositionTicks")) or 0)
             run_ticks = max(0, _safe_int(jf_ep.get("RunTimeTicks")) or 0)
-            pct = _safe_float(ud.get("PlayedPercentage"))
+            pct = 0.0 if played else _safe_float(ud.get("PlayedPercentage"))
             if pct is None and run_ticks > 0 and pos_ticks > 0:
                 pct = (pos_ticks / run_ticks) * 100.0
             progress_pct = round(max(0.0, min(100.0, pct or 0.0)), 1)
@@ -3665,7 +3679,7 @@ class WatchService:
 
         ud = item.get("UserData") if isinstance(item.get("UserData"), dict) else {}
         runtime_ticks = max(0, _safe_int(ms.get("RunTimeTicks")) or _safe_int(item.get("RunTimeTicks")) or 0)
-        resume_ticks = max(0, _safe_int(ud.get("PlaybackPositionTicks")) or 0)
+        resume_ticks = 0 if ud.get("Played") else max(0, _safe_int(ud.get("PlaybackPositionTicks")) or 0)
 
         chapters = []
         raw_chapters = item.get("Chapters") if isinstance(item.get("Chapters"), list) else []
@@ -3748,6 +3762,14 @@ class WatchService:
 
         pos_ticks = max(0, _safe_int(body.get("positionTicks")) or 0)
         runtime_ticks = max(0, _safe_int(body.get("runtimeTicks")) or 0)
+        # Android distinguishes STATE_ENDED from Back in the credits. Keep the
+        # percentage heuristic for existing clients that cannot signal completion.
+        completed = body.get("completed")
+        is_complete = (event == "stop" and completed) if isinstance(completed, bool) else (
+            runtime_ticks > 0 and pos_ticks >= runtime_ticks * 0.90
+        )
+        if is_complete and runtime_ticks and completed is True:
+            pos_ticks = runtime_ticks
         is_paused = bool(body.get("isPaused", False))
         media_source_id = str(body.get("mediaSourceId") or item_id).strip()
         if not JELLYFIN_MEDIA_SOURCE_ID_RE.match(media_source_id):
@@ -3787,7 +3809,6 @@ class WatchService:
             session_err = e
 
         marked_played = False
-        is_complete = runtime_ticks > 0 and (pos_ticks / float(runtime_ticks)) >= 0.90
 
         # Persist UserData directly for the active Jellyfin user so Continue Watching & Resume timestamps
         # always stick even if Jellyfin ignores /Sessions/Playing/* updates.
@@ -3804,38 +3825,31 @@ class WatchService:
 
         if should_write_userdata:
             try:
-                if is_complete:
+                data = {"Played": is_complete, "PlaybackPositionTicks": 0 if is_complete else pos_ticks}
+                try:
                     self._jf_request(
-                        "POST",
-                        f"/Users/{uid}/Items/{item_id}/UserData",
-                        body={"Played": True, "PlaybackPositionTicks": 0},
-                        timeout=6,
-                        include_client_meta=True,
+                        "POST", f"/UserItems/{item_id}/UserData?userId={uid}",
+                        body=data, timeout=6, include_client_meta=True,
                     )
+                except urllib.error.HTTPError as exc:
+                    if exc.code not in (404, 405):
+                        raise
+                    self._jf_request(
+                        "POST", f"/Users/{uid}/Items/{item_id}/UserData",
+                        body=data, timeout=6, include_client_meta=True,
+                    )
+                userdata_ok = True
+                if is_complete:
+                    marked_played = True
                     try:
                         self._jf_request(
-                            "POST",
-                            f"/Users/{uid}/PlayedItems/{item_id}",
-                            body=None,
-                            timeout=6,
-                            include_client_meta=True,
+                            "POST", f"/Users/{uid}/PlayedItems/{item_id}",
+                            body=None, timeout=6, include_client_meta=True,
                         )
                     except Exception:
                         pass
-                    marked_played = True
-                    userdata_ok = True
-                else:
-                    self._jf_request(
-                        "POST",
-                        f"/Users/{uid}/Items/{item_id}/UserData",
-                        body={"Played": False, "PlaybackPositionTicks": pos_ticks},
-                        timeout=6,
-                        include_client_meta=True,
-                    )
-                    userdata_ok = True
-                if userdata_ok:
-                    with self._lock:
-                        self._userdata_last_write[ud_key] = (time.time(), 0 if is_complete else pos_ticks)
+                with self._lock:
+                    self._userdata_last_write[ud_key] = (time.time(), 0 if is_complete else pos_ticks)
             except Exception:
                 pass
 
@@ -3849,9 +3863,11 @@ class WatchService:
                     self._jf_request("DELETE", f"/Videos/ActiveEncodings?{qs}", timeout=4, include_client_meta=True)
                 except Exception:
                     pass
+            self.invalidate_tv_item_metadata(item_id)
             self.invalidate_caches(user=user_key)
         elif userdata_ok:
             # Ensure Watch home reflects fresh resume timestamps on return
+            self.invalidate_tv_item_metadata(item_id)
             self.invalidate_caches(user=user_key)
 
         if not session_ok and not userdata_ok and session_err is not None:

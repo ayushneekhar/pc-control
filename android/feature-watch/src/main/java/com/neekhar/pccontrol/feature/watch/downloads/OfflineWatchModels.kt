@@ -106,6 +106,7 @@ data class OfflineWatchItem(
     val runtimeTicks: Long = 0L,
     val resumePositionTicks: Long = 0L,
     val resumeDirty: Boolean = false,
+    val playbackEnded: Boolean? = null,
     val addedAtMs: Long = 0L,
     val completedAtMs: Long? = null,
     val downloadProfile: String = "original",
@@ -127,8 +128,11 @@ data class OfflineWatchItem(
             status == OfflineDownloadStatus.DOWNLOADING
 
     val isWatched: Boolean
-        get() = watchedAtMs != null ||
-            (runtimeTicks > 0L && resumePositionTicks >= (runtimeTicks * 9L) / 10L)
+        get() = playbackEnded ?: (watchedAtMs != null ||
+            (runtimeTicks > 0L && resumePositionTicks >= (runtimeTicks * 9L) / 10L))
+
+    val playableResumeTicks: Long
+        get() = if (isWatched) 0L else resumePositionTicks
 
     val profileBadgeLabel: String?
         get() = when (downloadProfile.trim().lowercase(Locale.US)) {

@@ -453,6 +453,7 @@ export const api = {
     positionTicks: number;
     runtimeTicks: number;
     event: 'start' | 'progress' | 'stop';
+    completed?: boolean;
     isPaused: boolean;
   }) =>
     apiFetchJson<Record<string, unknown>>('/pc/api/watch/progress', {

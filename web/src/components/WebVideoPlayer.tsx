@@ -48,10 +48,20 @@ export interface WebPlayerTarget {
   mediaSourceId?: string | null;
 }
 
+export interface WebPlaybackStopSnapshot {
+  jellyfinItemId: string;
+  tmdbId?: number | null;
+  mediaType?: string | null;
+  positionTicks: number;
+  runtimeTicks: number;
+  completed: boolean;
+  syncPromise: Promise<unknown>;
+}
+
 interface WebVideoPlayerProps {
   target: WebPlayerTarget;
   projectorName: string;
-  onClose: () => void;
+  onClose: (stopSnapshot?: WebPlaybackStopSnapshot) => void;
   onPlayNext: (nextTarget: WebPlayerTarget) => void;
   onHandoffToProjector: (req: {
     jellyfinItemId: string;
@@ -135,15 +145,26 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
   const [drawer, setDrawer] = useState<DrawerTab>('none');
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
 
-  // SyncPlay groups state
+  // SyncPlay groups & sticky auto-rejoin state
   const [syncGroups, setSyncGroups] = useState<SyncPlayOpenGroup[]>([]);
   const [syncLoading, setSyncLoading] = useState(false);
   const [syncStatus, setSyncStatus] = useState<string | null>(null);
+  const [syncJoinedGroup, setSyncJoinedGroup] = useState<SyncPlayOpenGroup | null>(null);
+  const [syncConnState, setSyncConnState] = useState<'disconnected' | 'connecting' | 'connected' | 'reconnecting'>('disconnected');
   const [handoffBusy, setHandoffBusy] = useState(false);
 
   const resumeSeekRef = useRef<number | null>(null);
   const hideControlsTimerRef = useRef<number>(0);
   const lastProgressReportRef = useRef<number>(0);
+  const stopReportedRef = useRef<{ itemId: string; completed: boolean } | null>(null);
+  const syncIntentionalLeaveRef = useRef<boolean>(true);
+  const stickySyncGroupRef = useRef<SyncPlayOpenGroup | null>(null);
+  const syncSessionRef = useRef<{ jellyfinUrl: string; accessToken: string; deviceId: string } | null>(null);
+  const syncWsRef = useRef<WebSocket | null>(null);
+  const syncRejoinTimerRef = useRef<number>(0);
+  const syncBackoffMsRef = useRef<number>(1000);
+  const syncSilentRejoinRef = useRef<boolean>(false);
+  const syncDeviceIdRef = useRef<string>(`pc-watch-web-${Math.random().toString(36).slice(2, 8)}`);
 
   const flashBanner = useCallback((msg: string) => {
     setStatusBanner(msg);
@@ -397,12 +418,29 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
 
   // 4. Progress reporting back to Jellyfin via /pc/api/watch/progress
   const sendProgress = useCallback(
-    (event: 'start' | 'progress' | 'stop') => {
+    (
+      event: 'start' | 'progress' | 'stop',
+      opts?: { completed?: boolean; positionTicks?: number },
+    ): WebPlaybackStopSnapshot | undefined => {
       const v = videoRef.current;
-      if (!info || !v) return;
-      const posTicks = msToTicks(v.currentTime * 1000);
-      const rtTicks = info.runtimeTicks || msToTicks((v.duration || 0) * 1000);
-      void api
+      if (!info) return undefined;
+      const completed = Boolean(opts?.completed);
+      const rtTicks = info.runtimeTicks || msToTicks(((v?.duration && Number.isFinite(v.duration) ? v.duration : durationSec) || 0) * 1000);
+      const rawPosTicks = opts?.positionTicks ?? msToTicks((v?.currentTime ?? currentTimeSec) * 1000);
+      const posTicks = completed && rtTicks > 0 ? rtTicks : rawPosTicks;
+
+      if (event === 'stop') {
+        const prev = stopReportedRef.current;
+        if (prev && prev.itemId === info.jellyfinItemId && prev.completed && !completed) {
+          return undefined;
+        }
+        if (prev && prev.itemId === info.jellyfinItemId && prev.completed === completed) {
+          return undefined;
+        }
+        stopReportedRef.current = { itemId: info.jellyfinItemId, completed };
+      }
+
+      const syncPromise = api
         .reportProgress({
           jellyfinItemId: info.jellyfinItemId,
           mediaSourceId: info.mediaSourceId,
@@ -410,12 +448,30 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
           positionTicks: posTicks,
           runtimeTicks: rtTicks,
           event,
-          isPaused: v.paused,
+          completed: event === 'stop' ? completed : undefined,
+          isPaused: completed ? false : Boolean(v?.paused),
         })
         .catch(() => {});
+
+      if (event === 'stop') {
+        return {
+          jellyfinItemId: info.jellyfinItemId,
+          tmdbId: target.tmdbId,
+          mediaType: info.mediaType || target.mediaType,
+          positionTicks: completed ? 0 : posTicks,
+          runtimeTicks: rtTicks,
+          completed,
+          syncPromise,
+        };
+      }
+      return undefined;
     },
-    [info],
+    [info, durationSec, currentTimeSec, target.tmdbId, target.mediaType],
   );
+
+  useEffect(() => {
+    stopReportedRef.current = null;
+  }, [info?.jellyfinItemId]);
 
   useEffect(() => {
     if (!info) return;
@@ -478,6 +534,254 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
+  // Sticky SyncPlay WebSocket + silent auto-rejoin (only intentional Leave Room exits)
+  const buildSyncAuthHeader = useCallback((sess: { accessToken: string; deviceId: string }) => {
+    return `MediaBrowser Client="PC Control Web", Device="Watch Web", DeviceId="${sess.deviceId}", Version="1.0.0", Token="${sess.accessToken}"`;
+  }, []);
+
+  const leaveSyncPlayRoom = useCallback(async (showToastMsg = true) => {
+    syncIntentionalLeaveRef.current = true;
+    const prevGroup = stickySyncGroupRef.current;
+    stickySyncGroupRef.current = null;
+    syncSilentRejoinRef.current = false;
+    if (syncRejoinTimerRef.current) {
+      window.clearTimeout(syncRejoinTimerRef.current);
+      syncRejoinTimerRef.current = 0;
+    }
+    const ws = syncWsRef.current;
+    syncWsRef.current = null;
+    if (ws) {
+      try {
+        ws.close(1000, 'user left');
+      } catch {
+        // ignore
+      }
+    }
+    setSyncJoinedGroup(null);
+    setSyncConnState('disconnected');
+    setSyncStatus(null);
+    const sess = syncSessionRef.current;
+    if (prevGroup && sess) {
+      void fetch(`${sess.jellyfinUrl.replace(/\/$/, '')}/SyncPlay/Leave`, {
+        method: 'POST',
+        headers: { Authorization: buildSyncAuthHeader(sess) },
+      }).catch(() => {});
+    }
+    if (showToastMsg && prevGroup) {
+      flashBanner('Left SyncPlay room');
+    }
+  }, [buildSyncAuthHeader, flashBanner]);
+
+  const handleClosePlayer = useCallback(
+    (opts?: { completed?: boolean }) => {
+      const snap = sendProgress('stop', opts);
+      void leaveSyncPlayRoom(false);
+      onClose(snap);
+    },
+    [sendProgress, leaveSyncPlayRoom, onClose],
+  );
+
+  const connectAndJoinStickySyncPlay = useCallback(
+    async (group: SyncPlayOpenGroup, silentRejoin: boolean) => {
+      if (syncIntentionalLeaveRef.current || stickySyncGroupRef.current?.groupId !== group.groupId) {
+        return;
+      }
+      syncSilentRejoinRef.current = silentRejoin;
+      setSyncConnState(silentRejoin ? 'reconnecting' : 'connecting');
+
+      const scheduleRetry = () => {
+        if (syncIntentionalLeaveRef.current || !stickySyncGroupRef.current) return;
+        setSyncConnState('reconnecting');
+        if (syncRejoinTimerRef.current) window.clearTimeout(syncRejoinTimerRef.current);
+        const waitMs = syncBackoffMsRef.current;
+        syncBackoffMsRef.current = Math.min(15_000, waitMs * 2);
+        syncRejoinTimerRef.current = window.setTimeout(() => {
+          const targetGroup = stickySyncGroupRef.current;
+          if (!syncIntentionalLeaveRef.current && targetGroup) {
+            void connectAndJoinStickySyncPlay(targetGroup, true);
+          }
+        }, waitMs);
+      };
+
+      try {
+        const boot = await api.bootstrapSyncPlaySession(
+          syncDeviceIdRef.current,
+          'Watch Web',
+          silentRejoin,
+        );
+        if (syncIntentionalLeaveRef.current || stickySyncGroupRef.current?.groupId !== group.groupId) {
+          return;
+        }
+        const sess = {
+          jellyfinUrl: boot.jellyfinUrl.replace(/\/$/, ''),
+          accessToken: boot.accessToken,
+          deviceId: boot.deviceId,
+        };
+        syncSessionRef.current = sess;
+        const auth = buildSyncAuthHeader(sess);
+
+        // Ensure WebSocket is open
+        if (!syncWsRef.current || syncWsRef.current.readyState > WebSocket.OPEN) {
+          const wsBase = sess.jellyfinUrl.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
+          const wsUrl = `${wsBase}/socket?api_key=${encodeURIComponent(sess.accessToken)}&deviceId=${encodeURIComponent(sess.deviceId)}`;
+          const ws = new WebSocket(wsUrl);
+          syncWsRef.current = ws;
+
+          ws.onmessage = (ev) => {
+            try {
+              const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+              const mType = String(msg.MessageType || '');
+              if (mType === 'SyncPlayGroupUpdate') {
+                const data = (msg.Data || {}) as Record<string, unknown>;
+                const uType = String(data.Type || '');
+                if ((uType === 'GroupLeft' || uType === 'NotInGroup') && !syncIntentionalLeaveRef.current && stickySyncGroupRef.current) {
+                  scheduleRetry();
+                } else if (uType === 'GroupDoesNotExist' && !syncIntentionalLeaveRef.current) {
+                  void leaveSyncPlayRoom(false);
+                  flashBanner('SyncPlay room ended');
+                } else if (uType === 'PlayQueue') {
+                  const pq = (data.Data || {}) as Record<string, unknown>;
+                  const playlist = Array.isArray(pq.Playlist) ? pq.Playlist as Record<string, unknown>[] : [];
+                  const idx = Number(pq.PlayingItemIndex ?? 0);
+                  const cur = playlist[idx] || playlist[0];
+                  const plId = cur ? String(cur.PlaylistItemId || '') : '';
+                  const isPlaying = Boolean(pq.IsPlaying);
+                  const startTicks = Number(pq.StartPositionTicks || 0);
+                  let liveMs = ticksToMs(startTicks);
+                  if (isPlaying && typeof pq.LastUpdate === 'string') {
+                    const parsed = Date.parse(pq.LastUpdate);
+                    if (Number.isFinite(parsed) && Date.now() > parsed) {
+                      liveMs += Date.now() - parsed;
+                    }
+                  }
+                  const v = videoRef.current;
+                  if (v) {
+                    const liveSec = liveMs / 1000;
+                    if (isPlaying) {
+                      // Smooth local catch-up seek BEFORE sending Ready (no room-wide Pause/Buffering!)
+                      if (Math.abs(v.currentTime - liveSec) > 0.35) {
+                        seekTo(liveSec);
+                      }
+                      if (v.paused) {
+                        void v.play().catch(() => {});
+                      }
+                    } else {
+                      v.pause();
+                      if (Math.abs(v.currentTime - liveSec) > 0.35) {
+                        seekTo(liveSec);
+                      }
+                    }
+                  }
+                  if (plId) {
+                    const readyPosTicks = msToTicks((videoRef.current?.currentTime ?? liveMs / 1000) * 1000);
+                    void fetch(`${sess.jellyfinUrl}/SyncPlay/Ready`, {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json', Authorization: auth },
+                      body: JSON.stringify({
+                        When: new Date().toISOString(),
+                        PositionTicks: readyPosTicks,
+                        IsPlaying: isPlaying,
+                        PlaylistItemId: plId,
+                      }),
+                    }).catch(() => {});
+                  }
+                  syncSilentRejoinRef.current = false;
+                }
+              } else if (mType === 'SyncPlayCommand') {
+                const cmd = (msg.Data || {}) as Record<string, unknown>;
+                const action = String(cmd.Command || '');
+                const posTicks = typeof cmd.PositionTicks === 'number' ? cmd.PositionTicks : null;
+                const v = videoRef.current;
+                if (!v) return;
+                if (action === 'Unpause') {
+                  let targetSec = posTicks != null ? ticksToMs(posTicks) / 1000 : v.currentTime;
+                  if (typeof cmd.When === 'string') {
+                    const whenMs = Date.parse(cmd.When);
+                    if (Number.isFinite(whenMs) && Date.now() > whenMs) {
+                      targetSec += (Date.now() - whenMs) / 1000;
+                    }
+                  }
+                  if (Math.abs(v.currentTime - targetSec) > 0.35) seekTo(targetSec);
+                  if (v.paused) void v.play().catch(() => {});
+                } else if (action === 'Pause' || action === 'Stop') {
+                  v.pause();
+                  if (posTicks != null && Math.abs(v.currentTime - ticksToMs(posTicks) / 1000) > 0.35) {
+                    seekTo(ticksToMs(posTicks) / 1000);
+                  }
+                } else if (action === 'Seek' && posTicks != null) {
+                  seekTo(ticksToMs(posTicks) / 1000);
+                }
+              }
+            } catch {
+              // ignore malformed frames
+            }
+          };
+
+          ws.onclose = () => {
+            if (syncWsRef.current === ws) syncWsRef.current = null;
+            if (!syncIntentionalLeaveRef.current && stickySyncGroupRef.current) {
+              scheduleRetry();
+            }
+          };
+          ws.onerror = () => {
+            try {
+              ws.close();
+            } catch {
+              // ignore
+            }
+          };
+        }
+
+        const res = await fetch(`${sess.jellyfinUrl}/SyncPlay/Join`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: auth },
+          body: JSON.stringify({ GroupId: group.groupId }),
+        });
+        if (res.status === 404) {
+          void leaveSyncPlayRoom(false);
+          flashBanner('SyncPlay room ended');
+          return;
+        }
+        if (!res.ok) throw new Error(`Jellyfin returned HTTP ${res.status}`);
+
+        syncBackoffMsRef.current = 1000;
+        setSyncConnState('connected');
+        setSyncStatus(`Joined "${group.groupName}"`);
+        if (!silentRejoin) {
+          if (group.nowPlayingPositionTicks && group.nowPlayingPositionTicks > 0) {
+            seekTo(ticksToMs(group.nowPlayingPositionTicks) / 1000);
+          }
+          flashBanner(`Joined SyncPlay room "${group.groupName}"`);
+        }
+      } catch (err) {
+        if (!syncIntentionalLeaveRef.current && stickySyncGroupRef.current?.groupId === group.groupId) {
+          setSyncStatus(
+            err instanceof Error
+              ? `Reconnecting to "${group.groupName}"… (${err.message})`
+              : `Reconnecting to "${group.groupName}"…`,
+          );
+          scheduleRetry();
+        }
+      }
+    },
+    [buildSyncAuthHeader, flashBanner, leaveSyncPlayRoom, seekTo],
+  );
+
+  // Wake up sticky SyncPlay auto-rejoin immediately when browser connectivity returns
+  useEffect(() => {
+    const onOnline = () => {
+      if (!syncIntentionalLeaveRef.current && stickySyncGroupRef.current) {
+        syncBackoffMsRef.current = 1000;
+        void connectAndJoinStickySyncPlay(stickySyncGroupRef.current, true);
+      }
+    };
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      void leaveSyncPlayRoom(false);
+    };
+  }, [connectAndJoinStickySyncPlay, leaveSyncPlayRoom]);
+
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -485,7 +789,7 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (e.key === 'Escape') {
         if (drawer !== 'none') setDrawer('none');
-        else onClose();
+        else handleClosePlayer();
         return;
       }
       if (e.key === ' ' || e.key.toLowerCase() === 'k') {
@@ -514,7 +818,7 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [drawer, onClose, togglePlay, seekBy, toggleFullscreen]);
+  }, [drawer, handleClosePlayer, togglePlay, seekBy, toggleFullscreen]);
 
   // Load SyncPlay rooms when SyncPlay drawer opens
   const loadSyncGroups = useCallback(async () => {
@@ -537,32 +841,12 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
 
   const handleJoinSyncPlayGroup = async (group: SyncPlayOpenGroup) => {
     if (!info) return;
+    syncIntentionalLeaveRef.current = false;
+    stickySyncGroupRef.current = group;
+    syncBackoffMsRef.current = 1000;
+    setSyncJoinedGroup(group);
     setSyncStatus('Joining SyncPlay room…');
-    try {
-      const devId = `pc-watch-web-${Math.random().toString(36).slice(2, 8)}`;
-      const boot = await api.bootstrapSyncPlaySession(devId, 'Watch Web');
-      const auth = `MediaBrowser Client="PC Control Web", Device="Watch Web", DeviceId="${boot.deviceId}", Version="1.0.0", Token="${boot.accessToken}"`;
-      const res = await fetch(`${boot.jellyfinUrl.replace(/\/$/, '')}/SyncPlay/Join`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: auth,
-        },
-        body: JSON.stringify({ GroupId: group.groupId }),
-      });
-      if (!res.ok) throw new Error(`Jellyfin returned HTTP ${res.status}`);
-      if (group.nowPlayingPositionTicks && group.nowPlayingPositionTicks > 0) {
-        seekTo(ticksToMs(group.nowPlayingPositionTicks) / 1000);
-      }
-      setSyncStatus(`Joined "${group.groupName}"`);
-      flashBanner(`Joined SyncPlay room "${group.groupName}"`);
-    } catch (err) {
-      setSyncStatus(
-        err instanceof Error
-          ? `SyncPlay direct join note: ${err.message} (you can also join via Projector below)`
-          : 'Could not join SyncPlay directly from browser',
-      );
-    }
+    await connectAndJoinStickySyncPlay(group, false);
   };
 
   // Active media segment (Skip Intro / Recap / Outro)
@@ -618,7 +902,7 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
         startPositionTicks: posTicks,
         syncPlayGroupId,
       });
-      onClose();
+      handleClosePlayer();
     } catch (err) {
       flashBanner(err instanceof Error ? err.message : 'Projector handoff failed');
     } finally {
@@ -665,7 +949,7 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
                   <span>Play on {projectorName}</span>
                 </button>
               )}
-              <button type="button" className="btn btn-subtle btn-sm" onClick={onClose}>
+              <button type="button" className="btn btn-subtle btn-sm" onClick={() => handleClosePlayer()}>
                 Close
               </button>
             </div>
@@ -704,6 +988,19 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
                 if (now - lastProgressReportRef.current > 10_000) {
                   lastProgressReportRef.current = now;
                   sendProgress('progress');
+                }
+              }}
+              onEnded={() => {
+                setPlaying(false);
+                if (info?.nextEpisode) {
+                  sendProgress('stop', { completed: true });
+                  onPlayNext({
+                    jellyfinItemId: info.nextEpisode.jellyfinItemId,
+                    mediaType: 'episode',
+                    title: info.nextEpisode.title,
+                  });
+                } else {
+                  handleClosePlayer({ completed: true });
                 }
               }}
               onError={() => {
@@ -767,6 +1064,26 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
               </button>
             )}
 
+            {/* Subtle non-blocking SyncPlay Reconnecting indicator (visible even when HUD is hidden) */}
+            {syncJoinedGroup && syncConnState === 'reconnecting' && (
+              <div
+                className="pill"
+                style={{
+                  position: 'absolute',
+                  top: 16,
+                  right: 16,
+                  zIndex: 29,
+                  background: 'rgba(20, 20, 20, 0.88)',
+                  border: '1px solid rgba(255, 193, 7, 0.5)',
+                  color: '#ffd54f',
+                  pointerEvents: 'none',
+                }}
+              >
+                <span className="dot dot-warn" />
+                <span>Reconnecting…</span>
+              </div>
+            )}
+
             {statusBanner && (
               <div
                 className="pill pill-ok"
@@ -796,7 +1113,7 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
                 type="button"
                 className="btn-icon"
                 style={{ width: 36, height: 36 }}
-                onClick={onClose}
+                onClick={() => handleClosePlayer()}
                 aria-label="Close player"
               >
                 <ArrowLeft size={18} />
@@ -1124,7 +1441,33 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
                     Refresh
                   </button>
                 </div>
-                {syncStatus && (
+                {syncJoinedGroup && (
+                  <div className="card card-pad col" style={{ gap: 8 }}>
+                    <div className="row-between">
+                      <div>
+                        <div className="fw-500">{syncJoinedGroup.groupName}</div>
+                        <div className="fs-12 text-dim">
+                          {syncConnState === 'reconnecting'
+                            ? 'Connection dropped — automatically rejoining…'
+                            : syncConnState === 'connecting'
+                            ? 'Connecting…'
+                            : 'Connected & synced'}
+                        </div>
+                      </div>
+                      <span className={`pill ${syncConnState === 'reconnecting' ? 'pill-warn' : 'pill-ok'}`}>
+                        {syncConnState === 'reconnecting' ? 'Reconnecting…' : 'Synced'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-subtle btn-xs"
+                      onClick={() => void leaveSyncPlayRoom(true)}
+                    >
+                      Leave Room
+                    </button>
+                  </div>
+                )}
+                {syncStatus && !syncJoinedGroup && (
                   <div className="banner banner-ok" style={{ marginBottom: 0 }}>
                     <span>{syncStatus}</span>
                   </div>

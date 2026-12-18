@@ -216,6 +216,7 @@ fun WatchAppShell(
                 downloadManager = container.watchDownloadManager,
                 transportManager = container.transportManager,
                 prefs = container.prefs,
+                watchPlayerRepository = container.watchPlayerRepository,
             )
         },
     )

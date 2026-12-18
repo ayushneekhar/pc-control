@@ -333,6 +333,7 @@ data class WatchProgressRequest(
     val positionTicks: Long = 0L,
     val runtimeTicks: Long = 0L,
     val event: String = "progress",
+    val completed: Boolean = false,
     val isPaused: Boolean = false,
 )
 

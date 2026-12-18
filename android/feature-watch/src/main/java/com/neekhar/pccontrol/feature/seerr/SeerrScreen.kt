@@ -2444,9 +2444,10 @@ private fun WatchHeroSlideForeground(
         (item.isMovie && SeerrHelpers.isRequestableMovie(item.status)) || item.isTv
         )
 
-    val effectiveResumeTicks = maxOf(
-        item.positionTicks,
-        offlineItem?.resumePositionTicks ?: 0L,
+    val effectiveResumeTicks = SeerrHelpers.effectiveResumeTicks(
+        serverResumeTicks = item.positionTicks,
+        serverPlayed = item.played,
+        offlineItem = offlineItem,
     )
     val playLabel = SeerrHelpers.formatPlayButtonLabel(
         resumePositionTicks = effectiveResumeTicks,

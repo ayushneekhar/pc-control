@@ -1,5 +1,6 @@
 package com.neekhar.pccontrol.feature.seerr
 
+import com.neekhar.pccontrol.feature.watch.downloads.OfflineWatchItem
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
@@ -318,6 +319,27 @@ object SeerrHelpers {
         } else {
             String.format(Locale.US, "%d:%02d", minutes, seconds)
         }
+    }
+
+    /**
+     * Resolves the authoritative resume ticks to show on Details/Hero/Episode cards, accounting for
+     * local dirty offline updates (including rewinding backward and explicit completion) as well as
+     * server watched state.
+     */
+    fun effectiveResumeTicks(
+        serverResumeTicks: Long,
+        serverPlayed: Boolean,
+        offlineItem: OfflineWatchItem?,
+    ): Long {
+        val safeServer = if (serverPlayed) 0L else serverResumeTicks.coerceAtLeast(0L)
+        if (offlineItem != null && offlineItem.isCompleted) {
+            if (offlineItem.resumeDirty || offlineItem.playbackEnded != null) {
+                return offlineItem.playableResumeTicks.coerceAtLeast(0L)
+            }
+            if (serverPlayed) return 0L
+            return maxOf(safeServer, offlineItem.playableResumeTicks.coerceAtLeast(0L))
+        }
+        return safeServer
     }
 
     /**

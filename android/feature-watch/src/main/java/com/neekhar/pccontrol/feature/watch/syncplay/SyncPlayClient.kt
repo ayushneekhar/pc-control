@@ -45,6 +45,47 @@ sealed interface SyncPlayHttpResult<out T> {
 }
 
 /**
+ * Transport contract for Jellyfin SyncPlay HTTP + WebSocket operations.
+ */
+interface SyncPlayTransport {
+    val wsEvents: SharedFlow<SyncPlayWsEvent>
+    val session: SyncPlaySessionBootstrapResponse?
+    val isWebSocketConnected: Boolean
+    fun updateSession(newSession: SyncPlaySessionBootstrapResponse)
+    suspend fun ensureWebSocketConnected(timeoutMs: Long = 8_000L): Boolean
+    fun triggerImmediateReconnect()
+    fun disconnectWebSocket()
+    suspend fun measureUtcTime(): SyncPlayHttpResult<TimeSyncSample>
+    suspend fun listGroups(): SyncPlayHttpResult<List<JfGroupInfoDto>>
+    suspend fun newGroup(groupName: String): SyncPlayHttpResult<JfGroupInfoDto>
+    suspend fun joinGroup(groupId: String): SyncPlayHttpResult<Unit>
+    suspend fun leaveGroup(): SyncPlayHttpResult<Unit>
+    suspend fun setNewQueue(
+        itemIds: List<String>,
+        playingItemPosition: Int = 0,
+        startPositionTicks: Long = 0L,
+    ): SyncPlayHttpResult<Unit>
+    suspend fun reportReady(
+        whenUtc: String,
+        positionTicks: Long,
+        isPlaying: Boolean,
+        playlistItemId: String,
+    ): SyncPlayHttpResult<Unit>
+    suspend fun reportBuffering(
+        whenUtc: String,
+        positionTicks: Long,
+        isPlaying: Boolean,
+        playlistItemId: String,
+    ): SyncPlayHttpResult<Unit>
+    suspend fun pause(): SyncPlayHttpResult<Unit>
+    suspend fun unpause(): SyncPlayHttpResult<Unit>
+    suspend fun seek(positionTicks: Long): SyncPlayHttpResult<Unit>
+    suspend fun ping(pingMs: Long): SyncPlayHttpResult<Unit>
+    suspend fun reportSessionPlaying(request: JfSessionPlayingRequest): SyncPlayHttpResult<Unit>
+    suspend fun reportSessionStopped(request: JfSessionPlayingRequest): SyncPlayHttpResult<Unit>
+}
+
+/**
  * Direct Jellyfin SyncPlay HTTP + WebSocket client implementing the exact stock
  * jellyfin-web / jellyfin-android wire protocol against Jellyfin's SyncPlay endpoints,
  * `/GetUtcTime`, `/Sessions/Playing`, and `/socket`.
@@ -54,7 +95,7 @@ class SyncPlayClient(
     private val scope: CoroutineScope,
     private val monoClockMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val appVersion: String = DEFAULT_APP_VERSION,
-) {
+) : SyncPlayTransport {
     private val json = SyncPlayWireParser.json
 
     private val httpClient: OkHttpClient = baseOkHttpClient.newBuilder()
@@ -68,15 +109,15 @@ class SyncPlayClient(
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .callTimeout(0, TimeUnit.MILLISECONDS)
-        .pingInterval(25, TimeUnit.SECONDS)
+        .pingInterval(15, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
     private val _wsEvents = MutableSharedFlow<SyncPlayWsEvent>(extraBufferCapacity = 64)
-    val wsEvents: SharedFlow<SyncPlayWsEvent> = _wsEvents.asSharedFlow()
+    override val wsEvents: SharedFlow<SyncPlayWsEvent> = _wsEvents.asSharedFlow()
 
     @Volatile
-    var session: SyncPlaySessionBootstrapResponse? = null
+    override var session: SyncPlaySessionBootstrapResponse? = null
         private set
 
     private val wsLock = Any()
@@ -84,15 +125,16 @@ class SyncPlayClient(
     private var wsRunnerJob: Job? = null
     private var keepAliveJob: Job? = null
     private var currentConnectedSignal: CompletableDeferred<Boolean>? = null
+    private var reconnectWakeup: CompletableDeferred<Unit>? = null
     @Volatile
     private var wsConnected: Boolean = false
     @Volatile
     private var keepAliveIntervalMs: Long = DEFAULT_KEEPALIVE_MS
 
-    val isWebSocketConnected: Boolean
+    override val isWebSocketConnected: Boolean
         get() = wsConnected
 
-    fun updateSession(newSession: SyncPlaySessionBootstrapResponse) {
+    override fun updateSession(newSession: SyncPlaySessionBootstrapResponse) {
         session = newSession
     }
 
@@ -115,11 +157,12 @@ class SyncPlayClient(
      * Ensures the Jellyfin `/socket` WebSocket is connected for the current [session],
      * automatically reconnecting with exponential backoff until [disconnectWebSocket] is called.
      */
-    suspend fun ensureWebSocketConnected(timeoutMs: Long = 8_000L): Boolean {
+    override suspend fun ensureWebSocketConnected(timeoutMs: Long = 8_000L): Boolean {
         val sess = session ?: return false
         if (sess.jellyfinUrl.isBlank() || sess.accessToken.isBlank()) return false
 
         val waitSignal: CompletableDeferred<Boolean>
+        val wakeToTrigger: CompletableDeferred<Unit>?
         synchronized(wsLock) {
             if (wsConnected && activeWebSocket != null) {
                 return true
@@ -131,22 +174,49 @@ class SyncPlayClient(
                 } else {
                     CompletableDeferred<Boolean>().also { currentConnectedSignal = it }
                 }
+                wakeToTrigger = reconnectWakeup
             } else {
                 waitSignal = CompletableDeferred()
                 currentConnectedSignal = waitSignal
+                wakeToTrigger = null
                 wsRunnerJob = scope.launch(Dispatchers.IO) {
                     runWebSocketLoop()
                 }
             }
         }
+        wakeToTrigger?.complete(Unit)
         return withTimeoutOrNull(timeoutMs) { waitSignal.await() } == true
     }
 
-    fun disconnectWebSocket() {
+    /**
+     * Wakes up any pending WebSocket reconnect backoff immediately when connectivity returns
+     * (or restarts the WebSocket loop if it is not currently active).
+     */
+    override fun triggerImmediateReconnect() {
+        val sess = session ?: return
+        if (sess.jellyfinUrl.isBlank() || sess.accessToken.isBlank()) return
+        val wake: CompletableDeferred<Unit>?
+        synchronized(wsLock) {
+            if (wsConnected && activeWebSocket != null) return
+            wake = reconnectWakeup
+            if (wsRunnerJob?.isActive != true) {
+                if (currentConnectedSignal == null || currentConnectedSignal?.isCompleted == true) {
+                    currentConnectedSignal = CompletableDeferred()
+                }
+                wsRunnerJob = scope.launch(Dispatchers.IO) {
+                    runWebSocketLoop()
+                }
+            }
+        }
+        wake?.complete(Unit)
+    }
+
+    override fun disconnectWebSocket() {
         val jobToCancel: Job?
         val kaToCancel: Job?
         val wsToClose: WebSocket?
         val signalToFail: CompletableDeferred<Boolean>?
+        val wakeToCancel: CompletableDeferred<Unit>?
         synchronized(wsLock) {
             wsConnected = false
             jobToCancel = wsRunnerJob
@@ -157,8 +227,11 @@ class SyncPlayClient(
             activeWebSocket = null
             signalToFail = currentConnectedSignal
             currentConnectedSignal = null
+            wakeToCancel = reconnectWakeup
+            reconnectWakeup = null
         }
         signalToFail?.complete(false)
+        wakeToCancel?.complete(Unit)
         kaToCancel?.cancel()
         jobToCancel?.cancel()
         runCatching { wsToClose?.close(1000, "client closing") }
@@ -252,8 +325,24 @@ class SyncPlayClient(
             if (!scope.isActive) break
             attempt += 1
             _wsEvents.tryEmit(SyncPlayWsEvent.Reconnecting(attempt = attempt, reason = failureReason))
-            delay(backoffMs)
-            backoffMs = (backoffMs * 2L).coerceAtMost(MAX_WS_BACKOFF_MS)
+            val wake = CompletableDeferred<Unit>()
+            synchronized(wsLock) {
+                reconnectWakeup = wake
+            }
+            try {
+                val wokeEarly = withTimeoutOrNull(backoffMs) { wake.await() } != null
+                backoffMs = if (wokeEarly) {
+                    INITIAL_WS_BACKOFF_MS
+                } else {
+                    (backoffMs * 2L).coerceAtMost(MAX_WS_BACKOFF_MS)
+                }
+            } finally {
+                synchronized(wsLock) {
+                    if (reconnectWakeup === wake) {
+                        reconnectWakeup = null
+                    }
+                }
+            }
         }
     }
 
@@ -279,7 +368,7 @@ class SyncPlayClient(
 
     // ------------------------------------------------------------------ Jellyfin HTTP endpoints
 
-    suspend fun measureUtcTime(): SyncPlayHttpResult<TimeSyncSample> {
+    override suspend fun measureUtcTime(): SyncPlayHttpResult<TimeSyncSample> {
         val t0 = monoClockMs()
         val res = executeJson(
             method = "GET",
@@ -309,7 +398,7 @@ class SyncPlayClient(
         }
     }
 
-    suspend fun listGroups(): SyncPlayHttpResult<List<JfGroupInfoDto>> =
+    override suspend fun listGroups(): SyncPlayHttpResult<List<JfGroupInfoDto>> =
         executeJson(
             method = "GET",
             path = "/SyncPlay/List",
@@ -317,7 +406,7 @@ class SyncPlayClient(
             responseSerializer = ListSerializer(JfGroupInfoDto.serializer()),
         )
 
-    suspend fun newGroup(groupName: String): SyncPlayHttpResult<JfGroupInfoDto> =
+    override suspend fun newGroup(groupName: String): SyncPlayHttpResult<JfGroupInfoDto> =
         executeJson(
             method = "POST",
             path = "/SyncPlay/New",
@@ -328,7 +417,7 @@ class SyncPlayClient(
             responseSerializer = JfGroupInfoDto.serializer(),
         )
 
-    suspend fun joinGroup(groupId: String): SyncPlayHttpResult<Unit> =
+    override suspend fun joinGroup(groupId: String): SyncPlayHttpResult<Unit> =
         executeEmpty(
             method = "POST",
             path = "/SyncPlay/Join",
@@ -338,10 +427,10 @@ class SyncPlayClient(
             ),
         )
 
-    suspend fun leaveGroup(): SyncPlayHttpResult<Unit> =
+    override suspend fun leaveGroup(): SyncPlayHttpResult<Unit> =
         executeEmpty(method = "POST", path = "/SyncPlay/Leave", requestBodyJson = null)
 
-    suspend fun setNewQueue(
+    override suspend fun setNewQueue(
         itemIds: List<String>,
         playingItemPosition: Int = 0,
         startPositionTicks: Long = 0L,
@@ -359,7 +448,7 @@ class SyncPlayClient(
             ),
         )
 
-    suspend fun reportReady(
+    override suspend fun reportReady(
         whenUtc: String,
         positionTicks: Long,
         isPlaying: Boolean,
@@ -379,7 +468,7 @@ class SyncPlayClient(
             ),
         )
 
-    suspend fun reportBuffering(
+    override suspend fun reportBuffering(
         whenUtc: String,
         positionTicks: Long,
         isPlaying: Boolean,
@@ -399,13 +488,13 @@ class SyncPlayClient(
             ),
         )
 
-    suspend fun pause(): SyncPlayHttpResult<Unit> =
+    override suspend fun pause(): SyncPlayHttpResult<Unit> =
         executeEmpty(method = "POST", path = "/SyncPlay/Pause", requestBodyJson = null)
 
-    suspend fun unpause(): SyncPlayHttpResult<Unit> =
+    override suspend fun unpause(): SyncPlayHttpResult<Unit> =
         executeEmpty(method = "POST", path = "/SyncPlay/Unpause", requestBodyJson = null)
 
-    suspend fun seek(positionTicks: Long): SyncPlayHttpResult<Unit> =
+    override suspend fun seek(positionTicks: Long): SyncPlayHttpResult<Unit> =
         executeEmpty(
             method = "POST",
             path = "/SyncPlay/Seek",
@@ -415,7 +504,7 @@ class SyncPlayClient(
             ),
         )
 
-    suspend fun ping(pingMs: Long): SyncPlayHttpResult<Unit> =
+    override suspend fun ping(pingMs: Long): SyncPlayHttpResult<Unit> =
         executeEmpty(
             method = "POST",
             path = "/SyncPlay/Ping",
@@ -425,14 +514,14 @@ class SyncPlayClient(
             ),
         )
 
-    suspend fun reportSessionPlaying(request: JfSessionPlayingRequest): SyncPlayHttpResult<Unit> =
+    override suspend fun reportSessionPlaying(request: JfSessionPlayingRequest): SyncPlayHttpResult<Unit> =
         executeEmpty(
             method = "POST",
             path = "/Sessions/Playing",
             requestBodyJson = json.encodeToString(JfSessionPlayingRequest.serializer(), request),
         )
 
-    suspend fun reportSessionStopped(request: JfSessionPlayingRequest): SyncPlayHttpResult<Unit> =
+    override suspend fun reportSessionStopped(request: JfSessionPlayingRequest): SyncPlayHttpResult<Unit> =
         executeEmpty(
             method = "POST",
             path = "/Sessions/Playing/Stopped",

@@ -388,6 +388,7 @@ sealed interface SyncPlayPlayerCommand {
 
     data class LocalCatchUpSeek(
         val positionMs: Long,
+        val ensurePlaying: Boolean = false,
     ) : SyncPlayPlayerCommand
 
     data class SetDriftSpeed(

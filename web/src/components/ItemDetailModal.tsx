@@ -35,7 +35,7 @@ import type {
 } from '../types/api';
 import { AuthImage } from './AuthImage';
 import { PosterCard } from './MediaCard';
-import type { WebPlayerTarget } from './WebVideoPlayer';
+import type { WebPlaybackStopSnapshot, WebPlayerTarget } from './WebVideoPlayer';
 
 export interface DetailTarget {
   id: number;
@@ -50,6 +50,7 @@ interface ItemDetailModalProps {
   projector: ProjectorState;
   space: SpaceState;
   canSpace?: boolean;
+  latestStopSnapshot?: WebPlaybackStopSnapshot | null;
   onClose: () => void;
   onNavigateItem: (next: DetailTarget) => void;
   onPlayHere: (playerTarget: WebPlayerTarget) => void;
@@ -61,6 +62,7 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
   projector,
   space,
   canSpace = true,
+  latestStopSnapshot = null,
   onClose,
   onNavigateItem,
   onPlayHere,
@@ -122,12 +124,48 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
   );
 
   useEffect(() => {
-    void loadDetails(false);
+    let cancelled = false;
+    const syncAndLoad = async () => {
+      if (latestStopSnapshot) {
+        // Optimistically reflect exact stop/completion state immediately, then await stop POST before reload
+        const normStopId = latestStopSnapshot.jellyfinItemId.replace(/-/g, '').toLowerCase();
+        setItem((prev) => {
+          if (!prev) return prev;
+          const prevJf = (prev.jellyfinItemId || '').replace(/-/g, '').toLowerCase();
+          const prevResJf = (prev.resumeJellyfinItemId || '').replace(/-/g, '').toLowerCase();
+          const matches =
+            (normStopId && (prevJf === normStopId || prevResJf === normStopId)) ||
+            (latestStopSnapshot.tmdbId != null && latestStopSnapshot.tmdbId === prev.id);
+          if (!matches) return prev;
+          return {
+            ...prev,
+            played: prev.mediaType === 'movie' ? latestStopSnapshot.completed : prev.played,
+            resumePositionTicks: latestStopSnapshot.completed ? 0 : latestStopSnapshot.positionTicks,
+          };
+        });
+        await latestStopSnapshot.syncPromise.catch(() => {});
+        if (!cancelled) {
+          await loadDetails(true);
+        }
+        return;
+      }
+      if (!cancelled) {
+        await loadDetails(false);
+      }
+    };
+    void syncAndLoad();
     void api
       .getSyncPlayGroups()
-      .then((r) => setSyncGroups(r.groups || []))
-      .catch(() => setSyncGroups([]));
-  }, [loadDetails]);
+      .then((r) => {
+        if (!cancelled) setSyncGroups(r.groups || []);
+      })
+      .catch(() => {
+        if (!cancelled) setSyncGroups([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [loadDetails, latestStopSnapshot]);
 
   useEffect(() => {
     if (target.mediaType !== 'tv' || !item || selectedSeason < 0) return;

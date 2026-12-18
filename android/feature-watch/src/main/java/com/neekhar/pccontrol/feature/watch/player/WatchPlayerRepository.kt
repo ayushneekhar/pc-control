@@ -11,15 +11,33 @@ import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlaySessionBootstrapRequ
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlaySessionBootstrapResponse
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.decodeFromString
 import okhttp3.OkHttpClient
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+
+data class WatchPlaybackStopSnapshot(
+    val jellyfinItemId: String,
+    val tmdbId: Int? = null,
+    val mediaType: String = "movie",
+    val seasonNumber: Int? = null,
+    val episodeNumber: Int? = null,
+    val positionTicks: Long = 0L,
+    val runtimeTicks: Long = 0L,
+    val completed: Boolean = false,
+    val updatedAtMs: Long = System.currentTimeMillis(),
+    val syncJob: Job? = null,
+)
 
 class WatchPlayerRepository(
     private val api: PcApiClient,
@@ -34,10 +52,124 @@ class WatchPlayerRepository(
     private val playbackCache = ConcurrentHashMap<String, CachedPlaybackInfo>()
     private val inFlightPrefetches =
         ConcurrentHashMap<String, CompletableDeferred<ApiResult<WatchPlaybackInfoResponse>>>()
+    private val playbackStopLock = Any()
+    private val recentPlaybackStops = LinkedHashMap<String, WatchPlaybackStopSnapshot>()
+    private val _playbackStops = MutableSharedFlow<WatchPlaybackStopSnapshot>(extraBufferCapacity = 16)
+    val playbackStops: SharedFlow<WatchPlaybackStopSnapshot> = _playbackStops.asSharedFlow()
 
     companion object {
         const val PLAYBACK_INFO_CACHE_TTL_MS = 60_000L
         private const val MAX_CACHE_ENTRIES = 24
+        private const val STOP_SNAPSHOT_TTL_MS = 120_000L
+        private const val MAX_STOP_SNAPSHOTS = 16
+    }
+
+    private fun normalizeItemId(raw: String?): String =
+        raw?.trim()?.replace("-", "")?.lowercase(Locale.US).orEmpty()
+
+    private fun mediaTypeMatches(snapshotType: String, queryType: String?): Boolean {
+        val q = queryType?.trim()?.lowercase(Locale.US).orEmpty()
+        if (q.isEmpty()) return true
+        val s = snapshotType.trim().lowercase(Locale.US)
+        if (q == "tv") return s == "tv" || s == "episode"
+        return s == q
+    }
+
+    /**
+     * Records a local playback stop/completion immediately (before the HTTP call finishes) so
+     * Details/Home screens can update optimistically on frame 1 and await [WatchPlaybackStopSnapshot.syncJob]
+     * before fetching fresh Jellyfin metadata.
+     */
+    fun recordPlaybackStop(snapshot: WatchPlaybackStopSnapshot) {
+        clearPlaybackCache()
+        val normId = normalizeItemId(snapshot.jellyfinItemId)
+        if (normId.isNotEmpty()) {
+            val now = clockMs()
+            val stamped = if (snapshot.updatedAtMs > 0L) snapshot else snapshot.copy(updatedAtMs = now)
+            synchronized(playbackStopLock) {
+                recentPlaybackStops.remove(normId)
+                recentPlaybackStops[normId] = stamped
+                val iter = recentPlaybackStops.entries.iterator()
+                while (iter.hasNext()) {
+                    val entry = iter.next()
+                    val age = now - entry.value.updatedAtMs
+                    if (age < 0L || age > STOP_SNAPSHOT_TTL_MS) {
+                        iter.remove()
+                    }
+                }
+                while (recentPlaybackStops.size > MAX_STOP_SNAPSHOTS) {
+                    val oldestKey = recentPlaybackStops.entries.firstOrNull()?.key ?: break
+                    recentPlaybackStops.remove(oldestKey)
+                }
+            }
+            _playbackStops.tryEmit(stamped)
+        }
+    }
+
+    fun findRecentStop(
+        jellyfinItemId: String? = null,
+        tmdbId: Int? = null,
+        mediaType: String? = null,
+        maxAgeMs: Long = STOP_SNAPSHOT_TTL_MS,
+    ): WatchPlaybackStopSnapshot? {
+        val now = clockMs()
+        val normId = normalizeItemId(jellyfinItemId)
+        synchronized(playbackStopLock) {
+            if (normId.isNotEmpty()) {
+                val direct = recentPlaybackStops[normId]
+                if (direct != null && (now - direct.updatedAtMs) in 0L..maxAgeMs) {
+                    return direct
+                }
+            }
+            if (tmdbId != null && tmdbId > 0) {
+                return recentPlaybackStops.values
+                    .filter { snap ->
+                        snap.tmdbId == tmdbId &&
+                            mediaTypeMatches(snap.mediaType, mediaType) &&
+                            (now - snap.updatedAtMs) in 0L..maxAgeMs
+                    }
+                    .maxByOrNull { it.updatedAtMs }
+            }
+            return null
+        }
+    }
+
+    fun latestRecentStop(maxAgeMs: Long = 30_000L): WatchPlaybackStopSnapshot? {
+        val now = clockMs()
+        synchronized(playbackStopLock) {
+            return recentPlaybackStops.values
+                .filter { (now - it.updatedAtMs) in 0L..maxAgeMs }
+                .maxByOrNull { it.updatedAtMs }
+        }
+    }
+
+    suspend fun awaitPendingStopSync(
+        jellyfinItemId: String? = null,
+        tmdbId: Int? = null,
+        mediaType: String? = null,
+        timeoutMs: Long = 6_000L,
+    ) {
+        val normId = normalizeItemId(jellyfinItemId)
+        val jobs: List<Job> = synchronized(playbackStopLock) {
+            recentPlaybackStops.values
+                .filter { snap ->
+                    val job = snap.syncJob ?: return@filter false
+                    if (!job.isActive) return@filter false
+                    when {
+                        normId.isNotEmpty() -> normalizeItemId(snap.jellyfinItemId) == normId ||
+                            (tmdbId != null && tmdbId > 0 && snap.tmdbId == tmdbId && mediaTypeMatches(snap.mediaType, mediaType))
+                        tmdbId != null && tmdbId > 0 -> snap.tmdbId == tmdbId && mediaTypeMatches(snap.mediaType, mediaType)
+                        else -> true
+                    }
+                }
+                .mapNotNull { it.syncJob }
+        }
+        if (jobs.isEmpty()) return
+        withTimeoutOrNull(timeoutMs) {
+            for (job in jobs) {
+                job.join()
+            }
+        }
     }
 
     internal fun cacheKey(

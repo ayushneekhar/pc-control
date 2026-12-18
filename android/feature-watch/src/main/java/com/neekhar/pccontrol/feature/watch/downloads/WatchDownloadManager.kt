@@ -25,6 +25,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import okhttp3.Call
 import okhttp3.OkHttpClient
@@ -44,6 +46,7 @@ private data class SyncProgressBody(
     val positionTicks: Long,
     val runtimeTicks: Long,
     val event: String = "stop",
+    val completed: Boolean? = null,
     val isPaused: Boolean = false,
 )
 
@@ -440,12 +443,14 @@ class WatchDownloadManager(
         jellyfinItemId: String,
         positionTicks: Long,
         runtimeTicks: Long,
+        ended: Boolean = false,
     ) {
         store.updateResumePosition(
             jellyfinItemId = jellyfinItemId,
             positionTicks = positionTicks,
             runtimeTicks = runtimeTicks,
             markDirty = true,
+            ended = ended,
             persist = false,
         )
         syncScope.launch {
@@ -453,17 +458,21 @@ class WatchDownloadManager(
         }
     }
 
-    suspend fun syncDirtyResumePositions() {
+    private val resumeSyncMutex = Mutex()
+
+    suspend fun syncDirtyResumePositions(onlyItemId: String? = null): Boolean = resumeSyncMutex.withLock {
         initJob.join()
         val dirty = store.dirtyResumeItems()
-        if (dirty.isEmpty()) return
+        var success = true
         for (item in dirty) {
+            if (onlyItemId != null && onlyItemId != item.jellyfinItemId) continue
             val res = api.postJson<SyncProgressBody, Unit>(
                 pathOrUrl = "/pc/api/watch/progress",
                 body = SyncProgressBody(
                     jellyfinItemId = item.jellyfinItemId,
                     mediaSourceId = item.mediaSourceId.ifBlank { item.jellyfinItemId },
                     positionTicks = item.resumePositionTicks,
+                    completed = item.playbackEnded,
                     runtimeTicks = item.runtimeTicks,
                     event = "stop",
                     isPaused = false,
@@ -471,9 +480,12 @@ class WatchDownloadManager(
                 timeoutMs = 8_000L,
             )
             if (res is ApiResult.Success) {
-                store.markResumeSynced(item.jellyfinItemId)
+                store.markResumeSynced(item.jellyfinItemId, item)
+            } else {
+                success = false
             }
         }
+        success
     }
 
     /**

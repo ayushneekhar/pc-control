@@ -198,6 +198,7 @@ import com.neekhar.pccontrol.feature.tvremote.TvMediaControlController
 import com.neekhar.pccontrol.feature.tvremote.TvRemoteViewModel
 import com.neekhar.pccontrol.feature.tvremote.rememberSmartCastController
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayChipTone
+import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayConnectionStatus
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayGroupState
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayHelpers
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayPlayerCommand
@@ -440,7 +441,11 @@ fun WatchPlayerScreen(
         onDispose {
             scheduledUnpauseJob?.cancel()
             val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
-            viewModel.reportStopSync(explicitPositionMs = pos.takeIf { it > 0L })
+            val ended = exoPlayer.playbackState == Player.STATE_ENDED || latestState.isEnded
+            viewModel.reportStopSync(
+                explicitPositionMs = pos.takeIf { it > 0L },
+                completed = ended,
+            )
             exoPlayer.removeListener(listener)
             exoPlayer.release()
         }
@@ -451,8 +456,14 @@ fun WatchPlayerScreen(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP && !latestInPip) {
                 val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                val ended = exoPlayer.playbackState == Player.STATE_ENDED || latestState.isEnded
                 exoPlayer.pause()
-                viewModel.reportStopSync(explicitPositionMs = pos.takeIf { it > 0L })
+                viewModel.reportStopSync(
+                    explicitPositionMs = pos.takeIf { it > 0L },
+                    completed = ended,
+                )
+            } else if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.onSyncPlayConnectivityCheck()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -575,6 +586,13 @@ fun WatchPlayerScreen(
                 is SyncPlayPlayerCommand.LocalCatchUpSeek -> {
                     val safe = cmd.positionMs.coerceAtLeast(0L)
                     exoPlayer.seekTo(safe)
+                    if (cmd.ensurePlaying && !exoPlayer.isPlaying) {
+                        exoPlayer.play()
+                    }
+                    viewModel.onSyncPlaySeekApplied(
+                        isReady = exoPlayer.playbackState == Player.STATE_READY,
+                        positionMs = safe,
+                    )
                 }
                 is SyncPlayPlayerCommand.SetDriftSpeed -> {
                     exoPlayer.playbackParameters = PlaybackParameters(cmd.speed, 1.0f)
@@ -597,7 +615,7 @@ fun WatchPlayerScreen(
         )
     }
 
-    // Handle TV handoff exit & sleep timer pause events
+    // Handle TV handoff exit, sleep timer pause, and auto-close on completion events
     LaunchedEffect(viewModel) {
         viewModel.events.collect { ev ->
             when (ev) {
@@ -608,6 +626,12 @@ fun WatchPlayerScreen(
                 is WatchPlayerEvent.SleepTimerPause -> {
                     scheduledUnpauseJob?.cancel()
                     exoPlayer.pause()
+                }
+                is WatchPlayerEvent.PlaybackCompleted -> {
+                    scheduledUnpauseJob?.cancel()
+                    exoPlayer.pause()
+                    viewModel.leaveSyncPlayGroup(showToast = false)
+                    latestOnBack()
                 }
             }
         }
@@ -746,17 +770,26 @@ fun WatchPlayerScreen(
         }
     }
 
+    val exitPlayer: (leaveSyncPlay: Boolean) -> Unit = { leaveSyncPlay ->
+        scheduledUnpauseJob?.cancel()
+        val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+        val ended = exoPlayer.playbackState == Player.STATE_ENDED || latestState.isEnded
+        exoPlayer.pause()
+        if (leaveSyncPlay) {
+            viewModel.leaveSyncPlayGroup(showToast = false)
+        }
+        viewModel.reportStopSync(
+            explicitPositionMs = pos.takeIf { it > 0L },
+            completed = ended,
+        )
+        latestOnBack()
+    }
+
     BackHandler {
         when {
             state.activeSheet != WatchPlayerSheet.NONE -> viewModel.closeSheet()
             state.isLocked -> viewModel.toggleLock()
-            else -> {
-                scheduledUnpauseJob?.cancel()
-                exoPlayer.pause()
-                viewModel.leaveSyncPlayGroup(showToast = false)
-                viewModel.reportStopSync()
-                latestOnBack()
-            }
+            else -> exitPlayer(true)
         }
     }
 
@@ -1336,10 +1369,7 @@ fun WatchPlayerScreen(
                     tailscaleRequired = state.tailscaleRequired,
                     message = state.error!!,
                     onRetry = viewModel::retry,
-                    onBack = {
-                        viewModel.reportStopSync()
-                        onBack()
-                    },
+                    onBack = { exitPlayer(true) },
                 )
             }
         }
@@ -1519,13 +1549,7 @@ fun WatchPlayerScreen(
                         PlayerIconCircle(
                             icon = Icons.AutoMirrored.Rounded.ArrowBack,
                             contentDescription = "Back",
-                            onClick = {
-                                scheduledUnpauseJob?.cancel()
-                                exoPlayer.pause()
-                                viewModel.leaveSyncPlayGroup(showToast = false)
-                                viewModel.reportStopSync()
-                                onBack()
-                            },
+                            onClick = { exitPlayer(true) },
                         )
                         Column(
                             modifier = Modifier.weight(1f),
@@ -4795,7 +4819,14 @@ private fun SyncPlaySheetContent(
                         add("Offline copy")
                     }
                 }
-                if (telemetryParts.isNotEmpty()) {
+                if (syncPlayState.connectionStatus == SyncPlayConnectionStatus.RECONNECTING) {
+                    Text(
+                        text = "Connection dropped — automatically rejoining…",
+                        color = DarkPcColors.warn,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                } else if (telemetryParts.isNotEmpty()) {
                     Text(
                         text = telemetryParts.joinToString(" · "),
                         color = DarkPcColors.textDim,

@@ -1,5 +1,7 @@
 package com.neekhar.pccontrol.feature.seerr
 
+import com.neekhar.pccontrol.feature.watch.downloads.OfflineDownloadStatus
+import com.neekhar.pccontrol.feature.watch.downloads.OfflineWatchItem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -300,5 +302,38 @@ class SeerrHelpersTest {
             SeerrHelpers.heroKenBurnsRemainingMs(SeerrHelpers.HERO_KEN_BURNS_MAX_SCALE, reducedMotion = false),
         )
         assertEquals(0, SeerrHelpers.heroKenBurnsRemainingMs(Float.NaN, reducedMotion = false))
+    }
+
+    @Test
+    fun effectiveResumeTicks_prefersDirtyLocalProgressAndClearsWatchedItems() {
+        val thirtyMin = 1_800L * 10_000_000L
+        val tenMin = 600L * 10_000_000L
+        val fullRuntime = 3_600L * 10_000_000L
+
+        // Online played movie clears stale resume ticks
+        assertEquals(0L, SeerrHelpers.effectiveResumeTicks(thirtyMin, serverPlayed = true, offlineItem = null))
+        assertEquals(thirtyMin, SeerrHelpers.effectiveResumeTicks(thirtyMin, serverPlayed = false, offlineItem = null))
+
+        // Offline completed movie that just ended locally clears resume immediately
+        val endedOffline = OfflineWatchItem(
+            jellyfinItemId = "m1",
+            status = OfflineDownloadStatus.COMPLETED,
+            runtimeTicks = fullRuntime,
+            resumePositionTicks = fullRuntime,
+            resumeDirty = true,
+            playbackEnded = true,
+        )
+        assertEquals(0L, SeerrHelpers.effectiveResumeTicks(thirtyMin, serverPlayed = false, offlineItem = endedOffline))
+
+        // Offline movie rewound locally (10m < stale server 30m) uses authoritative local 10m
+        val rewoundOffline = OfflineWatchItem(
+            jellyfinItemId = "m1",
+            status = OfflineDownloadStatus.COMPLETED,
+            runtimeTicks = fullRuntime,
+            resumePositionTicks = tenMin,
+            resumeDirty = true,
+            playbackEnded = false,
+        )
+        assertEquals(tenMin, SeerrHelpers.effectiveResumeTicks(thirtyMin, serverPlayed = false, offlineItem = rewoundOffline))
     }
 }

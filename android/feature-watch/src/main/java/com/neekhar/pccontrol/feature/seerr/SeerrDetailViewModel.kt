@@ -12,6 +12,7 @@ import com.neekhar.pccontrol.feature.space.TransferJob
 import com.neekhar.pccontrol.feature.watch.downloads.OfflineWatchItem
 import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadEnqueueResult
 import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadManager
+import com.neekhar.pccontrol.feature.watch.player.WatchPlaybackStopSnapshot
 import com.neekhar.pccontrol.feature.watch.player.WatchPlayerRepository
 import com.neekhar.pccontrol.feature.watch.player.WatchRemoteSubtitle
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayHelpers
@@ -149,6 +150,7 @@ class SeerrDetailViewModel(
     val openTvRemoteEvents: SharedFlow<Unit> = _openTvRemoteEvents.asSharedFlow()
 
     private var loadJob: Job? = null
+    private var refreshQuietlyJob: Job? = null
     private var episodesJob: Job? = null
     private var collectionJob: Job? = null
     private var playOnTvClearJob: Job? = null
@@ -256,6 +258,16 @@ class SeerrDetailViewModel(
             viewModelScope.launch {
                 tm.activeTransport.collect {
                     _uiState.update { st -> st.copy(isTailscaleActive = isTailscaleActive()) }
+                }
+            }
+        }
+        watchPlayerRepository?.let { repo ->
+            viewModelScope.launch {
+                repo.playbackStops.collect { stop ->
+                    if (matchesPlaybackStop(stop)) {
+                        applyOptimisticPlaybackStop(stop)
+                        refreshQuietlyAfterStop(stop)
+                    }
                 }
             }
         }
@@ -663,10 +675,129 @@ class SeerrDetailViewModel(
         }
     }
 
+    private fun normalizeJfId(raw: String?): String =
+        raw?.trim()?.replace("-", "")?.lowercase().orEmpty()
+
+    private fun matchesPlaybackStop(stop: WatchPlaybackStopSnapshot): Boolean {
+        val st = _uiState.value
+        val curItem = st.item
+        val stopJf = normalizeJfId(stop.jellyfinItemId)
+        if (stopJf.isNotEmpty()) {
+            if (normalizeJfId(curItem?.jellyfinItemId) == stopJf) return true
+            if (normalizeJfId(curItem?.resumeJellyfinItemId) == stopJf) return true
+            if (st.episodesBySeason.values.any { resp ->
+                    resp.episodes.any { ep -> normalizeJfId(ep.jellyfinItemId) == stopJf }
+                }
+            ) {
+                return true
+            }
+        }
+        if (stop.tmdbId != null && stop.tmdbId > 0 && stop.tmdbId == st.tmdbId) {
+            val stopType = stop.mediaType.trim().lowercase()
+            return if (normalizedType == "tv") {
+                stopType == "tv" || stopType == "episode"
+            } else {
+                stopType == "movie"
+            }
+        }
+        return false
+    }
+
+    private fun applyOptimisticPlaybackStop(stop: WatchPlaybackStopSnapshot) {
+        val stopJf = normalizeJfId(stop.jellyfinItemId)
+        val nextPosTicks = if (stop.completed) 0L else stop.positionTicks.coerceAtLeast(0L)
+        val nextPct = if (stop.completed) {
+            0.0
+        } else if (stop.runtimeTicks > 0L && nextPosTicks > 0L) {
+            ((nextPosTicks.toDouble() / stop.runtimeTicks.toDouble()) * 100.0).coerceIn(0.0, 100.0)
+        } else {
+            0.0
+        }
+        _uiState.update { st ->
+            val curItem = st.item
+            val updatedItem = if (curItem != null) {
+                if (!st.isTv) {
+                    curItem.copy(
+                        played = stop.completed,
+                        resumePositionTicks = nextPosTicks,
+                        resumeRuntimeTicks = stop.runtimeTicks.takeIf { it > 0L } ?: curItem.resumeRuntimeTicks,
+                    )
+                } else if (stopJf.isNotEmpty() && normalizeJfId(curItem.resumeJellyfinItemId) == stopJf) {
+                    curItem.copy(
+                        resumePositionTicks = nextPosTicks,
+                        resumeRuntimeTicks = stop.runtimeTicks.takeIf { it > 0L } ?: curItem.resumeRuntimeTicks,
+                    )
+                } else {
+                    curItem
+                }
+            } else {
+                null
+            }
+
+            val updatedSeasons = if (st.isTv && stopJf.isNotEmpty() && st.episodesBySeason.isNotEmpty()) {
+                st.episodesBySeason.mapValues { (_, resp) ->
+                    var changed = false
+                    val mapped = resp.episodes.map { ep ->
+                        if (normalizeJfId(ep.jellyfinItemId) == stopJf) {
+                            changed = true
+                            ep.copy(
+                                played = stop.completed,
+                                positionTicks = nextPosTicks,
+                                progressPct = nextPct,
+                            )
+                        } else {
+                            ep
+                        }
+                    }
+                    if (changed) resp.copy(episodes = mapped) else resp
+                }
+            } else {
+                st.episodesBySeason
+            }
+
+            st.copy(
+                item = updatedItem,
+                episodesBySeason = updatedSeasons,
+            )
+        }
+    }
+
+    private fun refreshQuietlyAfterStop(stop: WatchPlaybackStopSnapshot) {
+        val id = _uiState.value.tmdbId
+        if (id <= 0) return
+        refreshQuietlyJob?.cancel()
+        refreshQuietlyJob = viewModelScope.launch {
+            stop.syncJob?.join()
+            watchPlayerRepository?.awaitPendingStopSync(
+                jellyfinItemId = stop.jellyfinItemId,
+                tmdbId = id,
+                mediaType = normalizedType,
+            )
+            fetchAllInternal(id, forceEpisodes = true)
+        }
+    }
+
     fun refreshQuietly() {
         val id = _uiState.value.tmdbId
         if (id <= 0) return
-        viewModelScope.launch {
+        val curItem = _uiState.value.item
+        val recentStop = watchPlayerRepository?.findRecentStop(
+            jellyfinItemId = curItem?.resumeJellyfinItemId?.takeIf { it.isNotBlank() } ?: curItem?.jellyfinItemId,
+            tmdbId = id,
+            mediaType = normalizedType,
+        )
+        if (recentStop != null) {
+            applyOptimisticPlaybackStop(recentStop)
+        }
+        refreshQuietlyJob?.cancel()
+        refreshQuietlyJob = viewModelScope.launch {
+            watchPlayerRepository?.awaitPendingStopSync(
+                jellyfinItemId = recentStop?.jellyfinItemId
+                    ?: curItem?.resumeJellyfinItemId?.takeIf { it.isNotBlank() }
+                    ?: curItem?.jellyfinItemId,
+                tmdbId = id,
+                mediaType = normalizedType,
+            )
             fetchAllInternal(id, forceEpisodes = true)
         }
     }

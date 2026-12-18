@@ -11,6 +11,7 @@ import com.neekhar.pccontrol.feature.watch.downloads.OfflineWatchItem
 import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadEnqueueResult
 import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadManager
 import com.neekhar.pccontrol.feature.watch.downloads.WatchOfflineHelpers
+import com.neekhar.pccontrol.feature.watch.player.WatchPlayerRepository
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayOpenGroup
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
@@ -112,6 +113,7 @@ class SeerrViewModel(
     private val downloadManager: WatchDownloadManager? = null,
     private val transportManager: ApiTransportManager? = null,
     private val prefs: AppPrefs? = null,
+    private val watchPlayerRepository: WatchPlayerRepository? = null,
 ) : ViewModel() {
 
     companion object {
@@ -377,7 +379,14 @@ class SeerrViewModel(
                 )
             }
         }
-        if (homeJob?.isActive != true) {
+        val hasRecentStop = watchPlayerRepository?.latestRecentStop(maxAgeMs = 30_000L) != null
+        if (hasRecentStop) {
+            homeJob?.cancel()
+            homeJob = viewModelScope.launch {
+                watchPlayerRepository?.awaitPendingStopSync()
+                fetchWatchHomeInternal(forceRefresh = true)
+            }
+        } else if (homeJob?.isActive != true) {
             loadWatchHome(forceRefresh = false)
         }
         if (requestsJob?.isActive != true) {

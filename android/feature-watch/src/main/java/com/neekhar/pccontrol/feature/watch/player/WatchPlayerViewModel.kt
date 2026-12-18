@@ -155,6 +155,7 @@ data class WatchPlayerUiState(
 sealed interface WatchPlayerEvent {
     data object HandedOffToTv : WatchPlayerEvent
     data object SleepTimerPause : WatchPlayerEvent
+    data object PlaybackCompleted : WatchPlayerEvent
 }
 
 class WatchPlayerViewModel(
@@ -239,6 +240,10 @@ class WatchPlayerViewModel(
     private var hasPlaybackStartedOrSeeked = false
     private var lastStopReportedPosMs: Long = -1L
     private var lastStopReportedItemId: String = ""
+    private var lastStopReportedCompleted: Boolean = false
+    private var currentTmdbId: Int? = initialTmdbId
+    private var currentSeasonNumber: Int? = initialSeason
+    private var currentEpisodeNumber: Int? = initialEpisode
 
     companion object {
         // Application-lifetime scope so Back/onCleared NEVER cancels final progress/stop POSTs
@@ -270,6 +275,13 @@ class WatchPlayerViewModel(
                         overrideStartPositionMs = cmd.startPositionMs,
                         autoPlayOnLoad = cmd.autoPlay,
                     )
+                }
+            }
+        }
+        viewModelScope.launch {
+            transportManager.activeTransport.collect { transport ->
+                if (transport == ApiTransport.TAILSCALE) {
+                    syncPlayManager.onNetworkAvailable()
                 }
             }
         }
@@ -334,6 +346,10 @@ class WatchPlayerViewModel(
         hasPlaybackStartedOrSeeked = false
         lastStopReportedPosMs = -1L
         lastStopReportedItemId = ""
+        lastStopReportedCompleted = false
+        if (tmdbId != null && tmdbId > 0) currentTmdbId = tmdbId
+        if (season != null) currentSeasonNumber = season
+        if (episode != null) currentEpisodeNumber = episode
 
         loadJob = viewModelScope.launch {
             _uiState.update {
@@ -466,8 +482,11 @@ class WatchPlayerViewModel(
         val subs = WatchPlayerHelpers.mergeOfflineSubtitles(sidecars, emptyList())
         val defaultSub = subs.firstOrNull { it.isDefault }?.id
         val startMs = overrideStartPositionMs?.coerceAtLeast(0L)
-            ?: WatchPlayerHelpers.ticksToMs(item.resumePositionTicks)
+            ?: WatchPlayerHelpers.ticksToMs(item.playableResumeTicks)
         val runtimeMs = WatchPlayerHelpers.ticksToMs(item.runtimeTicks)
+        if (item.tmdbId > 0) currentTmdbId = item.tmdbId
+        if (item.seasonNumber != null) currentSeasonNumber = item.seasonNumber
+        if (item.episodeNumber != null) currentEpisodeNumber = item.episodeNumber
         pendingInitialSeekMs = startMs
         hasPlaybackStartedOrSeeked = false
         syncPlayManager.updateLoadedItem(item.jellyfinItemId, item.mediaSourceId)
@@ -788,6 +807,7 @@ class WatchPlayerViewModel(
         hasPlaybackStartedOrSeeked = true
         pendingInitialSeekMs = 0L
         lastStopReportedPosMs = -1L
+        lastStopReportedCompleted = false
         latestPositionMs = safePos
         _playbackTick.value = _playbackTick.value.copy(positionMs = safePos)
         val cur = _uiState.value
@@ -830,8 +850,9 @@ class WatchPlayerViewModel(
             rawPos
         }
 
-        if (isPlaying) {
+        if (isPlaying && !isEnded) {
             lastStopReportedPosMs = -1L
+            lastStopReportedCompleted = false
         }
 
         val effectiveBuf = bufferedMs.coerceAtLeast(effectivePos)
@@ -892,10 +913,13 @@ class WatchPlayerViewModel(
             }
         }
 
-        // Trigger Next Episode countdown (or Sleep Timer End-of-Episode pause) when ended
+        // Trigger Next Episode countdown, Sleep Timer pause, or auto-close on end
         if (isEnded && !prev.isEnded) {
             hasPlaybackStartedOrSeeked = true
-            persistCurrentPosition(event = "stop", isPaused = false)
+            val completedPosMs = safeDur.takeIf { it > 0L }
+                ?: updated.runtimeMs.takeIf { it > 0L }
+                ?: effectivePos
+            reportStopSync(explicitPositionMs = completedPosMs, completed = true)
             if (prev.sleepTimerPreset == SleepTimerPreset.END_OF_EPISODE) {
                 sleepTimerJob?.cancel()
                 _uiState.update {
@@ -909,6 +933,8 @@ class WatchPlayerViewModel(
                 _events.tryEmit(WatchPlayerEvent.SleepTimerPause)
             } else if (prev.nextEpisode != null && !prev.nextEpisodeDismissed) {
                 startNextEpisodeCountdown()
+            } else {
+                _events.tryEmit(WatchPlayerEvent.PlaybackCompleted)
             }
         }
     }
@@ -1930,6 +1956,10 @@ class WatchPlayerViewModel(
         syncPlayManager.leaveGroup(disconnectSocket = true, showLeaveToast = showToast)
     }
 
+    fun onSyncPlayConnectivityCheck() {
+        syncPlayManager.onNetworkAvailable()
+    }
+
     fun requestSyncPlayTogglePlayPause() {
         syncPlayManager.requestTogglePlayPause()
     }
@@ -2033,33 +2063,49 @@ class WatchPlayerViewModel(
         showToast(message)
     }
 
-    fun reportStopSync(explicitPositionMs: Long? = null) {
+    fun reportStopSync(explicitPositionMs: Long? = null, completed: Boolean = false) {
         val st = _uiState.value
-        val posMs = if (explicitPositionMs != null && explicitPositionMs > 0L) {
+        val effectiveCompleted = completed || st.isEnded
+        val rawPosMs = if (explicitPositionMs != null && explicitPositionMs > 0L) {
             hasPlaybackStartedOrSeeked = true
             latestPositionMs = explicitPositionMs
             explicitPositionMs
         } else {
             latestPositionMs
         }
-        if (!canPersistPosition(st, posMs)) return
+        val durMs = st.durationMs.takeIf { it > 0L } ?: st.runtimeMs
+        val posMs = if (effectiveCompleted && durMs > 0L) durMs else rawPosMs
+        if (st.jellyfinItemId.isBlank()) return
+        if (!effectiveCompleted && !canPersistPosition(st, posMs)) return
+        // Never allow ON_STOP/onDispose/onCleared to overwrite an already-flushed STATE_ENDED completion
+        if (lastStopReportedItemId == st.jellyfinItemId && lastStopReportedCompleted && !effectiveCompleted) {
+            return
+        }
         // Dedupe back-to-back stop reports for the same item & position (e.g. ON_STOP -> onDispose -> onCleared)
         if (lastStopReportedItemId == st.jellyfinItemId &&
+            lastStopReportedCompleted == effectiveCompleted &&
             lastStopReportedPosMs >= 0L &&
-            kotlin.math.abs(posMs - lastStopReportedPosMs) < 1_000L
+            (effectiveCompleted || kotlin.math.abs(posMs - lastStopReportedPosMs) < 1_000L)
         ) {
             return
         }
         lastStopReportedItemId = st.jellyfinItemId
         lastStopReportedPosMs = posMs
-        persistSnapshot(st, positionMs = posMs, event = "stop", isPaused = false)
+        lastStopReportedCompleted = effectiveCompleted
+        persistSnapshot(
+            st = st,
+            positionMs = posMs,
+            event = "stop",
+            isPaused = false,
+            completed = effectiveCompleted,
+        )
     }
 
-    private fun persistCurrentPosition(event: String, isPaused: Boolean) {
+    private fun persistCurrentPosition(event: String, isPaused: Boolean, completed: Boolean = false) {
         val st = _uiState.value
         val posMs = latestPositionMs
-        if (!canPersistPosition(st, posMs)) return
-        persistSnapshot(st, positionMs = posMs, event = event, isPaused = isPaused)
+        if (!completed && !canPersistPosition(st, posMs)) return
+        persistSnapshot(st, positionMs = posMs, event = event, isPaused = isPaused, completed = completed)
     }
 
     private fun persistSnapshot(
@@ -2067,28 +2113,54 @@ class WatchPlayerViewModel(
         positionMs: Long,
         event: String,
         isPaused: Boolean,
+        completed: Boolean = false,
     ) {
-        val posTicks = WatchPlayerHelpers.msToTicks(positionMs)
-        val runTicks = WatchPlayerHelpers.msToTicks(st.durationMs.takeIf { it > 0L } ?: st.runtimeMs)
+        val durMs = st.durationMs.takeIf { it > 0L } ?: st.runtimeMs
+        val effectivePosMs = if (completed && durMs > 0L) durMs else positionMs.coerceAtLeast(0L)
+        val posTicks = WatchPlayerHelpers.msToTicks(effectivePosMs)
+        val runTicks = WatchPlayerHelpers.msToTicks(durMs)
 
-        if (st.isOffline) {
+        val syncJob = if (st.isOffline) {
             downloadManager.updateOfflineResume(
                 jellyfinItemId = st.jellyfinItemId,
                 positionTicks = posTicks,
                 runtimeTicks = runTicks,
+                ended = completed,
             )
             // Best-effort sync to Jellyfin in NonCancellable application scope
             progressScope.launch {
                 withContext(NonCancellable) {
-                    downloadManager.syncDirtyResumePositions()
+                    downloadManager.syncDirtyResumePositions(onlyItemId = st.jellyfinItemId)
                 }
             }
         } else {
             progressScope.launch {
                 withContext(NonCancellable) {
-                    sendOnlineProgressSnapshot(st, positionMs = positionMs, event = event, isPaused = isPaused)
+                    sendOnlineProgressSnapshot(
+                        st = st,
+                        positionMs = effectivePosMs,
+                        event = event,
+                        isPaused = isPaused,
+                        completed = completed,
+                    )
                 }
             }
+        }
+
+        if (event == "stop" && st.jellyfinItemId.isNotBlank()) {
+            playerRepo.recordPlaybackStop(
+                WatchPlaybackStopSnapshot(
+                    jellyfinItemId = st.jellyfinItemId,
+                    tmdbId = currentTmdbId,
+                    mediaType = st.mediaType,
+                    seasonNumber = currentSeasonNumber,
+                    episodeNumber = currentEpisodeNumber,
+                    positionTicks = if (completed) 0L else posTicks,
+                    runtimeTicks = runTicks,
+                    completed = completed,
+                    syncJob = syncJob,
+                ),
+            )
         }
     }
 
@@ -2097,6 +2169,7 @@ class WatchPlayerViewModel(
         positionMs: Long,
         event: String,
         isPaused: Boolean,
+        completed: Boolean = false,
     ) {
         if (st.jellyfinItemId.isBlank() || st.isOffline) return
         playerRepo.reportProgress(
@@ -2107,6 +2180,7 @@ class WatchPlayerViewModel(
                 positionTicks = WatchPlayerHelpers.msToTicks(positionMs),
                 runtimeTicks = WatchPlayerHelpers.msToTicks(st.durationMs.takeIf { it > 0L } ?: st.runtimeMs),
                 event = event,
+                completed = completed,
                 isPaused = isPaused,
             ),
         )

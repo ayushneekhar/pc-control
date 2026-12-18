@@ -92,16 +92,18 @@ class WatchOfflineStore(
         positionTicks: Long,
         runtimeTicks: Long? = null,
         markDirty: Boolean = true,
+        ended: Boolean? = null,
         persist: Boolean = true,
     ): OfflineWatchItem? = update(jellyfinItemId, persist = persist) { cur ->
         val safePos = positionTicks.coerceAtLeast(0L)
         val effRuntime = (runtimeTicks ?: cur.runtimeTicks).coerceAtLeast(0L)
-        val nowWatched = effRuntime > 0L && safePos >= (effRuntime * 9L) / 10L
+        val nowWatched = ended ?: (effRuntime > 0L && safePos >= (effRuntime * 9L) / 10L)
         cur.copy(
             resumePositionTicks = safePos,
             runtimeTicks = if (effRuntime > 0L) effRuntime else cur.runtimeTicks,
             resumeDirty = markDirty,
-            watchedAtMs = if (nowWatched) (cur.watchedAtMs ?: System.currentTimeMillis()) else cur.watchedAtMs,
+            playbackEnded = ended,
+            watchedAtMs = if (nowWatched) (cur.watchedAtMs ?: System.currentTimeMillis()) else null,
         )
     }
 
@@ -150,8 +152,12 @@ class WatchOfflineStore(
         }
     }
 
-    fun markResumeSynced(jellyfinItemId: String) {
+    fun markResumeSynced(jellyfinItemId: String, sent: OfflineWatchItem? = null) {
         update(jellyfinItemId, persist = true) { cur ->
+            // A stop/seek may have replaced this snapshot during the HTTP call.
+            if (sent != null && (cur.resumePositionTicks != sent.resumePositionTicks ||
+                    cur.playbackEnded != sent.playbackEnded || cur.runtimeTicks != sent.runtimeTicks)
+            ) return@update cur
             if (cur.resumeDirty) cur.copy(resumeDirty = false) else cur
         }
     }

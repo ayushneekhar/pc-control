@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Briefcase,
   Compass,
@@ -22,7 +22,7 @@ import { useSpace } from './hooks/useSpace';
 import { AuthGate } from './components/AuthGate';
 import { MiniPlayerBar } from './components/MiniPlayerBar';
 import { ItemDetailModal, type DetailTarget } from './components/ItemDetailModal';
-import type { WebPlayerTarget } from './components/WebVideoPlayer';
+import type { WebPlaybackStopSnapshot, WebPlayerTarget } from './components/WebVideoPlayer';
 import { WatchPage } from './pages/WatchPage';
 import { RemotePage } from './pages/RemotePage';
 import { DiscoverPage } from './pages/DiscoverPage';
@@ -104,6 +104,8 @@ export const App: React.FC = () => {
   const [tab, setTab] = useState<AppTab>(() => tabFromPath(window.location.pathname));
   const [detailTarget, setDetailTarget] = useState<DetailTarget | null>(null);
   const [playerTarget, setPlayerTarget] = useState<WebPlayerTarget | null>(null);
+  const [latestStopSnapshot, setLatestStopSnapshot] = useState<WebPlaybackStopSnapshot | null>(null);
+  const returnDetailRef = useRef<DetailTarget | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   const notify = useCallback((msg: string) => {
@@ -406,9 +408,17 @@ export const App: React.FC = () => {
           projector={projector}
           space={space}
           canSpace={canSpace}
-          onClose={() => setDetailTarget(null)}
-          onNavigateItem={(next) => setDetailTarget(next)}
+          latestStopSnapshot={latestStopSnapshot}
+          onClose={() => {
+            setDetailTarget(null);
+            setLatestStopSnapshot(null);
+          }}
+          onNavigateItem={(next) => {
+            setLatestStopSnapshot(null);
+            setDetailTarget(next);
+          }}
           onPlayHere={(pt) => {
+            returnDetailRef.current = detailTarget;
             setDetailTarget(null);
             setPlayerTarget(pt);
           }}
@@ -431,7 +441,17 @@ export const App: React.FC = () => {
           <WebVideoPlayer
             target={playerTarget}
             projectorName={projector.projectorName}
-            onClose={() => setPlayerTarget(null)}
+            onClose={(stopSnapshot) => {
+              setPlayerTarget(null);
+              if (stopSnapshot) {
+                setLatestStopSnapshot(stopSnapshot);
+              }
+              const returnDetail = returnDetailRef.current;
+              returnDetailRef.current = null;
+              if (returnDetail) {
+                setDetailTarget(returnDetail);
+              }
+            }}
             onPlayNext={(next) => setPlayerTarget(next)}
             onHandoffToProjector={async (req) => {
               await projector.playOnProjector({

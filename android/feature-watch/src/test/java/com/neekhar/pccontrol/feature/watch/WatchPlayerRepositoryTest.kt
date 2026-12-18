@@ -7,13 +7,17 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.network.PcApiClient
 import com.neekhar.pccontrol.core.storage.AppPrefs
+import com.neekhar.pccontrol.feature.watch.player.WatchPlaybackStopSnapshot
 import com.neekhar.pccontrol.feature.watch.player.WatchPlayerRepository
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
@@ -290,6 +294,67 @@ class WatchPlayerRepositoryTest {
             assertTrue(restoreRes.data.tvReloaded)
 
             assertEquals(4, seenPaths.size)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `recordPlaybackStop invalidates playback cache and awaitPendingStopSync waits for completion`() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val networkCalls = AtomicInteger(0)
+            val nowMs = AtomicLong(1_000L)
+            val okHttp = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val n = networkCalls.incrementAndGet()
+                    jsonResponse(chain, 200, playbackInfoJson("jf-stop", "Movie #$n", "sess-$n"))
+                }
+                .build()
+            val prefs = AppPrefs(dataStore = FakePreferencesDataStore(), scope = scope)
+            val api = PcApiClient(prefs = prefs, okHttpClient = okHttp, getRetryBackoffMs = 0L)
+            val repo = WatchPlayerRepository(api = api, cacheTtlMs = 60_000L, clockMs = { nowMs.get() })
+
+            // Warm cache
+            repo.prefetchPlaybackInfo(jellyfinItemId = "jf-stop")
+            assertEquals(1, networkCalls.get())
+
+            val gate = CompletableDeferred<Unit>()
+            val syncDone = AtomicInteger(0)
+            val syncJob = scope.launch {
+                gate.await()
+                syncDone.set(1)
+            }
+
+            repo.recordPlaybackStop(
+                WatchPlaybackStopSnapshot(
+                    jellyfinItemId = "jf-stop",
+                    tmdbId = 42,
+                    mediaType = "movie",
+                    positionTicks = 900_000_000L,
+                    runtimeTicks = 3_600_000_000L,
+                    completed = false,
+                    updatedAtMs = nowMs.get(),
+                    syncJob = syncJob,
+                ),
+            )
+
+            // Playback cache must have been invalidated immediately
+            val fresh = repo.getPlaybackInfo(jellyfinItemId = "jf-stop")
+            assertEquals("Movie #2", (fresh as ApiResult.Success).data.title)
+            assertEquals(2, networkCalls.get())
+
+            // findRecentStop returns optimistic stop snapshot
+            val found = repo.findRecentStop(jellyfinItemId = "jf-stop")
+            assertEquals(900_000_000L, found?.positionTicks)
+
+            // awaitPendingStopSync waits until syncJob completes
+            scope.launch {
+                delay(40L)
+                gate.complete(Unit)
+            }
+            repo.awaitPendingStopSync(jellyfinItemId = "jf-stop", timeoutMs = 2_000L)
+            assertEquals(1, syncDone.get())
         } finally {
             scope.cancel()
         }

@@ -590,7 +590,8 @@ fun SeerrDetailScreen(
                                                         ?: tvState?.availableDevices?.firstOrNull()?.deviceName?.takeIf { it.isNotBlank() }
                                                         ?: tvState?.projectorName?.takeIf { it.isNotBlank() }
                                                         ?: "Lumio Arc 7"
-                                                    val tvResumable = item.resumePositionTicks > SeerrHelpers.RESUME_THRESHOLD_TICKS
+                                                    val tvResumable = !item.played &&
+                                                        item.resumePositionTicks > SeerrHelpers.RESUME_THRESHOLD_TICKS
                                                     val tvPrimaryLabel = state.playOnTvStatus
                                                         ?: if (tvResumable) "Resume on $activeTvName" else "Play on $activeTvName"
                                                     val hasMultipleTvs = (tvState?.availableDevices?.size ?: 0) > 1
@@ -627,9 +628,10 @@ fun SeerrDetailScreen(
                                                         compact = true,
                                                     )
                                                 } else {
-                                                    val effectiveResumeTicks = maxOf(
-                                                        item.resumePositionTicks,
-                                                        movieOfflineItem?.resumePositionTicks ?: 0L,
+                                                    val effectiveResumeTicks = SeerrHelpers.effectiveResumeTicks(
+                                                        serverResumeTicks = item.resumePositionTicks,
+                                                        serverPlayed = item.played,
+                                                        offlineItem = movieOfflineItem,
                                                     )
                                                     val primaryPlayLabel = SeerrHelpers.formatPlayButtonLabel(
                                                         resumePositionTicks = effectiveResumeTicks,
@@ -1741,7 +1743,8 @@ fun SeerrDetailScreen(
                                     ?: tvState?.availableDevices?.firstOrNull()?.deviceName?.takeIf { it.isNotBlank() }
                                     ?: tvState?.projectorName?.takeIf { it.isNotBlank() }
                                     ?: "Lumio Arc 7"
-                                val tvResumable = item.resumePositionTicks > SeerrHelpers.RESUME_THRESHOLD_TICKS
+                                val tvResumable = !item.played &&
+                                    item.resumePositionTicks > SeerrHelpers.RESUME_THRESHOLD_TICKS
                                 val tvPrimaryLabel = state.playOnTvStatus
                                     ?: if (tvResumable) "Resume on $activeTvName" else "Play on $activeTvName"
                                 val hasMultipleTvs = (tvState?.availableDevices?.size ?: 0) > 1
@@ -1806,9 +1809,10 @@ fun SeerrDetailScreen(
                                     }
                                 }
                             } else {
-                                val effectiveResumeTicks = maxOf(
-                                    item.resumePositionTicks,
-                                    movieOfflineItem?.resumePositionTicks ?: 0L,
+                                val effectiveResumeTicks = SeerrHelpers.effectiveResumeTicks(
+                                    serverResumeTicks = item.resumePositionTicks,
+                                    serverPlayed = item.played,
+                                    offlineItem = movieOfflineItem,
                                 )
                                 val primaryPlayLabel = SeerrHelpers.formatPlayButtonLabel(
                                     resumePositionTicks = effectiveResumeTicks,
@@ -3382,18 +3386,20 @@ private fun WatchEpisodeRow(
     val runtimeStr = SeerrHelpers.formatRuntime(episode.runtimeMinutes)
     val isOfflineReady = offlineItem?.isCompleted == true
     val canPlay = (episode.available && !episode.jellyfinItemId.isNullOrBlank()) || isOfflineReady
-    val epResumeTicks = if (episode.played) {
-        0L
-    } else {
-        maxOf(episode.positionTicks, offlineItem?.resumePositionTicks ?: 0L)
-    }
+    val epPlayed = episode.played ||
+        (offlineItem?.isCompleted == true && offlineItem.isWatched && (offlineItem.resumeDirty || offlineItem.playbackEnded == true))
+    val epResumeTicks = SeerrHelpers.effectiveResumeTicks(
+        serverResumeTicks = episode.positionTicks,
+        serverPlayed = epPlayed,
+        offlineItem = offlineItem,
+    )
     val epResumeLabel = SeerrHelpers.formatResumeTimestamp(epResumeTicks)
     val metaLine = buildList {
         runtimeStr?.let { add(it) }
         when {
             epResumeLabel != null -> add("Resume $epResumeLabel")
+            epPlayed -> add("Watched")
             isOfflineReady -> add("Downloaded")
-            episode.played -> add("Watched")
             episode.progressPct > 0.0 -> add("${episode.progressPct.roundToInt()}% watched")
             episode.available -> add("Available")
             else -> SeerrHelpers.formatDate(episode.airDate)?.let { add(it) }

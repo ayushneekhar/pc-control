@@ -447,4 +447,24 @@ class ChatWave2Test {
         )
         assertEquals("18% wk · 14h", formatQuotaPillLabel(highUsageWeekly))
     }
+
+    @Test
+    fun chatProgressStep_deserializesFullTextAndFallsBackToDisplayText() {
+        val full = "Line 1: checking state.\n\nLine 2: verifying SyncPlay reconnect.\nLine 3: ready to ship."
+        val stepWithFull = json.decodeFromString(
+            ChatProgressStep.serializer(),
+            """{"t":1.0,"kind":"reasoning","text":"Line 1: checking state.","summary":"Line 1: checking state.","fullText":"Line 1: checking state.\n\nLine 2: verifying SyncPlay reconnect.\nLine 3: ready to ship."}""",
+        )
+        assertTrue(stepWithFull.isReasoning)
+        assertEquals("Line 1: checking state.", stepWithFull.displayText)
+        assertEquals(full, stepWithFull.fullDisplayText)
+
+        val legacyStep = ChatProgressStep(
+            t = 1.0,
+            kind = "reasoning",
+            text = "Legacy short summary",
+            summary = "Legacy short summary",
+        )
+        assertEquals("Legacy short summary", legacyStep.fullDisplayText)
+    }
 }

@@ -140,6 +140,7 @@ PREWARM_COOLDOWN_S = 30.0
 COMPACT_FULL_STEPS_TAIL = 10
 MAX_PROGRESS_STEPS = 40
 MAX_PROGRESS_STEP_LEN = 110
+MAX_REASONING_TEXT_LEN = 12000
 MAX_HTML_RENDER_BYTES = 512 * 1024
 MAX_HTML_RENDERS_PER_MSG = 8
 MAX_STEP_COMMAND_LEN = 500
@@ -2571,6 +2572,22 @@ def format_t3_activity_item(
     return None
 
 
+def _clean_reasoning_text(raw: Any, max_len: int = MAX_REASONING_TEXT_LEN) -> str | None:
+    """Preserve the full multi-line thinking trace (only capping at a high safety ceiling)."""
+    if raw is None:
+        return None
+    text = str(raw)
+    if not text:
+        return None
+    text = _ANSI_ESCAPE_RE.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    if not text:
+        return None
+    if len(text) > max_len:
+        return text[: max_len - 1].rstrip() + "…"
+    return text
+
+
 def _clean_step_output(raw: Any, max_len: int = MAX_STEP_OUTPUT_LEN) -> str | None:
     if raw is None:
         return None
@@ -2814,9 +2831,11 @@ def parse_t3_activity_step(
     tool_name = str(item.get("toolName") or item.get("name") or "").strip()
     command: str | None = None
     output: str | None = None
+    full_text: str | None = None
 
     if item_type == "reasoning":
         tool_name = tool_name or "Reasoning"
+        full_text = _clean_reasoning_text(text)
     elif item_type == "command_execution":
         tool_name = tool_name or "Bash"
         lines = text.splitlines()
@@ -2894,6 +2913,8 @@ def parse_t3_activity_step(
         step["command"] = command
     if output:
         step["output"] = output
+    if full_text:
+        step["fullText"] = full_text
     if started_at is not None:
         step["startedAt"] = started_at
     if elapsed_ms is not None:
@@ -3740,7 +3761,11 @@ class T3ThreadAdapter:
                     continue
                 kind = str(parsed_step["kind"])
                 step_text = str(parsed_step["text"])
-                dedupe_val = f"{step_text}|{parsed_step.get('status')}|{len(str(parsed_step.get('output') or ''))}"
+                dedupe_val = (
+                    f"{step_text}|{parsed_step.get('status')}|"
+                    f"{len(str(parsed_step.get('output') or ''))}|"
+                    f"{len(str(parsed_step.get('fullText') or ''))}"
+                )
                 if item_id is not None:
                     if seen_items.get(item_id) == dedupe_val:
                         if not is_in_progress and seen_done_items is not None:
@@ -3808,6 +3833,8 @@ class T3ThreadAdapter:
             step_entry["command"] = parsed_step["command"]
         if parsed_step.get("output"):
             step_entry["output"] = parsed_step["output"]
+        if parsed_step.get("fullText"):
+            step_entry["fullText"] = parsed_step["fullText"]
         if ts_val > 0.0:
             step_entry["startedAt"] = float(ts_val)
         if parsed_step.get("elapsedMs") is not None:
@@ -8471,6 +8498,8 @@ class ChatManager:
                 out_s["command"] = s["command"]
             if s.get("output"):
                 out_s["output"] = s["output"]
+            if s.get("fullText"):
+                out_s["fullText"] = s["fullText"]
             if s.get("startedAt") is not None:
                 out_s["startedAt"] = s["startedAt"]
             st = s.get("status")
@@ -8538,7 +8567,13 @@ class ChatManager:
                 if step_id and step_id in step_index_by_id:
                     idx = step_index_by_id[step_id]
                     cur = raw_steps[idx]
-                    prev_sig = (cur.get("text"), cur.get("status"), cur.get("output"), cur.get("command"))
+                    prev_sig = (
+                        cur.get("text"),
+                        cur.get("status"),
+                        cur.get("output"),
+                        cur.get("command"),
+                        cur.get("fullText"),
+                    )
                     cur["text"] = cleaned
                     cur["summary"] = cleaned
                     cur["kind"] = kind
@@ -8550,6 +8585,8 @@ class ChatManager:
                         cur["command"] = m["command"]
                     if m.get("output"):
                         cur["output"] = m["output"]
+                    if m.get("fullText"):
+                        cur["fullText"] = m["fullText"]
                     if m.get("status"):
                         prev_st = cur.get("status")
                         cur["status"] = inferred_status
@@ -8558,11 +8595,17 @@ class ChatManager:
                             cur["elapsedMs"] = max(0, int(round((now_epoch - float(s_at)) * 1000.0)))
                     if m.get("elapsedMs") is not None:
                         cur["elapsedMs"] = int(m["elapsedMs"])
-                    new_sig = (cur.get("text"), cur.get("status"), cur.get("output"), cur.get("command"))
+                    new_sig = (
+                        cur.get("text"),
+                        cur.get("status"),
+                        cur.get("output"),
+                        cur.get("command"),
+                        cur.get("fullText"),
+                    )
                     if prev_sig == new_sig:
                         return
                 else:
-                    if not step_id and raw_steps and raw_steps[-1]["text"] == cleaned:
+                    if not step_id and raw_steps and raw_steps[-1]["text"] == cleaned and raw_steps[-1].get("fullText") == m.get("fullText"):
                         return
                     step_started = m.get("startedAt") if isinstance(m.get("startedAt"), (int, float)) else now_epoch
                     entry: dict[str, Any] = {
@@ -8580,6 +8623,8 @@ class ChatManager:
                         entry["command"] = m["command"]
                     if m.get("output"):
                         entry["output"] = m["output"]
+                    if m.get("fullText"):
+                        entry["fullText"] = m["fullText"]
                     if m.get("elapsedMs") is not None:
                         entry["elapsedMs"] = int(m["elapsedMs"])
                     raw_steps.append(entry)

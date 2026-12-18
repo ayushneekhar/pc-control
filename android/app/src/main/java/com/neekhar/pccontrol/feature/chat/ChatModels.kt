@@ -150,6 +150,7 @@ data class ChatProgressStep(
     val toolName: String? = null,
     val category: String? = null, // "read" | "edit" | "shell" | "search" | "web" | "mcp" | "other"
     val summary: String? = null,
+    val fullText: String? = null,
     val command: String? = null,
     val output: String? = null,
     val startedAt: Double? = null,
@@ -159,6 +160,7 @@ data class ChatProgressStep(
     val isReasoning: Boolean get() = kind.equals("reasoning", ignoreCase = true)
     val isTool: Boolean get() = kind.equals("tool", ignoreCase = true)
     val displayText: String get() = summary?.takeIf { it.isNotBlank() } ?: text
+    val fullDisplayText: String get() = fullText?.trim()?.takeIf { it.isNotEmpty() } ?: displayText
 }
 
 @Immutable

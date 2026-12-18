@@ -22,19 +22,17 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -67,7 +65,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -82,6 +83,7 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -353,6 +355,19 @@ fun LiveStreamingActivityCard(
             }
         }
 
+        // Live compact scrollable thinking trace (full text, no ellipsis cutoff) while collapsed
+        if (!expanded && latestStep != null && latestStep.isReasoning) {
+            val liveReasoningText = latestStep.fullDisplayText
+            if (liveReasoningText.isNotBlank()) {
+                ScrollableThinkingTraceBox(
+                    text = liveReasoningText,
+                    autoFollowBottom = true,
+                    maxHeightDp = 76.dp,
+                    containerColor = colors.surface,
+                )
+            }
+        }
+
         // Background agents stay listed while the main agent is also streaming its own steps.
         if (backgroundTasks.isNotEmpty()) {
             Column(
@@ -611,6 +626,62 @@ fun CompletedProgressBlock(
 }
 
 @Composable
+private fun ScrollableThinkingTraceBox(
+    text: String,
+    autoFollowBottom: Boolean,
+    maxHeightDp: Dp = 80.dp,
+    containerColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalPcColors.current
+    val type = LocalPcType.current
+    val scrollState = rememberScrollState()
+    var pinnedToBottom by remember(autoFollowBottom) { mutableStateOf(autoFollowBottom) }
+
+    LaunchedEffect(scrollState.isScrollInProgress, scrollState.value) {
+        if (scrollState.isScrollInProgress) {
+            val distFromBottom = (scrollState.maxValue - scrollState.value).coerceAtLeast(0)
+            pinnedToBottom = distFromBottom <= 32
+        }
+    }
+    LaunchedEffect(text, scrollState.maxValue, autoFollowBottom) {
+        if (autoFollowBottom && pinnedToBottom && scrollState.maxValue > 0) {
+            scrollState.scrollTo(scrollState.maxValue)
+        }
+    }
+
+    val annotated = remember(text, colors.textDim, colors.text) {
+        buildActivityStepAnnotatedString(
+            raw = text,
+            textColor = colors.textDim,
+            codeColor = colors.text.copy(alpha = 0.88f),
+            codeFontSize = 11.5.sp,
+        )
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(containerColor)
+            .border(0.5.dp, colors.hairline, RoundedCornerShape(10.dp))
+            .heightIn(max = maxHeightDp)
+            .verticalScroll(scrollState)
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+    ) {
+        Text(
+            text = annotated,
+            style = type.caption.copy(
+                lineHeight = 19.sp,
+                fontStyle = FontStyle.Italic,
+            ),
+            maxLines = Int.MAX_VALUE,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
+@Composable
 private fun WorkLogStepTimeline(
     steps: List<ChatProgressStep>,
     startedEpochSec: Double = 0.0,
@@ -618,56 +689,55 @@ private fun WorkLogStepTimeline(
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
-    Row(
+    val railColor = colors.hairline
+    Column(
+        verticalArrangement = Arrangement.spacedBy(8.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .height(IntrinsicSize.Min)
-            .padding(start = 2.dp),
+            .padding(start = 2.dp)
+            .drawBehind {
+                val strokePx = 1.5.dp.toPx()
+                drawRect(
+                    color = railColor,
+                    topLeft = Offset(0f, 0f),
+                    size = Size(strokePx, size.height),
+                )
+            }
+            .padding(start = 11.5.dp, top = 2.dp, bottom = 2.dp),
     ) {
-        Box(
-            modifier = Modifier
-                .width(1.5.dp)
-                .fillMaxHeight()
-                .background(colors.hairline),
-        )
-        Column(
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier
-                .weight(1f)
-                .padding(start = 10.dp, top = 2.dp, bottom = 2.dp),
-        ) {
-            steps.forEachIndexed { idx, step ->
-                val isReasoning = step.isReasoning
-                val isError = step.status.equals("error", ignoreCase = true)
-                val isRunning = step.status.equals("running", ignoreCase = true)
-                val stepTextColor = when {
-                    isError -> colors.bad
-                    isReasoning -> colors.textFaint
-                    else -> colors.textDim
+        steps.forEachIndexed { idx, step ->
+            val isReasoning = step.isReasoning
+            val isError = step.status.equals("error", ignoreCase = true)
+            val isRunning = step.status.equals("running", ignoreCase = true)
+            val stepTextColor = when {
+                isError -> colors.bad
+                isReasoning -> colors.textFaint
+                else -> colors.textDim
+            }
+            val stepCodeColor = colors.text.copy(alpha = 0.85f)
+            val stepAnnotated = remember(step.displayText, stepTextColor, stepCodeColor) {
+                buildActivityStepAnnotatedString(
+                    raw = step.displayText,
+                    textColor = stepTextColor,
+                    codeColor = stepCodeColor,
+                    codeFontSize = 11.5.sp,
+                )
+            }
+            val timingLabel = remember(step.elapsedMs, step.t, step.startedAt, startedEpochSec) {
+                val ms = step.elapsedMs
+                if (ms != null && ms > 0L) {
+                    formatElapsedMillisCompact(ms)
+                } else {
+                    ChatLogic.formatStepRelativeTime(step.startedAt ?: step.t, startedEpochSec)
                 }
-                val stepCodeColor = colors.text.copy(alpha = 0.85f)
-                val stepAnnotated = remember(step.displayText, stepTextColor, stepCodeColor) {
-                    buildActivityStepAnnotatedString(
-                        raw = step.displayText,
-                        textColor = stepTextColor,
-                        codeColor = stepCodeColor,
-                        codeFontSize = 11.5.sp,
-                    )
-                }
-                val timingLabel = remember(step.elapsedMs, step.t, step.startedAt, startedEpochSec) {
-                    val ms = step.elapsedMs
-                    if (ms != null && ms > 0L) {
-                        formatElapsedMillisCompact(ms)
-                    } else {
-                        ChatLogic.formatStepRelativeTime(step.startedAt ?: step.t, startedEpochSec)
-                    }
-                }
-                val hasShellDetails = !step.command.isNullOrBlank() || !step.output.isNullOrBlank()
+            }
+            val hasShellDetails = !step.command.isNullOrBlank() || !step.output.isNullOrBlank()
 
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(5.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                if (isReasoning) {
                     Row(
                         verticalAlignment = Alignment.Top,
                         horizontalArrangement = Arrangement.spacedBy(7.dp),
@@ -679,7 +749,40 @@ private fun WorkLogStepTimeline(
                             tint = when {
                                 isError -> colors.bad
                                 isRunning -> colors.accent
-                                isReasoning -> colors.textFaint
+                                else -> colors.textFaint
+                            },
+                            modifier = Modifier
+                                .padding(top = 8.dp)
+                                .size(13.dp),
+                        )
+                        ScrollableThinkingTraceBox(
+                            text = step.fullDisplayText,
+                            autoFollowBottom = isRunning,
+                            maxHeightDp = 84.dp,
+                            containerColor = colors.bg,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (!timingLabel.isNullOrBlank()) {
+                            Text(
+                                text = timingLabel,
+                                style = type.micro.tabular(),
+                                color = colors.textFaint,
+                                modifier = Modifier.padding(top = 8.dp),
+                            )
+                        }
+                    }
+                } else {
+                    Row(
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(
+                            imageVector = if (isError) Icons.Rounded.ErrorOutline else iconForStepCategory(step),
+                            contentDescription = null,
+                            tint = when {
+                                isError -> colors.bad
+                                isRunning -> colors.accent
                                 step.isTool -> colors.textDim
                                 else -> colors.textFaint
                             },
@@ -691,8 +794,9 @@ private fun WorkLogStepTimeline(
                             text = stepAnnotated,
                             style = type.caption.copy(
                                 lineHeight = 19.sp,
-                                fontStyle = if (isReasoning) FontStyle.Italic else FontStyle.Normal,
+                                fontStyle = FontStyle.Normal,
                             ),
+                            maxLines = Int.MAX_VALUE,
                             modifier = Modifier.weight(1f),
                         )
                         if (!timingLabel.isNullOrBlank()) {
@@ -704,16 +808,16 @@ private fun WorkLogStepTimeline(
                             )
                         }
                     }
+                }
 
-                    if (hasShellDetails) {
-                        ShellCommandBlock(
-                            command = step.command,
-                            output = step.output,
-                            isError = isError,
-                            defaultExpanded = idx == steps.lastIndex && isError,
-                            onCopyCommand = onCopyCommand,
-                        )
-                    }
+                if (hasShellDetails) {
+                    ShellCommandBlock(
+                        command = step.command,
+                        output = step.output,
+                        isError = isError,
+                        defaultExpanded = idx == steps.lastIndex && isError,
+                        onCopyCommand = onCopyCommand,
+                    )
                 }
             }
         }

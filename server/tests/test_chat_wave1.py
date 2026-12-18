@@ -131,6 +131,23 @@ class HtmlRenderAndStepParsingTests(unittest.TestCase):
         )
         self.assertEqual(err_step["status"], "error")
 
+    def test_parse_t3_reasoning_step_preserves_full_multiline_trace(self):
+        long_thought = (
+            "First sentence explaining the root cause in detail.\n\n"
+            "Second paragraph inspecting WatchPlayerViewModel and SyncPlayManager "
+            + ("with additional diagnostic context " * 15)
+            + "\nFinal conclusion line."
+        )
+        step = chat_mod.parse_t3_activity_step(
+            {"type": "reasoning", "status": "in_progress", "text": long_thought}
+        )
+        self.assertIsNotNone(step)
+        self.assertEqual(step["kind"], "reasoning")
+        self.assertEqual(step["summary"], "First sentence explaining the root cause in detail.")
+        self.assertIn("Second paragraph inspecting WatchPlayerViewModel", step["fullText"])
+        self.assertTrue(step["fullText"].endswith("Final conclusion line."))
+        self.assertGreater(len(step["fullText"]), 500)
+
     def test_compute_followup_suggestions_disabled(self):
         self.assertEqual(chat_mod.compute_followup_suggestions("Timeout", is_error=True), [])
         self.assertEqual(chat_mod.compute_followup_suggestions("Done."), [])

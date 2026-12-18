@@ -364,7 +364,7 @@ fun ChatMessageItem(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     val bubbleMaxWidth = maxWidth * 0.82f
-                    val hasImageAttachments = attachments.any { it.isImage }
+                    val hasImageAttachments = attachments.any { it.isImage || it.isVideo }
                     val bubbleShape = userBubbleShapeFor(
                         groupedWithPrevious = groupedWithPrevious,
                         groupedWithNext = groupedWithNext,
@@ -2504,7 +2504,8 @@ private fun MessageAttachmentGrid(
     val colors = LocalPcColors.current
     val context = LocalContext.current
     val images = remember(attachments) { attachments.filter { it.isImage } }
-    val files = remember(attachments) { attachments.filterNot { it.isImage } }
+    val videos = remember(attachments) { attachments.filter { it.isVideo } }
+    val files = remember(attachments) { attachments.filterNot { it.isImage || it.isVideo } }
     val surfaceBg = if (isUser) colors.bg else colors.surface
 
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -2561,6 +2562,15 @@ private fun MessageAttachmentGrid(
                     }
                 }
             }
+        }
+
+        for (video in videos) {
+            ChatVideoCard(
+                video = video,
+                surfaceBg = surfaceBg,
+                resolveAttachmentSource = resolveAttachmentSource,
+                onLongPress = onLongPress,
+            )
         }
 
         for (file in files) {

@@ -12440,6 +12440,39 @@ class H(BaseHTTPRequestHandler):
         # Tailscale-only Watch video streaming, offline file downloads, and subtitle delivery (GET & HEAD)
         if method in ("GET", "HEAD"):
             head_only = method == "HEAD"
+            # Chat attachments (videos stream with Range / 206 for ExoPlayer seeking).
+            m = re.fullmatch(r"/api/chat/file/([0-9a-f]{16})/poster", path)
+            if m:
+                poster = _chat_manager().video_poster_path(m.group(1))
+                if poster is None:
+                    return self.send_json(404, {"error": "poster not found"})
+                try:
+                    size = os.path.getsize(poster)
+                except OSError:
+                    return self.send_json(404, {"error": "poster not found"})
+                return self.send_file_ranged(
+                    poster, "image/jpeg", size, f'"{m.group(1)}-poster"',
+                    extra=[("X-Content-Type-Options", "nosniff")],
+                    cache_control="private, max-age=604800, immutable",
+                )
+            m = re.fullmatch(r"/api/chat/file/([0-9a-f]{16})", path)
+            if m:
+                att_id = m.group(1)
+                etag = f'"{att_id}"'
+                res = _chat_manager().resolve_file_for_serving(att_id)
+                if res is None:
+                    return self.send_json(404, {"error": "attachment not found"})
+                abs_path, ctype, filename, size = res
+                want_download = (qs.get("download") or [""])[0].strip().lower() in ("1", "true", "yes")
+                disposition = "attachment" if want_download else "inline"
+                return self.send_file_ranged(
+                    abs_path, ctype, size, etag,
+                    extra=[
+                        ("X-Content-Type-Options", "nosniff"),
+                        ("Content-Disposition", f'{disposition}; filename="{filename}"'),
+                    ],
+                    cache_control="private, max-age=604800, immutable",
+                )
             if path.startswith("/api/watch/stream/"):
                 if has_traversal:
                     return self.send_json(400, {"error": "invalid stream path"})
@@ -12714,36 +12747,6 @@ class H(BaseHTTPRequestHandler):
             m = re.fullmatch(r"/api/browser-handoff/([A-Za-z0-9_-]{3,80})", path)
             if m and m.group(1) != "active":
                 return self.send_json(*_browser_handoff().get_session(m.group(1)))
-            m = re.fullmatch(r"/api/chat/file/([0-9a-f]{16})", path)
-            if m:
-                att_id = m.group(1)
-                etag = f'"{att_id}"'
-                inm = self.headers.get("If-None-Match") or ""
-                if inm and _etag_matches(inm, etag):
-                    if _chat_manager()._resolve_uploaded_file(att_id) is not None:
-                        self.send_response(304)
-                        self.send_header("ETag", etag)
-                        self.send_header("Cache-Control", "private, max-age=604800, immutable")
-                        self.send_header("X-Content-Type-Options", "nosniff")
-                        self.send_header("Content-Length", "0")
-                        self.end_headers()
-                        return
-                res = _chat_manager().handle_get_file(att_id)
-                if res is None:
-                    return self.send_json(404, {"error": "attachment not found"})
-                data, ctype, filename = res
-                want_download = (qs.get("download") or [""])[0].strip().lower() in ("1", "true", "yes")
-                disposition = "attachment" if want_download else "inline"
-                return self.send_bytes(
-                    data,
-                    ctype,
-                    extra=[
-                        ("ETag", etag),
-                        ("X-Content-Type-Options", "nosniff"),
-                        ("Content-Disposition", f'{disposition}; filename="{filename}"'),
-                    ],
-                    cache_control="private, max-age=604800, immutable",
-                )
             m = re.fullmatch(r"/api/jellyfin/image/([^/]+)", path)
             if m:
                 code, data_or_err, ctype, etag = jellyfin_proxy_image(
@@ -13035,6 +13038,73 @@ class H(BaseHTTPRequestHandler):
             if m:
                 return self.send_json(*_watch_service().transcoder_delete_job(m.group(1)))
         return self.send_json(404, {"error": "not found"})
+
+    def send_file_ranged(self, abs_path, ctype, size, etag, extra=(), cache_control="no-store"):
+        """Stream a file from disk with ETag/304 and single-range `206 Partial Content` support.
+
+        Reads in 256 KB chunks so large chat videos never sit in memory, and treats client
+        disconnects (ExoPlayer aborts the old request on every seek) as normal.
+        """
+        inm = self.headers.get("If-None-Match") or ""
+        if inm and _etag_matches(inm, etag):
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache_control)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        rng_header = self.headers.get("Range")
+        if_range = (self.headers.get("If-Range") or "").strip()
+        if rng_header and if_range and if_range != etag:
+            rng_header = None  # validator mismatch: send the whole representation
+        rng = chat_mod._chat_video.parse_byte_range(rng_header, size)
+        if rng == "unsatisfiable":
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{size}")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if rng is None:
+            start, end, status = 0, size - 1, 200
+        else:
+            start, end = rng
+            status = 206
+        length = max(0, end - start + 1)
+        try:
+            f = open(abs_path, "rb")
+        except OSError:
+            return self.send_json(404, {"error": "attachment not found"})
+        with f:
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(length))
+            self.send_header("Accept-Ranges", "bytes")
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache_control)
+            for k, v in extra:
+                self.send_header(k, v)
+            self.end_headers()
+            if self.command == "HEAD" or length <= 0:
+                return
+            try:
+                f.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = f.read(min(256 * 1024, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+                self.close_connection = True
+                return
+            if remaining > 0:
+                # File shrank mid-stream; the declared length can't be honoured on this socket.
+                self.close_connection = True
 
     def send_bytes(self, data, ctype, extra=(), cache_control="no-store"):
         self.send_response(200)

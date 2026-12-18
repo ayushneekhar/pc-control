@@ -128,4 +128,49 @@ object ChatFileFormat {
         cachedLength > 0L && (expectedSize <= 0L || cachedLength == expectedSize)
 
     const val CACHE_DIR = "chat-files"
+
+    private val videoExts = setOf("mp4", "m4v", "mov", "webm", "mkv")
+
+    /** True for server `kind = "video"`, or a `video/` MIME / video extension (older payloads). */
+    fun isVideo(kind: String, mime: String, name: String): Boolean =
+        kind == "video" || normalizeMime(mime).startsWith("video/") || extensionOf(name) in videoExts
+
+    /** Duration badge text: "0:24", "12:05", "1:02:09". Blank when unknown. */
+    fun formatDuration(durationMs: Long?): String {
+        if (durationMs == null || durationMs <= 0L) return ""
+        val total = (durationMs + 500L) / 1000L
+        val h = total / 3600L
+        val m = (total % 3600L) / 60L
+        val s = total % 60L
+        return if (h > 0L) String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+        else String.format(Locale.US, "%d:%02d", m, s)
+    }
+
+    /**
+     * Chat card size in dp that keeps the video's aspect ratio inside [maxWidthDp] x [maxHeightDp].
+     * Extreme ratios are clamped (21:9 .. 9:21) so tall Reels don't swallow the screen. Unknown
+     * dimensions fall back to 16:9.
+     */
+    fun videoCardSize(
+        width: Int?,
+        height: Int?,
+        maxWidthDp: Float = VIDEO_CARD_MAX_WIDTH_DP,
+        maxHeightDp: Float = VIDEO_CARD_MAX_HEIGHT_DP,
+    ): Pair<Float, Float> {
+        val aspect = if (width != null && height != null && width > 0 && height > 0) {
+            (width.toFloat() / height.toFloat()).coerceIn(9f / 21f, 21f / 9f)
+        } else {
+            16f / 9f
+        }
+        var w = maxWidthDp
+        var h = w / aspect
+        if (h > maxHeightDp) {
+            h = maxHeightDp
+            w = h * aspect
+        }
+        return w to h
+    }
+
+    const val VIDEO_CARD_MAX_WIDTH_DP = 260f
+    const val VIDEO_CARD_MAX_HEIGHT_DP = 340f
 }

@@ -52,10 +52,15 @@ data class ChatAttachment(
     val name: String,
     @SerialName("mime_type") val mimeType: String = "application/octet-stream",
     @SerialName("size_bytes") val sizeBytes: Long = 0L,
-    val kind: String = "file", // "image" | "file"
+    val kind: String = "file", // "image" | "video" | "file"
     val url: String = "",
+    @SerialName("poster_url") val posterUrl: String? = null,
+    @SerialName("duration_ms") val durationMs: Long? = null,
+    val width: Int? = null,
+    val height: Int? = null,
 ) {
     val isImage: Boolean get() = kind == "image"
+    val isVideo: Boolean get() = !isImage && ChatFileFormat.isVideo(kind, mimeType, name)
 }
 
 /**

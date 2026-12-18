@@ -82,6 +82,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -1872,6 +1873,18 @@ fun ChatScreen(
     }
 
     // Full-screen pinch-to-zoom ImageViewerDialog
+    fileController.playingVideo?.let { video ->
+        key(video.id) {
+            val src = remember(video.url) { viewModel.resolveAttachmentSource(video.url) }
+            ChatVideoPlayerDialog(
+                video = video,
+                source = src,
+                controller = fileController,
+                onDismiss = { fileController.closeVideo() },
+            )
+        }
+    }
+
     previewImage?.let { img ->
         val src = remember(img.url) { viewModel.resolveAttachmentSource(img.url) }
         ImageViewerDialog(

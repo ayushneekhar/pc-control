@@ -2238,7 +2238,13 @@ object ChatLogic {
         }
         val atts = msg.attachments.orEmpty()
         if (atts.size == 1) {
-            return atts[0].name.ifBlank { if (atts[0].isImage) "Photo" else "Attachment" }
+            return atts[0].name.ifBlank {
+                when {
+                    atts[0].isImage -> "Photo"
+                    atts[0].isVideo -> "Video"
+                    else -> "Attachment"
+                }
+            }
         }
         if (atts.size > 1) {
             return "${atts.size} attachments"
@@ -2263,7 +2269,11 @@ object ChatLogic {
             val atts = msg.attachments.orEmpty()
             val jobs = msg.jobAttachments.orEmpty()
             snippet = when {
-                atts.size == 1 -> if (atts[0].isImage) "[image]" else "[file]"
+                atts.size == 1 -> when {
+                    atts[0].isImage -> "[image]"
+                    atts[0].isVideo -> "[video]"
+                    else -> "[file]"
+                }
                 atts.size > 1 -> "[${atts.size} attachments]"
                 jobs.size == 1 -> "[job]"
                 jobs.size > 1 -> "[${jobs.size} jobs]"

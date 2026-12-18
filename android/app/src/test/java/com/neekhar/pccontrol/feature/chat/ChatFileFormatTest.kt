@@ -58,4 +58,67 @@ class ChatFileFormatTest {
         assertFalse(ChatFileFormat.isCachedCopyValid(50, 100))
         assertFalse(ChatFileFormat.isCachedCopyValid(0, 0))
     }
+
+    @Test
+    fun formatDurationUsesClockStyle() {
+        assertEquals("", ChatFileFormat.formatDuration(null))
+        assertEquals("", ChatFileFormat.formatDuration(0))
+        assertEquals("0:01", ChatFileFormat.formatDuration(800))
+        assertEquals("0:24", ChatFileFormat.formatDuration(24_400))
+        assertEquals("12:05", ChatFileFormat.formatDuration(725_000))
+        assertEquals("1:02:09", ChatFileFormat.formatDuration(3_729_000))
+    }
+
+    @Test
+    fun videoCardSizeKeepsAspectWithinCaps() {
+        val (lw, lh) = ChatFileFormat.videoCardSize(1920, 1080)
+        assertEquals(260f, lw, 0.01f)
+        assertEquals(146.25f, lh, 0.01f)
+
+        // 9:16 Reel is height-capped at 340 dp.
+        val (pw, ph) = ChatFileFormat.videoCardSize(1080, 1920)
+        assertEquals(340f, ph, 0.01f)
+        assertEquals(191.25f, pw, 0.01f)
+
+        // Unknown dimensions fall back to 16:9; extreme ratios are clamped.
+        val (uw, uh) = ChatFileFormat.videoCardSize(null, null)
+        assertEquals(260f, uw, 0.01f)
+        assertEquals(146.25f, uh, 0.01f)
+        val (tw, th) = ChatFileFormat.videoCardSize(100, 10_000)
+        assertEquals(340f, th, 0.01f)
+        assertEquals(340f * 9f / 21f, tw, 0.01f)
+    }
+
+    @Test
+    fun isVideoMatchesKindMimeOrExtension() {
+        assertTrue(ChatFileFormat.isVideo("video", "", "clip"))
+        assertTrue(ChatFileFormat.isVideo("file", "video/webm", "clip"))
+        assertTrue(ChatFileFormat.isVideo("file", "application/octet-stream", "clip.MKV"))
+        assertFalse(ChatFileFormat.isVideo("file", "application/pdf", "report.pdf"))
+    }
+
+    @Test
+    fun attachmentDecodesVideoMetadata() {
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val att = json.decodeFromString(
+            ChatAttachment.serializer(),
+            """{"id":"0123456789abcdef","name":"reel.mp4","mime_type":"video/mp4","size_bytes":1234,
+               "kind":"video","url":"/pc/api/chat/file/0123456789abcdef",
+               "poster_url":"/pc/api/chat/file/0123456789abcdef/poster","duration_ms":24000,
+               "width":1080,"height":1920}""",
+        )
+        assertTrue(att.isVideo)
+        assertFalse(att.isImage)
+        assertEquals(24_000L, att.durationMs)
+        assertEquals(1080, att.width)
+        assertEquals(1920, att.height)
+        assertEquals("/pc/api/chat/file/0123456789abcdef/poster", att.posterUrl)
+
+        val legacy = json.decodeFromString(
+            ChatAttachment.serializer(),
+            """{"id":"a","name":"doc.pdf","mime_type":"application/pdf","kind":"file","url":"/x"}""",
+        )
+        assertFalse(legacy.isVideo)
+        assertEquals(null, legacy.posterUrl)
+    }
 }

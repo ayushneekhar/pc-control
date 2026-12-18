@@ -43,6 +43,7 @@ from t3client import (
     get_shared_client,
 )
 from t3rpc import T3RpcError, get_shared_native_client
+import chat_video as _chat_video
 
 try:
     import auth_users as _auth_users_mod
@@ -486,6 +487,9 @@ def _sanitize_mime(raw: Any, filename: str) -> str:
     guessed = mimetypes.guess_type(filename)[0]
     if guessed and _MIME_RE.match(guessed):
         return guessed.lower()
+    video_mime = _chat_video.VIDEO_MIME_BY_EXT.get(os.path.splitext(filename)[1].lower())
+    if video_mime:
+        return video_mime
     return "application/octet-stream"
 
 
@@ -493,8 +497,11 @@ def _attachment_kind(mime_type: str, filename: str) -> str:
     mt = mime_type.lower()
     if mt.startswith("image/") and mt != "image/svg+xml":
         return "image"
-    if os.path.splitext(filename)[1].lower() in _IMAGE_EXTS:
+    ext = os.path.splitext(filename)[1].lower()
+    if ext in _IMAGE_EXTS:
         return "image"
+    if mt.startswith("video/") or ext in _chat_video.VIDEO_EXTS:
+        return "video"
     return "file"
 
 
@@ -523,6 +530,8 @@ def _attachment_summary(attachments: Any) -> str:
         a = valid[0]
         if a.get("kind") == "image":
             return "[image]"
+        if a.get("kind") == "video":
+            return "[video]"
         name = str(a.get("name") or "").strip()
         return f"[file: {name}]" if name else "[file]"
     if all(a.get("kind") == "image" for a in valid):
@@ -9202,7 +9211,7 @@ class ChatManager:
         except OSError:
             pass
 
-        return 200, {
+        info: dict[str, Any] = {
             "id": att_id,
             "name": safe_name,
             "mime_type": mime_type,
@@ -9210,6 +9219,112 @@ class ChatManager:
             "kind": kind,
             "url": f"/pc/api/chat/file/{att_id}",
         }
+        if kind == "video":
+            info.update(self._ensure_video_meta(att_id, dest))
+        return 200, info
+
+    # ---- video attachments (poster + ffprobe metadata cached in uploads_dir/.video-meta)
+
+    @property
+    def _video_meta_dir(self) -> str:
+        return os.path.join(self.uploads_dir, ".video-meta")
+
+    def _video_meta_paths(self, att_id: str) -> tuple[str, str]:
+        base = os.path.join(self._video_meta_dir, att_id)
+        return base + ".json", base + ".jpg"
+
+    @staticmethod
+    def _public_video_fields(att_id: str, meta: dict[str, Any]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for key in ("duration_ms", "width", "height"):
+            val = meta.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                out[key] = val
+        if meta.get("poster"):
+            out["poster_url"] = f"/pc/api/chat/file/{att_id}/poster"
+        return out
+
+    def _load_video_meta(self, att_id: str) -> dict[str, Any] | None:
+        if not _ATT_ID_RE.match(att_id or ""):
+            return None
+        meta_path, poster_path = self._video_meta_paths(att_id)
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(meta, dict):
+            return None
+        meta["poster"] = bool(meta.get("poster")) and os.path.isfile(poster_path)
+        return self._public_video_fields(att_id, meta)
+
+    def _ensure_video_meta(self, att_id: str, video_path: str) -> dict[str, Any]:
+        """Probe duration/size and render a poster once per attachment; returns public fields."""
+        cached = self._load_video_meta(att_id)
+        if cached is not None:
+            return cached
+        meta_path, poster_path = self._video_meta_paths(att_id)
+        try:
+            os.makedirs(self._video_meta_dir, mode=0o700, exist_ok=True)
+        except OSError:
+            return {}
+        meta: dict[str, Any] = dict(_chat_video.probe_video(video_path))
+        try:
+            meta["poster"] = _chat_video.make_poster(
+                video_path, poster_path, duration_ms=meta.get("duration_ms")
+            )
+        except OSError:
+            meta["poster"] = False
+        try:
+            tmp = meta_path + ".part"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(meta, f)
+            os.replace(tmp, meta_path)
+        except OSError:
+            pass
+        return self._public_video_fields(att_id, meta)
+
+    def video_poster_path(self, att_id: str) -> str | None:
+        if not isinstance(att_id, str) or not _ATT_ID_RE.match(att_id):
+            return None
+        _, poster_path = self._video_meta_paths(att_id)
+        if os.path.islink(poster_path) or not os.path.isfile(poster_path):
+            return None
+        return poster_path
+
+    def _save_local_video_copy(self, real_path: str, raw_name: str) -> dict[str, Any] | None:
+        """Chunk-copy a local video (<= 150 MB) into uploads_dir and attach poster/metadata."""
+        safe_name = _sanitize_filename(raw_name)
+        mime_type = _sanitize_mime(None, safe_name)
+        att_id = self._new_id()
+        os.makedirs(self.uploads_dir, mode=0o700, exist_ok=True)
+        dest = os.path.join(self.uploads_dir, f"{att_id}_{safe_name}")
+        try:
+            size = _chat_video.copy_file_capped(real_path, dest, _chat_video.MAX_VIDEO_ATTACHMENT_BYTES)
+        except (OSError, ValueError):
+            return None
+        if size <= 0:
+            try:
+                os.remove(dest)
+            except OSError:
+                pass
+            return None
+        with self._upload_index_lock:
+            if len(self._upload_index) >= 2048:
+                self._upload_index.clear()
+            self._upload_index[att_id] = (os.path.realpath(dest), safe_name)
+        info: dict[str, Any] = {
+            "id": att_id,
+            "name": safe_name,
+            "mime_type": mime_type,
+            "size_bytes": size,
+            "kind": "video",
+            "url": f"/pc/api/chat/file/{att_id}",
+        }
+        info.update(self._ensure_video_meta(att_id, dest))
+        info["path"] = dest
+        return info
 
     def _register_local_file(
         self,
@@ -9241,6 +9356,13 @@ class ChatManager:
             return None
         if not stat.S_ISREG(st.st_mode):
             return None
+        if _chat_video.is_video_name(real_path):
+            if st.st_size <= 0 or st.st_size > _chat_video.MAX_VIDEO_ATTACHMENT_BYTES:
+                return None
+            stored = self._save_local_video_copy(real_path, os.path.basename(real_path))
+            if stored is not None and cache is not None:
+                cache[real_path] = dict(stored)
+            return stored
         if st.st_size <= 0 or st.st_size > MAX_ATTACHMENT_BYTES:
             return None
         try:
@@ -9324,6 +9446,18 @@ class ChatManager:
             return None
         mime_type = _safe_serve_mime(_sanitize_mime(None, safe_name))
         return data, mime_type, safe_name
+
+    def resolve_file_for_serving(self, att_id: str) -> tuple[str, str, str, int] | None:
+        """Return `(abs_path, serve_mime, safe_name, size)` for streaming without buffering."""
+        found = self._resolve_uploaded_file(att_id)
+        if found is None:
+            return None
+        abs_path, safe_name = found
+        try:
+            size = os.path.getsize(abs_path)
+        except OSError:
+            return None
+        return abs_path, _safe_serve_mime(_sanitize_mime(None, safe_name)), safe_name, size
 
     # ---- HTTP handlers
 
@@ -9607,17 +9741,18 @@ class ChatManager:
                 display_name = _sanitize_filename(req_name, str(req_mime or "")) if isinstance(req_name, str) and req_name.strip() else stored_name
                 mime_type = _sanitize_mime(req_mime, stored_name)
                 kind = _attachment_kind(mime_type, stored_name)
-                resolved_atts.append(
-                    {
-                        "id": att_id,
-                        "name": display_name,
-                        "mime_type": mime_type,
-                        "size_bytes": size_bytes,
-                        "kind": kind,
-                        "url": f"/pc/api/chat/file/{att_id}",
-                        "path": abs_path,
-                    }
-                )
+                resolved = {
+                    "id": att_id,
+                    "name": display_name,
+                    "mime_type": mime_type,
+                    "size_bytes": size_bytes,
+                    "kind": kind,
+                    "url": f"/pc/api/chat/file/{att_id}",
+                    "path": abs_path,
+                }
+                if kind == "video":
+                    resolved.update(self._ensure_video_meta(att_id, abs_path))
+                resolved_atts.append(resolved)
 
         job_err_code, job_err_body, resolved_jobs, job_blocks = self._parse_and_resolve_job_attachments(
             body.get("job_attachments")

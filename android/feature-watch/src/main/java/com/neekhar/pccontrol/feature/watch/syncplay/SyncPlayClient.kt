@@ -157,7 +157,7 @@ class SyncPlayClient(
      * Ensures the Jellyfin `/socket` WebSocket is connected for the current [session],
      * automatically reconnecting with exponential backoff until [disconnectWebSocket] is called.
      */
-    override suspend fun ensureWebSocketConnected(timeoutMs: Long = 8_000L): Boolean {
+    override suspend fun ensureWebSocketConnected(timeoutMs: Long): Boolean {
         val sess = session ?: return false
         if (sess.jellyfinUrl.isBlank() || sess.accessToken.isBlank()) return false
 
@@ -432,8 +432,8 @@ class SyncPlayClient(
 
     override suspend fun setNewQueue(
         itemIds: List<String>,
-        playingItemPosition: Int = 0,
-        startPositionTicks: Long = 0L,
+        playingItemPosition: Int,
+        startPositionTicks: Long,
     ): SyncPlayHttpResult<Unit> =
         executeEmpty(
             method = "POST",

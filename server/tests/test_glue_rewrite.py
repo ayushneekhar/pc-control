@@ -345,7 +345,8 @@ class UnifiedThreadsOriginWakeWatchTests(unittest.TestCase):
                 self.assertTrue(any(ev == "thread.run_settled" and "mcp:active-1" in tids for ev, tids in read_entry))
                 self.assertTrue(any(ev == "thread.needs_input" and "mcp:active-1" in tids for ev, tids in read_entry))
 
-                # Fire SSE thread.run_settled -> triggers wake turn automatically!
+                # Transition thread state to completed, then fire SSE thread.run_settled -> triggers wake turn!
+                client.thread_states["mcp:active-1"] = {"status": "completed", "activeRunId": None, "pendingRequestCount": 0}
                 client.emit_event("thread.run_settled", {"threadId": "mcp:active-1", "status": "completed"})
                 deadline = time.monotonic() + 3.0
                 while not adapter.prompts and time.monotonic() < deadline:
@@ -599,7 +600,22 @@ class WakeWatchHttpAuthTests(unittest.TestCase):
                     call("POST", "/pc/api/chat/watch-thread", {"thread_id": "mcp:1"}, {"Tailscale-User-Login": "me@example.com"})[0],
                     403,
                 )
+                self.assertEqual(
+                    call("DELETE", "/pc/api/chat/watch-thread", {"thread_id": "mcp:1"}, {"Tailscale-User-Login": "me@example.com"})[0],
+                    403,
+                )
                 # Accepted with local token
+                code, del_res = call(
+                    "DELETE",
+                    "/pc/api/chat/watch-thread",
+                    {"thread_id": "mcp:1"},
+                    {"X-PC-Local-Token": "secret-local-tok"},
+                )
+                self.assertEqual(code, 200)
+                self.assertTrue(del_res["ok"])
+                self.assertEqual(del_res["thread_id"], "mcp:1")
+                self.assertFalse(del_res["unwatched"])
+                self.assertEqual(del_res["purged_wakes"], 0)
                 code, res = call(
                     "POST",
                     "/pc/api/chat/wake",

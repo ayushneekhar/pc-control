@@ -12173,7 +12173,7 @@ class H(BaseHTTPRequestHandler):
         is_chat_push = method == "POST" and path == "/pc/api/chat/push"
         is_chat_local_ctrl = (
             (method == "POST" and path in ("/pc/api/chat/wake", "/pc/api/chat/watch-thread"))
-            or (method == "GET" and path == "/pc/api/chat/watch-thread")
+            or (method in ("GET", "DELETE") and path == "/pc/api/chat/watch-thread")
         )
         is_ota_trigger = method == "POST" and path == "/pc/api/ota/trigger"
         is_browser_handoff_notify = method == "POST" and path == "/pc/api/local/browser-handoff/notify"
@@ -13023,6 +13023,12 @@ class H(BaseHTTPRequestHandler):
                     except scheduler_mod.ScheduleError as e:
                         return self.send_json(e.status, {"error": e.message})
         if method == "DELETE":
+            if path == "/api/chat/watch-thread":
+                try:
+                    b = self.body(64 * 1024)
+                except ValueError as e:
+                    return self.send_json(400, {"error": str(e)})
+                return self.send_json(*_chat_manager().handle_unwatch_thread(b, qs=qs))
             m = re.fullmatch(r"/api/auth/invites/([A-Za-z0-9_-]{1,64})", path)
             if m:
                 if not principal.is_admin:

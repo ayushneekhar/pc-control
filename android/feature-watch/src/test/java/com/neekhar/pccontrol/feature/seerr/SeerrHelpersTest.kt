@@ -318,6 +318,7 @@ class SeerrHelpersTest {
         val endedOffline = OfflineWatchItem(
             jellyfinItemId = "m1",
             status = OfflineDownloadStatus.COMPLETED,
+            localVideoPath = "/tmp/m1.mp4",
             runtimeTicks = fullRuntime,
             resumePositionTicks = fullRuntime,
             resumeDirty = true,
@@ -329,6 +330,7 @@ class SeerrHelpersTest {
         val rewoundOffline = OfflineWatchItem(
             jellyfinItemId = "m1",
             status = OfflineDownloadStatus.COMPLETED,
+            localVideoPath = "/tmp/m1.mp4",
             runtimeTicks = fullRuntime,
             resumePositionTicks = tenMin,
             resumeDirty = true,

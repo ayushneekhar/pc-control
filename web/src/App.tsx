@@ -309,7 +309,11 @@ export const App: React.FC = () => {
       </aside>
 
       {/* Main Content */}
-      <main className={`main-area ${showMiniBar ? 'has-mini-bar' : ''} ${tab === 'jobs' ? 'main-area-jobs' : ''}`}>
+      <main
+        className={`main-area ${showMiniBar ? 'has-mini-bar' : ''} ${tab === 'jobs' ? 'main-area-jobs' : ''} ${
+          tab === 'watch' || tab === 'discover' ? 'main-area-fluid' : ''
+        } ${tab === 'watch' ? 'main-area-watch' : ''}`}
+      >
         {isUserSession && (
           <div className="mobile-account-bar">
             <span className="row" style={{ gap: 6 }}>

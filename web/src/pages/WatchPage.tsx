@@ -31,6 +31,7 @@ import type {
 } from '../types/api';
 import { AuthImage } from '../components/AuthImage';
 import { ContinueCard, PosterCard } from '../components/MediaCard';
+import { Rail } from '../components/Rail';
 import type { DetailTarget } from '../components/ItemDetailModal';
 import type { WebPlayerTarget } from '../components/WebVideoPlayer';
 
@@ -308,13 +309,13 @@ export const WatchPage: React.FC<WatchPageProps> = ({
   const isSearchingNow = searchQuery.trim().length > 0;
 
   return (
-    <div>
-      {/* Header */}
-      <div className="page-header">
-        <div>
+    <div className="watch-page">
+      {/* Top bar */}
+      <header className="watch-topbar">
+        <div className="watch-heading">
           <div className="status-line tabular">
             <span className={`dot ${projector.isProjectorOn ? 'dot-ok' : 'dot-faint'}`} />
-            <span>
+            <span className="truncate">
               {projector.projectorName} · {projector.isProjectorOn ? 'On' : 'Standby'}
               {home?.libraryCount ? ` · ${home.libraryCount} in library` : ''}
             </span>
@@ -322,90 +323,80 @@ export const WatchPage: React.FC<WatchPageProps> = ({
           <h1 className="page-title">Watch</h1>
         </div>
 
-        <div className="row-wrap">
-          <div className="segmented">
+        <div className="watch-search input-wrap">
+          <Search size={16} className="input-icon" />
+          <input
+            type="search"
+            className="input input-with-icon"
+            placeholder="Search movies and shows"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            aria-label="Search movies and shows"
+          />
+          {searchQuery && (
             <button
               type="button"
-              className={`segmented-btn ${subView === 'home' ? 'active' : ''}`}
-              onClick={() => {
-                setSubView('home');
-                setSearchQuery('');
-              }}
+              className="watch-search-clear"
+              onClick={() => setSearchQuery('')}
+              aria-label="Clear search"
             >
-              Home
+              <X size={15} />
             </button>
-            <button
-              type="button"
-              className={`segmented-btn ${subView === 'library' ? 'active' : ''}`}
-              onClick={() => {
-                setSubView('library');
-                setSearchQuery('');
-              }}
-            >
-              Library
-            </button>
-            <button
-              type="button"
-              className={`segmented-btn ${subView === 'watchlist' ? 'active' : ''}`}
-              onClick={() => {
-                setSubView('watchlist');
-                setSearchQuery('');
-              }}
-            >
-              My List
-            </button>
+          )}
+        </div>
+
+        <div className="watch-controls">
+          <div className="segmented watch-tabs" role="tablist" aria-label="Watch sections">
+            {(
+              [
+                ['home', 'Home'],
+                ['library', 'Library'],
+                ['watchlist', 'My List'],
+              ] as const
+            ).map(([v, label]) => (
+              <button
+                key={v}
+                type="button"
+                role="tab"
+                aria-selected={subView === v && !isSearchingNow}
+                className={`segmented-btn ${subView === v && !isSearchingNow ? 'active' : ''}`}
+                onClick={() => {
+                  setSubView(v);
+                  setSearchQuery('');
+                }}
+              >
+                {label}
+              </button>
+            ))}
           </div>
 
           <button
             type="button"
-            className="btn btn-subtle btn-sm"
+            className="btn btn-subtle btn-sm watch-surprise"
             disabled={surpriseBusy}
             onClick={() => void handleSurpriseMe()}
             title="Pick a random unwatched movie from library"
           >
-            <Shuffle size={15} />
+            {surpriseBusy ? <span className="spinner" style={{ width: 14, height: 14 }} /> : <Shuffle size={15} />}
             <span>Surprise</span>
           </button>
 
           <button
             type="button"
-            className="btn-icon"
-            style={{ width: 36, height: 36 }}
+            className="btn-icon watch-refresh"
             onClick={() => void loadHome(true)}
+            disabled={homeLoading}
             title="Refresh"
             aria-label="Refresh Watch home"
           >
-            <RefreshCw size={15} />
+            <RefreshCw size={15} className={homeLoading && home ? 'spin' : ''} />
           </button>
         </div>
-      </div>
-
-      {/* Instant Search Bar */}
-      <div className="input-wrap" style={{ marginBottom: 18 }}>
-        <Search size={16} className="input-icon" />
-        <input
-          type="search"
-          className="input input-with-icon"
-          placeholder="Search movies, TV shows, or library…"
-          value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
-        />
-        {searchQuery && (
-          <button
-            type="button"
-            className="btn-ghost"
-            style={{ position: 'absolute', right: 8, width: 30, height: 30, borderRadius: 8, display: 'flex', alignItems: 'center', justifyContent: 'center' }}
-            onClick={() => setSearchQuery('')}
-            aria-label="Clear search"
-          >
-            <X size={15} />
-          </button>
-        )}
-      </div>
+      </header>
 
       {/* Instant Search Results View */}
       {isSearchingNow ? (
-        <div className="col" style={{ gap: 14 }}>
+        <div className="col watch-body" style={{ gap: 14 }}>
           <div className="row-between">
             <span className="section-label tabular">
               {searching ? 'Searching…' : `${filteredSearch.length} results for "${searchQuery.trim()}"`}
@@ -460,7 +451,7 @@ export const WatchPage: React.FC<WatchPageProps> = ({
         </div>
       ) : subView === 'library' ? (
         /* Library Browse View */
-        <div className="col" style={{ gap: 14 }}>
+        <div className="col watch-body watch-library" style={{ gap: 14 }}>
           <div className="row-between" style={{ flexWrap: 'wrap' }}>
             <div className="segmented">
               {(['all', 'movie', 'tv'] as const).map((t) => (
@@ -545,7 +536,7 @@ export const WatchPage: React.FC<WatchPageProps> = ({
         </div>
       ) : subView === 'watchlist' ? (
         /* My List View */
-        <div className="col" style={{ gap: 14 }}>
+        <div className="col watch-body" style={{ gap: 14 }}>
           <div className="section-label tabular">My List · {watchlistItems.length} saved</div>
           {watchlistLoading ? (
             <div className="row text-dim" style={{ padding: 24 }}>
@@ -584,7 +575,7 @@ export const WatchPage: React.FC<WatchPageProps> = ({
         </div>
       ) : (
         /* Watch Home View */
-        <div>
+        <div className="watch-home">
           {homeError && (
             <div className="banner banner-bad">
               <span>{homeError}</span>
@@ -601,344 +592,288 @@ export const WatchPage: React.FC<WatchPageProps> = ({
             </div>
           ) : (
             <>
-              {/* Hero Banner */}
+              {/* Cinematic hero */}
               {activeHero && (
-                <section aria-label="Featured title">
-                  <div className="hero-card">
-                    <div className="hero-media">
-                      <AuthImage
-                        src={activeHero.backdrop || activeHero.poster}
-                        alt={activeHero.title}
-                        fallback={<div className="poster-fallback">{activeHero.title}</div>}
-                      />
-                      {heroItems.length > 1 && (
-                        <div
-                          style={{
-                            position: 'absolute',
-                            bottom: 10,
-                            right: 10,
-                            display: 'flex',
-                            gap: 6,
-                          }}
-                        >
-                          <button
-                            type="button"
-                            className="btn-icon"
-                            style={{ width: 32, height: 32, background: 'rgba(0,0,0,0.78)' }}
-                            onClick={() =>
-                              setHeroIdx((i) => (i - 1 + heroItems.length) % heroItems.length)
-                            }
-                            aria-label="Previous featured item"
-                          >
-                            <ChevronLeft size={16} />
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-icon"
-                            style={{ width: 32, height: 32, background: 'rgba(0,0,0,0.78)' }}
-                            onClick={() => setHeroIdx((i) => (i + 1) % heroItems.length)}
-                            aria-label="Next featured item"
-                          >
-                            <ChevronRight size={16} />
-                          </button>
-                        </div>
+                <section className="watch-hero" aria-label="Featured title" aria-roledescription="carousel">
+                  <div className="watch-hero-media" key={`${activeHero.mediaType}-${activeHero.id}`}>
+                    <AuthImage
+                      src={activeHero.backdrop || activeHero.poster}
+                      alt=""
+                      fallback={<div className="watch-hero-fallback" />}
+                    />
+                  </div>
+                  <div className="watch-hero-scrim" aria-hidden="true" />
+
+                  <div className="watch-hero-content">
+                    {activeHero.logoUrl ? (
+                      <h2 className="watch-hero-logo">
+                        <AuthImage
+                          src={activeHero.logoUrl}
+                          alt={activeHero.title}
+                          fallback={<span className="watch-hero-title">{activeHero.title}</span>}
+                        />
+                      </h2>
+                    ) : (
+                      <h2 className="watch-hero-title">{activeHero.title}</h2>
+                    )}
+
+                    <div className="watch-hero-meta tabular">
+                      <span>{activeHero.mediaType === 'tv' ? 'Series' : 'Movie'}</span>
+                      {activeHero.year && <span>{activeHero.year}</span>}
+                      {formatVote(activeHero.voteAverage) && (
+                        <span className="row" style={{ gap: 4 }}>
+                          <Star size={12} fill="currentColor" />
+                          {formatVote(activeHero.voteAverage)}
+                        </span>
+                      )}
+                      {activeHero.genres && activeHero.genres.length > 0 && (
+                        <span>{activeHero.genres.slice(0, 3).join(', ')}</span>
+                      )}
+                      {activeHero.resumeEpisodeLabel && <span>{activeHero.resumeEpisodeLabel}</span>}
+                      {(() => {
+                        const p = statusPillMeta(activeHero.status);
+                        if (!p || activeHero.status === 'available') return null;
+                        return (
+                          <span className="row" style={{ gap: 6 }}>
+                            <span
+                              className={`dot ${
+                                p.tone === 'warn' ? 'dot-warn' : p.tone === 'bad' ? 'dot-bad' : p.tone === 'ok' ? 'dot-ok' : 'dot-faint'
+                              }`}
+                            />
+                            {p.label}
+                          </span>
+                        );
+                      })()}
+                      {heroActiveJob && (
+                        <span className="text-warn">
+                          {heroActiveJob.op === 'restore' ? 'Restoring' : 'Offloading'}{' '}
+                          {Math.round(heroActiveJob.pct || 0)}%
+                        </span>
                       )}
                     </div>
 
-                    <div className="hero-body">
-                      <div>
-                        <div className="row-wrap" style={{ gap: 6, marginBottom: 8 }}>
-                          <span className="pill">
-                            {activeHero.mediaType === 'tv' ? 'TV Series' : 'Movie'}
-                          </span>
-                          {(() => {
-                            const p = statusPillMeta(activeHero.status);
-                            if (!p) return null;
-                            return (
-                              <span
-                                className={`pill ${
-                                  p.tone === 'ok'
-                                    ? 'pill-ok'
-                                    : p.tone === 'warn'
-                                      ? 'pill-warn'
-                                      : p.tone === 'bad'
-                                        ? 'pill-bad'
-                                        : ''
-                                }`}
-                              >
-                                <span
-                                  className={`dot ${
-                                    p.tone === 'ok'
-                                      ? 'dot-ok'
-                                      : p.tone === 'warn'
-                                        ? 'dot-warn'
-                                        : p.tone === 'bad'
-                                          ? 'dot-bad'
-                                          : 'dot-faint'
-                                  }`}
-                                />
-                                {p.label}
-                              </span>
-                            );
-                          })()}
-                          {activeHero.resumeEpisodeLabel && (
-                            <span className="pill tabular">{activeHero.resumeEpisodeLabel}</span>
-                          )}
-                          {heroActiveJob && (
-                            <span className="pill pill-warn tabular">
-                              {heroActiveJob.op === 'restore' ? 'Restoring' : 'Offloading'}{' '}
-                              {Math.round(heroActiveJob.pct || 0)}%
+                    {activeHero.overview && <p className="watch-hero-overview">{activeHero.overview}</p>}
+
+                    <div className="watch-hero-actions">
+                      {(activeHero.status === 'available' || activeHero.status === 'partial') && (
+                        <>
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            disabled={busyTvKey === `hero:${activeHero.id}`}
+                            onClick={() => void handlePlayHeroProjector(activeHero)}
+                          >
+                            {busyTvKey === `hero:${activeHero.id}` ? (
+                              <span className="spinner" style={{ borderTopColor: '#000' }} />
+                            ) : (
+                              <Tv size={16} />
+                            )}
+                            <span>
+                              {(activeHero.positionTicks || 0) > RESUME_THRESHOLD_TICKS
+                                ? `Resume on ${projector.projectorName}`
+                                : `Play on ${projector.projectorName}`}
                             </span>
-                          )}
-                        </div>
-
-                        <h2 className="hero-title">{activeHero.title}</h2>
-
-                        <div className="hero-meta tabular">
-                          {activeHero.year && <span>{activeHero.year}</span>}
-                          {formatVote(activeHero.voteAverage) && (
-                            <span className="row" style={{ gap: 4, color: 'var(--text)' }}>
-                              · <Star size={12} fill="currentColor" />{' '}
-                              {formatVote(activeHero.voteAverage)}
-                            </span>
-                          )}
-                          {activeHero.genres && activeHero.genres.length > 0 && (
-                            <span>· {activeHero.genres.slice(0, 3).join(', ')}</span>
-                          )}
-                        </div>
-
-                        {activeHero.overview && (
-                          <p className="hero-overview">{activeHero.overview}</p>
-                        )}
-                      </div>
-
-                      <div>
-                        <div className="hero-actions">
-                          {(activeHero.status === 'available' || activeHero.status === 'partial') && (
-                            <>
-                              <button
-                                type="button"
-                                className="btn btn-primary"
-                                disabled={busyTvKey === `hero:${activeHero.id}`}
-                                onClick={() => void handlePlayHeroProjector(activeHero)}
-                              >
-                                {busyTvKey === `hero:${activeHero.id}` ? (
-                                  <span className="spinner" style={{ borderTopColor: '#000' }} />
-                                ) : (
-                                  <Tv size={16} />
-                                )}
-                                <span>
-                                  {(activeHero.positionTicks || 0) > RESUME_THRESHOLD_TICKS
-                                    ? `Resume on ${projector.projectorName}`
-                                    : `Play on ${projector.projectorName}`}
-                                </span>
-                              </button>
-
-                              <button
-                                type="button"
-                                className="btn btn-subtle"
-                                onClick={() =>
-                                  onPlayHere({
-                                    jellyfinItemId:
-                                      activeHero.resumeJellyfinItemId ||
-                                      activeHero.jellyfinItemId,
-                                    tmdbId: activeHero.id,
-                                    mediaType:
-                                      activeHero.resumeJellyfinItemId && activeHero.mediaType === 'tv'
-                                        ? 'episode'
-                                        : activeHero.mediaType,
-                                    title: activeHero.title,
-                                    startPositionTicks: activeHero.positionTicks,
-                                  })
-                                }
-                              >
-                                <MonitorPlay size={16} />
-                                <span>Play Here</span>
-                              </button>
-                            </>
-                          )}
-
-                          {/* 1-click Offload / Restore right on Hero */}
-                          {!heroActiveJob && heroDrive.length > 0 && (
-                            <button
-                              type="button"
-                              className="btn btn-warn btn-sm"
-                              style={{ height: 44 }}
-                              disabled={space.busyAction}
-                              onClick={() =>
-                                void space.restoreRelPaths(heroDrive.map((d) => d.rel_path))
-                              }
-                            >
-                              <CloudDownload size={15} />
-                              <span>Restore</span>
-                            </button>
-                          )}
-                          {!heroActiveJob && heroLocal.length > 0 && (
-                            <button
-                              type="button"
-                              className="btn btn-subtle btn-sm"
-                              style={{ height: 44 }}
-                              disabled={space.busyAction}
-                              onClick={() => void space.offloadItems(heroLocal)}
-                              title={`Offload ${formatBytes(heroLocal.reduce((s, c) => s + c.size_bytes, 0))} to Google Drive`}
-                            >
-                              <CloudUpload size={15} />
-                              <span>Offload</span>
-                            </button>
-                          )}
+                          </button>
 
                           <button
                             type="button"
-                            className="btn btn-subtle"
+                            className="btn btn-glass"
                             onClick={() =>
-                              onOpenDetail({
-                                id: activeHero.id,
-                                mediaType: activeHero.mediaType === 'tv' ? 'tv' : 'movie',
-                                seedTitle: activeHero.title,
-                                seedPoster: activeHero.poster,
-                                seedBackdrop: activeHero.backdrop,
+                              onPlayHere({
+                                jellyfinItemId: activeHero.resumeJellyfinItemId || activeHero.jellyfinItemId,
+                                tmdbId: activeHero.id,
+                                mediaType:
+                                  activeHero.resumeJellyfinItemId && activeHero.mediaType === 'tv'
+                                    ? 'episode'
+                                    : activeHero.mediaType,
+                                title: activeHero.title,
+                                startPositionTicks: activeHero.positionTicks,
                               })
                             }
                           >
-                            <Info size={16} />
-                            <span>Details</span>
+                            <MonitorPlay size={16} />
+                            <span>Play here</span>
                           </button>
+                        </>
+                      )}
 
-                          <button
-                            type="button"
-                            className="btn-icon"
-                            style={{ width: 44, height: 44 }}
-                            onClick={() => void handleToggleHeroWatchlist(activeHero)}
-                            title={activeHero.inWatchlist ? 'Remove from My List' : 'Add to My List'}
-                            aria-label="Toggle My List"
-                          >
-                            <Bookmark
-                              size={16}
-                              fill={activeHero.inWatchlist ? 'var(--accent)' : 'none'}
-                              color={activeHero.inWatchlist ? 'var(--accent)' : 'currentColor'}
-                            />
-                          </button>
-                        </div>
+                      <button
+                        type="button"
+                        className="btn btn-glass"
+                        onClick={() =>
+                          onOpenDetail({
+                            id: activeHero.id,
+                            mediaType: activeHero.mediaType === 'tv' ? 'tv' : 'movie',
+                            seedTitle: activeHero.title,
+                            seedPoster: activeHero.poster,
+                            seedBackdrop: activeHero.backdrop,
+                          })
+                        }
+                      >
+                        <Info size={16} />
+                        <span>Details</span>
+                      </button>
 
-                        {heroItems.length > 1 && (
-                          <div className="hero-dots">
-                            {heroItems.map((h, i) => (
-                              <button
-                                key={`${h.mediaType}-${h.id}`}
-                                type="button"
-                                className={`hero-dot ${i === heroIdx ? 'active' : ''}`}
-                                onClick={() => setHeroIdx(i)}
-                                aria-label={`Slide ${i + 1}`}
-                              />
-                            ))}
-                          </div>
-                        )}
-                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-glass btn-glass-icon"
+                        onClick={() => void handleToggleHeroWatchlist(activeHero)}
+                        title={activeHero.inWatchlist ? 'Remove from My List' : 'Add to My List'}
+                        aria-label={activeHero.inWatchlist ? 'Remove from My List' : 'Add to My List'}
+                        aria-pressed={Boolean(activeHero.inWatchlist)}
+                      >
+                        <Bookmark size={16} fill={activeHero.inWatchlist ? 'currentColor' : 'none'} />
+                      </button>
+
+                      {/* 1-click Offload / Restore */}
+                      {!heroActiveJob && heroDrive.length > 0 && (
+                        <button
+                          type="button"
+                          className="btn btn-glass btn-glass-icon"
+                          disabled={space.busyAction}
+                          onClick={() => void space.restoreRelPaths(heroDrive.map((d) => d.rel_path))}
+                          title="Restore from Google Drive"
+                          aria-label="Restore from Google Drive"
+                        >
+                          <CloudDownload size={16} className="text-warn" />
+                        </button>
+                      )}
+                      {!heroActiveJob && heroLocal.length > 0 && (
+                        <button
+                          type="button"
+                          className="btn btn-glass btn-glass-icon"
+                          disabled={space.busyAction}
+                          onClick={() => void space.offloadItems(heroLocal)}
+                          title={`Offload ${formatBytes(heroLocal.reduce((s, c) => s + c.size_bytes, 0))} to Google Drive`}
+                          aria-label="Offload to Google Drive"
+                        >
+                          <CloudUpload size={16} />
+                        </button>
+                      )}
                     </div>
                   </div>
+
+                  {heroItems.length > 1 && (
+                    <div className="watch-hero-carousel">
+                      <div className="watch-hero-dots tabular" aria-label="Featured titles">
+                        {heroItems.map((h, i) => (
+                          <button
+                            key={`${h.mediaType}-${h.id}`}
+                            type="button"
+                            className={`watch-hero-dot ${i === heroIdx ? 'active' : ''}`}
+                            onClick={() => setHeroIdx(i)}
+                            aria-label={`Show ${h.title}`}
+                            aria-current={i === heroIdx}
+                          />
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        className="watch-hero-arrow"
+                        onClick={() => setHeroIdx((i) => (i - 1 + heroItems.length) % heroItems.length)}
+                        aria-label="Previous featured title"
+                      >
+                        <ChevronLeft size={18} />
+                      </button>
+                      <button
+                        type="button"
+                        className="watch-hero-arrow"
+                        onClick={() => setHeroIdx((i) => (i + 1) % heroItems.length)}
+                        aria-label="Next featured title"
+                      >
+                        <ChevronRight size={18} />
+                      </button>
+                    </div>
+                  )}
                 </section>
               )}
 
-              {/* Continue Watching */}
               {continueWatching.length > 0 && (
-                <section>
-                  <div className="section-header">
-                    <h2 className="section-label">Continue watching</h2>
-                    <span className="fs-12 text-faint tabular">{continueWatching.length}</span>
-                  </div>
-                  <div className="scroll-row">
-                    {continueWatching.map((cw) => (
-                      <ContinueCard
-                        key={cw.jellyfinItemId}
-                        item={cw}
-                        projectorName={projector.projectorName}
-                        busyProjector={busyTvKey === `cw:${cw.jellyfinItemId}`}
-                        onPlayProjector={() => void handlePlayContinueProjector(cw)}
-                        onPlayHere={() =>
-                          onPlayHere({
-                            jellyfinItemId: cw.jellyfinItemId,
-                            tmdbId: cw.id,
-                            mediaType: cw.mediaType === 'tv' ? 'episode' : 'movie',
-                            title: cw.title,
-                            startPositionTicks: cw.positionTicks,
-                          })
-                        }
-                        onOpenDetail={() =>
-                          onOpenDetail({
-                            id: cw.id,
-                            mediaType: cw.mediaType === 'tv' ? 'tv' : 'movie',
-                            seedTitle: cw.title,
-                            seedPoster: cw.poster,
-                            seedBackdrop: cw.backdrop,
-                          })
-                        }
-                      />
-                    ))}
-                  </div>
-                </section>
+                <Rail title="Continue watching" variant="still" meta={continueWatching.length}>
+                  {continueWatching.map((cw) => (
+                    <ContinueCard
+                      key={cw.jellyfinItemId}
+                      item={cw}
+                      projectorName={projector.projectorName}
+                      busyProjector={busyTvKey === `cw:${cw.jellyfinItemId}`}
+                      onPlayProjector={() => void handlePlayContinueProjector(cw)}
+                      onPlayHere={() =>
+                        onPlayHere({
+                          jellyfinItemId: cw.jellyfinItemId,
+                          tmdbId: cw.id,
+                          mediaType: cw.mediaType === 'tv' ? 'episode' : 'movie',
+                          title: cw.title,
+                          startPositionTicks: cw.positionTicks,
+                        })
+                      }
+                      onOpenDetail={() =>
+                        onOpenDetail({
+                          id: cw.id,
+                          mediaType: cw.mediaType === 'tv' ? 'tv' : 'movie',
+                          seedTitle: cw.title,
+                          seedPoster: cw.poster,
+                          seedBackdrop: cw.backdrop,
+                        })
+                      }
+                    />
+                  ))}
+                </Rail>
               )}
 
-              {/* Next Up */}
               {nextUp.length > 0 && (
-                <section>
-                  <div className="section-header">
-                    <h2 className="section-label">Next up</h2>
-                    <span className="fs-12 text-faint tabular">{nextUp.length}</span>
-                  </div>
-                  <div className="scroll-row">
-                    {nextUp.map((nu) => (
-                      <ContinueCard
-                        key={nu.jellyfinItemId}
-                        item={nu}
-                        projectorName={projector.projectorName}
-                        busyProjector={busyTvKey === `cw:${nu.jellyfinItemId}`}
-                        onPlayProjector={() => void handlePlayContinueProjector(nu)}
-                        onPlayHere={() =>
-                          onPlayHere({
-                            jellyfinItemId: nu.jellyfinItemId,
-                            tmdbId: nu.id,
-                            mediaType: 'episode',
-                            title: nu.title,
-                            startPositionTicks: 0,
-                          })
-                        }
-                        onOpenDetail={() =>
-                          onOpenDetail({
-                            id: nu.id,
-                            mediaType: 'tv',
-                            seedTitle: nu.title,
-                            seedPoster: nu.poster,
-                            seedBackdrop: nu.backdrop,
-                          })
-                        }
-                      />
-                    ))}
-                  </div>
-                </section>
+                <Rail title="Next up" variant="still" meta={nextUp.length}>
+                  {nextUp.map((nu) => (
+                    <ContinueCard
+                      key={nu.jellyfinItemId}
+                      item={nu}
+                      projectorName={projector.projectorName}
+                      busyProjector={busyTvKey === `cw:${nu.jellyfinItemId}`}
+                      onPlayProjector={() => void handlePlayContinueProjector(nu)}
+                      onPlayHere={() =>
+                        onPlayHere({
+                          jellyfinItemId: nu.jellyfinItemId,
+                          tmdbId: nu.id,
+                          mediaType: 'episode',
+                          title: nu.title,
+                          startPositionTicks: 0,
+                        })
+                      }
+                      onOpenDetail={() =>
+                        onOpenDetail({
+                          id: nu.id,
+                          mediaType: 'tv',
+                          seedTitle: nu.title,
+                          seedPoster: nu.poster,
+                          seedBackdrop: nu.backdrop,
+                        })
+                      }
+                    />
+                  ))}
+                </Rail>
               )}
 
               {/* Active Downloads */}
               {(home?.downloads?.length || 0) > 0 && (
-                <section>
-                  <div className="section-header">
-                    <h2 className="section-label">Downloading now</h2>
-                    <span className="fs-12 text-faint tabular">{home!.downloads!.length}</span>
+                <section className="watch-section">
+                  <div className="rail-header">
+                    <h2 className="rail-title">Downloading now</h2>
+                    <span className="rail-meta tabular">{home!.downloads!.length}</span>
                   </div>
                   <div className="list-card">
                     {home!.downloads!.map((dl, idx) => (
                       <div key={`${dl.tmdbId}-${idx}`} className="list-row">
-                        <div className="col grow" style={{ gap: 5 }}>
+                        <div className="col grow" style={{ gap: 6 }}>
                           <div className="row-between">
                             <span className="fw-500 truncate">
                               {dl.title}
                               {dl.episodeLabel ? ` · ${dl.episodeLabel}` : ''}
                             </span>
-                            <span className="fs-12 text-accent tabular">
+                            <span className="fs-12 text-dim tabular">
                               {Math.round(dl.percent || 0)}%
                               {dl.eta ? ` · ${dl.eta}` : ''}
                             </span>
                           </div>
-                          <div className="progress-track">
+                          <div className="progress-track" style={{ height: 3 }}>
                             <div
                               className="progress-fill"
                               style={{ width: `${Math.min(100, Math.max(2, dl.percent || 0))}%` }}
@@ -951,23 +886,48 @@ export const WatchPage: React.FC<WatchPageProps> = ({
                 </section>
               )}
 
-              {/* Recently Added */}
               {(home?.recentlyAdded?.length || 0) > 0 && (
-                <section>
-                  <div className="section-header">
-                    <h2 className="section-label">Recently added</h2>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-xs"
-                      onClick={() => setSubView('library')}
-                    >
+                <Rail
+                  title="Recently added"
+                  variant="poster"
+                  action={
+                    <button type="button" className="rail-link" onClick={() => setSubView('library')}>
                       Browse all
+                      <ChevronRight size={14} />
                     </button>
-                  </div>
-                  <div className="scroll-row">
-                    {home!.recentlyAdded!.map((it) => (
+                  }
+                >
+                  {home!.recentlyAdded!.map((it) => (
+                    <PosterCard
+                      key={`${it.mediaType}-${it.id}-${it.jellyfinItemId || ''}`}
+                      title={it.title}
+                      year={it.year}
+                      mediaType={it.mediaType}
+                      poster={it.poster}
+                      voteAverage={it.voteAverage}
+                      status={it.status}
+                      played={it.played}
+                      onClick={() =>
+                        onOpenDetail({
+                          id: it.id,
+                          mediaType: it.mediaType === 'tv' ? 'tv' : 'movie',
+                          seedTitle: it.title,
+                          seedPoster: it.poster,
+                          seedBackdrop: it.backdrop,
+                        })
+                      }
+                    />
+                  ))}
+                </Rail>
+              )}
+
+              {/* Curated Home Rails */}
+              {(home?.rails || []).map((rail) =>
+                rail.items.length > 0 ? (
+                  <Rail key={rail.id} title={rail.title} variant="poster">
+                    {rail.items.map((it) => (
                       <PosterCard
-                        key={`${it.mediaType}-${it.id}-${it.jellyfinItemId || ''}`}
+                        key={`${rail.id}-${it.mediaType}-${it.id}`}
                         title={it.title}
                         year={it.year}
                         mediaType={it.mediaType}
@@ -986,41 +946,7 @@ export const WatchPage: React.FC<WatchPageProps> = ({
                         }
                       />
                     ))}
-                  </div>
-                </section>
-              )}
-
-              {/* Curated Home Rails */}
-              {(home?.rails || []).map((rail) =>
-                rail.items.length > 0 ? (
-                  <section key={rail.id}>
-                    <div className="section-header">
-                      <h2 className="section-label">{rail.title}</h2>
-                    </div>
-                    <div className="scroll-row">
-                      {rail.items.map((it) => (
-                        <PosterCard
-                          key={`${rail.id}-${it.mediaType}-${it.id}`}
-                          title={it.title}
-                          year={it.year}
-                          mediaType={it.mediaType}
-                          poster={it.poster}
-                          voteAverage={it.voteAverage}
-                          status={it.status}
-                          played={it.played}
-                          onClick={() =>
-                            onOpenDetail({
-                              id: it.id,
-                              mediaType: it.mediaType === 'tv' ? 'tv' : 'movie',
-                              seedTitle: it.title,
-                              seedPoster: it.poster,
-                              seedBackdrop: it.backdrop,
-                            })
-                          }
-                        />
-                      ))}
-                    </div>
-                  </section>
+                  </Rail>
                 ) : null,
               )}
             </>

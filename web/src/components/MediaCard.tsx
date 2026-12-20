@@ -1,5 +1,5 @@
 import React from 'react';
-import { Check, Film, MonitorPlay, Play, Star, Tv } from 'lucide-react';
+import { Check, Film, Play, Star, Tv } from 'lucide-react';
 import { formatVote, statusPillMeta } from '../lib/format';
 import type { SeerrStatus, WatchContinueItem } from '../types/api';
 import { AuthImage } from './AuthImage';
@@ -102,7 +102,7 @@ export const PosterCard: React.FC<PosterCardProps> = ({
           </div>
         </div>
       </button>
-      {actionButton && <div style={{ padding: '0 8px 8px' }}>{actionButton}</div>}
+      {actionButton && <div className="poster-action">{actionButton}</div>}
     </div>
   );
 };
@@ -116,6 +116,10 @@ interface ContinueCardProps {
   onOpenDetail: () => void;
 }
 
+/**
+ * 16:9 still card for Continue watching / Next up. The thumbnail opens details; Play here and
+ * Cast to TV stay one click away as hover overlays (always visible on touch screens).
+ */
 export const ContinueCard: React.FC<ContinueCardProps> = ({
   item,
   projectorName,
@@ -125,73 +129,69 @@ export const ContinueCard: React.FC<ContinueCardProps> = ({
   onOpenDetail,
 }) => {
   const pct = Math.min(100, Math.max(0, item.progressPct || 0));
+  const timeLeft =
+    !item.isNextUp && item.remainingMinutes != null && item.remainingMinutes > 0
+      ? `${item.remainingMinutes}m left`
+      : null;
+  const chip = [item.episodeLabel, item.isNextUp ? 'Next up' : timeLeft].filter(Boolean).join(' · ');
+  const subtitle = item.episodeTitle || (item.year ? String(item.year) : null);
 
   return (
-    <div className="continue-card">
-      <button type="button" className="continue-thumb" onClick={onOpenDetail}>
-        <AuthImage
-          src={item.backdrop || item.poster}
-          alt={item.title}
-          fallback={
-            <div className="poster-fallback">
-              <Film size={24} />
-            </div>
-          }
-        />
-        {(item.episodeLabel || item.remainingMinutes != null) && (
-          <span className="continue-chip tabular">
-            {item.episodeLabel ? item.episodeLabel : ''}
-            {item.episodeLabel && item.remainingMinutes != null ? ' · ' : ''}
-            {item.remainingMinutes != null && !item.isNextUp ? `${item.remainingMinutes}m left` : ''}
-            {item.isNextUp ? 'Next up' : ''}
-          </span>
-        )}
-      </button>
+    <div className={`still-card ${busyProjector ? 'is-busy' : ''}`}>
+      <div className="still-thumb">
+        <button
+          type="button"
+          className="still-hit"
+          onClick={onOpenDetail}
+          aria-label={`${item.title} details`}
+        >
+          <AuthImage
+            src={item.backdrop || item.poster}
+            alt=""
+            fallback={
+              <div className="poster-fallback">
+                <Film size={22} />
+              </div>
+            }
+          />
+        </button>
 
-      <div className="continue-body">
-        <button type="button" style={{ textAlign: 'left' }} onClick={onOpenDetail}>
-          <div className="fw-500 truncate" title={item.title}>
-            {item.title}
-          </div>
-          {item.episodeTitle && (
-            <div className="text-faint fs-12 truncate">{item.episodeTitle}</div>
-          )}
+        {chip && <span className="still-chip tabular">{chip}</span>}
+
+        <button
+          type="button"
+          className="still-play"
+          onClick={onPlayHere}
+          title="Play here"
+          aria-label={`Play ${item.title} here`}
+        >
+          <Play size={18} fill="currentColor" />
+        </button>
+
+        <button
+          type="button"
+          className="still-cast"
+          onClick={onPlayProjector}
+          disabled={busyProjector}
+          title={`${item.isNextUp ? 'Play' : 'Resume'} on ${projectorName}`}
+          aria-label={`${item.isNextUp ? 'Play' : 'Resume'} ${item.title} on ${projectorName}`}
+        >
+          {busyProjector ? <span className="spinner" style={{ width: 13, height: 13 }} /> : <Tv size={15} />}
         </button>
 
         {!item.isNextUp && pct > 0 && (
-          <div className="progress-track">
-            <div className="progress-fill" style={{ width: `${pct}%` }} />
+          <div className="still-progress" aria-hidden="true">
+            <div className="still-progress-fill" style={{ width: `${pct}%` }} />
           </div>
         )}
-
-        <div className="row" style={{ gap: 6 }}>
-          <button
-            type="button"
-            className="btn btn-primary btn-xs grow"
-            onClick={onPlayProjector}
-            disabled={busyProjector}
-            title={`Play on ${projectorName}`}
-          >
-            {busyProjector ? (
-              <span className="spinner" style={{ width: 13, height: 13, borderTopColor: '#000' }} />
-            ) : (
-              <Tv size={14} />
-            )}
-            <span className="truncate">
-              {item.isNextUp ? 'Play TV' : 'Resume TV'}
-            </span>
-          </button>
-          <button
-            type="button"
-            className="btn btn-subtle btn-xs"
-            onClick={onPlayHere}
-            title="Play in browser"
-            aria-label="Play in browser"
-          >
-            <MonitorPlay size={14} />
-          </button>
-        </div>
       </div>
+
+      <button type="button" className="still-meta" onClick={onOpenDetail}>
+        <span className="still-title" title={item.title}>
+          {item.title}
+        </span>
+        {subtitle && <span className="still-sub tabular">{subtitle}</span>}
+      </button>
     </div>
   );
 };

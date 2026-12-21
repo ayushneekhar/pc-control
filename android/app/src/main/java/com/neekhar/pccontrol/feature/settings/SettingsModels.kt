@@ -95,40 +95,6 @@ data class KeyringUnlockResponse(
 )
 
 @Serializable
-data class NotifCategory(
-    val id: String,
-    val label: String,
-    val description: String = "",
-    val icon: String = "",
-    val app: Boolean = false,
-    val channels: List<String>? = null,
-)
-
-@Serializable
-data class NotifChannelStatus(
-    val configured: Boolean = false,
-    val devices: Int = 0,
-)
-
-@Serializable
-data class NotifChannels(
-    val app: NotifChannelStatus = NotifChannelStatus(),
-)
-
-@Serializable
-data class NotifSettings(
-    val masters: Map<String, Boolean> = emptyMap(),
-    val categories: List<NotifCategory> = emptyList(),
-    val channels: NotifChannels = NotifChannels(),
-)
-
-@Serializable
-data class NotifPatchRequest(
-    val masters: Map<String, Boolean>? = null,
-    val categories: Map<String, Map<String, Boolean>>? = null,
-)
-
-@Serializable
 data class PushStatusResponse(
     val configured: Boolean = false,
     val registered: Boolean = false,
@@ -246,21 +212,6 @@ fun keyringStatusSummary(status: KeyringStatus?, hasSaved: Boolean): String = wh
         if (status.rdp.isNotBlank()) add("RDP ${status.rdp}")
         if (hasSaved) add("saved on phone")
     }.joinToString(" · ")
-}
-
-/**
- * Single concise summary line for the Notification routing header.
- */
-fun notifRoutingSummary(settings: NotifSettings?): String {
-    if (settings == null) return "Loading…"
-    val appOn = settings.masters["app"] == true
-    if (!appOn) return "Muted"
-    val enabledCategories = settings.categories.count { it.app }
-    return if (settings.categories.isNotEmpty()) {
-        "App · $enabledCategories/${settings.categories.size} categories"
-    } else {
-        "App"
-    }
 }
 
 private const val BYTES_PER_MB = 1024.0 * 1024.0

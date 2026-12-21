@@ -65,27 +65,6 @@ class SettingsFormattersTest {
     }
 
     @Test
-    fun notifRoutingSummary_summarizesActiveChannelsAndCategories() {
-        assertEquals("Loading…", notifRoutingSummary(null))
-
-        val muted = NotifSettings(
-            masters = mapOf("app" to false),
-            categories = listOf(NotifCategory(id = "root", label = "Root", app = true)),
-        )
-        assertEquals("Muted", notifRoutingSummary(muted))
-
-        val active = NotifSettings(
-            masters = mapOf("app" to true),
-            categories = listOf(
-                NotifCategory(id = "root", label = "Root", app = true),
-                NotifCategory(id = "cats", label = "Cats", app = false),
-                NotifCategory(id = "chat", label = "Chat", app = true, channels = listOf("app")),
-            ),
-        )
-        assertEquals("App · 2/3 categories", notifRoutingSummary(active))
-    }
-
-    @Test
     fun formatApkDownloadSubtitle_formatsPercentAndMegabytes() {
         val release = ApkRelease(versionName = "2.1.1", versionCode = 28)
         val totalBytes = (24.2 * 1024.0 * 1024.0).toLong()

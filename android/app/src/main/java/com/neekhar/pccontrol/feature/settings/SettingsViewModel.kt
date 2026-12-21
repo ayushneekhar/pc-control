@@ -70,10 +70,6 @@ data class SettingsUiState(
     val keyringNotice: String? = null,
     val showKeyringSheet: Boolean = false,
     val keyringSheetMode: KeyringSheetMode = KeyringSheetMode.UNLOCK,
-    // Notifications
-    val notifSettings: NotifSettings? = null,
-    val notifExpanded: Boolean = false,
-    val notifError: String? = null,
     // Appearance
     val themeMode: ThemeMode = ThemeMode.DARK,
     // App Updates (Native GitHub Releases APK)
@@ -268,7 +264,6 @@ class SettingsViewModel(
                         launch { loadKbdLock() }
                         launch { loadCatCam() }
                         launch { loadKeyring() }
-                        launch { loadNotifSettings() }
                         launch { loadPushDiagnostics(allowAutoRegister = true) }
                         launch { checkForApkUpdateSuspend() }
                     }
@@ -813,56 +808,6 @@ class SettingsViewModel(
                     else -> res.message
                 }
                 _uiState.update { it.copy(keyringBusy = false, keyringError = msg) }
-            }
-        }
-    }
-
-    // ---- Notifications ----
-
-    private suspend fun loadNotifSettings() {
-        when (val res = api.getJson<NotifSettings>("/pc/api/notify/settings")) {
-            is ApiResult.Success -> _uiState.update { it.copy(notifSettings = res.data, notifError = null) }
-            is ApiResult.Error -> _uiState.update { it.copy(notifError = res.message) }
-        }
-    }
-
-    fun toggleNotifExpanded() {
-        _uiState.update { it.copy(notifExpanded = !it.notifExpanded) }
-    }
-
-    fun setNotifMaster(channel: String, enabled: Boolean) {
-        val current = _uiState.value.notifSettings ?: return
-        val optimistic = current.copy(masters = current.masters + (channel to enabled))
-        applyNotifPatch(NotifPatchRequest(masters = mapOf(channel to enabled)), current, optimistic)
-    }
-
-    fun setNotifCategory(categoryId: String, channel: String, enabled: Boolean) {
-        val current = _uiState.value.notifSettings ?: return
-        val optimistic = current.copy(
-            categories = current.categories.map { cat ->
-                if (cat.id != categoryId) cat
-                else cat.copy(app = enabled)
-            },
-        )
-        applyNotifPatch(
-            NotifPatchRequest(categories = mapOf(categoryId to mapOf(channel to enabled))),
-            current,
-            optimistic,
-        )
-    }
-
-    private fun applyNotifPatch(
-        patch: NotifPatchRequest,
-        previous: NotifSettings,
-        optimistic: NotifSettings,
-    ) {
-        _uiState.update { it.copy(notifSettings = optimistic, notifError = null) }
-        viewModelScope.launch {
-            when (val res = api.postJson<NotifPatchRequest, NotifSettings>("/pc/api/notify/settings", patch)) {
-                is ApiResult.Success -> _uiState.update { it.copy(notifSettings = res.data, notifError = null) }
-                is ApiResult.Error -> _uiState.update {
-                    it.copy(notifSettings = previous, notifError = "Not saved: ${res.message}")
-                }
             }
         }
     }

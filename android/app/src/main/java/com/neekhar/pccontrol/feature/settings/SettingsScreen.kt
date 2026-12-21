@@ -1,9 +1,7 @@
 package com.neekhar.pccontrol.feature.settings
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,7 +14,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -28,14 +25,11 @@ import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Dns
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SmartToy
@@ -63,11 +57,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
@@ -331,19 +322,6 @@ fun SettingsScreen(
             }
         }
 
-        val notificationsSection: @Composable () -> Unit = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                NotificationRoutingCard(
-                    settings = state.notifSettings,
-                    expanded = state.notifExpanded,
-                    error = state.notifError,
-                    onToggleExpand = viewModel::toggleNotifExpanded,
-                    onToggleMaster = viewModel::setNotifMaster,
-                    onToggleCategory = viewModel::setNotifCategory,
-                )
-            }
-        }
-
         val diagnosticsSection: @Composable () -> Unit = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 DiagnosticsListCard(
@@ -493,7 +471,6 @@ fun SettingsScreen(
                             right = {
                                 accountSection?.invoke()
                                 appSection()
-                                notificationsSection()
                                 diagnosticsSection()
                             },
                         )
@@ -509,7 +486,6 @@ fun SettingsScreen(
                         item(key = "section_account") { accountSection() }
                     }
                     item(key = "section_app") { appSection() }
-                    item(key = "section_notifications") { notificationsSection() }
                     item(key = "section_diagnostics") { diagnosticsSection() }
                 }
             }
@@ -956,219 +932,6 @@ private fun KeyringListRow(
                         onClick = onForget,
                     )
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun NotificationRoutingCard(
-    settings: NotifSettings?,
-    expanded: Boolean,
-    error: String?,
-    onToggleExpand: () -> Unit,
-    onToggleMaster: (channel: String, enabled: Boolean) -> Unit,
-    onToggleCategory: (categoryId: String, channel: String, enabled: Boolean) -> Unit,
-) {
-    val colors = LocalPcColors.current
-    val type = LocalPcType.current
-    val summary = remember(settings) { notifRoutingSummary(settings) }
-
-    PcListCard(modifier = Modifier.animateContentSize()) {
-        // Expandable header row
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .pcHoverHighlight()
-                .clickable(onClick = onToggleExpand)
-                .defaultMinSize(minHeight = 56.dp)
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Notifications,
-                contentDescription = null,
-                tint = colors.textDim,
-                modifier = Modifier.size(20.dp),
-            )
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(1.dp),
-            ) {
-                Text(
-                    text = "Where notifications go",
-                    color = colors.text,
-                    style = type.cardTitle,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = summary,
-                    color = colors.textFaint,
-                    style = type.caption.tabular(),
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Icon(
-                imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                contentDescription = if (expanded) "Collapse" else "Expand",
-                tint = colors.textFaint,
-                modifier = Modifier.size(20.dp),
-            )
-        }
-
-        if (!error.isNullOrBlank()) {
-            Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                PcErrorBanner(message = error)
-            }
-        }
-
-        if (settings != null) {
-            val appMaster = settings.masters["app"] == true
-
-            HorizontalDivider(
-                modifier = Modifier.padding(start = 16.dp),
-                color = colors.hairline,
-                thickness = 0.5.dp,
-            )
-
-            // Column header
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 16.dp, end = 12.dp, top = 8.dp, bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "Category",
-                    color = colors.textFaint,
-                    style = type.micro,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = if (settings.channels.app.configured) "App" else "App · off",
-                    color = colors.textFaint,
-                    style = type.micro,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.width(56.dp),
-                )
-            }
-
-            // Master row
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 16.dp, end = 12.dp, top = 2.dp, bottom = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "All notifications",
-                    color = colors.text,
-                    style = type.body.copy(fontWeight = FontWeight.Medium),
-                    modifier = Modifier.weight(1f),
-                )
-                Box(
-                    modifier = Modifier.width(56.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    CompactCheckToggle(
-                        checked = appMaster,
-                        dimmed = !settings.channels.app.configured,
-                        contentDescription = "App notifications",
-                        onToggle = { onToggleMaster("app", !appMaster) },
-                    )
-                }
-            }
-
-            // Per-category compact check table
-            if (expanded && settings.categories.isNotEmpty()) {
-                settings.categories.forEach { cat ->
-                    HorizontalDivider(
-                        modifier = Modifier.padding(start = 16.dp),
-                        color = colors.hairline,
-                        thickness = 0.5.dp,
-                    )
-                    val isActive = cat.app && appMaster
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .defaultMinSize(minHeight = 42.dp)
-                            .padding(start = 16.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = cat.label,
-                            color = if (isActive) colors.text else colors.textDim,
-                            style = type.body,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Box(
-                            modifier = Modifier.width(56.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            CompactCheckToggle(
-                                checked = cat.app,
-                                dimmed = !appMaster,
-                                contentDescription = "${cat.label} App",
-                                onToggle = { onToggleCategory(cat.id, "app", !cat.app) },
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun CompactCheckToggle(
-    checked: Boolean,
-    dimmed: Boolean,
-    contentDescription: String,
-    onToggle: () -> Unit,
-) {
-    val colors = LocalPcColors.current
-    val shape = RoundedCornerShape(6.dp)
-    val boxBg = when {
-        checked && !dimmed -> colors.accentSoft
-        checked -> colors.surfaceRaised
-        else -> Color.Transparent
-    }
-    val boxBorder = when {
-        checked && !dimmed -> colors.accent.copy(alpha = 0.5f)
-        checked -> colors.hairline
-        else -> colors.hairline
-    }
-    val iconTint = if (dimmed) colors.textFaint else colors.accent
-
-    Box(
-        modifier = Modifier
-            .size(36.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .pcHoverHighlight()
-            .clickable(role = Role.Checkbox, onClick = onToggle),
-        contentAlignment = Alignment.Center,
-    ) {
-        Box(
-            modifier = Modifier
-                .size(20.dp)
-                .clip(shape)
-                .background(boxBg)
-                .border(width = 1.dp, color = boxBorder, shape = shape),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (checked) {
-                Icon(
-                    imageVector = Icons.Rounded.Check,
-                    contentDescription = contentDescription,
-                    tint = iconTint,
-                    modifier = Modifier.size(13.dp),
-                )
             }
         }
     }

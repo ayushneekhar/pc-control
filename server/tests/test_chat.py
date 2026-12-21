@@ -3572,35 +3572,41 @@ class T3RunChainAndUnsolicitedDeliveryTests(unittest.TestCase):
         self.addCleanup(mgr.stop)
         self.assertTrue(client.stream_connected.wait(timeout=2.0))
 
-        # 1. last-channel = app, direct T3 web UI run -> delivered with channel='app' + FCM push!
+        # 1. last-channel = app, direct T3 web UI run -> user prompt mirrored, then reply delivered
+        # with channel='app' + FCM push!
         with open(self.last_channel_file, "w", encoding="utf-8") as f:
             json.dump({"channel": "app", "ts": 100.0}, f)
         client.push_run_settled(tid, "run-webui", "completed")
-        self.assertTrue(self._wait_for(lambda: len(mgr.store.get_messages()[0]) == 1))
+        self.assertTrue(self._wait_for(lambda: len(mgr.store.get_messages()[0]) == 2))
         self.assertTrue(mgr.wait_idle(timeout=2.0))
+        msgs, _ = mgr.store.get_messages()
+        self.assertEqual([(m["role"], m["text"]) for m in msgs], [
+            ("user", "direct web ui msg"),
+            ("assistant", "Direct T3 web UI reply"),
+        ])
         self.assertEqual(len(notify.calls), 1)
 
         # 2. Stale legacy last-channel = telegram gracefully falls back to channel='app' + FCM push!
         with open(self.last_channel_file, "w", encoding="utf-8") as f:
             json.dump({"channel": "telegram", "ts": 101.0}, f)
         client.push_run_settled(tid, "run-prov-legacy", "completed")
-        self.assertTrue(self._wait_for(lambda: len(mgr.store.get_messages()[0]) == 2))
+        self.assertTrue(self._wait_for(lambda: len(mgr.store.get_messages()[0]) == 3))
         self.assertTrue(mgr.wait_idle(timeout=2.0))
         msgs, _ = mgr.store.get_messages()
-        self.assertEqual(msgs[1]["channel"], "app")
+        self.assertEqual(msgs[2]["channel"], "app")
         self.assertEqual(len(notify.calls), 2)
 
         # 3. last-channel = app, provider-initiated run -> delivered with channel='app' + FCM push!
         with open(self.last_channel_file, "w", encoding="utf-8") as f:
             json.dump({"channel": "app", "ts": 102.0}, f)
         client.push_run_settled(tid, "run-prov-app", "completed")
-        self.assertTrue(self._wait_for(lambda: len(mgr.store.get_messages()[0]) == 3))
+        self.assertTrue(self._wait_for(lambda: len(mgr.store.get_messages()[0]) == 4))
         self.assertTrue(mgr.wait_idle(timeout=2.0))
         msgs, _ = mgr.store.get_messages()
-        self.assertEqual(msgs[2]["engine"], "gemini")
-        self.assertEqual(msgs[2]["text"], "Provider run while App active")
-        self.assertEqual(msgs[2]["channel"], "app")
-        self.assertNotIn("reply_to", msgs[2])
+        self.assertEqual(msgs[3]["engine"], "gemini")
+        self.assertEqual(msgs[3]["text"], "Provider run while App active")
+        self.assertEqual(msgs[3]["channel"], "app")
+        self.assertNotIn("reply_to", msgs[3])
         self.assertEqual(len(notify.calls), 3)
 
     def test_t3_client_stream_events_parses_sse_and_refreshes_401(self):

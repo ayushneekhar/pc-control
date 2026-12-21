@@ -2203,6 +2203,31 @@ def _is_internal_prompt_text(text: Any) -> bool:
     return False
 
 
+_T3_NON_HUMAN_CREATORS = frozenset(("agent", "assistant", "system", "mcp"))
+
+
+def _is_direct_t3_user_item(item: Any, *, require_explicit: bool = False) -> bool:
+    """Return True if a T3 `user_message` item was typed by a human directly in T3 Code.
+
+    Messages pc-api (PC Control Chat), wakes, and other agents send go through MCP
+    `t3_thread_send`, so T3 stamps them `creationSource="mcp"` / `createdBy="agent"`.
+    Direct T3 Code messages carry `createdBy="user"` and a UI source such as `web`.
+    With `require_explicit`, items missing that provenance are rejected (used for runs
+    pc-api itself submitted, where an unlabeled user_message is our own prompt).
+    """
+    if not isinstance(item, dict):
+        return False
+    if str(item.get("type") or "").strip().lower() != "user_message":
+        return False
+    source = str(item.get("creationSource") or "").strip().lower()
+    created_by = str(item.get("createdBy") or "").strip().lower()
+    if source == "mcp" or created_by in _T3_NON_HUMAN_CREATORS:
+        return False
+    if require_explicit:
+        return created_by == "user" or bool(source)
+    return True
+
+
 _INTERNAL_QUEUE_ORIGINS = frozenset(
     (
         "wake",
@@ -6889,6 +6914,74 @@ class ChatManager:
                     return True
         return False
 
+    def _ingest_direct_t3_user_item(
+        self,
+        engine: str,
+        adapter: Any,
+        thread_id: str,
+        item: dict[str, Any],
+        *,
+        require_explicit: bool = False,
+        running: bool = True,
+    ) -> dict[str, Any] | None:
+        """Mirror one user_message typed directly in T3 Code into ChatStore + SSE.
+
+        Caller must hold `self._delivery_lock`. Skips MCP-sent prompts (PC Control Chat sends,
+        wakes, other agents), internal wake/system text, already-claimed T3 message ids, and
+        recent identical user bubbles. Returns the stored record, or None when skipped.
+        """
+        if not _is_direct_t3_user_item(item, require_explicit=require_explicit):
+            return None
+        all_mids = _t3_item_all_message_ids(item)
+        if all_mids and self.delivery_store.has_any_message(thread_id, all_mids):
+            return None
+        full_u = (
+            adapter._read_full_item_text(thread_id, item).strip()
+            if hasattr(adapter, "_read_full_item_text")
+            else str(item.get("text") or "").strip()
+        )
+        if (
+            not full_u
+            or _is_internal_prompt_text(full_u)
+            or self._is_recent_duplicate_user_text(full_u)
+        ):
+            if all_mids:
+                self.delivery_store.claim_message(thread_id, all_mids)
+            return None
+        if all_mids and not self.delivery_store.claim_message(thread_id, all_mids):
+            return None
+        # Use T3's own timestamp when it is sane, but never sort before existing bubbles.
+        now = float(self.clock())
+        latest = self.store.latest_timestamp()
+        t3_ts = _extract_epoch_seconds(item.get("createdAt") or item.get("updatedAt"))
+        created = t3_ts if t3_ts is not None and t3_ts <= now else now
+        if latest > 0.0:
+            created = max(created, latest + 0.001)
+        u_rec = self.store.append(
+            {
+                "id": self._new_id(),
+                "role": "user",
+                "engine": engine,
+                "text": full_u,
+                "created_at": created,
+                "status": "done",
+                "error": None,
+                "queued": False,
+                "origin": "app",
+                "channel": self._read_last_channel(),
+            }
+        )
+        self._emit(
+            "message",
+            {
+                "message": _public_message(u_rec),
+                "running": running,
+                "engine": engine,
+                "ts": int(created),
+            },
+        )
+        return u_rec
+
     def _tail_external_activity_once(
         self,
         engine: str,
@@ -6999,52 +7092,14 @@ class ChatManager:
                 return False
 
             if item_type == "user_message":
-                creation_source = str(item.get("creationSource") or "").strip().lower()
-                if is_pcapi_submitted_run or creation_source == "mcp":
-                    continue
-                all_mids = _t3_item_all_message_ids(item)
-                if all_mids and self.delivery_store.has_any_message(thread_id, all_mids):
-                    continue
-                full_u = (
-                    adapter._read_full_item_text(thread_id, item).strip()
-                    if hasattr(adapter, "_read_full_item_text")
-                    else str(item.get("text") or "").strip()
-                )
-                if (
-                    not full_u
-                    or _is_internal_prompt_text(full_u)
-                    or self._is_recent_duplicate_user_text(full_u)
-                ):
-                    if all_mids:
-                        self.delivery_store.claim_message(thread_id, all_mids)
-                    continue
                 with self._delivery_lock:
-                    if all_mids and not self.delivery_store.claim_message(thread_id, all_mids):
-                        continue
-                    now_u = self._monotonic_now()
-                    u_channel = self._read_last_channel()
-                    u_rec = self.store.append(
-                        {
-                            "id": self._new_id(),
-                            "role": "user",
-                            "engine": engine,
-                            "text": full_u,
-                            "created_at": now_u,
-                            "status": "done",
-                            "error": None,
-                            "queued": False,
-                            "origin": "app",
-                            "channel": u_channel,
-                        }
-                    )
-                    self._emit(
-                        "message",
-                        {
-                            "message": _public_message(u_rec),
-                            "running": True,
-                            "engine": engine,
-                            "ts": int(now_u),
-                        },
+                    self._ingest_direct_t3_user_item(
+                        engine,
+                        adapter,
+                        thread_id,
+                        item,
+                        require_explicit=is_pcapi_submitted_run,
+                        running=True,
                     )
                 continue
 
@@ -7563,6 +7618,29 @@ class ChatManager:
                     if r_status in _T3_IN_PROGRESS_STATUSES:
                         return False
                     break
+
+            # Mirror user messages typed directly in T3 Code for this run before its replies, so
+            # runs the live tailer never observed (idle thread, quick turns) still show the prompt.
+            direct_user_items = [
+                it
+                for it in run_msgs.all_items
+                if isinstance(it, dict)
+                and it.get("runId") == rid
+                and str(it.get("type") or "").strip().lower() == "user_message"
+            ]
+            if len(direct_user_items) > 1 and all(isinstance(it.get("position"), int) for it in direct_user_items):
+                direct_user_items.sort(key=lambda it: int(it["position"]))
+            if direct_user_items:
+                running_now = self.is_running(include_t3=False)
+                for it in direct_user_items:
+                    self._ingest_direct_t3_user_item(
+                        engine,
+                        adapter,
+                        tid,
+                        it,
+                        require_explicit=is_pcapi_submitted,
+                        running=running_now,
+                    )
 
             if not run_msgs.assistant_items:
                 self.delivery_store.record_consumed(

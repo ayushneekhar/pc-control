@@ -128,7 +128,7 @@ class ChatFileFormatTest {
         assertEquals(null, indeterminate.fraction)
         assertEquals(null, indeterminate.percent)
         assertEquals("…", indeterminate.compactLabel())
-        assertEquals("Downloading · 2 KB", indeterminate.subtitleLabel())
+        assertEquals("Downloading · 2.0 KB", indeterminate.subtitleLabel())
 
         val half = ChatDownloadProgress(bytesDownloaded = 500L, totalBytes = 1000L)
         assertEquals(0.5f, half.fraction!!, 0.001f)

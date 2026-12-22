@@ -47,6 +47,7 @@ class VoiceChatManager(
     baseOkHttpClient: OkHttpClient,
     private val prefs: AppPrefs,
     private val appScope: CoroutineScope,
+    private val clientId: String? = null,
 ) {
     private val appContext = context.applicationContext
 
@@ -280,6 +281,7 @@ class VoiceChatManager(
                 roomId = roomId,
                 token = sess.accessToken,
                 deviceName = deviceName,
+                clientId = clientId,
             )
 
             val closedSignal = CompletableDeferred<Pair<Int?, String?>>()

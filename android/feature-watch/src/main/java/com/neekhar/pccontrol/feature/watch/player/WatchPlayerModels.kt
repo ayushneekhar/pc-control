@@ -344,6 +344,7 @@ enum class WatchPlayerSheet {
     CHAPTERS,
     SPEED,
     SYNCPLAY,
+    ROOM_CHAT,
 }
 
 object WatchPlayerHelpers {

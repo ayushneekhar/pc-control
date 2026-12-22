@@ -47,10 +47,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
@@ -73,6 +75,7 @@ import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.Audiotrack
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Cast
+import androidx.compose.material.icons.rounded.ChatBubble
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
@@ -204,6 +207,13 @@ import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayHelpers
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayPlayerCommand
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayStatusChip
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayUiState
+import com.neekhar.pccontrol.feature.watch.voice.RoomChannelStatus
+import com.neekhar.pccontrol.feature.watch.voice.RoomChatManager
+import com.neekhar.pccontrol.feature.watch.voice.RoomChatPanelContent
+import com.neekhar.pccontrol.feature.watch.voice.RoomChatPreview
+import com.neekhar.pccontrol.feature.watch.voice.RoomChatPreviewPill
+import com.neekhar.pccontrol.feature.watch.voice.RoomChatUiState
+import com.neekhar.pccontrol.feature.watch.voice.RoomReactionId
 import kotlinx.coroutines.flow.StateFlow
 import com.neekhar.pccontrol.core.ui.HiddenPointerIcon
 import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
@@ -246,10 +256,16 @@ fun WatchPlayerScreen(
     onHandedOffToTv: () -> Unit,
     mediaStreamingClient: OkHttpClient? = null,
     tvRemoteViewModel: TvRemoteViewModel? = null,
+    roomChatManager: RoomChatManager? = null,
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val syncPlayState by viewModel.syncPlayState.collectAsStateWithLifecycle()
+    val roomChatState: RoomChatUiState = if (roomChatManager != null) {
+        roomChatManager.state.collectAsStateWithLifecycle().value
+    } else {
+        RoomChatUiState()
+    }
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val windowInfo = LocalPcWindowInfo.current
@@ -294,6 +310,39 @@ fun WatchPlayerScreen(
         TvMediaControlController.setLocalWatchActive(appCtx, true)
         onDispose {
             TvMediaControlController.setLocalWatchActive(appCtx, false)
+        }
+    }
+
+    // Bind active phone SyncPlay group to shared RoomChatManager
+    LaunchedEffect(
+        roomChatManager,
+        syncPlayState.joined,
+        syncPlayState.groupId,
+        syncPlayState.groupName,
+        state.title,
+    ) {
+        roomChatManager?.setRoomSource(
+            sourceKey = RoomChatManager.SOURCE_PHONE_PLAYER,
+            roomId = if (syncPlayState.joined) syncPlayState.groupId else null,
+            roomName = if (syncPlayState.joined) {
+                syncPlayState.groupName?.takeIf { it.isNotBlank() } ?: state.title.takeIf { it.isNotBlank() }
+            } else {
+                null
+            },
+        )
+    }
+    LaunchedEffect(syncPlayState.joined) {
+        if (!syncPlayState.joined && state.activeSheet == WatchPlayerSheet.ROOM_CHAT) {
+            viewModel.closeSheet()
+        }
+    }
+    LaunchedEffect(roomChatManager, state.activeSheet) {
+        roomChatManager?.setChatOpen(state.activeSheet == WatchPlayerSheet.ROOM_CHAT)
+    }
+    DisposableEffect(roomChatManager) {
+        onDispose {
+            roomChatManager?.setChatOpen(false)
+            roomChatManager?.setRoomSource(RoomChatManager.SOURCE_PHONE_PLAYER, null)
         }
     }
 
@@ -1613,6 +1662,16 @@ fun WatchPlayerScreen(
                                         bumpHud()
                                     },
                                 )
+                                if (roomChatManager != null && syncPlayState.joined) {
+                                    PlayerRoomChatButton(
+                                        unreadCount = roomChatState.unreadCount,
+                                        connected = roomChatState.isConnected,
+                                        onClick = {
+                                            viewModel.openSheet(WatchPlayerSheet.ROOM_CHAT)
+                                            bumpHud()
+                                        },
+                                    )
+                                }
                             } else {
                                 PlayerIconCircle(
                                     icon = Icons.Rounded.Group,
@@ -2132,7 +2191,7 @@ fun WatchPlayerScreen(
             )
         }
 
-        // 7a. Always-visible compact SyncPlay status chip when HUD is hidden
+        // 7a. Always-visible compact SyncPlay status chip (+ unread chat pill) when HUD is hidden
         if (!isInPictureInPictureMode &&
             !state.controlsVisible &&
             !state.loading &&
@@ -2140,17 +2199,32 @@ fun WatchPlayerScreen(
             state.activeSheet == WatchPlayerSheet.NONE
         ) {
             syncPlayState.statusChip?.let { chip ->
-                SyncPlayStatusPill(
-                    chip = chip,
-                    onClick = {
-                        viewModel.openSheet(WatchPlayerSheet.SYNCPLAY)
-                        bumpHud()
-                    },
+                Row(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .safeDrawingPadding()
                         .padding(top = 12.dp, end = 16.dp),
-                )
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (roomChatManager != null && syncPlayState.joined && roomChatState.unreadCount > 0) {
+                        PlayerRoomChatButton(
+                            unreadCount = roomChatState.unreadCount,
+                            connected = roomChatState.isConnected,
+                            onClick = {
+                                viewModel.openSheet(WatchPlayerSheet.ROOM_CHAT)
+                                bumpHud()
+                            },
+                        )
+                    }
+                    SyncPlayStatusPill(
+                        chip = chip,
+                        onClick = {
+                            viewModel.openSheet(WatchPlayerSheet.SYNCPLAY)
+                            bumpHud()
+                        },
+                    )
+                }
             }
         }
 
@@ -2311,7 +2385,53 @@ fun WatchPlayerScreen(
             }
         }
 
-        // 10. Landscape-friendly Bottom/Overlay Sheets (Quality / Audio & Subtitles / Chapters / Controls / SyncPlay)
+        // 9b. Transient Room Chat / quick reaction preview pill when chat sheet is closed
+        var lastRoomChatPreview by remember { mutableStateOf<RoomChatPreview?>(null) }
+        val activeRoomChatPreview = roomChatState.transientPreview
+        if (activeRoomChatPreview != null) {
+            lastRoomChatPreview = activeRoomChatPreview
+        }
+        AnimatedVisibility(
+            visible = !isInPictureInPictureMode &&
+                roomChatManager != null &&
+                syncPlayState.joined &&
+                state.activeSheet != WatchPlayerSheet.ROOM_CHAT &&
+                state.toastMessage.isNullOrBlank() &&
+                activeRoomChatPreview != null,
+            enter = if (reducedMotion) {
+                EnterTransition.None
+            } else {
+                fadeIn(tween(PcMotion.FadeFast, easing = PcMotion.EaseOut)) +
+                    slideInVertically(tween(PcMotion.FadeStandard, easing = PcMotion.EaseOut)) {
+                        -(it * 0.45f).roundToInt()
+                    }
+            },
+            exit = if (reducedMotion) {
+                ExitTransition.None
+            } else {
+                fadeOut(tween(PcMotion.FadeFast, easing = PcMotion.EaseIn)) +
+                    slideOutVertically(tween(PcMotion.FadeFast, easing = PcMotion.EaseIn)) {
+                        -(it * 0.45f).roundToInt()
+                    }
+            },
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .safeDrawingPadding()
+                .padding(top = 64.dp, start = 16.dp, end = 16.dp),
+        ) {
+            (activeRoomChatPreview ?: lastRoomChatPreview)?.let { preview ->
+                RoomChatPreviewPill(
+                    preview = preview,
+                    colors = DarkPcColors,
+                    onClick = {
+                        viewModel.openSheet(WatchPlayerSheet.ROOM_CHAT)
+                        bumpHud()
+                    },
+                )
+            }
+        }
+
+        // 10. Landscape-friendly Bottom/Overlay Sheets (Quality / Audio & Subtitles / Chapters / Controls / SyncPlay / Room Chat)
         var lastActiveSheet by remember { mutableStateOf(WatchPlayerSheet.NONE) }
         if (state.activeSheet != WatchPlayerSheet.NONE) {
             lastActiveSheet = state.activeSheet
@@ -2337,6 +2457,14 @@ fun WatchPlayerScreen(
                     state = state,
                     playbackTickFlow = viewModel.playbackTick,
                     syncPlayState = syncPlayState,
+                    roomChatState = roomChatState,
+                    roomChatAvailable = roomChatManager != null,
+                    onOpenRoomChat = {
+                        viewModel.openSheet(WatchPlayerSheet.ROOM_CHAT)
+                        bumpHud()
+                    },
+                    onSendRoomChatMessage = { text -> roomChatManager?.sendMessage(text) ?: false },
+                    onSendRoomChatReaction = { reaction -> roomChatManager?.sendReaction(reaction) ?: false },
                     onSelectQuality = viewModel::selectQuality,
                     onSelectMediaSource = viewModel::selectMediaSource,
                     onSelectAudio = viewModel::selectAudioTrack,
@@ -3450,11 +3578,75 @@ private fun SyncPlayStatusPill(
 }
 
 @Composable
+private fun PlayerRoomChatButton(
+    unreadCount: Int,
+    connected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val shape = RoundedCornerShape(999.dp)
+    Row(
+        modifier = modifier
+            .height(34.dp)
+            .pcPressScale(interactionSource = interaction, pressedScale = 0.94f)
+            .clip(shape)
+            .background(Color.Black.copy(alpha = 0.62f))
+            .border(0.75.dp, Color.White.copy(alpha = 0.16f), shape)
+            .pcPointerHand()
+            .clickable(
+                interactionSource = interaction,
+                indication = ripple(),
+                onClick = onClick,
+            )
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.ChatBubble,
+            contentDescription = "Room chat",
+            tint = when {
+                unreadCount > 0 -> DarkPcColors.accent
+                connected -> DarkPcColors.text
+                else -> DarkPcColors.textDim
+            },
+            modifier = Modifier.size(16.dp),
+        )
+        if (unreadCount > 0) {
+            Box(
+                modifier = Modifier
+                    .defaultMinSize(minWidth = 18.dp, minHeight = 18.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(DarkPcColors.accent)
+                    .padding(horizontal = 5.dp, vertical = 1.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = if (unreadCount > 99) "99+" else unreadCount.toString(),
+                    color = DarkPcColors.onAccent,
+                    style = TabularNumStyle.copy(
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun PlayerSelectionOverlay(
     sheet: WatchPlayerSheet,
     state: WatchPlayerUiState,
     playbackTickFlow: StateFlow<PlaybackTick>,
     syncPlayState: SyncPlayUiState,
+    roomChatState: RoomChatUiState,
+    roomChatAvailable: Boolean,
+    onOpenRoomChat: () -> Unit,
+    onSendRoomChatMessage: (String) -> Boolean,
+    onSendRoomChatReaction: (RoomReactionId) -> Boolean,
     onSelectQuality: (String) -> Unit,
     onSelectMediaSource: (String) -> Unit,
     onSelectAudio: (Int) -> Unit,
@@ -3509,12 +3701,14 @@ private fun PlayerSelectionOverlay(
                         shape = drawerShape,
                     )
                     .safeDrawingPadding()
+                    .imePadding()
                     .clickable(enabled = false) {}
                     .padding(20.dp)
             } else {
                 Modifier
                     .widthIn(min = 320.dp, max = 580.dp)
                     .fillMaxHeight(0.84f)
+                    .imePadding()
                     .clip(RoundedCornerShape(16.dp))
                     .background(DarkPcColors.surface)
                     .clickable(enabled = false) {}
@@ -3564,7 +3758,21 @@ private fun PlayerSelectionOverlay(
                         WatchPlayerSheet.CHAPTERS -> "Chapters"
                         WatchPlayerSheet.SPEED -> "Playback controls"
                         WatchPlayerSheet.SYNCPLAY -> "Watch together"
+                        WatchPlayerSheet.ROOM_CHAT -> "Room chat"
                         WatchPlayerSheet.NONE -> ""
+                    }
+                    if (sheet == WatchPlayerSheet.ROOM_CHAT) {
+                        val dotColor = when (roomChatState.status) {
+                            RoomChannelStatus.CONNECTED -> DarkPcColors.accent
+                            RoomChannelStatus.RECONNECTING -> DarkPcColors.warn
+                            RoomChannelStatus.CONNECTING, RoomChannelStatus.IDLE -> DarkPcColors.textFaint
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(dotColor),
+                        )
                     }
                     Text(
                         text = sheetTitle,
@@ -4313,10 +4521,24 @@ private fun PlayerSelectionOverlay(
                     SyncPlaySheetContent(
                         playerState = state,
                         syncPlayState = syncPlayState,
+                        roomChatUnreadCount = roomChatState.unreadCount,
+                        onOpenRoomChat = if (roomChatAvailable) onOpenRoomChat else null,
                         onCreateGroup = onCreateSyncPlayGroup,
                         onJoinGroup = onJoinSyncPlayGroup,
                         onQueueCurrentItem = onQueueCurrentItemInSyncPlay,
                         onLeaveGroup = onLeaveSyncPlayGroup,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                    )
+                }
+
+                WatchPlayerSheet.ROOM_CHAT -> {
+                    RoomChatPanelContent(
+                        state = roomChatState,
+                        onSendMessage = onSendRoomChatMessage,
+                        onSendReaction = onSendRoomChatReaction,
+                        colors = DarkPcColors,
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f),
@@ -4737,6 +4959,8 @@ private fun SubtitleSyncSheetContent(
 private fun SyncPlaySheetContent(
     playerState: WatchPlayerUiState,
     syncPlayState: SyncPlayUiState,
+    roomChatUnreadCount: Int = 0,
+    onOpenRoomChat: (() -> Unit)? = null,
     onCreateGroup: () -> Unit,
     onJoinGroup: (String) -> Unit,
     onQueueCurrentItem: () -> Unit,
@@ -4908,6 +5132,21 @@ private fun SyncPlaySheetContent(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                if (onOpenRoomChat != null) {
+                    val chatLabel = if (roomChatUnreadCount > 0) {
+                        "Room chat ($roomChatUnreadCount)"
+                    } else {
+                        "Room chat"
+                    }
+                    PcButton(
+                        label = chatLabel,
+                        onClick = onOpenRoomChat,
+                        variant = PcButtonVariant.Subtle,
+                        icon = Icons.Rounded.ChatBubble,
+                        compact = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
                 if (syncPlayState.groupState == SyncPlayGroupState.IDLE && playerState.jellyfinItemId.isNotBlank()) {
                     PcButton(
                         label = "Load this video",

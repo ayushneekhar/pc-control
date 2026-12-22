@@ -36,6 +36,8 @@ import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadManager
 import com.neekhar.pccontrol.feature.watch.player.WatchPlayerRepository
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayClient
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayManager
+import com.neekhar.pccontrol.feature.watch.voice.RoomChatManager
+import com.neekhar.pccontrol.feature.watch.voice.RoomChatProtocol
 import com.neekhar.pccontrol.feature.watch.voice.VoiceChatManager
 import com.neekhar.watch.platform.WatchNotifier
 import com.neekhar.watch.platform.WatchPushManager
@@ -151,6 +153,9 @@ class WatchContainer(
             prefs = prefs,
         )
     }
+    // Shared per-app-instance clientId so companion server dedupes reactions across /api/voice/ws & /api/room/ws
+    val watchChannelClientId: String = RoomChatProtocol.generateClientId()
+
     private val voiceChatManagerLazy = lazy {
         VoiceChatManager(
             context = appContext,
@@ -158,9 +163,21 @@ class WatchContainer(
             baseOkHttpClient = sharedOkHttpClient,
             prefs = prefs,
             appScope = appScope,
+            clientId = watchChannelClientId,
         )
     }
     val voiceChatManager: VoiceChatManager get() = voiceChatManagerLazy.value
+
+    private val roomChatManagerLazy = lazy {
+        RoomChatManager.create(
+            watchPlayerRepository = watchPlayerRepository,
+            baseOkHttpClient = sharedOkHttpClient,
+            prefs = prefs,
+            appScope = appScope,
+            clientId = watchChannelClientId,
+        )
+    }
+    val roomChatManager: RoomChatManager get() = roomChatManagerLazy.value
 
     val syncPlayClient: SyncPlayClient by lazy {
         SyncPlayClient(

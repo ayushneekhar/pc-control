@@ -135,12 +135,15 @@ import com.neekhar.pccontrol.feature.tvremote.TvRemoteViewModel
 import com.neekhar.pccontrol.feature.watch.player.WatchPlayerScreen
 import com.neekhar.pccontrol.feature.watch.player.WatchPlayerViewModel
 import com.neekhar.pccontrol.feature.watch.voice.PersistentVoiceCallBar
+import com.neekhar.pccontrol.feature.watch.voice.RoomChatManager
 import com.neekhar.watch.BuildConfig
 import com.neekhar.watch.WatchContainer
 import com.neekhar.watch.ui.WatchAccountScreen
 import com.neekhar.watch.ui.WatchAccountViewModel
 import com.neekhar.watch.ui.WatchConnectionScreen
 import com.neekhar.watch.ui.WatchDownloadsScreen
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlin.reflect.KClass
 
@@ -246,6 +249,36 @@ fun WatchAppShell(
     val offlineItems by container.watchDownloadManager.items.collectAsStateWithLifecycle()
     val activeDownloadCount = remember(offlineItems) {
         offlineItems.count { it.isActive }
+    }
+
+    LaunchedEffect(tvRemoteViewModel, container) {
+        var hadTvRoom = false
+        tvRemoteViewModel.uiState
+            .map { state ->
+                val g = state.activeSyncPlayGroup
+                if (g == null) {
+                    null
+                } else {
+                    g.groupId to (g.nowPlayingTitle?.takeIf { it.isNotBlank() } ?: g.groupName)
+                }
+            }
+            .distinctUntilChanged()
+            .collect { active ->
+                if (active != null) {
+                    hadTvRoom = true
+                    container.roomChatManager.setRoomSource(
+                        sourceKey = RoomChatManager.SOURCE_TV_REMOTE,
+                        roomId = active.first,
+                        roomName = active.second,
+                    )
+                } else if (hadTvRoom) {
+                    hadTvRoom = false
+                    container.roomChatManager.setRoomSource(
+                        sourceKey = RoomChatManager.SOURCE_TV_REMOTE,
+                        roomId = null,
+                    )
+                }
+            }
     }
 
     var pendingInviteInput by remember { mutableStateOf<String?>(null) }
@@ -455,6 +488,7 @@ fun WatchAppShell(
                         nav.navigate(WatchRoute.SeerrDetail(mediaType = mediaType, id = id))
                     },
                     voiceChatManager = container.voiceChatManager,
+                    roomChatManager = container.roomChatManager,
                 )
             },
             account = { nav ->
@@ -588,6 +622,7 @@ fun WatchAppShell(
                     isInPictureInPictureMode = latestInPip.value,
                     mediaStreamingClient = container.apiClient.mediaStreamingClient(),
                     tvRemoteViewModel = tvRemoteViewModel,
+                    roomChatManager = container.roomChatManager,
                     onBack = { nav.popBackStack() },
                     onHandedOffToTv = {
                         TvMediaControlController.setLocalWatchActive(context.applicationContext, false)

@@ -167,6 +167,12 @@ import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayGroupState
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayHelpers
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayOpenGroup
 import com.neekhar.pccontrol.feature.watch.voice.SyncPlayAvatarStack
+import com.neekhar.pccontrol.feature.watch.voice.RoomChatActionButton
+import com.neekhar.pccontrol.feature.watch.voice.RoomChatBottomSheet
+import com.neekhar.pccontrol.feature.watch.voice.RoomChatManager
+import com.neekhar.pccontrol.feature.watch.voice.RoomChatPreview
+import com.neekhar.pccontrol.feature.watch.voice.RoomChatPreviewPill
+import com.neekhar.pccontrol.feature.watch.voice.RoomChatUiState
 import com.neekhar.pccontrol.feature.watch.voice.SyncPlaySubtleActionButton
 import com.neekhar.pccontrol.feature.watch.voice.VoiceCallUiState
 import com.neekhar.pccontrol.feature.watch.voice.VoiceChatManager
@@ -198,6 +204,7 @@ fun TvRemoteScreen(
     httpClient: OkHttpClient? = null,
     onOpenDetail: (mediaType: String, tmdbId: Int, seed: SeerrItem?) -> Unit = { _, _, _ -> },
     voiceChatManager: VoiceChatManager? = null,
+    roomChatManager: RoomChatManager? = null,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val voiceState: VoiceCallUiState = if (voiceChatManager != null) {
@@ -205,14 +212,49 @@ fun TvRemoteScreen(
     } else {
         VoiceCallUiState()
     }
+    val roomChatState: RoomChatUiState = if (roomChatManager != null) {
+        roomChatManager.state.collectAsStateWithLifecycle().value
+    } else {
+        RoomChatUiState()
+    }
     val joinVoiceWithPermission = rememberVoiceJoinAction(voiceChatManager)
     val colors = LocalPcColors.current
     val windowInfo = LocalPcWindowInfo.current
+    val reducedMotion = rememberReducedMotion()
     val context = LocalContext.current
     val is24Hour = remember(context) { DateFormat.is24HourFormat(context) }
     val pullState = rememberPullToRefreshState()
     var activePicker by remember { mutableStateOf<ActiveTrackPicker?>(null) }
     var showDevicePicker by remember { mutableStateOf(false) }
+    var showRoomChatSheet by remember { mutableStateOf(false) }
+
+    val screenActiveSyncPlayGroup = state.activeSyncPlayGroup
+    LaunchedEffect(
+        roomChatManager,
+        screenActiveSyncPlayGroup?.groupId,
+        screenActiveSyncPlayGroup?.nowPlayingTitle,
+        screenActiveSyncPlayGroup?.groupName,
+    ) {
+        roomChatManager?.setRoomSource(
+            sourceKey = RoomChatManager.SOURCE_TV_REMOTE,
+            roomId = screenActiveSyncPlayGroup?.groupId,
+            roomName = screenActiveSyncPlayGroup?.nowPlayingTitle?.takeIf { it.isNotBlank() }
+                ?: screenActiveSyncPlayGroup?.groupName,
+        )
+    }
+    LaunchedEffect(screenActiveSyncPlayGroup?.groupId) {
+        if (screenActiveSyncPlayGroup == null) {
+            showRoomChatSheet = false
+        }
+    }
+    LaunchedEffect(roomChatManager, showRoomChatSheet) {
+        roomChatManager?.setChatOpen(showRoomChatSheet)
+    }
+    DisposableEffect(roomChatManager) {
+        onDispose {
+            roomChatManager?.setChatOpen(false)
+        }
+    }
 
     LifecycleResumeEffect(viewModel) {
         viewModel.setFullScreenActive(true)
@@ -276,7 +318,7 @@ fun TvRemoteScreen(
 
     PcScaffold(
         modifier = modifier.then(
-            if (!windowInfo.isCompact && state.activeTab == TvRemoteTab.NOW_PLAYING && state.isPlaying) {
+            if (!windowInfo.isCompact && !showRoomChatSheet && state.activeTab == TvRemoteTab.NOW_PLAYING && state.isPlaying) {
                 Modifier.onPreviewKeyEvent { event ->
                     if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                     when (event.key) {
@@ -355,6 +397,7 @@ fun TvRemoteScreen(
         },
     ) { innerPadding ->
         val topPad = innerPadding.calculateTopPadding()
+        Box(modifier = Modifier.fillMaxSize()) {
         PullToRefreshBox(
             isRefreshing = state.refreshing,
             onRefresh = { viewModel.refreshNow(userInitiated = true) },
@@ -603,6 +646,12 @@ fun TvRemoteScreen(
                                 } else {
                                     null
                                 },
+                                roomChatState = roomChatState,
+                                onOpenRoomChat = if (roomChatManager != null) {
+                                    { showRoomChatSheet = true }
+                                } else {
+                                    null
+                                },
                             )
                         }
                     }
@@ -753,6 +802,12 @@ fun TvRemoteScreen(
                                             group = activeSyncPlayGroup,
                                             voiceState = voiceState,
                                             onJoinVoice = joinRoomVoiceAction,
+                                            roomChatState = roomChatState,
+                                            onOpenRoomChat = if (roomChatManager != null) {
+                                                { showRoomChatSheet = true }
+                                            } else {
+                                                null
+                                            },
                                         )
                                     }
                                 }
@@ -828,6 +883,12 @@ fun TvRemoteScreen(
                                     group = activeSyncPlayGroup,
                                     voiceState = voiceState,
                                     onJoinVoice = joinRoomVoiceAction,
+                                    roomChatState = roomChatState,
+                                    onOpenRoomChat = if (roomChatManager != null) {
+                                        { showRoomChatSheet = true }
+                                    } else {
+                                        null
+                                    },
                                 )
                             }
                         }
@@ -838,6 +899,56 @@ fun TvRemoteScreen(
                 }
             }
         }
+
+        // Transient partner Room Chat / quick reaction preview pill when chat sheet is closed
+        var lastRoomChatPreview by remember { mutableStateOf<RoomChatPreview?>(null) }
+        val activePreview = roomChatState.transientPreview
+        if (activePreview != null) {
+            lastRoomChatPreview = activePreview
+        }
+        val showPreviewPill = roomChatManager != null &&
+            screenActiveSyncPlayGroup != null &&
+            !showRoomChatSheet &&
+            activePreview != null
+        AnimatedVisibility(
+            visible = showPreviewPill,
+            enter = if (reducedMotion) {
+                EnterTransition.None
+            } else {
+                fadeIn(tween(PcMotion.FadeFast, easing = PcMotion.EaseOut)) +
+                    slideInVertically(tween(PcMotion.FadeStandard, easing = PcMotion.EaseOut)) {
+                        -(it * 0.45f).roundToInt()
+                    }
+            },
+            exit = if (reducedMotion) {
+                ExitTransition.None
+            } else {
+                fadeOut(tween(PcMotion.FadeFast, easing = PcMotion.EaseIn)) +
+                    slideOutVertically(tween(PcMotion.FadeFast, easing = PcMotion.EaseIn)) {
+                        -(it * 0.45f).roundToInt()
+                    }
+            },
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = topPad + 6.dp, start = 18.dp, end = 18.dp),
+        ) {
+            (activePreview ?: lastRoomChatPreview)?.let { preview ->
+                RoomChatPreviewPill(
+                    preview = preview,
+                    onClick = { showRoomChatSheet = true },
+                )
+            }
+        }
+        }
+    }
+
+    if (showRoomChatSheet && roomChatManager != null && screenActiveSyncPlayGroup != null) {
+        RoomChatBottomSheet(
+            state = roomChatState,
+            onSendMessage = roomChatManager::sendMessage,
+            onSendReaction = roomChatManager::sendReaction,
+            onDismiss = { showRoomChatSheet = false },
+        )
     }
 
     // Track / Subtitle Search / Speed Picker Dialog
@@ -1949,6 +2060,8 @@ private fun TvRoomRow(
     voiceState: VoiceCallUiState,
     onJoinVoice: (() -> Unit)?,
     modifier: Modifier = Modifier,
+    roomChatState: RoomChatUiState = RoomChatUiState(),
+    onOpenRoomChat: (() -> Unit)? = null,
 ) {
     val colors = LocalPcColors.current
     val inThisRoomVoice = voiceState.isInRoom(group.groupId)
@@ -1972,54 +2085,90 @@ private fun TvRoomRow(
         group.voicePeers.isNotEmpty() -> SyncPlayHelpers.formatVoicePresenceLabel(group.voicePeers) ?: stateLabel
         else -> stateLabel
     }
+    val showJoinVoice = !voiceState.isActive && onJoinVoice != null
+    val showChat = onOpenRoomChat != null
+    val stackActionsBelow = showJoinVoice && showChat
 
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         PcSectionLabel(label = "Watching together")
-        PcCard(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .defaultMinSize(minHeight = 36.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+        PcCard(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                if (group.participants.isNotEmpty()) {
-                    SyncPlayAvatarStack(
-                        group = group,
-                        voiceState = voiceState,
-                        avatarSize = 24.dp,
-                        overlap = (-6).dp,
-                    )
-                }
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 36.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Text(
-                        text = titleText,
-                        color = colors.text,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = subtitleText,
-                        color = colors.textDim,
-                        fontSize = 12.5.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    if (group.participants.isNotEmpty()) {
+                        SyncPlayAvatarStack(
+                            group = group,
+                            voiceState = voiceState,
+                            avatarSize = 24.dp,
+                            overlap = (-6).dp,
+                        )
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = titleText,
+                            color = colors.text,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = subtitleText,
+                            color = colors.textDim,
+                            fontSize = 12.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (!stackActionsBelow) {
+                        if (showChat && onOpenRoomChat != null) {
+                            RoomChatActionButton(
+                                unreadCount = roomChatState.unreadCount,
+                                connected = roomChatState.isConnected,
+                                onClick = onOpenRoomChat,
+                            )
+                        } else if (showJoinVoice && onJoinVoice != null) {
+                            SyncPlaySubtleActionButton(
+                                label = "Join voice",
+                                icon = Icons.Rounded.Mic,
+                                onClick = onJoinVoice,
+                            )
+                        }
+                    }
                 }
-                if (!voiceState.isActive && onJoinVoice != null) {
-                    SyncPlaySubtleActionButton(
-                        label = "Join voice",
-                        icon = Icons.Rounded.Mic,
-                        onClick = onJoinVoice,
-                    )
+                if (stackActionsBelow && onOpenRoomChat != null && onJoinVoice != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        RoomChatActionButton(
+                            unreadCount = roomChatState.unreadCount,
+                            connected = roomChatState.isConnected,
+                            onClick = onOpenRoomChat,
+                            label = "Room chat",
+                            modifier = Modifier.weight(1f),
+                        )
+                        SyncPlaySubtleActionButton(
+                            label = "Join voice",
+                            icon = Icons.Rounded.Mic,
+                            onClick = onJoinVoice,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
                 }
             }
         }

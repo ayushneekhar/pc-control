@@ -142,13 +142,16 @@ object VoiceProtocol {
         roomId: String,
         token: String,
         deviceName: String,
+        clientId: String? = null,
     ): String {
         val cleanBase = baseSignalingUrl.trim().trimEnd('?', '&')
         val sep = if (cleanBase.contains('?')) '&' else '?'
         val encRoom = encodeQueryParam(roomId.trim())
         val encToken = encodeQueryParam(token.trim())
         val encDevice = encodeQueryParam(deviceName.trim().ifBlank { "Android" })
-        return "$cleanBase${sep}roomId=$encRoom&token=$encToken&deviceName=$encDevice"
+        val validClientId = RoomChatProtocol.normalizeClientId(clientId)
+        val clientPart = if (validClientId != null) "&clientId=${encodeQueryParam(validClientId)}" else ""
+        return "$cleanBase${sep}roomId=$encRoom&token=$encToken&deviceName=$encDevice$clientPart"
     }
 
     private fun encodeQueryParam(value: String): String =

@@ -72,6 +72,12 @@ POST /pc/api/apex/ops/cancel          cancel a pending op by opId (dedicated ape
 POST /pc/api/sms/ingest               ingest financial SMS / temp OTPs from phone (deduped, 15m OTP TTL)
 GET  /pc/api/sms                      query synced SMS (?q=&sender=&days=30&include_otp=false&limit=50)
 GET  /pc/api/sms/status               total count, latest received_at_ms, active OTP count
+GET  /pc/api/expenses/pending         pending grocery/bank expenses (items + learned splits) + collector health + sync state
+GET  /pc/api/expenses/meta            Cashew categories/subcategories/wallets + Luxtay New Splitwise members
+POST /pc/api/expenses/sync            {sources?: [...], browser?: true} start an on-demand collector sync (202)
+POST /pc/api/expenses/<id>/confirm    {items:[{id,members}]|members, category, subcategory, wallet, title?,
+                                      post_to_splitwise}: split, post to Splitwise, learn rules, return Cashew App Links
+POST /pc/api/expenses/<id>/ignore     drop a pending expense
 GET  /pc/app.apk                      LEGACY (pre-1.2 builds' updater): serves the last laptop-hosted APK. Releases now
                                       go to GitHub Releases (scripts/release-apk.sh); remove this with apk_info/send_apk.
 
@@ -96,6 +102,7 @@ import auth_users as auth_users_mod  # noqa: E402
 import browser_handoff as browser_handoff_mod  # noqa: E402
 import chat as chat_mod  # noqa: E402
 import echo_bridge as echo_bridge_mod  # noqa: E402
+import expenses as expenses_mod  # noqa: E402
 import event_bus as event_bus_mod  # noqa: E402
 import http_pool as http_pool_mod  # noqa: E402
 import jobs as jobs_mod  # noqa: E402
@@ -128,6 +135,7 @@ SCENES = None
 JOBS = None
 AUTH_USERS = None
 SMS = None
+EXPENSES = None
 EVENT_BUS = event_bus_mod.TopicEventBus()
 DOWNLOADS_PUBLISHER = None
 SYNCPLAY_PUBLISHER = None
@@ -176,6 +184,40 @@ def _sms_store():
     if SMS is None:
         SMS = sms_mod.SmsStore()
     return SMS
+
+
+def _expenses_notify(title, body, link=None):
+    """Expense pushes go through the same router as pcnotify.py, under their own category."""
+    if NOTIFY is None:
+        return expenses_mod.service.default_notifier(title, body, link)
+    return NOTIFY.send("expenses", title, body, link=link)
+
+
+def _expenses_service():
+    global EXPENSES
+    if EXPENSES is None:
+        EXPENSES = expenses_mod.ExpenseService(notifier=_expenses_notify)
+    return EXPENSES
+
+
+def _expenses_post(path, b):
+    """POST /api/expenses/{sync,<id>/confirm,<id>/ignore} -> (code, payload) or None if not an expenses path."""
+    if path == "/api/expenses/sync":
+        srcs = b.get("sources")
+        if srcs is not None and (not isinstance(srcs, list) or not all(isinstance(x, str) for x in srcs)):
+            return 400, {"error": "sources must be a list of strings"}
+        try:
+            res = _expenses_service().request_sync(srcs or None, allow_browser=bool(b.get("browser", True)))
+        except ValueError as e:
+            return 400, {"error": str(e)}
+        return 202, {"ok": True, **res}
+    m = re.fullmatch(r"/api/expenses/(\d{1,12})/(confirm|ignore)", path)
+    if not m:
+        return None
+    svc = _expenses_service()
+    if m.group(2) == "ignore":
+        return svc.ignore(int(m.group(1)))
+    return svc.confirm(int(m.group(1)), b)
 
 
 def _scene_runner():
@@ -1212,6 +1254,8 @@ CATEGORIES = [
     ("results", "Command results", "An approved root command finished or failed.", True, "console"),
     ("other", "Other messages", "Anything else sent to /pc/api/notify.", True, "message-outline"),
     ("chat", "Agent chat", "Replies from the PC agent in the Chat tab.", True, "message-text-outline"),
+    ("expenses", "Expenses", "New grocery orders to split, and expense collectors that are logged out or broken.",
+     True, "cash"),
     ("live", "Live download progress", "Progress in the status bar and Now Bar while something downloads.",
      True, "progress-download"),
 ]
@@ -12643,6 +12687,10 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(*_sms_store().handle_query(qs))
             if path == "/api/sms/status":
                 return self.send_json(*_sms_store().handle_status())
+            if path == "/api/expenses/pending":
+                return self.send_json(200, _expenses_service().pending())
+            if path == "/api/expenses/meta":
+                return self.send_json(200, _expenses_service().meta())
             if path == "/api/apex/status": return self.send_json(*APEX_SYNC.status())
             if path == "/api/apex/ops":
                 status_filter = (qs.get("status") or ["pending"])[0]
@@ -12931,6 +12979,10 @@ class H(BaseHTTPRequestHandler):
             if path == "/api/crash": return self.send_json(*CRASHES.store(b))
             if path == "/api/sms/ingest":
                 return self.send_json(*_sms_store().handle_ingest(b))
+            if path.startswith("/api/expenses/"):
+                r_exp = _expenses_post(path, b)
+                if r_exp is not None:
+                    return self.send_json(*r_exp)
             if path == "/api/notify/settings": return self.send_json(*NOTIFY.update(b))
             if path == "/api/notify/test": return self.send_json(*NOTIFY.test(str(b.get("channel", ""))))
             if path == "/api/downloads/started":
@@ -13883,6 +13935,11 @@ def main():
     _scheduler().start()
     KEYRING.notify_if_locked_on_startup()
     _projector_remote_controller()
+    if os.environ.get("PCAPI_EXPENSES_POLLER", "1") != "0":
+        try:
+            _expenses_service().start()
+        except Exception as e:  # a broken expenses DB must never stop pc-api
+            print(f"expenses poller not started: {type(e).__name__}: {e}", file=sys.stderr)
     srv = Server(("127.0.0.1", PORT), H)
 
     def _on_shutdown_signal(_signum, _frame):
@@ -13929,6 +13986,8 @@ def main():
             SEEDING_MGR.stop(timeout=2.0)
         if STALLED_CLEANER is not None:
             STALLED_CLEANER.stop(timeout=2.0)
+        if EXPENSES is not None:
+            EXPENSES.stop(timeout=2.0)
         if WATCHER is not None:
             WATCHER.shutdown()
         if VPN is not None:

@@ -65,6 +65,7 @@ master switches stored in `~/.local/share/pc-control/notify-settings.json`.
 | Root approvals | `rootd` via `pc-api` | on |
 | Command results | `rootd` via `pc-api` | on |
 | Other messages | `/pc/api/notify` | on |
+| Expenses | `server/expenses` poller (new orders to split, collector logged out / parser broken) | on |
 | Live download progress | Radarr/Sonarr Grab webhook, Qwen downloads | on |
 
 - **FCM**: data-only, high-priority messages sent via FCM HTTP v1 using
@@ -77,6 +78,35 @@ master switches stored in `~/.local/share/pc-control/notify-settings.json`.
 - **Local scripts**: call `~/remote-pc/lib/pcnotify.py` or `POST /pc/api/notify` with the local
   bearer token in `~/.config/pc-control/local-token`. Radarr/Sonarr/Seerr webhooks authenticate via
   `~/.config/pc-control/hook-secret`.
+
+---
+
+## Expenses & grocery splits (`server/expenses/`)
+
+Deterministic pipeline, no LLM anywhere: collectors -> pure parsers -> `~/.local/state/pc-control/expenses.db`
+-> pro-rata split -> Splitwise REST + Cashew App Links. The app's **Expenses** screen (Home -> All routes, or
+`pccontrol://expenses` from a push) reviews each pending expense.
+
+| Source | How it is read | Poll |
+| --- | --- | --- |
+| Bank / card alerts | Gmail API (`a.neekhar01@gmail.com`, google-workspace-mcp refresh token, read-only) | 5 min |
+| Swiggy Instamart | Gmail itemized "order was successfully delivered" emails | 5 min |
+| Amazon Now | `wacli` (Amazon Now WhatsApp chat) -> one helium-pilot visit per delivered order | 5 min |
+| Blinkit | helium-pilot: `/account/orders` cards -> order page text | 6 h + on a Blinkit card alert |
+| Zepto | helium-pilot: captured `/api/v2/order/` + `ORDER_DETAILS` JSON | 6 h + on a Zepto card alert |
+
+- Helium collectors run in their own tab, then close it and put the browser to sleep (unless another client is using it).
+- Card alerts merge into the matching grocery order (amount +-Rs 1, 6 h window) and set the wallet from the card's last 4.
+- Categories: learned rules > built-in grocery rules > Cashew history > Cashew associated titles (seeded once from
+  `~/.config/pc-control/cashew-seed.db`). Per-item split defaults (`shared_3` / `self` / custom) are learned on confirm.
+- Fees, discounts, cashback and refunds are spread pro rata by item subtotal; shares use largest-remainder rounding and
+  always sum to the exact paise. `ExpenseSplitMath.kt` ports the same algorithm for the live summary bar.
+- Collector health (`ok` / `auth_expired` / `parse_error` / `needs_config` / `error`) is in `GET /pc/api/expenses/pending`;
+  a transition to an error status sends one push in the Expenses category.
+- Splitwise: put `{"api_key": "..."}` in `~/.config/pc-control/splitwise.json` (0600). Third-party API keys need
+  Splitwise Pro; until then Splitwise shows `needs_config` and Confirm only logs to Cashew.
+- Optional tuning: `~/.config/pc-control/expenses.json` (`lookback_days`, `fast_poll_seconds`, `browser_poll_hours`,
+  `browser_poll_window`, `trigger_cooldown_seconds`).
 
 ---
 

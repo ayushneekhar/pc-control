@@ -43,6 +43,11 @@ def _isolate_worker_state_paths() -> None:
     os.environ.setdefault("PCAPI_CLAUDE_T3_THREAD_FILE", os.path.join(base, "claude-t3-thread.json"))
     os.environ.setdefault("PCAPI_LAST_CHANNEL_FILE", os.path.join(base, "last-channel.json"))
     os.environ.setdefault("PCAPI_WAKE_PENDING_FILE", os.path.join(base, "wake-pending.jsonl"))
+    os.environ.setdefault("PCAPI_EXPENSES_DB", os.path.join(base, "expenses.db"))
+    os.environ.setdefault("PCAPI_EXPENSES_CONFIG", os.path.join(base, "expenses.json"))
+    os.environ.setdefault("PCAPI_SPLITWISE_CONFIG", os.path.join(base, "splitwise.json"))
+    os.environ.setdefault("PCAPI_CASHEW_SEED_DB", os.path.join(base, "no-cashew-seed.db"))
+    os.environ.setdefault("PCAPI_EXPENSES_POLLER", "0")
 
 
 _patch_fast_serve_forever()

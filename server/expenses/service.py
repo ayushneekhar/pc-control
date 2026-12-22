@@ -1,0 +1,637 @@
+"""ExpenseService: ingest, dedupe/merge, health + notifications, background poller, confirm flow."""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import re
+import sys
+import threading
+import time
+import traceback
+from typing import Callable, Optional, Sequence
+from zoneinfo import ZoneInfo
+
+from . import cashew, collectors as C, parsers as P, split as S
+from .categorizer import categorize, item_key, normalize_merchant, wallet_for_card
+from .clients import GmailClient, HeliumClient, WacliClient
+from .db import ExpenseDB
+from .money import fmt_display, fmt_rupees
+from .splitwise import DEFAULT_GROUP_NAME, SplitwiseClient, build_expense_payload, ensure_config_slot
+
+IST = ZoneInfo("Asia/Kolkata")
+CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".config", "pc-control", "expenses.json")
+DEFAULTS = {
+    "lookback_days": 3,
+    "fast_poll_seconds": 300,
+    "browser_poll_hours": 6,
+    "browser_poll_window": [8, 24],
+    "trigger_cooldown_seconds": 600,
+}
+FAST_SOURCES = ("gmail_bank_alerts", "swiggy_instamart", "amazon_now")
+BROWSER_SOURCES = ("blinkit", "zepto")
+ALL_SOURCES = FAST_SOURCES + BROWSER_SOURCES
+MERGE_AMOUNT_TOLERANCE = 100       # paise
+MERGE_WINDOW_SECONDS = 6 * 3600
+DUPLICATE_WINDOW_SECONDS = 15 * 60
+ERROR_STATUSES = ("auth_expired", "parse_error", "needs_config", "error")
+TRANSIENT_NOTIFY_AFTER = 3
+
+
+def load_config(path: str | None = None) -> dict:
+    cfg = dict(DEFAULTS)
+    p = path or (os.environ.get("PCAPI_EXPENSES_CONFIG") or "").strip() or CONFIG_PATH
+    try:
+        with open(p) as f:
+            user = json.load(f) or {}
+        cfg.update({k: v for k, v in user.items() if k in DEFAULTS})
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def default_notifier(title: str, body: str, link: str | None = None):
+    sys.path.insert(0, os.path.join(os.path.expanduser("~"), "remote-pc", "lib"))
+    import pcnotify  # type: ignore
+    return pcnotify.notify("other", title, body, link=link)
+
+
+def health_message(source: str, status: str, last_error: str | None) -> str:
+    label = C.LABELS.get(source, source)
+    if status == "auth_expired":
+        if source in ("swiggy_instamart", "gmail_bank_alerts"):
+            return "Gmail access expired. Re-authorize google-workspace-mcp for a.neekhar01@gmail.com."
+        if source == "splitwise":
+            return "Splitwise rejected the API key. Paste a new key into ~/.config/pc-control/splitwise.json."
+        return f"{label} is logged out. Log in again in the Helium browser, then tap Sync."
+    if status == "parse_error":
+        return f"{label} changed its page or email layout; the parser needs a fix. {last_error or ''}".strip()
+    if status == "needs_config":
+        if source == "splitwise":
+            return ("Splitwise needs an API key in ~/.config/pc-control/splitwise.json "
+                    "(register an app at secure.splitwise.com/apps; third-party API access needs Splitwise Pro).")
+        return f"{label} needs setup. {last_error or ''}".strip()
+    if status == "error":
+        return f"{label} sync is failing: {last_error or 'unknown error'}"
+    return ""
+
+
+class ExpenseService:
+    def __init__(self, db: ExpenseDB | None = None, *, gmail: GmailClient | None = None,
+                 helium: HeliumClient | None = None, wacli: WacliClient | None = None,
+                 splitwise: SplitwiseClient | None = None, notifier: Callable | None = None,
+                 config: dict | None = None, now: Callable[[], float] = time.time):
+        self.db = db or ExpenseDB()
+        self.cfg = config or load_config()
+        self.now = now
+        self.notifier = notifier or default_notifier
+        gmail = gmail or GmailClient()
+        helium = helium or HeliumClient()
+        wacli = wacli or WacliClient()
+        self.splitwise = splitwise or SplitwiseClient()
+        self.collectors = {
+            "amazon_now": C.AmazonNowCollector(wacli, helium),
+            "swiggy_instamart": C.InstamartCollector(gmail),
+            "gmail_bank_alerts": C.BankAlertCollector(gmail),
+            "blinkit": C.BlinkitCollector(helium),
+            "zepto": C.ZeptoCollector(helium),
+        }
+        self._sync_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._sync_state = {"running": False, "sources": [], "started_at": None, "finished_at": None,
+                            "last_summary": None}
+        self._trigger_last: dict[str, float] = {}
+        self._trigger_pending: set[str] = set()
+        self._last_fast = 0.0
+        self._last_browser = 0.0
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        try:
+            ensure_config_slot()
+        except OSError:
+            pass
+
+    # ------------------------------------------------------------ health
+    def _set_health(self, source: str, status: str, error: str | None = None):
+        now = int(self.now())
+        row = self.db.one("SELECT * FROM collector_health WHERE source=?", (source,))
+        fails = (row["consecutive_failures"] if row else 0) + 1 if status != "ok" else 0
+        notified = row["notified_status"] if row else None
+        with self.db.tx() as c:
+            c.execute(
+                "INSERT INTO collector_health(source,status,last_error,last_ok_at,last_run_at,status_since,"
+                "consecutive_failures,notified_status) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(source) DO UPDATE SET "
+                "status=excluded.status,last_error=excluded.last_error,"
+                "last_ok_at=COALESCE(excluded.last_ok_at,collector_health.last_ok_at),"
+                "last_run_at=excluded.last_run_at,"
+                "status_since=CASE WHEN collector_health.status=excluded.status THEN collector_health.status_since "
+                "ELSE excluded.status_since END,consecutive_failures=excluded.consecutive_failures",
+                (source, status, (error or "")[:500] or None, now if status == "ok" else None, now, now, fails, notified))
+        if status == "ok":
+            if notified:
+                with self.db.tx() as c:
+                    c.execute("UPDATE collector_health SET notified_status=NULL WHERE source=?", (source,))
+            return
+        should = notified != status and (status != "error" or fails >= TRANSIENT_NOTIFY_AFTER)
+        if should and source != "splitwise":
+            self._notify(f"{C.LABELS.get(source, source)}: {status.replace('_', ' ').upper()}",
+                         health_message(source, status, error))
+            with self.db.tx() as c:
+                c.execute("UPDATE collector_health SET notified_status=? WHERE source=?", (status, source))
+
+    def _notify(self, title: str, body: str):
+        try:
+            self.notifier(title, body, "pccontrol://expenses")
+        except Exception as e:  # notification failure must never break a sync
+            print(f"expenses: notify failed: {type(e).__name__}: {e}", file=sys.stderr)
+
+    def splitwise_health(self) -> dict:
+        if not self.splitwise.configured():
+            return {"status": "needs_config", "last_error": None}
+        row = self.db.one("SELECT * FROM collector_health WHERE source='splitwise'")
+        return {"status": row["status"] if row else "ok", "last_error": row["last_error"] if row else None}
+
+    def health(self) -> list[dict]:
+        rows = {r["source"]: r for r in self.db.query("SELECT * FROM collector_health")}
+        out = []
+        for src in ALL_SOURCES + ("splitwise",):
+            r = rows.get(src)
+            if src == "splitwise":
+                sw = self.splitwise_health()
+                status, err = sw["status"], sw["last_error"]
+            else:
+                status = r["status"] if r else "unknown"
+                err = r["last_error"] if r else None
+            out.append({
+                "source": src, "label": C.LABELS.get(src, src), "status": status, "last_error": err,
+                "last_ok_at": r["last_ok_at"] if r else None, "last_run_at": r["last_run_at"] if r else None,
+                "status_since": r["status_since"] if r else None,
+                "message": health_message(src, status, err),
+                "actionable": status in ERROR_STATUSES,
+            })
+        return out
+
+    # ------------------------------------------------------------ sync
+    def sync_state(self) -> dict:
+        with self._state_lock:
+            return dict(self._sync_state)
+
+    def request_sync(self, sources: Sequence[str] | None = None, allow_browser: bool = True) -> dict:
+        """Start a background sync (manual or triggered). -> {"started": bool, "sources": [...]}"""
+        srcs = [s for s in (sources or ALL_SOURCES) if s in ALL_SOURCES]
+        if not srcs:
+            raise ValueError(f"unknown sources (one of: {', '.join(ALL_SOURCES)})")
+        if self._sync_lock.locked():
+            return {"started": False, "running": True, "sources": srcs}
+        t = threading.Thread(target=self.sync, args=(srcs, allow_browser), name="expenses-sync", daemon=True)
+        t.start()
+        return {"started": True, "running": True, "sources": srcs}
+
+    def sync(self, sources: Sequence[str] | None = None, allow_browser: bool = True) -> dict:
+        srcs = [s for s in (sources or ALL_SOURCES) if s in ALL_SOURCES]
+        with self._sync_lock:
+            with self._state_lock:
+                self._sync_state.update(running=True, sources=srcs, started_at=int(self.now()))
+            summary = {"new": [], "merged": 0, "sources": {}}
+            try:
+                ctx = C.CollectContext(db=self.db, lookback_days=int(self.cfg["lookback_days"]),
+                                       allow_browser=allow_browser, now=self.now)
+                # Bank alerts first so grocery orders can merge with them in the same run.
+                ordered = sorted(srcs, key=lambda s: 0 if s == "gmail_bank_alerts" else 1)
+                for src in ordered:
+                    summary["sources"][src] = self._run_collector(src, ctx, summary)
+            finally:
+                with self._state_lock:
+                    self._sync_state.update(running=False, finished_at=int(self.now()), last_summary={
+                        "new": len(summary["new"]), "merged": summary["merged"],
+                        "sources": summary["sources"]})
+            self._notify_new(summary["new"])
+            return summary
+
+    def _run_collector(self, src: str, ctx: C.CollectContext, summary: dict) -> str:
+        col = self.collectors[src]
+        try:
+            res = col.collect(ctx)
+        except Exception as e:  # never let one collector crash the poller
+            traceback.print_exc()
+            res = C.CollectResult(error=P.CollectorError(f"{type(e).__name__}: {e}"))
+        for alert in res.alerts:
+            r = self.ingest_alert(alert)
+            if r.get("status") == "pending":
+                summary["new"].append(r["id"])
+            elif r.get("status") == "merged":
+                summary["merged"] += 1
+            grocery = P.grocery_source_for_merchant(alert.merchant_raw)
+            if grocery and r.get("created") and grocery in ALL_SOURCES:
+                self._trigger(grocery)
+        for order in res.orders:
+            r = self.ingest_order(order)
+            if r.get("created"):
+                summary["new"].append(r["id"])
+        if res.error is not None:
+            self._set_health(src, res.error.status, str(res.error))
+            return res.error.status
+        if res.skipped:
+            return "skipped"
+        self._set_health(src, "ok")
+        return "ok"
+
+    def _trigger(self, source: str):
+        """A bank alert for a grocery merchant arrived: poll that merchant soon (rate-limited)."""
+        last = self._trigger_last.get(source, 0.0)
+        if self.now() - last < float(self.cfg["trigger_cooldown_seconds"]):
+            return
+        self._trigger_last[source] = self.now()
+        self._trigger_pending.add(source)
+        self._wake.set()
+
+    def _notify_new(self, ids: list[int]):
+        if not ids:
+            return
+        rows = self.db.query(
+            f"SELECT * FROM pending_expenses WHERE id IN ({','.join('?' * len(ids))}) AND status='pending' "
+            "ORDER BY occurred_at", tuple(ids))
+        if not rows:
+            return
+        if len(rows) == 1:
+            r = rows[0]
+            what = "ready to split" if r["kind"] == "itemized" else "to log"
+            self._notify(f"{r['merchant']} {fmt_display(r['total_paise'])} {what}",
+                         f"{r['title']} · tap to review and log to Cashew")
+        else:
+            total = sum(r["total_paise"] for r in rows)
+            self._notify(f"{len(rows)} new expenses to log",
+                         f"{fmt_display(total)} across " + ", ".join(sorted({r['merchant'] for r in rows}))[:200])
+
+    # ------------------------------------------------------------ poller
+    def start(self) -> "ExpenseService":
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._loop, name="expenses-poller", daemon=True)
+            self._thread.start()
+        return self
+
+    def stop(self, timeout: float = 2.0):
+        self._stop.set()
+        self._wake.set()
+        if self._thread:
+            self._thread.join(timeout)
+
+    def _browser_window_open(self) -> bool:
+        start, end = self.cfg.get("browser_poll_window") or [0, 24]
+        h = dt.datetime.fromtimestamp(self.now(), IST).hour
+        return int(start) <= h < int(end)
+
+    def _health_ok(self, source: str) -> bool:
+        r = self.db.one("SELECT status FROM collector_health WHERE source=?", (source,))
+        return r is None or r["status"] in ("ok", "unknown")
+
+    def poll_once(self):
+        """One scheduler tick: fast (no-browser) sources, triggered sources, periodic browser sources."""
+        now = self.now()
+        if now - self._last_fast >= float(self.cfg["fast_poll_seconds"]):
+            self._last_fast = now
+            # Amazon Now's helium visit only happens for freshly delivered orders, and not while
+            # its session is known to be logged out (manual Sync retries those).
+            self.sync(["gmail_bank_alerts", "swiggy_instamart"], allow_browser=False)
+            self.sync(["amazon_now"], allow_browser=self._health_ok("amazon_now"))
+        due = sorted(self._trigger_pending)
+        if due:
+            self._trigger_pending.clear()
+            self.sync(due, allow_browser=True)
+        if self._browser_window_open() and now - self._last_browser >= float(self.cfg["browser_poll_hours"]) * 3600:
+            self._last_browser = now
+            self.sync(list(BROWSER_SOURCES), allow_browser=True)
+
+    def _loop(self):
+        self._stop.wait(20)  # let pc-api finish booting
+        if not self._last_browser:
+            self._last_browser = self.now() - float(self.cfg["browser_poll_hours"]) * 3600 + 1800
+        while not self._stop.is_set():
+            try:
+                self.poll_once()
+            except Exception:
+                traceback.print_exc()
+            self._wake.wait(60)
+            self._wake.clear()
+
+    # ------------------------------------------------------------ ingest
+    def _categorize(self, texts: list[str], card: str | None, payment_label: str | None):
+        rules = self.db.rules()
+        wallets = self.db.wallet_names()
+        res = categorize(texts, rules, card_last4=card, payment_label=payment_label, wallets=wallets)
+        if res.wallet_reason == "default" and res.title:
+            # Fall back to the wallet history of the chosen title (e.g. "Groceries" -> CC: 7001 Amazon).
+            hist = categorize([res.title], [r for r in rules if r.source == "history"], wallets=wallets)
+            if hist.wallet_reason == "rule":
+                res.wallet, res.wallet_reason = hist.wallet, "history"
+        return res
+
+    def _default_members(self, name: str) -> tuple[list[str], str, bool]:
+        learned = self.db.item_rule(item_key(name))
+        if learned:
+            try:
+                ms = S.members_for_rule(learned["rule"], learned["members"])
+                return ms, learned["rule"], True
+            except ValueError:
+                pass
+        return list(S.MEMBERS), S.RULE_SHARED, False
+
+    def ingest_order(self, order: P.ParsedOrder) -> dict:
+        key = f"{order.source}:{order.order_id}"
+        existing = self.db.one("SELECT id,status FROM pending_expenses WHERE dedupe_key=?", (key,))
+        if existing:
+            return {"id": existing["id"], "status": existing["status"], "created": False}
+        cat = self._categorize([order.merchant], order.card_last4, order.payment_label)
+        alert = self._find_merge_alert(order)
+        wallet, reason = cat.wallet, cat.wallet_reason
+        card = order.card_last4
+        if alert is not None and reason not in ("card", "payment_label"):
+            w = wallet_for_card(alert["card_last4"], self.db.wallet_names())
+            if w:
+                wallet, reason, card = w, "bank_alert", alert["card_last4"]
+        now = int(self.now())
+        occurred = order.occurred_at or (alert["occurred_at"] if alert is not None else now)
+        with self.db.tx() as c:
+            cur = c.execute(
+                "INSERT INTO pending_expenses(dedupe_key,source,kind,merchant,order_ref,title,occurred_at,total_paise,"
+                "cashback_paise,refund_paise,fees_json,card_last4,payment_label,merchant_raw,category,subcategory,"
+                "wallet,wallet_reason,status,raw_json,created_at,updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)",
+                (key, order.source, "itemized", order.merchant, order.order_id, cat.title or order.merchant,
+                 occurred, order.total_paise, order.cashback_paise, order.refund_paise,
+                 json.dumps([{"label": label, "amount_paise": a} for label, a in order.fees]),
+                 card, order.payment_label, order.merchant, cat.category, cat.subcategory, wallet, reason,
+                 json.dumps(order.to_dict())[:20000], now, now))
+            eid = cur.lastrowid
+            for pos, it in enumerate(order.items):
+                ms, _rule, _learned = self._default_members(it.name)
+                c.execute(
+                    "INSERT INTO expense_items(expense_id,position,name,item_key,quantity,unit_label,amount_paise,"
+                    "mrp_paise,members_json) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (eid, pos, it.name[:300], item_key(it.name), it.quantity, it.unit_label[:60], it.amount_paise,
+                     it.mrp_paise, json.dumps(ms)))
+            if alert is not None:
+                c.execute("UPDATE pending_expenses SET status='merged',merged_into=?,updated_at=? WHERE id=?",
+                          (eid, now, alert["id"]))
+        return {"id": eid, "status": "pending", "created": True, "merged_alert": alert["id"] if alert is not None else None}
+
+    def _find_merge_alert(self, order: P.ParsedOrder):
+        lo, hi = order.total_paise - MERGE_AMOUNT_TOLERANCE, order.total_paise + MERGE_AMOUNT_TOLERANCE
+        t = order.occurred_at or int(self.now())
+        rows = self.db.query(
+            "SELECT * FROM pending_expenses WHERE kind='simple' AND status='pending' AND total_paise BETWEEN ? AND ? "
+            "AND occurred_at BETWEEN ? AND ? ORDER BY ABS(occurred_at-?)",
+            (lo, hi, t - MERGE_WINDOW_SECONDS, t + MERGE_WINDOW_SECONDS, t))
+        for r in rows:
+            if order.card_last4 and r["card_last4"] and r["card_last4"] != order.card_last4:
+                continue
+            src = P.grocery_source_for_merchant(r["merchant_raw"] or "")
+            swiggy = order.source == "swiggy_instamart" and "swiggy" in str(r["merchant_raw"] or "").lower()
+            if src == order.source or swiggy:
+                return r
+        return None
+
+    def ingest_alert(self, alert: P.ParsedAlert) -> dict:
+        key = f"alert:{alert.message_id}"
+        existing = self.db.one("SELECT id,status FROM pending_expenses WHERE dedupe_key=?", (key,))
+        if existing:
+            return {"id": existing["id"], "status": existing["status"], "created": False}
+        now = int(self.now())
+        merged_into = None
+        # 1) Same charge already captured as an itemized grocery order?
+        grocery = P.grocery_source_for_merchant(alert.merchant_raw)
+        cands = self.db.query(
+            "SELECT * FROM pending_expenses WHERE status IN ('pending','confirmed') AND total_paise BETWEEN ? AND ? "
+            "AND occurred_at BETWEEN ? AND ? ORDER BY ABS(occurred_at-?)",
+            (alert.amount_paise - MERGE_AMOUNT_TOLERANCE, alert.amount_paise + MERGE_AMOUNT_TOLERANCE,
+             alert.occurred_at - MERGE_WINDOW_SECONDS, alert.occurred_at + MERGE_WINDOW_SECONDS, alert.occurred_at))
+        for r in cands:
+            swiggy = r["source"] == "swiggy_instamart" and "swiggy" in alert.merchant_raw.lower()
+            if r["kind"] == "itemized" and (grocery == r["source"] or swiggy) and \
+                    (not r["card_last4"] or r["card_last4"] == alert.card_last4):
+                merged_into = r["id"]
+                if r["status"] == "pending" and r["wallet_reason"] not in ("card", "payment_label"):
+                    w = wallet_for_card(alert.card_last4, self.db.wallet_names())
+                    if w:
+                        with self.db.tx() as c:
+                            c.execute("UPDATE pending_expenses SET wallet=?,wallet_reason='bank_alert',card_last4=?,"
+                                      "updated_at=? WHERE id=?", (w, alert.card_last4, now, r["id"]))
+                break
+            # 2) Duplicate alert for the same charge (amount + card + merchant within 15 min)?
+            if r["kind"] == "simple" and r["total_paise"] == alert.amount_paise and \
+                    r["card_last4"] == alert.card_last4 and \
+                    abs(r["occurred_at"] - alert.occurred_at) <= DUPLICATE_WINDOW_SECONDS and \
+                    normalize_merchant(r["merchant_raw"]) == normalize_merchant(alert.merchant_raw):
+                merged_into = r["id"]
+                break
+        cat = self._categorize([alert.merchant_raw], alert.card_last4, None)
+        title = cat.title or _clean_title(alert.merchant_raw)
+        with self.db.tx() as c:
+            cur = c.execute(
+                "INSERT INTO pending_expenses(dedupe_key,source,kind,merchant,order_ref,title,occurred_at,total_paise,"
+                "card_last4,merchant_raw,category,subcategory,wallet,wallet_reason,status,merged_into,raw_json,"
+                "created_at,updated_at) VALUES (?,?,'simple',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (key, alert.source, _clean_title(alert.merchant_raw), alert.message_id, title, alert.occurred_at,
+                 alert.amount_paise, alert.card_last4, alert.merchant_raw, cat.category, cat.subcategory, cat.wallet,
+                 cat.wallet_reason, "merged" if merged_into else "pending", merged_into,
+                 json.dumps({"bank": alert.bank, "merchant_raw": alert.merchant_raw}), now, now))
+        return {"id": cur.lastrowid, "status": "merged" if merged_into else "pending", "created": True,
+                "merged_into": merged_into}
+
+    # ------------------------------------------------------------ read models
+    def _items(self, eid: int) -> list[dict]:
+        out = []
+        for r in self.db.query("SELECT * FROM expense_items WHERE expense_id=? ORDER BY position", (eid,)):
+            ms = S.normalize_members(json.loads(r["members_json"] or "[]") or S.MEMBERS)
+            learned = self.db.item_rule(r["item_key"]) is not None
+            out.append({"id": r["id"], "name": r["name"], "quantity": r["quantity"], "unit_label": r["unit_label"],
+                        "amount_paise": r["amount_paise"], "mrp_paise": r["mrp_paise"], "members": ms,
+                        "rule": S.rule_for_members(ms), "learned": learned})
+        return out
+
+    def expense_payload(self, row) -> dict:
+        items = self._items(row["id"]) if row["kind"] == "itemized" else []
+        fees = json.loads(row["fees_json"] or "[]")
+        credits = int(row["cashback_paise"] or 0) + int(row["refund_paise"] or 0)
+        split_items = [(i["amount_paise"], i["members"]) for i in items] or [(row["total_paise"], [S.SELF])]
+        preview = S.split_expense(split_items, row["total_paise"], credits)
+        return {
+            "id": row["id"], "kind": row["kind"], "source": row["source"],
+            "source_label": C.LABELS.get(row["source"], row["source"]),
+            "merchant": row["merchant"], "order_ref": row["order_ref"], "title": row["title"],
+            "occurred_at": row["occurred_at"], "total_paise": row["total_paise"],
+            "cashback_paise": row["cashback_paise"], "refund_paise": row["refund_paise"],
+            "net_paise": row["total_paise"] - credits, "items_subtotal_paise": sum(i["amount_paise"] for i in items),
+            "fees": fees, "card_last4": row["card_last4"], "payment_label": row["payment_label"],
+            "merchant_raw": row["merchant_raw"], "category": row["category"], "subcategory": row["subcategory"],
+            "wallet": row["wallet"], "wallet_reason": row["wallet_reason"], "status": row["status"],
+            "items": items, "split_preview": preview["shares"],
+        }
+
+    def pending(self) -> dict:
+        rows = self.db.query("SELECT * FROM pending_expenses WHERE status='pending' ORDER BY occurred_at DESC LIMIT 200")
+        return {"expenses": [self.expense_payload(r) for r in rows], "health": self.health(),
+                "sync": self.sync_state(), "ts": int(self.now())}
+
+    def meta(self) -> dict:
+        sw = {"configured": self.splitwise.configured(), "group_id": self.splitwise.group_id,
+              "group_name": DEFAULT_GROUP_NAME, "status": self.splitwise_health()["status"], "error": None}
+        members = [{"key": k, "name": k.title(), "splitwise_id": None} for k in S.MEMBERS]
+        if sw["configured"]:
+            try:
+                g = self.splitwise.group_members()
+                sw["group_name"] = g["group_name"]
+                members = [{"key": m["key"], "name": m["name"] or m["key"].title(), "splitwise_id": m["id"]}
+                           for m in g["members"]]
+                missing = [m["key"] for m in members if not m["splitwise_id"]]
+                if missing:
+                    sw["error"] = f"Could not match {', '.join(missing)} in the Splitwise group"
+                self._set_health("splitwise", "ok")
+            except P.CollectorError as e:
+                sw["error"] = str(e)
+                sw["status"] = e.status
+                self._set_health("splitwise", e.status, str(e))
+        return {"categories": self.db.categories_tree(), "wallets": self.db.wallet_names(),
+                "members": members, "self_member": S.SELF, "splitwise": sw}
+
+    # ------------------------------------------------------------ actions
+    def ignore(self, eid: int) -> tuple[int, dict]:
+        row = self.db.one("SELECT id,status FROM pending_expenses WHERE id=?", (int(eid),))
+        if not row:
+            return 404, {"error": "expense not found"}
+        if row["status"] == "confirmed":
+            return 409, {"error": "already confirmed"}
+        with self.db.tx() as c:
+            c.execute("UPDATE pending_expenses SET status='ignored',updated_at=? WHERE id=?", (int(self.now()), eid))
+        return 200, {"ok": True, "id": int(eid), "status": "ignored"}
+
+    def confirm(self, eid: int, body: dict) -> tuple[int, dict]:
+        row = self.db.one("SELECT * FROM pending_expenses WHERE id=?", (int(eid),))
+        if not row:
+            return 404, {"error": "expense not found"}
+        if row["status"] == "confirmed":
+            return 200, {"ok": True, "already_confirmed": True, "id": row["id"], "cashew_url": row["cashew_url"],
+                         "cashew_edit_url": row["cashew_edit_url"], "ayush_share_paise": row["ayush_share_paise"],
+                         "splitwise": {"posted": bool(row["splitwise_expense_id"]),
+                                       "expense_id": row["splitwise_expense_id"]}}
+        if row["status"] not in ("pending",):
+            return 409, {"error": f"expense is {row['status']}"}
+        if not isinstance(body, dict):
+            return 400, {"error": "body must be an object"}
+
+        # --- category / wallet validation against the seeded Cashew reference data
+        category = str(body.get("category") or row["category"] or "").strip() or None
+        # An explicit category picks its subcategory too (omitted -> none); otherwise keep the suggestion.
+        if "category" in body or "subcategory" in body:
+            subcategory = str(body.get("subcategory") or "").strip() or None
+        else:
+            subcategory = row["subcategory"]
+        wallet = str(body.get("wallet") or row["wallet"] or "").strip()
+        title = str(body.get("title") or row["title"] or "").strip()[:120] or row["merchant"]
+        tree = {c["name"]: c["subcategories"] for c in self.db.categories_tree()}
+        if not category or category not in tree:
+            return 400, {"error": "category must be one of the Cashew categories"}
+        if subcategory and subcategory not in tree[category]:
+            return 400, {"error": f"subcategory must belong to {category}"}
+        if wallet not in self.db.wallet_names():
+            return 400, {"error": "wallet must be one of the Cashew accounts"}
+
+        # --- assignments
+        items = self._items(row["id"]) if row["kind"] == "itemized" else []
+        try:
+            if items:
+                overrides = {}
+                for a in body.get("items") or []:
+                    if not isinstance(a, dict):
+                        raise ValueError("items[] entries must be objects")
+                    overrides[int(a.get("id"))] = S.normalize_members(a.get("members"))
+                for it in items:
+                    if it["id"] in overrides:
+                        it["members"] = overrides[it["id"]]
+                split_items = [(it["amount_paise"], it["members"]) for it in items]
+            else:
+                members = S.normalize_members(body.get("members") or [S.SELF])
+                split_items = [(row["total_paise"], members)]
+        except (TypeError, ValueError) as e:
+            return 400, {"error": str(e)}
+        credits = int(row["cashback_paise"] or 0) + int(row["refund_paise"] or 0)
+        res = S.split_expense(split_items, row["total_paise"], credits)
+        shares = res["shares"]
+        others_owe = any(v > 0 for k, v in shares.items() if k != S.SELF)
+        post = bool(body.get("post_to_splitwise")) and others_owe
+        details = build_details(row, items, res)
+
+        # --- Splitwise (before marking confirmed, so a failure can be retried)
+        sw_id = row["splitwise_expense_id"]
+        if post and not sw_id:
+            if not self.splitwise.configured():
+                return 409, {"error": "Splitwise is not configured", "code": "NEEDS_CONFIG",
+                             "message": health_message("splitwise", "needs_config", None)}
+            try:
+                g = self.splitwise.group_members()
+                payload = build_expense_payload(g["group_id"], f"{row['merchant']} · {title}", details,
+                                                row["occurred_at"], res["net_total"], shares, g["ids"])
+                exp = self.splitwise.create_expense(payload)
+                sw_id = str(exp.get("id") or "")
+                self._set_health("splitwise", "ok")
+            except ValueError as e:
+                return 400, {"error": f"Splitwise payload invalid: {e}"}
+            except P.CollectorError as e:
+                self._set_health("splitwise", e.status, str(e))
+                return 502, {"error": str(e), "code": e.status.upper()}
+            with self.db.tx() as c:
+                c.execute("UPDATE pending_expenses SET splitwise_expense_id=?,updated_at=? WHERE id=?",
+                          (sw_id, int(self.now()), row["id"]))
+
+        # --- learn
+        for it in items:
+            self.db.learn_item_rule(item_key(it["name"]), it["name"], S.rule_for_members(it["members"]), it["members"])
+        self.db.learn_merchant_rule(row["merchant_raw"] or row["merchant"], category, subcategory, wallet, title)
+
+        # --- Cashew App Links (Ayush's net share only)
+        mine = shares.get(S.SELF, 0)
+        links = {"add": None, "edit": None}
+        if mine > 0:
+            links = cashew.build_links(mine, title, category, subcategory, wallet, details, row["occurred_at"])
+        now = int(self.now())
+        with self.db.tx() as c:
+            for it in items:
+                c.execute("UPDATE expense_items SET members_json=? WHERE id=?", (json.dumps(it["members"]), it["id"]))
+            c.execute(
+                "UPDATE pending_expenses SET status='confirmed',category=?,subcategory=?,wallet=?,title=?,"
+                "ayush_share_paise=?,confirm_json=?,cashew_url=?,cashew_edit_url=?,confirmed_at=?,updated_at=? "
+                "WHERE id=?",
+                (category, subcategory, wallet, title, mine,
+                 json.dumps({"shares": shares, "post_to_splitwise": post}), links["add"], links["edit"], now, now,
+                 row["id"]))
+        return 200, {"ok": True, "id": row["id"], "shares": shares, "ayush_share_paise": mine,
+                     "net_paise": res["net_total"], "cashew_url": links["add"], "cashew_edit_url": links["edit"],
+                     "splitwise": {"posted": bool(sw_id), "expense_id": sw_id or None}}
+
+
+def _clean_title(raw: str) -> str:
+    s = re.sub(r"^(upi[_ -]+|pos[_ -]+)", "", str(raw or "").strip(), flags=re.I)
+    s = re.sub(r"[_*]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s.title()[:80] if s.isupper() or s.islower() else s[:80]
+
+
+def build_details(row, items: list[dict], res: dict) -> str:
+    """Itemized breakdown shared by the Splitwise `details` and the Cashew `notes`."""
+    tag = {S.RULE_SHARED: "÷3", S.RULE_SELF: "me"}
+    lines = [f"{row['merchant']}" + (f" · {row['order_ref']}" if row["order_ref"] else "")]
+    for it in items:
+        rule = S.rule_for_members(it["members"])
+        who = tag.get(rule) or "+".join(m.title() for m in it["members"])
+        qty = f" ×{it['quantity']}" if int(it["quantity"] or 1) > 1 else ""
+        lines.append(f"{it['name'][:60]}{qty} {fmt_display(it['amount_paise'])} ({who})")
+    for fee in json.loads(row["fees_json"] or "[]"):
+        lines.append(f"{fee['label']} {fmt_display(fee['amount_paise'])}")
+    if row["cashback_paise"]:
+        lines.append(f"Cashback -{fmt_display(row['cashback_paise'])}")
+    if row["refund_paise"]:
+        lines.append(f"Refund -{fmt_display(row['refund_paise'])}")
+    lines.append(f"Paid {fmt_display(res['paid_total'])} · Net {fmt_display(res['net_total'])}")
+    lines.append(" · ".join(f"{m.title()} {fmt_display(v)}" for m, v in res["shares"].items() if v))
+    return "\n".join(lines)

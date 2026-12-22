@@ -82,7 +82,8 @@ class PcFirebaseMessagingService : FirebaseMessagingService() {
             expiresAt = expiresAt,
           ),
         )
-        if (!ChatForegroundState.visible) {
+        // Foreground Chat may still be reconnecting or showing another handoff.
+        if (!ChatForegroundState.isShowingHandoff(handoffId)) {
           PcNotifier.showBrowserHandoff(
             ctx = this,
             handoffId = handoffId,

@@ -720,6 +720,7 @@ object ChatLogic {
                             session = session,
                             sessions = sessions,
                             ts = (obj["ts"] as? JsonPrimitive)?.longOrNull ?: 0L,
+                            eventId = blockId?.toLongOrNull(),
                         ),
                     )
                 }

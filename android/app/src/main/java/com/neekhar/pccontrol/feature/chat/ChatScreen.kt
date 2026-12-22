@@ -188,6 +188,10 @@ fun ChatScreen(
 
     val visibleBrowserHandoff = state.visibleBrowserHandoff
     val activeBrowserHandoff = state.activeBrowserHandoff
+    DisposableEffect(activeBrowserHandoff?.id, visibleBrowserHandoff?.id) {
+        ChatForegroundState.visibleHandoffId = activeBrowserHandoff?.id ?: visibleBrowserHandoff?.id
+        onDispose { ChatForegroundState.visibleHandoffId = null }
+    }
     LaunchedEffect(visibleBrowserHandoff?.id, activeBrowserHandoff?.id) {
         val cardSession = visibleBrowserHandoff
         if (cardSession != null && activeBrowserHandoff == null) {

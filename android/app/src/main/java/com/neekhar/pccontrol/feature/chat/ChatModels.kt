@@ -394,6 +394,7 @@ sealed interface ChatSseEvent {
         val session: BrowserHandoffSession?,
         val sessions: List<BrowserHandoffSession>,
         val ts: Long,
+        val eventId: Long? = null,
     ) : ChatSseEvent
 
     /** `pending_inputs`: question / secret cards + live background agents changed. */

@@ -62,6 +62,7 @@ data class ChatUiState(
     val busySendMode: ChatBusySendMode = ChatBusySendMode.QUEUE,
     // Remote Browser Handoff state
     val browserHandoffs: List<BrowserHandoffSession> = emptyList(),
+    val handoffEventId: Long? = null,
     val activeBrowserHandoffId: String? = null,
     val handoffActionBusyIds: Set<String> = emptySet(),
 ) {
@@ -344,9 +345,13 @@ object ChatReducer {
             response.hasMore
         }
         val nextProgress = if (response.running) ChatLogic.mergeProgress(state.activeProgress, response.progress) else null
-        val nextHandoffs = response.browserHandoffs?.filter { it.isActive } ?: state.browserHandoffs
-        val nextActiveHandoffId = state.activeBrowserHandoffId?.takeIf { id -> nextHandoffs.any { it.id == id } }
-        return state.copy(
+        // A message fetch can finish after a newer handoff was delivered on the stream.
+        val stale = state.handoffEventId != null && response.lastEventId != null &&
+            response.lastEventId < state.handoffEventId
+        val withHandoffs = if (!stale && response.browserHandoffs != null) {
+            onBrowserHandoffsLoaded(state, response.browserHandoffs)
+        } else state
+        return withHandoffs.copy(
             messages = merged,
             queuedIds = deriveQueuedIds(merged, response.running),
             engine = ChatEngines.normalize(response.engine),
@@ -362,8 +367,6 @@ object ChatReducer {
             ),
             backgroundTasks = if (response.running) response.backgroundTasks else emptyList(),
             activeProgress = nextProgress,
-            browserHandoffs = nextHandoffs,
-            activeBrowserHandoffId = nextActiveHandoffId,
             hasMore = nextHasMore,
             loadingInitial = false,
             error = null,
@@ -673,9 +676,9 @@ object ChatReducer {
                 running = event.running,
                 optimisticSteeredIds = optimisticSteeredIds,
             )
-            val nextHandoffs = event.browserHandoffs?.filter { it.isActive } ?: state.browserHandoffs
-            val nextActiveHandoffId = state.activeBrowserHandoffId?.takeIf { id -> nextHandoffs.any { it.id == id } }
-            state.copy(
+            // Snapshots precede replay and reset the sequence after a server restart.
+            val withHandoffs = event.browserHandoffs?.let { onBrowserHandoffsLoaded(state, it) } ?: state
+            withHandoffs.copy(
                 engine = ChatEngines.normalize(event.engine),
                 running = event.running,
                 busyKind = if (event.running) event.busyKind else null,
@@ -693,12 +696,17 @@ object ChatReducer {
                 queuedIds = if (event.running) event.queuedIds.toSet() else emptySet(),
                 t3QueuedRuns = event.queuedRuns ?: state.t3QueuedRuns,
                 pendingRequests = event.pendingInputs ?: state.pendingRequests,
-                browserHandoffs = nextHandoffs,
-                activeBrowserHandoffId = nextActiveHandoffId,
+                handoffEventId = event.lastEventId,
             )
         }
 
-        is ChatSseEvent.BrowserHandoff -> onBrowserHandoffsLoaded(state, event.sessions)
+        is ChatSseEvent.BrowserHandoff -> {
+            if (event.eventId != null && state.handoffEventId != null && event.eventId <= state.handoffEventId) {
+                state
+            } else {
+                onBrowserHandoffsLoaded(state, event.sessions).copy(handoffEventId = event.eventId)
+            }
+        }
 
         is ChatSseEvent.PendingInputs -> onPendingInputs(state, event.inputs, event.backgroundTasks)
 

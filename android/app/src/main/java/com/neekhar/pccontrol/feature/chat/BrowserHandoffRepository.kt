@@ -42,15 +42,16 @@ class BrowserHandoffRepository(
 ) {
     private val json: Json get() = apiClient.json
 
-    suspend fun getActiveHandoffs(timeoutMs: Long = 8_000L): List<BrowserHandoffSession> {
+    /** Null means the refresh failed. Only an authoritative empty list dismisses all cards. */
+    suspend fun getActiveHandoffs(timeoutMs: Long = 8_000L): List<BrowserHandoffSession>? {
         return when (
             val res = apiClient.getJson<BrowserHandoffActiveResponse>(
                 pathOrUrl = "/pc/api/browser-handoff/active",
                 timeoutMs = timeoutMs,
             )
         ) {
-            is ApiResult.Success -> res.data.sessions.filter { it.isActive }
-            is ApiResult.Error -> emptyList()
+            is ApiResult.Success -> res.data.takeIf { it.reachable }?.sessions?.filter { it.isActive }
+            is ApiResult.Error -> null
         }
     }
 

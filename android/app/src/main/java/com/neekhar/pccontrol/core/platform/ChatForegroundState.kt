@@ -27,6 +27,11 @@ object ChatForegroundState {
   val isVisibleFlow: StateFlow<Boolean> = _visible.asStateFlow()
 
   @Volatile
+  var visibleHandoffId: String? = null
+
+  fun isShowingHandoff(id: String): Boolean = visible && visibleHandoffId == id
+
+  @Volatile
   var visible: Boolean = false
     set(value) {
       field = value

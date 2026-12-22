@@ -1,10 +1,12 @@
 package com.neekhar.pccontrol.feature.chat
 
+import com.neekhar.pccontrol.core.platform.ChatForegroundState
 import com.neekhar.pccontrol.navigation.DeepLinkParser
 import com.neekhar.pccontrol.navigation.DeepLinkTarget
 import com.neekhar.pccontrol.navigation.PcRoute
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -13,6 +15,49 @@ import org.junit.Test
 class BrowserHandoffTest {
 
     private val json = Json { ignoreUnknownKeys = true }
+
+    @Test
+    fun createdCardSurvivesOlderMessagesAndReplayCannotReopenCompletedCard() {
+        val session = """{"id":"ho_test","status":"active","captcha_rect":null,"created_at":1797957102179,"expires_at":1797957402179}"""
+        val created = ChatLogic.parseChatSseBlocks(
+            "id: 210\nevent: browser_handoff\ndata: " +
+                """{"event":"created","session":$session,"sessions":[$session],"ts":1797957102}""" + "\n\n",
+            json,
+        ).events.single() as ChatSseEvent.BrowserHandoff
+        val live = ChatReducer.onSseEvent(ChatUiState(), created)
+        assertEquals("ho_test", live.visibleBrowserHandoff?.id)
+        assertEquals(210L, live.handoffEventId)
+        val opened = live.copy(activeBrowserHandoffId = "ho_test")
+        val late = ChatMessagesResponse(lastEventId = 209L, browserHandoffs = emptyList())
+        assertEquals("ho_test", ChatReducer.onMessagesLoaded(opened, late).activeBrowserHandoff?.id)
+
+        val snapshot = ChatLogic.parseChatSseBlocks(
+            "id: 223\nevent: snapshot\ndata: " +
+                """{"last_event_id":223,"browser_handoffs":[]}""" + "\n\n",
+            json,
+        ).events.single()
+        val completed = ChatReducer.onSseEvent(opened, snapshot)
+        assertNull(completed.activeBrowserHandoffId)
+        assertNull(ChatReducer.onSseEvent(completed, created).visibleBrowserHandoff)
+        val restarted = ChatReducer.onSseEvent(completed, (snapshot as ChatSseEvent.Snapshot).copy(lastEventId = 0L))
+        assertEquals("ho_test", ChatReducer.onSseEvent(restarted, created.copy(eventId = 1L)).visibleBrowserHandoff?.id)
+    }
+
+    @Test
+    fun foregroundOnlySuppressesPushForTheDisplayedHandoff() {
+        try {
+            ChatForegroundState.visible = true
+            assertFalse(ChatForegroundState.isShowingHandoff("ho_test"))
+            ChatForegroundState.visibleHandoffId = "ho_test"
+            assertFalse(ChatForegroundState.isShowingHandoff("ho_other"))
+            assertTrue(ChatForegroundState.isShowingHandoff("ho_test"))
+            ChatForegroundState.visible = false
+            assertFalse(ChatForegroundState.isShowingHandoff("ho_test"))
+        } finally {
+            ChatForegroundState.visibleHandoffId = null
+            ChatForegroundState.visible = false
+        }
+    }
 
     @Test
     fun screenToViewportMapsLetterboxedAndZoomedCoordinatesAccurately() {

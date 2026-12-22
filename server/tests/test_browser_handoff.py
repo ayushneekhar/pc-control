@@ -877,3 +877,71 @@ def test_reconcile_stale_sessions_and_chat_sse_delivery(env: _TestPcApiEnv):
     finally:
         resp.close()
 
+
+def test_active_uses_live_status_even_before_expiry(env: _TestPcApiEnv):
+    # A completed session is retained by helium but immediately leaves GET /handoff.
+    session = {
+        **_sample_session("ho_0123456789abcdef"),
+        "created_at": 1797957102179,
+        "expires_at": 1797957402179,
+        "timed_out_wait": True,
+    }
+    env.handoff_mgr._clock_ms = lambda: 1797957256126
+    env.helium.sessions[session["id"]] = session
+    headers = {"X-PC-Local-Token": env.local_token}
+
+    def active():
+        code, _, raw = env.req("GET", "/pc/api/browser-handoff/active", headers=headers)
+        assert code == 200
+        return json.loads(raw)
+
+    assert active() == {"reachable": True, "sessions": [session]}
+    session["status"] = "done"
+    assert active() == {"reachable": True, "sessions": []}
+    assert env.handoff_mgr.list_active_cached() == []
+
+
+@pytest.mark.parametrize("event", ["created", "completed"])
+def test_inflight_listing_cannot_undo_a_webhook(monkeypatch, event):
+    mgr = bh_mod.BrowserHandoffManager()
+    session = _sample_session()
+    other = _sample_session("ho_other")
+    other["created_at"] = session["created_at"] + 1
+    if event == "completed":
+        mgr.handle_notify({"event": "created", "session": session})
+
+    def delayed_response(*args, **kwargs):
+        before = mgr.list_active_cached()
+        mgr.handle_notify({"event": event, "session": session})
+        return 200, {"sessions": before + [other]}
+
+    monkeypatch.setattr(mgr, "_upstream_json", delayed_response)
+    expected = [session, other] if event == "created" else [other]
+    assert mgr.list_active() == (200, {"reachable": True, "sessions": expected})
+    assert mgr.list_active_cached() == expected
+
+
+@pytest.mark.parametrize("response", [(503, {}), (401, {}), (200, {"sessions": None})])
+def test_failed_listing_preserves_only_unexpired_webhooks(monkeypatch, response):
+    session = _sample_session()
+    now = session["created_at"]
+    mgr = bh_mod.BrowserHandoffManager(clock_ms=lambda: now)
+    mgr.handle_notify({"event": "created", "session": session})
+    monkeypatch.setattr(mgr, "_upstream_json", lambda *args, **kwargs: response)
+    assert mgr.list_active() == (200, {"reachable": False, "sessions": [session]})
+    assert mgr.list_active_cached() == [session]
+    now = session["expires_at"]
+    assert mgr.list_active() == (200, {"reachable": False, "sessions": []})
+
+
+def test_inflight_detail_cannot_restore_completed_session(monkeypatch):
+    mgr = bh_mod.BrowserHandoffManager()
+    session = _sample_session()
+
+    def delayed_response(*args, **kwargs):
+        mgr.handle_notify({"event": "completed", "session": session})
+        return 200, session
+
+    monkeypatch.setattr(mgr, "_upstream_json", delayed_response)
+    assert mgr.get_session(session["id"])[0] == 404
+    assert mgr.list_active_cached() == []

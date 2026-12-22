@@ -12,6 +12,7 @@ Security & privacy invariants:
 
 from __future__ import annotations
 
+import contextlib
 import html
 import http.client
 import json
@@ -26,7 +27,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 
 DEFAULT_HELIUM_PILOT_URL = "http://127.0.0.1:9223"
@@ -274,6 +275,7 @@ class BrowserHandoffManager:
 
         self._lock = threading.Lock()
         self._sessions: dict[str, dict[str, Any]] = {}
+        self._pending_reads: dict[object, set[str]] = {}
         self._woken_ids: list[str] = []
         self._woken_set: set[str] = set()
         self._view_tokens: dict[str, tuple[str, float]] = {}
@@ -365,6 +367,23 @@ class BrowserHandoffManager:
 
     # ---------------------------------------------------------------- In-memory store
 
+    @contextlib.contextmanager
+    def _track_changes(self) -> Iterator[set[str]]:
+        """Track IDs changed during a GET, including completions of previously unseen IDs."""
+        key = object()
+        changed: set[str] = set()
+        with self._lock:
+            self._pending_reads[key] = changed
+        try:
+            yield changed
+        finally:
+            with self._lock:
+                del self._pending_reads[key]
+
+    def _mark_changed_locked(self, sid: str) -> None:
+        for changed in self._pending_reads.values():
+            changed.add(sid)
+
     def _prune_expired_locked(self, now_ms: int) -> None:
         stale = [
             sid
@@ -432,6 +451,7 @@ class BrowserHandoffManager:
         explicit_timed_out = body.get("timed_out_wait")
 
         with self._lock:
+            self._mark_changed_locked(sid)
             prev = self._sessions.get(sid)
             if explicit_timed_out is not None:
                 timed_out_wait = bool(explicit_timed_out)
@@ -561,31 +581,33 @@ class BrowserHandoffManager:
 
     def list_active(self) -> tuple[int, dict[str, Any]]:
         """GET /pc/api/browser-handoff/active — reconcile live sessions from helium-pilot."""
-        code, data = self._upstream_json("GET", "/handoff", timeout=min(self.http_timeout, 3.0))
-        now_ms = self._clock_ms()
-        if code != 200:
-            # Gracefully return empty list if helium-pilot is unreachable and drop stale cards.
-            with self._lock:
-                self._sessions.clear()
-            return 200, {"sessions": [], "reachable": False}
+        with self._track_changes() as changed:
+            code, data = self._upstream_json("GET", "/handoff", timeout=min(self.http_timeout, 3.0))
+            raw_sessions = data.get("sessions")
+            if code != 200 or not isinstance(raw_sessions, list):
+                # Only a successful listing can establish that a handoff has disappeared.
+                return 200, {"sessions": self.list_active_cached(), "reachable": False}
 
-        raw_sessions = data.get("sessions")
-        reconciled: dict[str, dict[str, Any]] = {}
-        if isinstance(raw_sessions, list):
+            live = {}
             for item in raw_sessions:
                 norm = normalize_session(item)
                 if norm is not None and norm["status"] == "active":
-                    if int(norm.get("expires_at") or 0) <= 0 or int(norm["expires_at"]) > now_ms:
-                        reconciled[norm["id"]] = norm
+                    live[norm["id"]] = norm
 
-        with self._lock:
-            # Preserve any locally recorded timed_out_wait flag if upstream omitted it
-            for sid, sess in reconciled.items():
-                prev = self._sessions.get(sid)
-                if prev and prev.get("timed_out_wait") and not sess.get("timed_out_wait"):
-                    sess["timed_out_wait"] = True
-            self._sessions = reconciled
-            active_list = self._sorted_active_locked(now_ms)
+            with self._lock:
+                # Merge unrelated sessions even when a webhook raced this request.
+                for sid in (self._sessions.keys() | live.keys()) - changed:
+                    prev = self._sessions.get(sid)
+                    sess = live.get(sid)
+                    if sess is not None and prev and prev.get("timed_out_wait"):
+                        sess["timed_out_wait"] = True
+                    if sess != prev:
+                        self._mark_changed_locked(sid)
+                        if sess is None:
+                            self._sessions.pop(sid, None)
+                        else:
+                            self._sessions[sid] = sess
+                active_list = self._sorted_active_locked(self._clock_ms())
 
         return 200, {"sessions": active_list, "reachable": True}
 
@@ -593,20 +615,25 @@ class BrowserHandoffManager:
         """GET /pc/api/browser-handoff/<id> — proxy status JSON from helium-pilot."""
         if not is_valid_handoff_id(handoff_id):
             return 400, {"error": "invalid handoff id"}
-        code, data = self._upstream_json("GET", f"/handoff/{urllib.parse.quote(handoff_id, safe='')}")
-        if code == 200:
-            norm = normalize_session(data)
-            if norm is not None:
+        with self._track_changes() as changed:
+            code, data = self._upstream_json("GET", f"/handoff/{urllib.parse.quote(handoff_id, safe='')}")
+            norm = normalize_session(data) if code == 200 else None
+            if code == 200 and (norm is None or norm["id"] != handoff_id):
+                return 502, {"error": "invalid handoff session from helium-pilot"}
+            if norm is not None or code == 404:
                 with self._lock:
-                    if norm["status"] == "active":
-                        self._sessions[norm["id"]] = dict(norm)
+                    if handoff_id in changed:
+                        current = self._sessions.get(handoff_id)
+                        if current is not None:
+                            return 200, dict(current)
+                        if norm is not None and norm["status"] == "active":
+                            return 404, {"error": "handoff no longer active"}
+                    self._mark_changed_locked(handoff_id)
+                    if norm is not None and norm["status"] == "active":
+                        self._sessions[handoff_id] = dict(norm)
                     else:
-                        self._sessions.pop(norm["id"], None)
-                return 200, norm
-        elif code == 404:
-            with self._lock:
-                self._sessions.pop(handoff_id, None)
-        return code, data
+                        self._sessions.pop(handoff_id, None)
+            return code, norm if norm is not None else data
 
     def send_input(self, handoff_id: str, body: Any) -> tuple[int, dict[str, Any]]:
         """POST /pc/api/browser-handoff/<id>/input — validate & proxy without logging keystrokes."""
@@ -660,6 +687,7 @@ class BrowserHandoffManager:
         if 200 <= code < 300:
             now_ms = self._clock_ms()
             with self._lock:
+                self._mark_changed_locked(handoff_id)
                 prev = self._sessions.pop(handoff_id, None)
                 active_sessions = self._sorted_active_locked(now_ms)
             if prev is not None:

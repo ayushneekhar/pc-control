@@ -2034,9 +2034,16 @@ class ChatViewModel(
     fun refreshBrowserHandoffs() {
         val repo = browserHandoffRepository ?: return
         viewModelScope.launch {
+            val before = _uiState.value
             val active = runCatching { repo.getActiveHandoffs() }.getOrNull() ?: return@launch
-            _uiState.update { state -> ChatReducer.onBrowserHandoffsLoaded(state, active) }
-            pruneStaleHandoffPreviews(active)
+            _uiState.update { state ->
+                if (state.handoffEventId != before.handoffEventId || state.browserHandoffs != before.browserHandoffs) {
+                    state
+                } else {
+                    ChatReducer.onBrowserHandoffsLoaded(state, active)
+                }
+            }
+            pruneStaleHandoffPreviews(_uiState.value.browserHandoffs)
         }
     }
 
@@ -2050,21 +2057,20 @@ class ChatViewModel(
         }
         val repo = browserHandoffRepository ?: return
         viewModelScope.launch {
-            val active = runCatching { repo.getActiveHandoffs() }.getOrDefault(emptyList())
-            val direct = active.firstOrNull { it.id == cleanId && it.isActive }
-                ?: runCatching { repo.getHandoff(cleanId) }.getOrNull()?.takeIf { it.isActive }
-            val merged = if (direct != null && active.none { it.id == direct.id }) active + direct else active
+            val before = _uiState.value.handoffEventId
+            val direct = runCatching { repo.getHandoff(cleanId) }.getOrNull()?.takeIf { it.isActive && it.id == cleanId }
             _uiState.update { state ->
-                val updated = ChatReducer.onBrowserHandoffsLoaded(state, merged)
-                if (direct != null) {
-                    updated.copy(activeBrowserHandoffId = direct.id)
-                } else {
-                    updated
+                when {
+                    state.browserHandoffs.any { it.id == cleanId } -> state.copy(activeBrowserHandoffId = cleanId)
+                    direct != null && state.handoffEventId == before -> state.copy(
+                        browserHandoffs = state.browserHandoffs + direct,
+                        activeBrowserHandoffId = cleanId,
+                    )
+                    else -> state
                 }
             }
-            pruneStaleHandoffPreviews(merged)
-            if (direct == null) {
-                _events.tryEmit(ChatUiEvent.ShowToast("Browser handoff already ended"))
+            if (_uiState.value.activeBrowserHandoffId != cleanId) {
+                _events.tryEmit(ChatUiEvent.ShowToast("Browser handoff unavailable"))
             }
         }
     }

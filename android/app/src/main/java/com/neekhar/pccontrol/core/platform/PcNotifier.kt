@@ -50,6 +50,7 @@ object PcNotifier {
   const val CH_QWEN_DONE = "cat_qwen_done"
   const val CH_USAGE_LIMITS = "cat_usage_limits"
   const val CH_BROWSER_HANDOFF = "cat_browser_handoff"
+  const val CH_DOWNLOADS = "chat_downloads"
 
   private const val ID_REQUEST = 2
   private const val ID_RESULT = 3
@@ -101,6 +102,12 @@ object PcNotifier {
       NotificationChannel(CH_BROWSER_HANDOFF, "Browser handoff", NotificationManager.IMPORTANCE_HIGH).apply {
         description = "Live browser takeover requests for CAPTCHA, 2FA, or login walls"
         enableVibration(true)
+      },
+    )
+    nm.createNotificationChannel(
+      NotificationChannel(CH_DOWNLOADS, "Chat downloads", NotificationManager.IMPORTANCE_LOW).apply {
+        description = "Progress and completion alerts for downloaded chat videos and files"
+        setShowBadge(false)
       },
     )
     LiveDownloadsController.ensureChannel(ctx)

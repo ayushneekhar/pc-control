@@ -91,6 +91,7 @@ class ByteRangeParsingTests(unittest.TestCase):
         self.assertEqual(chat_mod._attachment_kind("application/octet-stream", "a.mkv"), "video")
         self.assertEqual(chat_mod._sanitize_mime(None, "clip.webm"), "video/webm")
         self.assertEqual(chat_mod._sanitize_mime(None, "clip.mov"), "video/quicktime")
+        self.assertEqual(chat_mod._sanitize_mime(None, "clip.m4v"), "video/mp4")
         self.assertTrue(chat_mod._sanitize_mime(None, "clip.mkv").startswith("video/"))
 
 
@@ -240,8 +241,28 @@ class ChatVideoAttachmentTests(unittest.TestCase):
                 self.assertEqual(r.status, 200)
                 self.assertEqual(len(body), size)
 
-                r, body = self._req(port, "HEAD", url, {**AUTH, "Range": "bytes=0-9"})
+                # Cloudflare-weakened ETag in If-Range still serves 206 Partial Content.
+                r, body = self._req(port, "GET", url, {**AUTH, "Range": "bytes=0-9", "If-Range": f'W/"{att["id"]}"'})
                 self.assertEqual(r.status, 206)
+                self.assertEqual(body, full[:10])
+                self.assertIn("no-transform", r.getheader("Cache-Control") or "")
+
+                # HEAD without Range and with Range (plus Cloudflare Access + Bearer headers).
+                cf_headers = {
+                    "Authorization": f"Bearer {token}",
+                    "CF-Access-Client-Id": "test-cf-id",
+                    "CF-Access-Client-Secret": "test-cf-secret",
+                }
+                r, body = self._req(port, "HEAD", url, cf_headers)
+                self.assertEqual(r.status, 200)
+                self.assertEqual(r.getheader("Content-Type"), "video/mp4")
+                self.assertEqual(r.getheader("Accept-Ranges"), "bytes")
+                self.assertEqual(r.getheader("Content-Length"), str(size))
+                self.assertEqual(body, b"")
+
+                r, body = self._req(port, "HEAD", url, {**cf_headers, "Range": "bytes=0-9"})
+                self.assertEqual(r.status, 206)
+                self.assertEqual(r.getheader("Content-Range"), f"bytes 0-9/{size}")
                 self.assertEqual(r.getheader("Content-Length"), "10")
                 self.assertEqual(body, b"")
 

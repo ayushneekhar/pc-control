@@ -180,6 +180,10 @@ fun ChatScreen(
 
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val handoffPreviews by viewModel.handoffPreviews.collectAsStateWithLifecycle()
+    val activeTransport by viewModel.activeTransport.collectAsStateWithLifecycle()
+    val resolveAttachmentSource = remember(viewModel, activeTransport) {
+        { url: String -> viewModel.resolveAttachmentSource(url) }
+    }
     val listItems = state.listItems
 
     val visibleBrowserHandoff = state.visibleBrowserHandoff
@@ -240,8 +244,10 @@ fun ChatScreen(
     val fileController = remember(context, viewModel) {
         ChatFileController(
             context = context,
-            scope = scope,
-            download = { url, dest -> viewModel.downloadAttachmentToFile(url, dest) },
+            scope = viewModel.downloadScope,
+            download = { url, dest, expectedBytes, onProgress ->
+                viewModel.downloadAttachmentToFile(url, dest, expectedBytes, onProgress)
+            },
             showMessage = { msg -> viewModel.notifyCopied(msg) },
         )
     }
@@ -994,7 +1000,7 @@ fun ChatScreen(
                                         isQueued = isQueued,
                                         canSteer = canSteer,
                                         linkPreview = itemLinkPreview,
-                                        resolveAttachmentSource = viewModel::resolveAttachmentSource,
+                                        resolveAttachmentSource = resolveAttachmentSource,
                                         onRequestLinkPreview = viewModel::requestLinkPreview,
                                         onOpenUrl = openUrl,
                                         onLongPress = onItemLongPress,
@@ -1355,7 +1361,7 @@ fun ChatScreen(
                 PendingAttachmentsOverlay(
                     pendingAttachments = lastPendingAttachments,
                     uploadingCount = lastUploadingCount,
-                    resolveAttachmentSource = viewModel::resolveAttachmentSource,
+                    resolveAttachmentSource = resolveAttachmentSource,
                     onPressImage = { img ->
                         keyboard?.hide()
                         previewImage = img
@@ -1872,13 +1878,16 @@ fun ChatScreen(
         )
     }
 
-    // Full-screen pinch-to-zoom ImageViewerDialog
+    // Fullscreen Media3 chat video player
     fileController.playingVideo?.let { video ->
         key(video.id) {
-            val src = remember(video.url) { viewModel.resolveAttachmentSource(video.url) }
+            val src = remember(video.url, activeTransport) { viewModel.resolveAttachmentSource(video.url) }
             ChatVideoPlayerDialog(
                 video = video,
                 source = src,
+                resolveSource = viewModel::resolveAttachmentSource,
+                resolveCloudflareFallback = viewModel::resolveCloudflareAttachmentSource,
+                onReportTailscaleFailure = viewModel::reportTailscaleStreamingFailure,
                 controller = fileController,
                 onDismiss = { fileController.closeVideo() },
             )

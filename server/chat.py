@@ -485,12 +485,12 @@ def _sanitize_mime(raw: Any, filename: str) -> str:
     cand = str(raw or "").split(";", 1)[0].strip().lower()
     if cand and _MIME_RE.match(cand):
         return cand
-    guessed = mimetypes.guess_type(filename)[0]
-    if guessed and _MIME_RE.match(guessed):
-        return guessed.lower()
     video_mime = _chat_video.VIDEO_MIME_BY_EXT.get(os.path.splitext(filename)[1].lower())
     if video_mime:
         return video_mime
+    guessed = mimetypes.guess_type(filename)[0]
+    if guessed and _MIME_RE.match(guessed):
+        return guessed.lower()
     return "application/octet-stream"
 
 

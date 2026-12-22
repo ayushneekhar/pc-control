@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import okhttp3.Cache
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -26,9 +27,11 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -621,6 +624,58 @@ class PcApiClientTest {
             )
         } finally {
             scope.cancel()
+        }
+    }
+
+    @Test
+    fun mediaStreamingClientDisablesHttpCacheAndResolvesCloudflareFallback() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val tmpCacheDir = File(System.getProperty("java.io.tmpdir"), "pcc-test-http-cache-${System.nanoTime()}")
+        try {
+            val prefs = AppPrefs(
+                dataStore = FakePreferencesDataStore(
+                    initial = preferencesOf(
+                        stringPreferencesKey("server_url") to "https://host.ts.net",
+                        stringPreferencesKey("api_url") to "https://api.neekhar.dev",
+                        stringPreferencesKey("api_token") to "my-api-tok",
+                        stringPreferencesKey("cf_access_client_id") to "cf-id",
+                        stringPreferencesKey("cf_access_client_secret") to "cf-secret",
+                    ),
+                ),
+                scope = scope,
+            )
+            prefs.awaitLoaded()
+
+            val cachedClient = OkHttpClient.Builder()
+                .cache(Cache(tmpCacheDir, 1024L * 1024L))
+                .build()
+            val api = PcApiClient(prefs = prefs, okHttpClient = cachedClient)
+
+            // Base client has cache, but mediaStreamingClient MUST disable it so 206 Range streams never hit stale 200 cache entries.
+            assertNotNull(api.okHttpClient.cache)
+            assertNull(api.mediaStreamingClient().cache)
+
+            val relFallback = api.resolveCloudflareAttachment("/pc/api/chat/file/0123456789abcdef")
+            assertNotNull(relFallback)
+            assertEquals("https://api.neekhar.dev/pc/api/chat/file/0123456789abcdef", relFallback!!.first)
+            assertEquals(
+                mapOf(
+                    "Authorization" to "Bearer my-api-tok",
+                    "CF-Access-Client-Id" to "cf-id",
+                    "CF-Access-Client-Secret" to "cf-secret",
+                ),
+                relFallback.second,
+            )
+
+            val tsFallback = api.resolveCloudflareAttachment("https://host.ts.net/pc/api/chat/file/0123456789abcdef?download=1")
+            assertNotNull(tsFallback)
+            assertEquals("https://api.neekhar.dev/pc/api/chat/file/0123456789abcdef?download=1", tsFallback!!.first)
+
+            // Third-party external URLs never get rewritten or receive Cloudflare credentials.
+            assertNull(api.resolveCloudflareAttachment("https://cdn.example.com/video.mp4"))
+        } finally {
+            scope.cancel()
+            tmpCacheDir.deleteRecursively()
         }
     }
 }

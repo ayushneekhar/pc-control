@@ -63,6 +63,7 @@ import androidx.compose.material.icons.rounded.Reply
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
@@ -87,6 +88,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -2596,7 +2598,8 @@ private fun ChatFileCard(
 ) {
     val colors = LocalPcColors.current
     val controller = LocalChatFileController.current
-    val busy = controller?.isBusy(file) == true
+    val downloadProgress = controller?.progressOf(file)
+    val busy = downloadProgress != null
     val shape = RoundedCornerShape(12.dp)
     val meta = remember(file.name, file.mimeType, file.sizeBytes) {
         ChatFileFormat.metaLine(file.name, file.mimeType, file.sizeBytes)
@@ -2607,12 +2610,9 @@ private fun ChatFileCard(
         ChatFileIconKind.CODE -> Icons.Rounded.Code
         ChatFileIconKind.DOCUMENT -> Icons.Rounded.Description
     }
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    Column(
         modifier = Modifier
             .widthIn(min = 220.dp, max = 320.dp)
-            .heightIn(min = 56.dp)
             .clip(shape)
             .background(surfaceBg)
             .then(
@@ -2628,17 +2628,17 @@ private fun ChatFileCard(
                 } else {
                     Modifier
                 }
-            )
-            .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+            ),
     ) {
-        Box(contentAlignment = Alignment.Center, modifier = Modifier.size(24.dp)) {
-            if (busy) {
-                CircularProgressIndicator(
-                    color = colors.textDim,
-                    strokeWidth = 2.dp,
-                    modifier = Modifier.size(18.dp),
-                )
-            } else {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 56.dp)
+                .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+        ) {
+            Box(contentAlignment = Alignment.Center, modifier = Modifier.size(24.dp)) {
                 Icon(
                     imageVector = icon,
                     contentDescription = null,
@@ -2646,45 +2646,88 @@ private fun ChatFileCard(
                     modifier = Modifier.size(22.dp),
                 )
             }
-        }
-        Column(
-            verticalArrangement = Arrangement.spacedBy(1.dp),
-            modifier = Modifier.weight(1f),
-        ) {
-            Text(
-                text = file.name,
-                color = colors.text,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = meta,
-                style = TabularNumStyle,
-                color = colors.textFaint,
-                fontSize = 12.sp,
-                maxLines = 1,
-            )
-        }
-        if (controller != null) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .pcPointerHand()
-                    .clickable(
-                        enabled = !busy,
-                        onClickLabel = "Save to Downloads",
-                        onClick = { controller.saveToDownloads(file) },
-                    ),
+            Column(
+                verticalArrangement = Arrangement.spacedBy(1.dp),
+                modifier = Modifier.weight(1f),
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Download,
-                    contentDescription = "Save to Downloads",
-                    tint = if (busy) colors.textFaint else colors.textDim,
-                    modifier = Modifier.size(20.dp),
+                Text(
+                    text = file.name,
+                    color = colors.text,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = downloadProgress?.subtitleLabel() ?: meta,
+                    style = TabularNumStyle,
+                    color = if (downloadProgress != null) colors.accent else colors.textFaint,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                )
+            }
+            if (controller != null) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .pcPointerHand()
+                        .clickable(
+                            enabled = !busy,
+                            onClickLabel = "Save to Downloads",
+                            onClick = { controller.saveToDownloads(file) },
+                        ),
+                ) {
+                    if (downloadProgress != null) {
+                        val frac = downloadProgress.fraction
+                        if (frac != null) {
+                            CircularProgressIndicator(
+                                progress = { frac.coerceIn(0.04f, 1f) },
+                                color = colors.accent,
+                                trackColor = colors.meterTrack,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        } else {
+                            CircularProgressIndicator(
+                                color = colors.accent,
+                                trackColor = colors.meterTrack,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Download,
+                            contentDescription = "Save to Downloads",
+                            tint = colors.textDim,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+            }
+        }
+        if (downloadProgress != null) {
+            val frac = downloadProgress.fraction
+            if (frac != null) {
+                LinearProgressIndicator(
+                    progress = { frac },
+                    color = colors.accent,
+                    trackColor = colors.meterTrack,
+                    strokeCap = StrokeCap.Butt,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.5.dp),
+                )
+            } else {
+                LinearProgressIndicator(
+                    color = colors.accent,
+                    trackColor = colors.meterTrack,
+                    strokeCap = StrokeCap.Butt,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.5.dp),
                 )
             }
         }

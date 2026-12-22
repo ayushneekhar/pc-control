@@ -92,11 +92,13 @@ class PcApiClient(
 
     private val mediaStreamingOkHttpClient: OkHttpClient by lazy {
         this.okHttpClient.newBuilder()
+            .cache(null)
             .callTimeout(0, TimeUnit.MILLISECONDS)
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
+            .retryOnConnectionFailure(true)
             .build()
     }
 
@@ -244,6 +246,40 @@ class PcApiClient(
      */
     fun resolveChatAttachment(url: String): Pair<String, Map<String, String>> =
         resolveAuthenticatedImage(url)
+
+    /**
+     * Resolves a `/pc/api/...` attachment directly against the configured Cloudflare public API
+     * origin (`apiUrl` + dual Bearer / CF-Access headers) for automatic Tailscale -> Cloudflare
+     * failover during video streaming and chunked file downloads. Returns `null` when the public
+     * API is not configured or [pathOrUrl] points to a third-party external host.
+     */
+    fun resolveCloudflareAttachment(
+        pathOrUrl: String,
+        snapshot: AppPrefsSnapshot = prefs.current.value,
+    ): Pair<String, Map<String, String>>? {
+        if (!snapshot.isPublicApiConfigured) return null
+        val trimmed = pathOrUrl.trim()
+        if (trimmed.isEmpty()) return null
+        val apiOrigin = snapshot.apiUrl.trim().trimEnd('/')
+        if (apiOrigin.isEmpty()) return null
+        val isAbsolute = HTTP_PREFIX.containsMatchIn(trimmed)
+        if (isAbsolute) {
+            if (isSameOrigin(trimmed, apiOrigin)) {
+                return trimmed to buildCloudflareAuthHeaders(snapshot)
+            }
+            if (snapshot.serverUrl.isNotBlank() && isSameOrigin(trimmed, snapshot.serverUrl)) {
+                val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+                val rawPath = uri.rawPath.orEmpty()
+                if (!isPcApiPath(rawPath)) return null
+                val suffix = if (uri.rawQuery.isNullOrEmpty()) rawPath else "$rawPath?${uri.rawQuery}"
+                return "$apiOrigin$suffix" to buildCloudflareAuthHeaders(snapshot)
+            }
+            return null
+        }
+        val normalizedPath = if (trimmed.startsWith("/")) trimmed else "/$trimmed"
+        if (!isPcApiPath(normalizedPath)) return null
+        return "$apiOrigin$normalizedPath" to buildCloudflareAuthHeaders(snapshot)
+    }
 
     suspend inline fun <reified T> getJson(
         pathOrUrl: String,

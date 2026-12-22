@@ -7,11 +7,13 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.neekhar.pccontrol.core.network.ApiTransport
 import com.neekhar.pccontrol.core.platform.PushManager
 import com.neekhar.pccontrol.core.platform.PushRouteEvent
 import com.neekhar.pccontrol.core.storage.AppPrefs
 import com.neekhar.pccontrol.core.storage.ChatBusySendMode
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -392,8 +394,21 @@ class ChatViewModel(
         }
     }
 
+    val activeTransport: StateFlow<ApiTransport>
+        get() = repository.activeTransport
+
+    val downloadScope: CoroutineScope
+        get() = viewModelScope
+
     fun resolveAttachmentSource(url: String): ChatAttachmentSource =
         repository.resolveAttachmentSource(url)
+
+    fun resolveCloudflareAttachmentSource(url: String): ChatAttachmentSource? =
+        repository.resolveCloudflareAttachmentSource(url)
+
+    fun reportTailscaleStreamingFailure() {
+        repository.reportTailscaleStreamingFailure()
+    }
 
     // ---------------------------------------------------------------- SSE & fallback polling
 
@@ -1883,9 +1898,18 @@ class ChatViewModel(
         return repository.downloadAttachmentBytes(src)
     }
 
-    suspend fun downloadAttachmentToFile(url: String, dest: java.io.File) {
-        val src = repository.resolveAttachmentSource(url)
-        repository.downloadAttachmentToFile(src, dest)
+    suspend fun downloadAttachmentToFile(
+        url: String,
+        dest: java.io.File,
+        expectedBytes: Long = 0L,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+    ) {
+        repository.downloadAttachmentToFile(
+            pathOrUrl = url,
+            dest = dest,
+            expectedBytes = expectedBytes,
+            onProgress = onProgress,
+        )
     }
 
     fun replacePendingAttachment(oldAttachmentId: String, annotatedFile: PickedLocalFile) {

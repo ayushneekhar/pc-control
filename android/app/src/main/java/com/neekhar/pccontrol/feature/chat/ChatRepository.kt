@@ -13,9 +13,11 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.drop
@@ -27,6 +29,7 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import okhttp3.CacheControl
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -101,6 +104,9 @@ class ChatRepository(
 
     // ---------------------------------------------------------------- Target resolution
 
+    val activeTransport: StateFlow<ApiTransport>
+        get() = apiClient.activeTransport
+
     /**
      * Resolves an attachment or inline image URL against the active API target, attaching
      * Cloudflare auth headers ONLY when the resolved URL belongs to `apiUrl`.
@@ -108,6 +114,21 @@ class ChatRepository(
     fun resolveAttachmentSource(url: String): ChatAttachmentSource {
         val (uri, headers) = apiClient.resolveAuthenticatedImage(url)
         return ChatAttachmentSource(uri = uri, headers = headers)
+    }
+
+    /**
+     * Resolves a `/pc/api/...` attachment explicitly against the Cloudflare public API origin
+     * for transparent Tailscale -> Cloudflare streaming/download failover.
+     */
+    fun resolveCloudflareAttachmentSource(url: String): ChatAttachmentSource? {
+        val (uri, headers) = apiClient.resolveCloudflareAttachment(url) ?: return null
+        return ChatAttachmentSource(uri = uri, headers = headers)
+    }
+
+    /** Evicts stale pooled sockets and notifies transport manager after a Tailscale streaming error. */
+    fun reportTailscaleStreamingFailure() {
+        apiClient.evictIdleConnections()
+        apiClient.reportTailscaleFailure()
     }
 
     // ---------------------------------------------------------------- LocalCache persistence
@@ -857,20 +878,56 @@ class ChatRepository(
     }
 
     /**
-     * Streams an attachment to [dest] using the authenticated client. Writes to a `.part` sibling
-     * first and renames on success so a cancelled or failed fetch never leaves a truncated file
-     * that a later tap would reuse.
+     * Streams an attachment to [dest] using the authenticated client with chunked progress updates
+     * and automatic Tailscale -> Cloudflare failover. Writes to a `.part` sibling first and renames
+     * on success so a cancelled or failed fetch never leaves a truncated file.
      */
-    suspend fun downloadAttachmentToFile(source: ChatAttachmentSource, dest: java.io.File): Unit = withContext(Dispatchers.IO) {
+    suspend fun downloadAttachmentToFile(
+        pathOrUrl: String,
+        dest: java.io.File,
+        expectedBytes: Long = 0L,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+    ) {
+        val primary = resolveAttachmentSource(pathOrUrl)
+        try {
+            downloadAttachmentToFile(primary, dest, expectedBytes, onProgress)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            val fallback = resolveCloudflareAttachmentSource(pathOrUrl)
+            if (fallback != null && fallback.uri != primary.uri) {
+                reportTailscaleStreamingFailure()
+                downloadAttachmentToFile(fallback, dest, expectedBytes, onProgress)
+            } else {
+                throw e
+            }
+        }
+    }
+
+    /**
+     * Streams an attachment from [source] to [dest] in 64 KB chunks without using OkHttp's HTTP
+     * disk cache and without an overall call timeout.
+     */
+    suspend fun downloadAttachmentToFile(
+        source: ChatAttachmentSource,
+        dest: java.io.File,
+        expectedBytes: Long = 0L,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+    ): Unit = withContext(Dispatchers.IO) {
         val reqBuilder = Request.Builder()
             .url(source.uri)
+            .cacheControl(CacheControl.FORCE_NETWORK)
             .header("User-Agent", PcApiClient.USER_AGENT)
         for ((k, v) in source.headers) {
             reqBuilder.header(k, v)
         }
         val client = baseHttpClient.newBuilder()
-            .connectTimeout(12, TimeUnit.SECONDS)
+            .cache(null)
+            .callTimeout(0, TimeUnit.MILLISECONDS)
+            .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
             .build()
         dest.parentFile?.mkdirs()
         val tmp = java.io.File(dest.parentFile, dest.name + ".part")
@@ -880,9 +937,33 @@ class ChatRepository(
                     throw IOException("Download failed (HTTP ${resp.code})")
                 }
                 val body = resp.body ?: throw IOException("Empty file body")
+                val contentLen = body.contentLength()
+                val totalBytes = if (contentLen > 0L) contentLen else expectedBytes.coerceAtLeast(0L)
+                var downloaded = 0L
+                var lastEmitMs = 0L
+                onProgress(0L, totalBytes)
                 body.byteStream().use { input ->
-                    tmp.outputStream().use { out -> input.copyTo(out) }
+                    tmp.outputStream().buffered(64 * 1024).use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            if (n == 0) continue
+                            out.write(buf, 0, n)
+                            downloaded += n
+                            val now = System.currentTimeMillis()
+                            if (now - lastEmitMs >= DOWNLOAD_PROGRESS_EMIT_MS) {
+                                lastEmitMs = now
+                                val effectiveTotal = if (totalBytes > 0L) maxOf(totalBytes, downloaded) else 0L
+                                onProgress(downloaded, effectiveTotal)
+                            }
+                        }
+                        out.flush()
+                    }
                 }
+                val finalTotal = if (totalBytes > 0L) maxOf(totalBytes, downloaded) else downloaded
+                onProgress(downloaded, finalTotal)
             }
             if (tmp.length() <= 0L) throw IOException("Empty file body")
             if (dest.exists()) dest.delete()
@@ -1037,5 +1118,6 @@ class ChatRepository(
         private const val SSE_INITIAL_RETRY_MS = 1_000L
         private const val SSE_MAX_RETRY_MS = 15_000L
         private const val SSE_READ_WATCHDOG_SEC = 35L
+        private const val DOWNLOAD_PROGRESS_EMIT_MS = 100L
     }
 }

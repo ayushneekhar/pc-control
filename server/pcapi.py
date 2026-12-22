@@ -12465,7 +12465,7 @@ class H(BaseHTTPRequestHandler):
                 return self.send_file_ranged(
                     poster, "image/jpeg", size, f'"{m.group(1)}-poster"',
                     extra=[("X-Content-Type-Options", "nosniff")],
-                    cache_control="private, max-age=604800, immutable",
+                    cache_control="private, max-age=604800, immutable, no-transform",
                 )
             m = re.fullmatch(r"/api/chat/file/([0-9a-f]{16})", path)
             if m:
@@ -12477,13 +12477,14 @@ class H(BaseHTTPRequestHandler):
                 abs_path, ctype, filename, size = res
                 want_download = (qs.get("download") or [""])[0].strip().lower() in ("1", "true", "yes")
                 disposition = "attachment" if want_download else "inline"
+                safe_disp_name = re.sub(r'[\r\n"\\]', "_", filename) or "attachment"
                 return self.send_file_ranged(
                     abs_path, ctype, size, etag,
                     extra=[
                         ("X-Content-Type-Options", "nosniff"),
-                        ("Content-Disposition", f'{disposition}; filename="{filename}"'),
+                        ("Content-Disposition", f'{disposition}; filename="{safe_disp_name}"'),
                     ],
-                    cache_control="private, max-age=604800, immutable",
+                    cache_control="private, max-age=604800, immutable, no-transform",
                 )
             if path.startswith("/api/watch/stream/"):
                 if has_traversal:
@@ -13081,7 +13082,7 @@ class H(BaseHTTPRequestHandler):
             return
         rng_header = self.headers.get("Range")
         if_range = (self.headers.get("If-Range") or "").strip()
-        if rng_header and if_range and if_range != etag:
+        if rng_header and if_range and if_range != etag and if_range != f"W/{etag}":
             rng_header = None  # validator mismatch: send the whole representation
         rng = chat_mod._chat_video.parse_byte_range(rng_header, size)
         if rng == "unsatisfiable":
@@ -13124,7 +13125,7 @@ class H(BaseHTTPRequestHandler):
                         break
                     self.wfile.write(chunk)
                     remaining -= len(chunk)
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
                 self.close_connection = True
                 return
             if remaining > 0:

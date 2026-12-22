@@ -121,4 +121,32 @@ class ChatFileFormatTest {
         assertFalse(legacy.isVideo)
         assertEquals(null, legacy.posterUrl)
     }
+
+    @Test
+    fun downloadProgressCalculatesDeterminateAndIndeterminateStates() {
+        val indeterminate = ChatDownloadProgress(bytesDownloaded = 2048L, totalBytes = 0L)
+        assertEquals(null, indeterminate.fraction)
+        assertEquals(null, indeterminate.percent)
+        assertEquals("…", indeterminate.compactLabel())
+        assertEquals("Downloading · 2 KB", indeterminate.subtitleLabel())
+
+        val half = ChatDownloadProgress(bytesDownloaded = 500L, totalBytes = 1000L)
+        assertEquals(0.5f, half.fraction!!, 0.001f)
+        assertEquals(50, half.percent)
+        assertEquals("50%", half.compactLabel())
+        assertEquals("Downloading · 50%", half.subtitleLabel())
+
+        val saving = ChatDownloadProgress(bytesDownloaded = 1000L, totalBytes = 1000L, savingToDevice = true)
+        assertEquals(null, saving.fraction)
+        assertEquals(null, saving.percent)
+        assertEquals("Saving", saving.compactLabel())
+        assertEquals("Saving…", saving.subtitleLabel())
+    }
+
+    @Test
+    fun downloadNotifierFormatsBytesCleanly() {
+        assertEquals("512 B", com.neekhar.pccontrol.core.platform.ChatDownloadNotifier.formatDownloadBytes(512L))
+        assertEquals("48 KB", com.neekhar.pccontrol.core.platform.ChatDownloadNotifier.formatDownloadBytes(48L * 1024L))
+        assertEquals("12.5 MB", com.neekhar.pccontrol.core.platform.ChatDownloadNotifier.formatDownloadBytes((12.5 * 1024 * 1024).toLong()))
+    }
 }

@@ -58,6 +58,7 @@ class DeepLinkParserTest {
         assertEquals(DeepLinkTarget.Route(PcRoute.Chat), DeepLinkParser.parseUri("pccontrol://chat"))
         assertEquals(DeepLinkTarget.Route(PcRoute.Space), DeepLinkParser.parseUri("pccontrol://space"))
         assertEquals(DeepLinkTarget.Route(PcRoute.Downloads), DeepLinkParser.parseUri("pccontrol://downloads"))
+        assertEquals(DeepLinkTarget.Route(PcRoute.Expenses), DeepLinkParser.parseUri("pccontrol://expenses"))
         assertEquals(DeepLinkTarget.Route(PcRoute.Jobs()), DeepLinkParser.parseUri("pccontrol://jobs"))
         assertEquals(DeepLinkTarget.Route(PcRoute.AgentSettings), DeepLinkParser.parseUri("pccontrol://agent-settings"))
         assertEquals(DeepLinkTarget.Route(PcRoute.AgentView), DeepLinkParser.parseUri("pccontrol://agent-view"))

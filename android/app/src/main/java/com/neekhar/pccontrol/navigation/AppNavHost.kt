@@ -152,6 +152,7 @@ import com.neekhar.pccontrol.feature.chat.ChatScreen
 import com.neekhar.pccontrol.feature.chat.ChatViewModel
 import com.neekhar.pccontrol.feature.chat.PickedLocalFile
 import com.neekhar.pccontrol.feature.downloads.DownloadsScreen
+import com.neekhar.pccontrol.feature.expenses.ExpensesScreen
 import com.neekhar.pccontrol.feature.jobs.JobsScreen
 import com.neekhar.pccontrol.feature.jobs.JobsViewModel
 import com.neekhar.pccontrol.feature.home.HomeScreen
@@ -214,6 +215,7 @@ class PcScreenRegistry(
     val cams: @Composable (NavHostController, PcRoute.Cams) -> Unit,
     val space: @Composable (NavHostController) -> Unit,
     val downloads: @Composable (NavHostController) -> Unit,
+    val expenses: @Composable (NavHostController) -> Unit,
     val jobs: @Composable (NavHostController, PcRoute.Jobs) -> Unit,
     val agentSettings: @Composable (NavHostController) -> Unit,
     val mcpServers: @Composable (NavHostController) -> Unit,
@@ -430,6 +432,7 @@ fun PcAppShell(
                         }
                     },
                     onOpenAgentView = { nav.navigate(PcRoute.AgentView) { launchSingleTop = true } },
+                    onOpenExpenses = { nav.navigate(PcRoute.Expenses) { launchSingleTop = true } },
                     onOpenSettings = { nav.navigateToTopTab(PcRoute.Settings) },
                     onUnlockKeyring = {
                         focusPcControls = true
@@ -567,6 +570,13 @@ fun PcAppShell(
                     onBack = { nav.popBackStack() },
                     canWrite = authSession.capabilities.downloadsWrite,
                     canSpace = authSession.capabilities.space,
+                )
+            },
+            expenses = { nav ->
+                ExpensesScreen(
+                    api = container.apiClient,
+                    cache = container.cache,
+                    onBack = { nav.popBackStack() },
                 )
             },
             jobs = { nav, route ->
@@ -1161,6 +1171,7 @@ fun AppNavHost(
         composable<PcRoute.Cams> { entry -> screens.cams(navController, entry.toRoute()) }
         composable<PcRoute.Space> { screens.space(navController) }
         composable<PcRoute.Downloads> { screens.downloads(navController) }
+        composable<PcRoute.Expenses> { screens.expenses(navController) }
         composable<PcRoute.Jobs> { entry -> screens.jobs(navController, entry.toRoute()) }
         composable<PcRoute.AgentSettings> { screens.agentSettings(navController) }
         composable<PcRoute.McpServers> { screens.mcpServers(navController) }

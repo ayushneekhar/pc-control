@@ -77,6 +77,7 @@ object PcNotifier {
     "usage_limits" to ("Usage limits" to NotificationManager.IMPORTANCE_HIGH),
     "keyring" to ("Keyring locked" to NotificationManager.IMPORTANCE_HIGH),
     "chat" to ("Agent chat" to NotificationManager.IMPORTANCE_HIGH),
+    "expenses" to ("Expenses" to NotificationManager.IMPORTANCE_DEFAULT),
   )
 
   fun ensureChannels(ctx: Context) {
@@ -311,6 +312,7 @@ object PcNotifier {
       category == "usage_limits" -> deepLinkIntent(ctx, "agent-settings", id.hashCode())
       category == "keyring" -> deepLinkIntent(ctx, "routes?unlockKeyring=1", id.hashCode())
       category == "chat" -> deepLinkIntent(ctx, "chat", id.hashCode())
+      category == "expenses" -> deepLinkIntent(ctx, "expenses", id.hashCode())
       else -> deepLinkIntent(ctx, "routes", id.hashCode())
     }
 

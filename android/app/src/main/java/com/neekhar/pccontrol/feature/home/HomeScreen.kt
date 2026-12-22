@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.ShoppingCart
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.VideocamOff
@@ -146,6 +147,7 @@ fun HomeScreen(
     onOpenSettings: () -> Unit,
     onUnlockKeyring: () -> Unit = onOpenSettings,
     onOpenJobs: () -> Unit = {},
+    onOpenExpenses: () -> Unit = {},
     isMember: Boolean = false,
     displayName: String = "",
     modifier: Modifier = Modifier,
@@ -184,6 +186,7 @@ fun HomeScreen(
         onOpenSpace = onOpenSpace,
         onOpenDownloads = onOpenDownloads,
         onOpenJobs = onOpenJobs,
+        onOpenExpenses = onOpenExpenses,
         onOpenAgentView = onOpenAgentView,
         onOpenSettings = onOpenSettings,
         onUnlockKeyring = onUnlockKeyring,
@@ -211,6 +214,7 @@ fun HomeScreenContent(
     onUnlockKeyring: () -> Unit,
     modifier: Modifier = Modifier,
     onOpenJobs: () -> Unit = {},
+    onOpenExpenses: () -> Unit = {},
     okHttpClient: OkHttpClient? = null,
     isResumed: Boolean = false,
     isTailscale: Boolean = true,
@@ -487,6 +491,7 @@ fun HomeScreenContent(
                                             onOpenSpace = onOpenSpace,
                                             onOpenDownloads = onOpenDownloads,
                                             onOpenJobs = onOpenJobs,
+                                            onOpenExpenses = onOpenExpenses,
                                             onOpenAgentView = onOpenAgentView,
                                             onOpenCams = onOpenCams,
                                             onOpenServices = onOpenServices,
@@ -503,6 +508,7 @@ fun HomeScreenContent(
                                     onOpenSpace = onOpenSpace,
                                     onOpenDownloads = onOpenDownloads,
                                     onOpenJobs = onOpenJobs,
+                                    onOpenExpenses = onOpenExpenses,
                                     onOpenAgentView = onOpenAgentView,
                                     onOpenCams = onOpenCams,
                                     onOpenServices = onOpenServices,
@@ -521,6 +527,7 @@ fun HomeScreenContent(
                             onOpenSpace = onOpenSpace,
                             onOpenDownloads = onOpenDownloads,
                             onOpenJobs = onOpenJobs,
+                            onOpenExpenses = onOpenExpenses,
                             onOpenAgentView = onOpenAgentView,
                             onOpenCams = onOpenCams,
                             onOpenServices = onOpenServices,
@@ -1104,6 +1111,7 @@ private fun HomeRoutes(
     onOpenSpace: () -> Unit,
     onOpenDownloads: () -> Unit,
     onOpenJobs: () -> Unit,
+    onOpenExpenses: () -> Unit = {},
     onOpenAgentView: () -> Unit,
     onOpenCams: (String?) -> Unit,
     onOpenServices: () -> Unit,
@@ -1139,6 +1147,7 @@ private fun HomeRoutes(
             ),
         )
         if (!isMember) {
+            add(HomeRoute("expenses", "Expenses", Icons.Rounded.ShoppingCart, "Split groceries & log to Cashew", onOpenExpenses))
             add(HomeRoute("capture", "Capture rules", Icons.Rounded.Visibility, "Proxy capture & website rewrites", onOpenAgentView))
             add(HomeRoute("vitals", "Vitals", Icons.Rounded.Speed, "CPU, memory & temperatures", onOpenVitals))
             add(HomeRoute("services", "Services", Icons.Rounded.Dns, "Status & logs", onOpenServices))

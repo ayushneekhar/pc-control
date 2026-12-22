@@ -1,6 +1,9 @@
 package com.neekhar.pccontrol.feature.settings
 
+import android.Manifest
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -23,6 +26,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Extension
@@ -37,6 +41,7 @@ import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.VideocamOff
 import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -111,6 +116,18 @@ fun SettingsScreen(
     var showThemeSheet by remember { mutableStateOf(false) }
     var showInlineConnectionScreen by remember { mutableStateOf(false) }
     var sharedAccessRefreshNonce by remember { mutableIntStateOf(0) }
+
+    val smsPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) { grants ->
+        val allGranted = grants[Manifest.permission.READ_SMS] == true &&
+            grants[Manifest.permission.RECEIVE_SMS] == true
+        if (allGranted) {
+            viewModel.onSmsPermissionsGranted(enableAndSync = true)
+        } else {
+            viewModel.onSmsPermissionsDenied()
+        }
+    }
 
     LifecycleResumeEffect(viewModel, isMember) {
         viewModel.onScreenResume()
@@ -295,6 +312,39 @@ fun SettingsScreen(
             }
         }
 
+        val smsSyncSection: @Composable () -> Unit = {
+            SmsSyncCard(
+                enabled = state.smsSyncEnabled,
+                permissionsGranted = state.smsPermissionsGranted,
+                permissionDenied = state.smsPermissionDenied,
+                tempOtpActive = state.smsTempOtpActive,
+                tempOtpRemainingMs = state.smsTempOtpRemainingMs,
+                lastSyncMs = state.smsLastSyncMs,
+                lastSyncedCount = state.smsLastSyncedCount,
+                serverTotalCount = state.smsServerTotalCount,
+                syncing = state.smsSyncing,
+                notice = state.smsSyncNotice,
+                error = state.smsSyncError,
+                onToggleSync = { wantEnable ->
+                    if (!wantEnable) {
+                        viewModel.setSmsSyncEnabled(false)
+                    } else if (state.smsPermissionsGranted) {
+                        viewModel.setSmsSyncEnabled(true)
+                    } else {
+                        smsPermissionLauncher.launch(
+                            arrayOf(
+                                Manifest.permission.READ_SMS,
+                                Manifest.permission.RECEIVE_SMS,
+                            ),
+                        )
+                    }
+                },
+                onToggleTempOtp = viewModel::toggleTempOtpAccess,
+                onSyncNow = viewModel::syncSmsNow,
+                onOpenAppInfo = viewModel::openAppDetailsSettings,
+            )
+        }
+
         val appSection: @Composable () -> Unit = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 PcSectionLabel(label = "App")
@@ -470,6 +520,7 @@ fun SettingsScreen(
                             },
                             right = {
                                 accountSection?.invoke()
+                                smsSyncSection()
                                 appSection()
                                 diagnosticsSection()
                             },
@@ -482,6 +533,7 @@ fun SettingsScreen(
                     }
                     item(key = "section_agent") { agentSection() }
                     item(key = "section_pc_controls") { pcControlsSection() }
+                    item(key = "section_sms_sync") { smsSyncSection() }
                     if (accountSection != null) {
                         item(key = "section_account") { accountSection() }
                     }
@@ -1320,5 +1372,214 @@ private fun CrashReportsSheetContent(
             onClick = onClose,
             modifier = Modifier.fillMaxWidth(),
         )
+    }
+}
+
+@Composable
+private fun SmsSyncCard(
+    enabled: Boolean,
+    permissionsGranted: Boolean,
+    permissionDenied: Boolean,
+    tempOtpActive: Boolean,
+    tempOtpRemainingMs: Long,
+    lastSyncMs: Long,
+    lastSyncedCount: Int,
+    serverTotalCount: Int?,
+    syncing: Boolean,
+    notice: String?,
+    error: String?,
+    onToggleSync: (Boolean) -> Unit,
+    onToggleTempOtp: (Boolean) -> Unit,
+    onSyncNow: () -> Unit,
+    onOpenAppInfo: () -> Unit,
+) {
+    val colors = LocalPcColors.current
+    val type = LocalPcType.current
+    val effectiveEnabled = enabled && permissionsGranted
+    val footerText = when {
+        syncing -> "Syncing last 30 days…"
+        !notice.isNullOrBlank() -> notice
+        else -> formatSmsLastSyncFooter(
+            lastSyncMs = lastSyncMs,
+            lastSyncedCount = lastSyncedCount,
+            serverTotalCount = serverTotalCount,
+        )
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        PcSectionLabel(label = "SMS sync")
+        PcListCard {
+            // Row 1: Financial SMS sync toggle + optional Android 13+ restricted-settings hint
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CloudSync,
+                        contentDescription = null,
+                        tint = if (effectiveEnabled) colors.text else colors.textDim,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = "Financial SMS sync",
+                            color = colors.text,
+                            style = type.cardTitle,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = if (effectiveEnabled) {
+                                "Bank & DLT alerts only · personal SMS & OTPs filtered out"
+                            } else {
+                                "Syncs transactional alerts only; drops personal numbers & OTPs"
+                            },
+                            color = colors.textFaint,
+                            style = type.caption,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    PcSwitch(
+                        checked = effectiveEnabled,
+                        onCheckedChange = onToggleSync,
+                        enabled = !syncing,
+                    )
+                }
+
+                if (permissionDenied && !permissionsGranted) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 34.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(colors.surfaceRaised)
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "SMS permission blocked or denied. On Android 13+, open App Info → tap ⋮ (top right) → Allow restricted settings, then enable again.",
+                            color = colors.textDim,
+                            style = type.caption,
+                        )
+                        PcButton(
+                            label = "Open App Info",
+                            variant = PcButtonVariant.Subtle,
+                            compact = true,
+                            onClick = onOpenAppInfo,
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(
+                modifier = Modifier.padding(start = 52.dp),
+                color = colors.hairline,
+                thickness = 0.5.dp,
+            )
+
+            // Row 2: Temporary OTP access (10 min) toggle with live tabular-nums countdown
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.VpnKey,
+                        contentDescription = null,
+                        tint = if (tempOtpActive) colors.accent else colors.textDim,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = "Temp OTP access (10 min)",
+                            color = if (effectiveEnabled) colors.text else colors.textDim,
+                            style = type.cardTitle,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (tempOtpActive) {
+                            Text(
+                                text = "Active · ${formatOtpCountdown(tempOtpRemainingMs)} left",
+                                color = colors.accent,
+                                style = type.caption.tabular().copy(fontWeight = FontWeight.Medium),
+                                maxLines = 1,
+                            )
+                        }
+                        Text(
+                            text = "Forwards live incoming OTPs only for agent logins; auto-expires on phone & PC.",
+                            color = colors.textFaint,
+                            style = type.caption,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    PcSwitch(
+                        checked = tempOtpActive,
+                        onCheckedChange = onToggleTempOtp,
+                        enabled = effectiveEnabled,
+                    )
+                }
+            }
+
+            HorizontalDivider(
+                modifier = Modifier.padding(start = 16.dp),
+                color = colors.hairline,
+                thickness = 0.5.dp,
+            )
+
+            // Row 3: Subtle status footer + Sync now button
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(
+                        text = footerText,
+                        color = if (!notice.isNullOrBlank()) colors.textDim else colors.textFaint,
+                        style = type.caption.tabular(),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    PcButton(
+                        label = "Sync now",
+                        variant = PcButtonVariant.Subtle,
+                        compact = true,
+                        busy = syncing,
+                        enabled = effectiveEnabled && !syncing,
+                        onClick = onSyncNow,
+                    )
+                }
+                if (!error.isNullOrBlank()) {
+                    PcErrorBanner(message = error)
+                }
+            }
+        }
     }
 }

@@ -13,6 +13,12 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.RECEIVE_SMS" />
+    <uses-permission android:name="android.permission.READ_SMS" />
+
+    <uses-feature
+        android:name="android.hardware.telephony"
+        android:required="false" />
 
     <!-- Android 11+ package visibility for Watch handoff, native app tiles & speech recognition -->
     <queries>
@@ -128,6 +134,16 @@
             <intent-filter>
                 <action android:name="com.neekhar.pccontrol.ACTION_CHAT_REPLY" />
                 <action android:name="expo.modules.pcnative.ACTION_CHAT_REPLY" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Privacy-first financial SMS & temporary live OTP receiver -->
+        <receiver
+            android:name=".core.platform.SmsReceiver"
+            android:exported="true"
+            android:permission="android.permission.BROADCAST_SMS">
+            <intent-filter android:priority="999">
+                <action android:name="android.provider.Telephony.SMS_RECEIVED" />
             </intent-filter>
         </receiver>
 

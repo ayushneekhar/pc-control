@@ -6,6 +6,8 @@ import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.network.ApiTransport
 import com.neekhar.pccontrol.core.network.PcApiClient
 import com.neekhar.pccontrol.core.platform.ApkUpdateState
+import com.neekhar.pccontrol.core.platform.SmsFilter
+import com.neekhar.pccontrol.core.platform.SmsServerStatus
 import com.neekhar.pccontrol.core.storage.AppPrefs
 import com.neekhar.pccontrol.core.storage.AppPrefsSnapshot
 import com.neekhar.pccontrol.core.storage.LocalCache
@@ -14,6 +16,7 @@ import com.neekhar.pccontrol.feature.home.CatCamToggleRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -85,8 +88,23 @@ data class SettingsUiState(
     val fcmChecking: Boolean = false,
     val crashReports: List<CrashReportEntry> = emptyList(),
     val showCrashViewer: Boolean = false,
+    // SMS Sync (privacy-first financial SMS + temporary live OTP)
+    val smsSyncEnabled: Boolean = false,
+    val smsPermissionsGranted: Boolean = false,
+    val smsPermissionDenied: Boolean = false,
+    val smsTempOtpUntilMs: Long = 0L,
+    val smsTempOtpRemainingMs: Long = 0L,
+    val smsLastSyncMs: Long = 0L,
+    val smsLastSyncedCount: Int = 0,
+    val smsServerTotalCount: Int? = null,
+    val smsSyncing: Boolean = false,
+    val smsSyncNotice: String? = null,
+    val smsSyncError: String? = null,
     val isRefreshing: Boolean = false,
 ) {
+    val smsTempOtpActive: Boolean
+        get() = smsSyncEnabled && smsTempOtpRemainingMs > 0L
+
     val hasNewerApk: Boolean
         get() = latestRelease != null && latestRelease.versionCode > currentVersionCode
 
@@ -122,6 +140,7 @@ class SettingsViewModel(
         val fcmDiagnostics: FcmDiagnostics,
         val crashReports: List<CrashReportEntry>,
         val cachedCatCam: CatCamState?,
+        val smsPermissionsGranted: Boolean,
     )
 
     private val _uiState = MutableStateFlow(
@@ -139,12 +158,18 @@ class SettingsViewModel(
             savedCfAccessClientSecret = prefs.current.value.cfAccessClientSecret,
             themeMode = ThemeMode.fromId(prefs.current.value.themeMode.storageValue),
             apkUpdateState = platform.apkUpdateState.value,
+            smsSyncEnabled = prefs.current.value.smsSyncEnabled,
+            smsTempOtpUntilMs = prefs.current.value.smsTempOtpUntilMs,
+            smsLastSyncMs = prefs.current.value.smsLastSyncMs,
+            smsLastSyncedCount = prefs.current.value.smsLastSyncedCount,
         ),
     )
     val uiState: StateFlow<SettingsUiState> = _uiState.asStateFlow()
 
     private var refreshJob: Job? = null
     private var pushDiagJob: Job? = null
+    private var otpCountdownJob: Job? = null
+    private var smsSyncJob: Job? = null
     private var pushCheckInFlight: Boolean = false
     private var lastVerifiedPushToken: String? = null
 
@@ -159,6 +184,7 @@ class SettingsViewModel(
                     fcmDiagnostics = mergeFcmDiagnostics(platform.fcmDiagnostics(), prefs.current.value),
                     crashReports = platform.loadCrashReports(),
                     cachedCatCam = cache?.get<CatCamState>(CACHE_KEY_CATCAM),
+                    smsPermissionsGranted = platform.hasSmsPermissions(),
                 )
             }
             _uiState.update { cur ->
@@ -170,6 +196,7 @@ class SettingsViewModel(
                     fcmDiagnostics = hydrated.fcmDiagnostics,
                     crashReports = hydrated.crashReports,
                     catCamState = cur.catCamState ?: hydrated.cachedCatCam,
+                    smsPermissionsGranted = hydrated.smsPermissionsGranted,
                 )
             }
         }
@@ -202,8 +229,13 @@ class SettingsViewModel(
                         savedCfAccessClientSecret = snap.cfAccessClientSecret,
                         themeMode = ThemeMode.fromId(snap.themeMode.storageValue),
                         fcmDiagnostics = mergedFcm,
+                        smsSyncEnabled = snap.smsSyncEnabled,
+                        smsTempOtpUntilMs = snap.smsTempOtpUntilMs,
+                        smsLastSyncMs = snap.smsLastSyncMs,
+                        smsLastSyncedCount = snap.smsLastSyncedCount,
                     )
                 }
+                syncOtpCountdown(snap.smsSyncEnabled, snap.smsTempOtpUntilMs)
 
                 if (pushChanged && !pushCheckInFlight && !snap.isMemberSession) {
                     val token = mergedFcm.token
@@ -238,6 +270,13 @@ class SettingsViewModel(
     }
 
     fun onScreenResume() {
+        val granted = platform.hasSmsPermissions()
+        _uiState.update { cur ->
+            cur.copy(
+                smsPermissionsGranted = granted,
+                smsPermissionDenied = if (granted) false else cur.smsPermissionDenied,
+            )
+        }
         if (refreshJob?.isActive == true) return
         refreshInternal(showPullIndicator = false)
     }
@@ -264,6 +303,7 @@ class SettingsViewModel(
                         launch { loadKbdLock() }
                         launch { loadCatCam() }
                         launch { loadKeyring() }
+                        launch { loadSmsStatus() }
                         launch { loadPushDiagnostics(allowAutoRegister = true) }
                         launch { checkForApkUpdateSuspend() }
                     }
@@ -962,6 +1002,167 @@ class SettingsViewModel(
     fun clearCrashReports() {
         platform.clearCrashReports()
         _uiState.update { it.copy(crashReports = emptyList()) }
+    }
+
+    // ---- SMS Sync (Privacy-first financial SMS + Temp OTP) ----
+
+    private suspend fun loadSmsStatus() {
+        val granted = withContext(Dispatchers.IO) { platform.hasSmsPermissions() }
+        _uiState.update { cur ->
+            cur.copy(
+                smsPermissionsGranted = granted,
+                smsPermissionDenied = if (granted) false else cur.smsPermissionDenied,
+            )
+        }
+        when (val res = api.getJson<SmsServerStatus>("/pc/api/sms/status")) {
+            is ApiResult.Success -> _uiState.update { it.copy(smsServerTotalCount = res.data.totalCount) }
+            is ApiResult.Error -> Unit
+        }
+    }
+
+    private fun syncOtpCountdown(syncEnabled: Boolean, untilMs: Long) {
+        otpCountdownJob?.cancel()
+        if (!syncEnabled || untilMs <= 0L) {
+            _uiState.update { it.copy(smsTempOtpRemainingMs = 0L) }
+            return
+        }
+        val initialRem = (untilMs - System.currentTimeMillis()).coerceAtLeast(0L)
+        if (initialRem <= 0L) {
+            _uiState.update { it.copy(smsTempOtpUntilMs = 0L, smsTempOtpRemainingMs = 0L) }
+            viewModelScope.launch { prefs.setSmsTempOtpUntilMs(0L) }
+            return
+        }
+        _uiState.update { it.copy(smsTempOtpRemainingMs = initialRem) }
+        otpCountdownJob = viewModelScope.launch {
+            while (true) {
+                val rem = (untilMs - System.currentTimeMillis()).coerceAtLeast(0L)
+                _uiState.update { it.copy(smsTempOtpRemainingMs = rem) }
+                if (rem <= 0L) {
+                    prefs.setSmsTempOtpUntilMs(0L)
+                    break
+                }
+                delay(1_000L)
+            }
+        }
+    }
+
+    fun onSmsPermissionsGranted(enableAndSync: Boolean = true) {
+        _uiState.update {
+            it.copy(
+                smsPermissionsGranted = true,
+                smsPermissionDenied = false,
+                smsSyncError = null,
+            )
+        }
+        if (enableAndSync) {
+            setSmsSyncEnabled(true)
+        }
+    }
+
+    fun onSmsPermissionsDenied() {
+        _uiState.update {
+            it.copy(
+                smsPermissionsGranted = platform.hasSmsPermissions(),
+                smsPermissionDenied = true,
+                smsSyncEnabled = false,
+                smsSyncError = null,
+            )
+        }
+        viewModelScope.launch {
+            prefs.setSmsSyncEnabled(false)
+        }
+    }
+
+    fun setSmsSyncEnabled(enabled: Boolean) {
+        if (enabled && !platform.hasSmsPermissions()) {
+            onSmsPermissionsDenied()
+            return
+        }
+        _uiState.update {
+            it.copy(
+                smsSyncEnabled = enabled,
+                smsPermissionDenied = false,
+                smsSyncError = null,
+                smsSyncNotice = null,
+                smsTempOtpUntilMs = if (enabled) it.smsTempOtpUntilMs else 0L,
+                smsTempOtpRemainingMs = if (enabled) it.smsTempOtpRemainingMs else 0L,
+            )
+        }
+        if (!enabled) {
+            otpCountdownJob?.cancel()
+        }
+        viewModelScope.launch {
+            prefs.setSmsSyncEnabled(enabled)
+            if (enabled) {
+                syncSmsNowInternal()
+            }
+        }
+    }
+
+    fun toggleTempOtpAccess(enabled: Boolean) {
+        val cur = _uiState.value
+        if (enabled && (!cur.smsSyncEnabled || !cur.smsPermissionsGranted)) return
+        val untilMs = if (enabled) System.currentTimeMillis() + SmsFilter.TEMP_OTP_DURATION_MS else 0L
+        _uiState.update {
+            it.copy(
+                smsTempOtpUntilMs = untilMs,
+                smsTempOtpRemainingMs = if (enabled) SmsFilter.TEMP_OTP_DURATION_MS else 0L,
+            )
+        }
+        syncOtpCountdown(cur.smsSyncEnabled, untilMs)
+        viewModelScope.launch {
+            prefs.setSmsTempOtpUntilMs(untilMs)
+        }
+    }
+
+    fun syncSmsNow() {
+        if (_uiState.value.smsSyncing) return
+        if (!platform.hasSmsPermissions()) {
+            onSmsPermissionsDenied()
+            return
+        }
+        smsSyncJob?.cancel()
+        smsSyncJob = viewModelScope.launch {
+            syncSmsNowInternal()
+        }
+    }
+
+    private suspend fun syncSmsNowInternal() {
+        if (_uiState.value.smsSyncing) return
+        _uiState.update { it.copy(smsSyncing = true, smsSyncError = null, smsSyncNotice = null) }
+        val result = platform.backfillFinancialSms(days = 30)
+        result.fold(
+            onSuccess = { res ->
+                val notice = when {
+                    res.inserted > 0 -> "Synced ${res.inserted} new financial SMS."
+                    res.matched > 0 -> "Up to date · ${res.matched} financial SMS checked."
+                    else -> "No financial SMS found in the last 30 days."
+                }
+                _uiState.update {
+                    it.copy(
+                        smsSyncing = false,
+                        smsLastSyncMs = res.syncedAtMs,
+                        smsLastSyncedCount = res.matched,
+                        smsSyncNotice = notice,
+                        smsSyncError = null,
+                    )
+                }
+                loadSmsStatus()
+            },
+            onFailure = { err ->
+                _uiState.update {
+                    it.copy(
+                        smsSyncing = false,
+                        smsSyncError = err.message ?: "SMS sync failed.",
+                        smsSyncNotice = null,
+                    )
+                }
+            },
+        )
+    }
+
+    fun openAppDetailsSettings() {
+        platform.openAppDetailsSettings()
     }
 
     companion object {

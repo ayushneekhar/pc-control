@@ -69,6 +69,9 @@ GET  /pc/api/apex/ops                 list queued PC -> phone Apex write ops (de
 POST /pc/api/apex/ops                 enqueue a validated Apex write op (dedicated apex-sync-token auth)
 POST /pc/api/apex/ops/ack             acknowledge applied/errored ops by opId (dedicated apex-sync-token auth)
 POST /pc/api/apex/ops/cancel          cancel a pending op by opId (dedicated apex-sync-token auth)
+POST /pc/api/sms/ingest               ingest financial SMS / temp OTPs from phone (deduped, 15m OTP TTL)
+GET  /pc/api/sms                      query synced SMS (?q=&sender=&days=30&include_otp=false&limit=50)
+GET  /pc/api/sms/status               total count, latest received_at_ms, active OTP count
 GET  /pc/app.apk                      LEGACY (pre-1.2 builds' updater): serves the last laptop-hosted APK. Releases now
                                       go to GitHub Releases (scripts/release-apk.sh); remove this with apk_info/send_apk.
 
@@ -104,6 +107,7 @@ import projector as projector_mod  # noqa: E402
 import projector_remote as projector_remote_mod  # noqa: E402
 import scenes as scenes_mod  # noqa: E402
 import scheduler as scheduler_mod  # noqa: E402
+import sms as sms_mod  # noqa: E402
 import subsync as subsync_mod  # noqa: E402
 import subtitle_offset as subtitle_offset_mod  # noqa: E402
 import t3client as t3client_mod  # noqa: E402
@@ -123,6 +127,7 @@ PRESENCE = None
 SCENES = None
 JOBS = None
 AUTH_USERS = None
+SMS = None
 EVENT_BUS = event_bus_mod.TopicEventBus()
 DOWNLOADS_PUBLISHER = None
 SYNCPLAY_PUBLISHER = None
@@ -164,6 +169,13 @@ def _jobs_service():
         # One isolated JobsService per profile (ayush = SWE default, amrita = law), routed by ?profile=.
         JOBS = jobs_mod.JobsRegistry(publish=lambda topic, payload: EVENT_BUS.publish(topic, topic, payload))
     return JOBS
+
+
+def _sms_store():
+    global SMS
+    if SMS is None:
+        SMS = sms_mod.SmsStore()
+    return SMS
 
 
 def _scene_runner():
@@ -12626,6 +12638,10 @@ class H(BaseHTTPRequestHandler):
             if path == "/api/space/jobs/stream": return self.sse_space_jobs()
             if path == "/api/jellyfin/tv/stream": return self.sse_tv_session(qs)
             if path == "/api/crash": return self.send_json(200, {"crashes": CRASHES.list()})
+            if path == "/api/sms":
+                return self.send_json(*_sms_store().handle_query(qs))
+            if path == "/api/sms/status":
+                return self.send_json(*_sms_store().handle_status())
             if path == "/api/apex/status": return self.send_json(*APEX_SYNC.status())
             if path == "/api/apex/ops":
                 status_filter = (qs.get("status") or ["pending"])[0]
@@ -12799,6 +12815,7 @@ class H(BaseHTTPRequestHandler):
                 "/api/chat/upload": 22 * 1024 * 1024,
                 "/api/apex/ops": 1024 * 1024,
                 "/api/apex/ops/ack": 1024 * 1024,
+                "/api/sms/ingest": 2 * 1024 * 1024,
             }.get(path, 64 * 1024)
             is_handoff_input = bool(re.fullmatch(r"/api/browser-handoff/[^/]+/input", path))
             try: b = self.body(limit)
@@ -12911,6 +12928,8 @@ class H(BaseHTTPRequestHandler):
                                                    img, b.get("link") or None,
                                                    b.get("cam"), b.get("ts")))
             if path == "/api/crash": return self.send_json(*CRASHES.store(b))
+            if path == "/api/sms/ingest":
+                return self.send_json(*_sms_store().handle_ingest(b))
             if path == "/api/notify/settings": return self.send_json(*NOTIFY.update(b))
             if path == "/api/notify/test": return self.send_json(*NOTIFY.test(str(b.get("channel", ""))))
             if path == "/api/downloads/started":
@@ -13681,6 +13700,7 @@ class H(BaseHTTPRequestHandler):
             "/pc/api/auth/login",
             "/pc/api/auth/invite/redeem",
             "/pc/api/auth/change-password",
+            "/pc/api/sms/ingest",
         ) or re.fullmatch(r"/pc/api/browser-handoff/[^/]+/input", clean_path):
             print(f"pc-api error on {self.command} {clean_path}: {type(e).__name__}", file=sys.stderr)
         else:

@@ -2,6 +2,7 @@ package com.neekhar.pccontrol.feature.settings
 
 import com.neekhar.pccontrol.core.platform.ApkRelease
 import com.neekhar.pccontrol.core.platform.ApkUpdateState
+import com.neekhar.pccontrol.core.platform.SmsBackfillResult
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -158,6 +159,10 @@ interface SettingsPlatformBridge {
     fun loadCrashReports(): List<CrashReportEntry>
     fun clearCrashReports()
     fun downloadAndInstallApk(apkUrl: String)
+    fun hasSmsPermissions(): Boolean = false
+    fun openAppDetailsSettings() = Unit
+    suspend fun backfillFinancialSms(days: Int = 30): Result<SmsBackfillResult> =
+        Result.failure(UnsupportedOperationException("SMS sync unavailable"))
 }
 
 private val HOST_USER_PREFIX = Regex("^ayushlive-", RegexOption.IGNORE_CASE)
@@ -255,4 +260,42 @@ fun formatApkReadySubtitle(release: ApkRelease): String {
     } else {
         "v$cleanVer ready to install"
     }
+}
+
+/**
+ * Formats remaining temporary OTP access window as tabular `MM:SS` (e.g. `"09:42"`).
+ */
+fun formatOtpCountdown(remainingMs: Long): String {
+    val totalSeconds = ((remainingMs.coerceAtLeast(0L) + 999L) / 1000L).coerceAtLeast(0L)
+    val mins = totalSeconds / 60L
+    val secs = totalSeconds % 60L
+    return String.format(Locale.US, "%02d:%02d", mins, secs)
+}
+
+/**
+ * Formats the subtle status footer for the Settings SMS Sync card.
+ */
+fun formatSmsLastSyncFooter(
+    lastSyncMs: Long,
+    lastSyncedCount: Int,
+    serverTotalCount: Int?,
+    nowMs: Long = System.currentTimeMillis(),
+): String {
+    val displayCount = serverTotalCount?.takeIf { it > 0 } ?: lastSyncedCount.coerceAtLeast(0)
+    if (lastSyncMs <= 0L) {
+        return if (displayCount > 0) {
+            "$displayCount synced on PC"
+        } else {
+            "Not synced yet · Last 30 days"
+        }
+    }
+    val deltaSec = ((nowMs - lastSyncMs).coerceAtLeast(0L)) / 1000L
+    val rel = when {
+        deltaSec < 60L -> "just now"
+        deltaSec < 3600L -> "${deltaSec / 60L}m ago"
+        deltaSec < 86_400L -> "${deltaSec / 3600L}h ago"
+        else -> "${deltaSec / 86_400L}d ago"
+    }
+    val countLabel = if (displayCount == 1) "1 message" else "$displayCount messages"
+    return "Last sync $rel · $countLabel"
 }

@@ -50,6 +50,10 @@ object PlatformPrefs {
   private const val KEY_KEYRING_IV = "keyringIv"
   private const val KEY_CHAT_BASE_URL = "chatBaseUrl"
   private const val KEY_CHAT_TOKEN = "chatToken"
+  private const val KEY_SMS_SYNC_ENABLED = "smsSyncEnabled"
+  private const val KEY_SMS_TEMP_OTP_UNTIL_MS = "smsTempOtpUntilMs"
+  private const val KEY_SMS_LAST_SYNC_MS = "smsLastSyncMs"
+  private const val KEY_SMS_LAST_SYNCED_COUNT = "smsLastSyncedCount"
 
   /** Optional runtime hooks allowing `AppPrefs` / `PcApiClient` to supply values dynamically. */
   @Volatile
@@ -225,6 +229,48 @@ object PlatformPrefs {
     sp(ctx).edit()
       .putString(KEY_CHAT_BASE_URL, baseUrl.trim().trimEnd('/'))
       .putString(KEY_CHAT_TOKEN, token.trim())
+      .apply()
+  }
+
+  /** Privacy-first financial SMS sync & temporary OTP state mirrored for cold BroadcastReceiver wakeups. */
+  fun smsSyncEnabled(ctx: Context): Boolean = sp(ctx).getBoolean(KEY_SMS_SYNC_ENABLED, false)
+
+  fun smsTempOtpUntilMs(ctx: Context): Long = sp(ctx).getLong(KEY_SMS_TEMP_OTP_UNTIL_MS, 0L).coerceAtLeast(0L)
+
+  fun smsLastSyncMs(ctx: Context): Long = sp(ctx).getLong(KEY_SMS_LAST_SYNC_MS, 0L).coerceAtLeast(0L)
+
+  fun smsLastSyncedCount(ctx: Context): Int = sp(ctx).getInt(KEY_SMS_LAST_SYNCED_COUNT, 0).coerceAtLeast(0)
+
+  fun setSmsSyncEnabled(ctx: Context, enabled: Boolean) {
+    sp(ctx).edit().apply {
+      putBoolean(KEY_SMS_SYNC_ENABLED, enabled)
+      if (!enabled) putLong(KEY_SMS_TEMP_OTP_UNTIL_MS, 0L)
+    }.apply()
+  }
+
+  fun setSmsTempOtpUntilMs(ctx: Context, untilMs: Long) {
+    sp(ctx).edit().putLong(KEY_SMS_TEMP_OTP_UNTIL_MS, untilMs.coerceAtLeast(0L)).apply()
+  }
+
+  fun setSmsSyncResult(ctx: Context, syncedAtMs: Long, count: Int) {
+    sp(ctx).edit()
+      .putLong(KEY_SMS_LAST_SYNC_MS, syncedAtMs.coerceAtLeast(0L))
+      .putInt(KEY_SMS_LAST_SYNCED_COUNT, count.coerceAtLeast(0))
+      .apply()
+  }
+
+  fun setSmsPrefs(
+    ctx: Context,
+    enabled: Boolean,
+    tempOtpUntilMs: Long,
+    lastSyncMs: Long,
+    lastSyncedCount: Int,
+  ) {
+    sp(ctx).edit()
+      .putBoolean(KEY_SMS_SYNC_ENABLED, enabled)
+      .putLong(KEY_SMS_TEMP_OTP_UNTIL_MS, tempOtpUntilMs.coerceAtLeast(0L))
+      .putLong(KEY_SMS_LAST_SYNC_MS, lastSyncMs.coerceAtLeast(0L))
+      .putInt(KEY_SMS_LAST_SYNCED_COUNT, lastSyncedCount.coerceAtLeast(0))
       .apply()
   }
 

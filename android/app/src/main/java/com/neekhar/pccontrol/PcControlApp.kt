@@ -35,6 +35,8 @@ import com.neekhar.pccontrol.core.platform.PushRegisterResult
 import com.neekhar.pccontrol.core.platform.RootApprovalRequest
 import com.neekhar.pccontrol.core.platform.RootDecision
 import com.neekhar.pccontrol.core.platform.RootSignOutcome
+import com.neekhar.pccontrol.core.platform.SmsBackfillResult
+import com.neekhar.pccontrol.core.platform.SmsSyncRepository
 import com.neekhar.pccontrol.core.storage.AppPrefs
 import com.neekhar.pccontrol.core.storage.LocalCache
 import com.neekhar.pccontrol.feature.auth.AuthSessionManager
@@ -197,6 +199,13 @@ class AppContainer(
                     cfAccessClientSecret = snap.cfAccessClientSecret,
                 )
                 PlatformPrefs.setChatConfig(appContext, snap.chatUrl, snap.chatToken)
+                PlatformPrefs.setSmsPrefs(
+                    ctx = appContext,
+                    enabled = snap.smsSyncEnabled,
+                    tempOtpUntilMs = snap.smsTempOtpUntilMs,
+                    lastSyncMs = snap.smsLastSyncMs,
+                    lastSyncedCount = snap.smsLastSyncedCount,
+                )
                 if (!snap.deviceFingerprint.isNullOrBlank()) {
                     PlatformPrefs.setDeviceFingerprint(appContext, snap.deviceFingerprint)
                 }
@@ -391,6 +400,20 @@ class AppContainer(
                 apkInstallCoordinator.startOrInstall(apkUrl)
             }
         }
+
+        override fun hasSmsPermissions(): Boolean = SmsSyncRepository.hasPermissions(appContext)
+
+        override fun openAppDetailsSettings() {
+            SmsSyncRepository.openAppDetailsSettings(appContext)
+        }
+
+        override suspend fun backfillFinancialSms(days: Int): Result<SmsBackfillResult> =
+            SmsSyncRepository.backfillLastDays(
+                context = appContext,
+                api = apiClient,
+                prefs = prefs,
+                days = days,
+            )
     }
 }
 

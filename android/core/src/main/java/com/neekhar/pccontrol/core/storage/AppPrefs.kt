@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -88,6 +89,10 @@ data class AppPrefsSnapshot(
     val jobProfile: String = "",
     val jellyfinUser: String = "",
     val capabilitiesJson: String = "",
+    val smsSyncEnabled: Boolean = false,
+    val smsTempOtpUntilMs: Long = 0L,
+    val smsLastSyncMs: Long = 0L,
+    val smsLastSyncedCount: Int = 0,
 ) {
     /**
      * Effective Bearer credential for Cloudflare Public API:
@@ -159,6 +164,10 @@ class AppPrefs(
         val JOB_PROFILE = stringPreferencesKey("auth_job_profile")
         val JELLYFIN_USER = stringPreferencesKey("auth_jellyfin_user")
         val CAPABILITIES_JSON = stringPreferencesKey("auth_capabilities_json")
+        val SMS_SYNC_ENABLED = booleanPreferencesKey("sms_sync_enabled")
+        val SMS_TEMP_OTP_UNTIL_MS = longPreferencesKey("sms_temp_otp_until_ms")
+        val SMS_LAST_SYNC_MS = longPreferencesKey("sms_last_sync_ms")
+        val SMS_LAST_SYNCED_COUNT = intPreferencesKey("sms_last_synced_count")
     }
 
     private val _current = MutableStateFlow(AppPrefsSnapshot())
@@ -546,6 +555,41 @@ class AppPrefs(
         }
     }
 
+    suspend fun setSmsSyncEnabled(enabled: Boolean) {
+        val nextOtpUntil = if (enabled) _current.value.smsTempOtpUntilMs else 0L
+        _current.value = _current.value.copy(
+            smsSyncEnabled = enabled,
+            smsTempOtpUntilMs = nextOtpUntil,
+        )
+        dataStore.edit { prefs ->
+            prefs[Keys.SMS_SYNC_ENABLED] = enabled
+            if (!enabled) {
+                prefs[Keys.SMS_TEMP_OTP_UNTIL_MS] = 0L
+            }
+        }
+    }
+
+    suspend fun setSmsTempOtpUntilMs(untilMs: Long) {
+        val clean = untilMs.coerceAtLeast(0L)
+        _current.value = _current.value.copy(smsTempOtpUntilMs = clean)
+        dataStore.edit { prefs ->
+            prefs[Keys.SMS_TEMP_OTP_UNTIL_MS] = clean
+        }
+    }
+
+    suspend fun recordSmsSyncResult(syncedAtMs: Long, count: Int) {
+        val cleanTs = syncedAtMs.coerceAtLeast(0L)
+        val cleanCount = count.coerceAtLeast(0)
+        _current.value = _current.value.copy(
+            smsLastSyncMs = cleanTs,
+            smsLastSyncedCount = cleanCount,
+        )
+        dataStore.edit { prefs ->
+            prefs[Keys.SMS_LAST_SYNC_MS] = cleanTs
+            prefs[Keys.SMS_LAST_SYNCED_COUNT] = cleanCount
+        }
+    }
+
     private fun Preferences.toSnapshot(): AppPrefsSnapshot = AppPrefsSnapshot(
         serverUrl = normalizeServerUrl(this[Keys.SERVER_URL] ?: DEFAULT_SERVER_URL),
         apiUrl = normalizeApiUrl(this[Keys.API_URL] ?: DEFAULT_API_URL),
@@ -585,6 +629,10 @@ class AppPrefs(
         jobProfile = (this[Keys.JOB_PROFILE] ?: "").trim(),
         jellyfinUser = (this[Keys.JELLYFIN_USER] ?: "").trim(),
         capabilitiesJson = (this[Keys.CAPABILITIES_JSON] ?: "").trim(),
+        smsSyncEnabled = this[Keys.SMS_SYNC_ENABLED] ?: false,
+        smsTempOtpUntilMs = (this[Keys.SMS_TEMP_OTP_UNTIL_MS] ?: 0L).coerceAtLeast(0L),
+        smsLastSyncMs = (this[Keys.SMS_LAST_SYNC_MS] ?: 0L).coerceAtLeast(0L),
+        smsLastSyncedCount = (this[Keys.SMS_LAST_SYNCED_COUNT] ?: 0).coerceAtLeast(0),
     )
 
     companion object {

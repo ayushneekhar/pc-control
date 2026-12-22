@@ -25,6 +25,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Autorenew
 import androidx.compose.material.icons.rounded.ShoppingCart
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -516,6 +517,7 @@ private fun SimpleExpenseCard(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun CategoryPicker(
     categories: List<ExpenseCategory>,
@@ -548,6 +550,7 @@ private fun CategoryPicker(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun WalletPicker(wallets: List<String>, selected: String?, onPick: (String) -> Unit, onDismiss: () -> Unit) {
     PcBottomSheet(onDismissRequest = onDismiss, title = "Account") {

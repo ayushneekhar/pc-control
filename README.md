@@ -100,7 +100,12 @@ Deterministic pipeline, no LLM anywhere: collectors -> pure parsers -> `~/.local
 - Card alerts merge into the matching grocery order (amount +-Rs 1, 6 h window) and set the wallet from the card's last 4.
   SMS and email alerts for the same charge collapse into one (exact amount, same card / wallet, +-15 min).
 - Categories: learned rules > built-in grocery rules > Cashew history > Cashew associated titles (seeded once from
-  `~/.config/pc-control/cashew-seed.db`). Per-item split defaults (`shared_3` / `self` / custom) are learned on confirm.
+  `~/.config/pc-control/cashew-seed.db`) > keyword guess (merchant, title, items, time of day for meals; falls back to
+  `Miscellaneous`). Guesses are prefilled and marked `category_source: keyword|fallback`, and are learned only once
+  changed by hand. Per-item split defaults (`shared_3` / `self` / custom) are learned on confirm.
+- A push for a single expense carries `expense_id`, which gives the notification a **Log** button: it confirms as
+  self-only (no Splitwise) with the remembered or guessed category. Cashew has no server API, and Android does not let
+  a background receiver open another app, so the notification then turns into "Tap to add to Cashew" (App Link).
 - Fees, discounts, cashback and refunds are spread pro rata by item subtotal; shares use largest-remainder rounding and
   always sum to the exact paise. `ExpenseSplitMath.kt` ports the same algorithm for the live summary bar.
 - Collector health (`ok` / `auth_expired` / `parse_error` / `needs_config` / `error`) is in `GET /pc/api/expenses/pending`;

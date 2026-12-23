@@ -589,11 +589,18 @@ def svc(db):
     sw = SW.SplitwiseClient(config_loader=lambda: {"api_key": "k", "group_id": 98264033},
                             opener=fake_splitwise_opener(calls))
     clock = {"t": 1797856400.0}
-    s = ExpenseService(db, splitwise=sw, notifier=lambda t, b, link=None: notes.append((t, b, link)),
+    extras = []
+
+    def notifier(t, b, link=None, extra=None):
+        notes.append((t, b, link))
+        extras.append(extra)
+
+    s = ExpenseService(db, splitwise=sw, notifier=notifier,
                        config={"lookback_days": 3, "fast_poll_seconds": 300, "browser_poll_hours": 6,
                                "browser_poll_window": [0, 24], "trigger_cooldown_seconds": 600},
                        now=lambda: clock["t"])
     s.notes = notes
+    s.extras = extras
     s.sw_calls = calls
     s.clock = clock
     return s
@@ -972,6 +979,144 @@ def test_gmail_client_refresh_errors(tmp_path):
         GmailClient(cred_dir=str(tmp_path), opener=opener).search("x")
 
 
+# ---------------------------------------------------------------- category guesses + one-tap log
+
+TREE = [{"name": n, "income": n == "Income", "subcategories": subs} for n, subs in (
+    ("Income", []), ("Balance Correction", []), ("Dining", ["Breakfast", "Lunch", "Dinner", "Snacks"]),
+    ("Groceries", []), ("Shopping", []), ("Travel", ["Cab", "Train", "Hotel"]), ("Bike", ["Fuel", "Wash"]),
+    ("Going out", []), ("Cat", []), ("Looksmaxxing", []), ("Health", []), ("Subscriptions", []),
+    ("Miscellaneous", []))]
+
+
+@pytest.mark.parametrize("merchant,hour,expected", [
+    ("DISTRICTDININGCYBS", 21, ("Dining", "Dinner", "keyword")),   # glued bank string
+    ("UPI_SHARMA RESTAURANT", 13, ("Dining", "Lunch", "keyword")),
+    ("Uber Eats", 9, ("Dining", "Breakfast", "keyword")),          # longer keyword beats "uber"
+    ("UBER INDIA SYSTEMS PVT LTD", 13, ("Travel", "Cab", "keyword")),
+    ("Bharat Petroleum", 13, ("Bike", "Fuel", "keyword")),
+    ("City Hospital", 13, ("Health", None, "keyword")),
+    ("Blue Hospitality", 13, ("Dining", "Lunch", "keyword")),
+    ("AMAZON PAY IN G", 13, ("Groceries", None, "keyword")),       # truncated by the bank
+    ("AMAZON SELLER SERVICES", 13, ("Shopping", None, "keyword")),
+    ("Third Wave Coffee", 13, ("Dining", "Snacks", "keyword")),
+    ("Barbeque Nation", 20, ("Dining", "Dinner", "keyword")),      # not "bar"
+    ("SBI Bike Wash", 13, ("Bike", "Wash", "keyword")),            # configured subcategory name
+    ("Mandakini Nandi", 13, ("Miscellaneous", None, "fallback")),
+    ("", None, ("Miscellaneous", None, "fallback")),
+])
+def test_guess_category(merchant, hour, expected):
+    g = CAT.guess_category([merchant], TREE, hour=hour)
+    assert (g.category, g.subcategory, g.source) == expected
+
+
+def test_guess_category_respects_configured_tree():
+    assert CAT.guess_category(["Uber"], []) is None
+    assert CAT.guess_category(["Uber"], [{"name": "Income", "income": True, "subcategories": []}]) is None
+    tree = [{"name": "Transport", "income": False, "subcategories": []},
+            {"name": "Dining", "income": False, "subcategories": []}]
+    assert CAT.guess_category(["Dominos"], tree, hour=13) == CAT.Guess("Dining", None, "keyword", "dominos")
+    assert CAT.guess_category(["Uber"], tree).source == "fallback"  # no Travel category to map to
+    items = CAT.guess_category(["Corner"], TREE, item_names=["Whiskas tuna", "Cat litter 5 kg", "Pen"])
+    assert (items.category, items.source) == ("Cat", "keyword")
+    assert CAT.guess_category(["Corner"], TREE, item_names=["Pen", "Tape"]).category == "Groceries"
+
+
+def _new_merchant(svc, mid="n1", merchant="DISTRICTDININGCYBS", ts=1797856000):
+    return svc.ingest_alert(P.ParsedAlert("sms_bank_alerts", "HSBC", 120000, "4167", merchant, ts, mid))["id"]
+
+
+def test_pending_prefills_guess_without_storing_it(svc):
+    eid = _new_merchant(svc)
+    e = svc.pending()["expenses"][0]
+    assert (e["category"], e["category_source"]) == ("Dining", "keyword")
+    assert svc.db.one("SELECT category FROM pending_expenses WHERE id=?", (eid,))["category"] is None
+    svc.ingest_alert(P.ParsedAlert("sms_bank_alerts", "YES BANK", 8000, "4309", "SUTTA", 1797856000, "c1"))
+    known = [x for x in svc.pending()["expenses"] if x["id"] != eid][0]
+    assert (known["category"], known["category_source"]) == ("Going out", "memory")
+
+
+@pytest.mark.parametrize("body", [
+    {}, {"category": "", "subcategory": None}, {"category": None, "members": ["ayush"], "post_to_splitwise": False}])
+def test_confirm_without_category_uses_guess_and_does_not_learn(svc, body):
+    eid = _new_merchant(svc)
+    code, res = svc.confirm(eid, body)
+    assert code == 200, res
+    assert res["category"] == "Dining" and res["category_guessed"] is True and res["ayush_share_paise"] == 120000
+    q = urllib.parse.parse_qs(urllib.parse.urlsplit(res["cashew_url"]).query)
+    assert q["category"] == ["Dining"] and q["amount"] == ["-1200.00"]
+    assert not [r for r in svc.db.rules() if r.source == "learned"]
+    again = svc.confirm(eid, body)[1]
+    assert again["already_confirmed"] and again["category"] == "Dining" and again["cashew_url"] == res["cashew_url"]
+
+
+def test_unchanged_guess_is_not_learned_but_a_manual_pick_is(svc):
+    first, second, third = (_new_merchant(svc, f"n{i}", ts=1797856000 + i * 7200) for i in range(3))
+    e = [x for x in svc.pending()["expenses"] if x["id"] == first][0]
+    code, res = svc.confirm(first, {"category": e["category"], "subcategory": e["subcategory"], "wallet": e["wallet"]})
+    assert code == 200 and res["category_guessed"] and svc.db.learned_rule("DISTRICTDININGCYBS") is None
+    code, res = svc.confirm(second, {"category": "Going out", "wallet": e["wallet"]})
+    assert code == 200 and not res["category_guessed"]
+    assert svc.db.learned_rule("DISTRICTDININGCYBS").category == "Going out"
+    # an expense already waiting in the queue picks up the new memory
+    e = svc.pending()["expenses"][0]
+    assert (e["id"], e["category"], e["category_source"]) == (third, "Going out", "memory")
+
+
+def test_confirm_without_category_prefers_memory(svc):
+    eid = svc.ingest_alert(P.ParsedAlert("gmail_bank_alerts", "YES BANK", 8000, "4309", "UPI_CHAI SUTTA BAR",
+                                         1797856000, "c1"))["id"]
+    code, res = svc.confirm(eid, {})
+    assert code == 200 and res["category"] == "Going out" and res["category_guessed"] is False
+
+
+def test_quick_log_itemized_is_all_self_and_keeps_item_memory(svc):
+    eid = svc.ingest_order(amazon_order())["id"]
+    code, res = svc.confirm(eid, {"members": ["ayush"], "post_to_splitwise": False})
+    assert code == 200 and res["category"] == "Groceries"
+    assert res["ayush_share_paise"] == res["net_paise"] == 84500 and not res["splitwise"]["posted"]
+    assert svc.db.query("SELECT * FROM item_split_rules") == []
+    assert not [c for c in svc.sw_calls if "create_expense" in c[1]]
+
+
+def test_push_for_single_expense_carries_expense_id(svc):
+    eid = _new_merchant(svc)
+    svc._notify_new([eid])
+    title, body, link = svc.notes[-1]
+    assert "₹1,200" in title and "Dining" in body and "(guess)" in body and link == "pccontrol://expenses"
+    x = svc.extras[-1]
+    assert x["expense_id"] == str(eid) and x["expense_kind"] == "simple" and x["category"] == "Dining"
+    assert x["merchant"] == "Districtdiningcybs" and all(isinstance(v, str) for v in x.values())
+    # several at once: a summary, nothing to log in one tap; health pushes never carry an id either
+    svc._notify_new([eid, _new_merchant(svc, "n2", "OTHER SHOP", 1797866000)])
+    assert svc.extras[-1] is None
+    svc._set_health("blinkit", "auth_expired", "x")
+    assert svc.extras[-1] is None
+
+
+def test_expense_id_reaches_the_fcm_payload(svc, tmp_path, monkeypatch):
+    queued = []
+
+    class FakePush:
+        tokens = {"t": {}}
+
+        def configured(self):
+            return True
+
+        def status(self):
+            return {}
+
+        def notify(self, nid, title, body, extra=None):
+            queued.append(extra)
+
+    monkeypatch.setattr(pcapi, "NOTIFY", pcapi.Notify(FakePush(), data_dir=str(tmp_path / "nd")))
+    svc.notifier = pcapi._expenses_notify
+    eid = _new_merchant(svc)
+    svc._notify_new([eid])
+    assert len(queued) == 1
+    assert queued[0]["cat"] == "expenses" and queued[0]["expense_id"] == str(eid)
+    assert queued[0]["link"] == "pccontrol://expenses" and queued[0]["merchant"] == "Districtdiningcybs"
+
+
 # ---------------------------------------------------------------- HTTP routes
 
 @pytest.fixture
@@ -1042,6 +1187,9 @@ def test_http_expenses_routes(exp_server):
     code, res = req("POST", f"/pc/api/expenses/{eid}/confirm",
                     {"category": "Groceries", "wallet": "CC: 7001 Amazon", "post_to_splitwise": False})
     assert code == 200 and res["cashew_url"].startswith("https://cashewapp.web.app/addTransaction?")
+    quick = _new_merchant(service)
+    code, res = req("POST", f"/pc/api/expenses/{quick}/confirm", {"members": ["ayush"], "post_to_splitwise": False})
+    assert code == 200 and res["category"] == "Dining" and res["category_guessed"] is True and res["cashew_url"]
     assert req("POST", "/pc/api/expenses/424242/ignore", {})[0] == 404
     assert req("POST", "/pc/api/expenses/abc/ignore", {})[0] == 404
 

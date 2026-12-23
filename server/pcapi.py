@@ -76,7 +76,8 @@ GET  /pc/api/expenses/pending         pending grocery/bank expenses (items + lea
 GET  /pc/api/expenses/meta            Cashew categories/subcategories/wallets + Luxtay New Splitwise members
 POST /pc/api/expenses/sync            {sources?: [...], browser?: true} start an on-demand collector sync (202)
 POST /pc/api/expenses/<id>/confirm    {items:[{id,members}]|members, category, subcategory, wallet, title?,
-                                      post_to_splitwise}: split, post to Splitwise, learn rules, return Cashew App Links
+                                      post_to_splitwise}: split, post to Splitwise, learn rules, return Cashew App Links.
+                                      Without a category: merchant memory, else a keyword guess (not learned)
 POST /pc/api/expenses/<id>/ignore     drop a pending expense
 GET  /pc/app.apk                      LEGACY (pre-1.2 builds' updater): serves the last laptop-hosted APK. Releases now
                                       go to GitHub Releases (scripts/release-apk.sh); remove this with apk_info/send_apk.
@@ -186,13 +187,13 @@ def _sms_store():
     return SMS
 
 
-def _expenses_notify(title, body, link=None):
+def _expenses_notify(title, body, link=None, extra=None):
     """Expense pushes go through the same router as pcnotify.py, under their own category.
     Only the running server (main() sets NOTIFY) may push; imported copies (tests, scripts) never do."""
     if NOTIFY is None:
         print(f"expenses: push suppressed (no notify router in this process): {title}", file=sys.stderr)
         return None
-    return NOTIFY.send("expenses", title, body, link=link)
+    return NOTIFY.send("expenses", title, body, link=link, extra=extra)
 
 
 def _expenses_service():

@@ -251,6 +251,13 @@ class ExpenseDB:
                      r["source"], r["weight"])
                 for r in self.query("SELECT * FROM merchant_rules")]
 
+    def learned_rule(self, merchant_text: str | None) -> Optional[Rule]:
+        """The learned rule for exactly this merchant (same key as learn_merchant_rule), if any."""
+        pat = normalize_merchant(merchant_text) or normalize(merchant_text)
+        r = self.one("SELECT * FROM merchant_rules WHERE source='learned' AND match_type='exact' AND pattern=?", (pat,))
+        return Rule(r["pattern"], r["match_type"], r["category"], r["subcategory"], r["wallet"], r["title"],
+                    r["source"], r["weight"]) if r else None
+
     def wallet_names(self) -> list[str]:
         return [r["name"] for r in self.query("SELECT name FROM cashew_wallets WHERE archived=0 ORDER BY sort")]
 

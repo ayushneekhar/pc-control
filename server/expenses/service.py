@@ -13,7 +13,8 @@ from typing import Callable, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from . import cashew, collectors as C, parsers as P, split as S
-from .categorizer import categorize, item_key, normalize_merchant, wallet_for_card
+from .categorizer import (GUESS_MEMORY, Guess, categorize, guess_category, item_key, normalize_merchant,
+                          wallet_for_card)
 from .clients import GmailClient, HeliumClient, WacliClient
 from .db import ExpenseDB
 from .money import fmt_display, fmt_rupees
@@ -53,14 +54,15 @@ def load_config(path: str | None = None) -> dict:
     return cfg
 
 
-def default_notifier(title: str, body: str, link: str | None = None):
+def default_notifier(title: str, body: str, link: str | None = None, extra: dict | None = None):
     """Dry-run default: print only. Real pushes need an explicit notifier (pc-api passes its router;
     standalone scripts can pass pcnotify_notifier), so tests and dry runs can never reach the phone."""
     print(f"expenses (not pushed): {title} | {body}", file=sys.stderr)
 
 
-def pcnotify_notifier(title: str, body: str, link: str | None = None):
-    """Opt-in real push via ~/remote-pc/lib/pcnotify.py (Expenses category)."""
+def pcnotify_notifier(title: str, body: str, link: str | None = None, extra: dict | None = None):
+    """Opt-in real push via ~/remote-pc/lib/pcnotify.py (Expenses category).
+    That route has no extra data keys, so these pushes have no Log button."""
     sys.path.insert(0, os.path.join(os.path.expanduser("~"), "remote-pc", "lib"))
     import pcnotify  # type: ignore
     return pcnotify.notify("expenses", title, body, link=link)
@@ -156,9 +158,9 @@ class ExpenseService:
             with self.db.tx() as c:
                 c.execute("UPDATE collector_health SET notified_status=? WHERE source=?", (status, source))
 
-    def _notify(self, title: str, body: str):
+    def _notify(self, title: str, body: str, extra: dict | None = None):
         try:
-            self.notifier(title, body, "pccontrol://expenses")
+            self.notifier(title, body, "pccontrol://expenses", **({"extra": extra} if extra else {}))
         except Exception as e:  # notification failure must never break a sync
             print(f"expenses: notify failed: {type(e).__name__}: {e}", file=sys.stderr)
 
@@ -320,8 +322,15 @@ class ExpenseService:
         if len(rows) == 1:
             r = rows[0]
             what = "ready to split" if r["kind"] == "itemized" else "to log"
+            g = self.suggest_category(r)
+            label = _category_label(g.category, g.subcategory) + ("" if g.source == GUESS_MEMORY else " (guess)") \
+                if g else ""
+            # `expense_id` puts the Log button on the phone notification. FCM data values must be strings.
             self._notify(f"{r['merchant']} {fmt_display(r['total_paise'])} {what}",
-                         f"{r['title']} · tap to review and log to Cashew")
+                         " · ".join(x for x in (r["title"], label, "tap to review") if x),
+                         {"expense_id": str(r["id"]), "expense_kind": r["kind"],
+                          "amount": fmt_display(r["total_paise"]), "merchant": r["merchant"][:80],
+                          "category": g.category if g else "", "subcategory": (g.subcategory or "") if g else ""})
         else:
             total = sum(r["total_paise"] for r in rows)
             self._notify(f"{len(rows)} new expenses to log",
@@ -512,6 +521,28 @@ class ExpenseService:
         return {"id": cur.lastrowid, "status": "merged" if merged_into else "pending", "created": True,
                 "merged_into": merged_into}
 
+    def suggest_category(self, row, tree: list[dict] | None = None, item_names: Sequence[str] | None = None
+                         ) -> Optional[Guess]:
+        """Category to prefill / log with: the rule matched at ingest, else a rule learned since, else a guess.
+        Guesses are never written to the row or to merchant memory, so they stay distinguishable."""
+        tree = self.db.categories_tree() if tree is None else tree
+        subs = {c["name"]: c["subcategories"] for c in tree}
+        remembered = row if row["category"] else None
+        if remembered is None:
+            rule = self.db.learned_rule(row["merchant_raw"] or row["merchant"])
+            remembered = {"category": rule.category, "subcategory": rule.subcategory} if rule else None
+        # Skip memory that points at a category since removed from Cashew: logging with it would be rejected.
+        if remembered and (not subs or remembered["category"] in subs):
+            sub = remembered["subcategory"]
+            return Guess(remembered["category"], sub if sub in subs.get(remembered["category"], [sub]) else None,
+                         GUESS_MEMORY)
+        if item_names is None:
+            item_names = [r["name"] for r in self.db.query(
+                "SELECT name FROM expense_items WHERE expense_id=? ORDER BY position", (row["id"],))]
+        hour = dt.datetime.fromtimestamp(row["occurred_at"], IST).hour if row["occurred_at"] else None
+        return guess_category([row["merchant_raw"], row["merchant"], row["title"]],
+                              tree, item_names=item_names, hour=hour)
+
     # ------------------------------------------------------------ read models
     def _items(self, eid: int) -> list[dict]:
         out = []
@@ -523,12 +554,13 @@ class ExpenseService:
                         "rule": S.rule_for_members(ms), "learned": learned})
         return out
 
-    def expense_payload(self, row) -> dict:
+    def expense_payload(self, row, tree: list[dict] | None = None) -> dict:
         items = self._items(row["id"]) if row["kind"] == "itemized" else []
         fees = json.loads(row["fees_json"] or "[]")
         credits = int(row["cashback_paise"] or 0) + int(row["refund_paise"] or 0)
         split_items = [(i["amount_paise"], i["members"]) for i in items] or [(row["total_paise"], [S.SELF])]
         preview = S.split_expense(split_items, row["total_paise"], credits)
+        guess = self.suggest_category(row, tree, [i["name"] for i in items])
         return {
             "id": row["id"], "kind": row["kind"], "source": row["source"],
             "source_label": C.LABELS.get(row["source"], row["source"]),
@@ -537,14 +569,17 @@ class ExpenseService:
             "cashback_paise": row["cashback_paise"], "refund_paise": row["refund_paise"],
             "net_paise": row["total_paise"] - credits, "items_subtotal_paise": sum(i["amount_paise"] for i in items),
             "fees": fees, "card_last4": row["card_last4"], "payment_label": row["payment_label"],
-            "merchant_raw": row["merchant_raw"], "category": row["category"], "subcategory": row["subcategory"],
+            "merchant_raw": row["merchant_raw"], "category": guess.category if guess else None,
+            "subcategory": guess.subcategory if guess else None,
+            "category_source": guess.source if guess else None,
             "wallet": row["wallet"], "wallet_reason": row["wallet_reason"], "status": row["status"],
             "items": items, "split_preview": preview["shares"],
         }
 
     def pending(self) -> dict:
         rows = self.db.query("SELECT * FROM pending_expenses WHERE status='pending' ORDER BY occurred_at DESC LIMIT 200")
-        return {"expenses": [self.expense_payload(r) for r in rows], "health": self.health(),
+        tree = self.db.categories_tree()
+        return {"expenses": [self.expense_payload(r, tree) for r in rows], "health": self.health(),
                 "sync": self.sync_state(), "ts": int(self.now())}
 
     def meta(self) -> dict:
@@ -580,20 +615,26 @@ class ExpenseService:
         if row["status"] == "confirmed":
             return 200, {"ok": True, "already_confirmed": True, "id": row["id"], "cashew_url": row["cashew_url"],
                          "cashew_edit_url": row["cashew_edit_url"], "ayush_share_paise": row["ayush_share_paise"],
+                         "merchant": row["merchant"], "title": row["title"], "category": row["category"],
+                         "subcategory": row["subcategory"], "category_guessed": False,
                          "splitwise": {"posted": bool(row["splitwise_expense_id"]),
                                        "expense_id": row["splitwise_expense_id"]}}
         if row["status"] not in ("pending",):
-            return 409, {"error": f"expense is {row['status']}"}
+            why = {"merged": "Already part of another expense in the queue", "ignored": "This expense was ignored"}
+            return 409, {"error": f"expense is {row['status']}", "message": why.get(row["status"], row["status"])}
         if not isinstance(body, dict):
             return 400, {"error": "body must be an object"}
 
         # --- category / wallet validation against the seeded Cashew reference data
-        category = str(body.get("category") or row["category"] or "").strip() or None
-        # An explicit category picks its subcategory too (omitted -> none); otherwise keep the suggestion.
-        if "category" in body or "subcategory" in body:
-            subcategory = str(body.get("subcategory") or "").strip() or None
-        else:
-            subcategory = row["subcategory"]
+        category = str(body.get("category") or "").strip() or None
+        subcategory = str(body.get("subcategory") or "").strip() or None
+        suggested = self.suggest_category(row)
+        if not category and suggested:
+            # Omitted/empty -> merchant memory or guess. An explicit category owns its subcategory (omitted -> none).
+            category, subcategory = suggested.category, subcategory or suggested.subcategory
+        # An unchanged guess is not a decision by the user, so it must not become merchant memory.
+        guessed = suggested is not None and suggested.source != GUESS_MEMORY and \
+            (category, subcategory) == (suggested.category, suggested.subcategory)
         wallet = str(body.get("wallet") or row["wallet"] or "").strip()
         title = str(body.get("title") or row["title"] or "").strip()[:120] or row["merchant"]
         tree = {c["name"]: c["subcategories"] for c in self.db.categories_tree()}
@@ -606,8 +647,14 @@ class ExpenseService:
 
         # --- assignments
         items = self._items(row["id"]) if row["kind"] == "itemized" else []
+        bulk = bool(items) and not body.get("items") and bool(body.get("members"))
         try:
-            if items:
+            if bulk:  # one assignment for the whole order (the notification's Log button: all self)
+                members = S.normalize_members(body["members"])
+                for it in items:
+                    it["members"] = members
+                split_items = [(it["amount_paise"], it["members"]) for it in items]
+            elif items:
                 overrides = {}
                 for a in body.get("items") or []:
                     if not isinstance(a, dict):
@@ -652,9 +699,12 @@ class ExpenseService:
                           (sw_id, int(self.now()), row["id"]))
 
         # --- learn
-        for it in items:
-            self.db.learn_item_rule(item_key(it["name"]), it["name"], S.rule_for_members(it["members"]), it["members"])
-        self.db.learn_merchant_rule(row["merchant_raw"] or row["merchant"], category, subcategory, wallet, title)
+        if not bulk:  # a whole-order assignment says nothing about the individual items
+            for it in items:
+                self.db.learn_item_rule(item_key(it["name"]), it["name"], S.rule_for_members(it["members"]),
+                                        it["members"])
+        if not guessed:
+            self.db.learn_merchant_rule(row["merchant_raw"] or row["merchant"], category, subcategory, wallet, title)
 
         # --- Cashew App Links (Ayush's net share only)
         mine = shares.get(S.SELF, 0)
@@ -674,7 +724,13 @@ class ExpenseService:
                  row["id"]))
         return 200, {"ok": True, "id": row["id"], "shares": shares, "ayush_share_paise": mine,
                      "net_paise": res["net_total"], "cashew_url": links["add"], "cashew_edit_url": links["edit"],
+                     "merchant": row["merchant"], "title": title, "category": category, "subcategory": subcategory,
+                     "category_guessed": guessed,
                      "splitwise": {"posted": bool(sw_id), "expense_id": sw_id or None}}
+
+
+def _category_label(category: str | None, subcategory: str | None) -> str:
+    return " · ".join(x for x in (category, subcategory) if x)
 
 
 def _clean_title(raw: str) -> str:

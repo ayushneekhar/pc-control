@@ -89,7 +89,7 @@ object ShareFiles {
     "text/html" to "html",
   )
 
-  /** True when [mime] is a concrete type (not blank, not a `*` wildcard like `*`/`*` or `image/*`). */
+  /** True when [mime] is a concrete type: not blank and not a wildcard such as "image/any" or "any/any". */
   fun isConcreteMime(mime: String?): Boolean {
     val m = mime?.trim().orEmpty()
     if (m.isEmpty() || !m.contains('/')) return false
@@ -126,7 +126,7 @@ object ShareFiles {
       ?.trim()
       ?.trim('.')
       ?.takeIf { it.isNotEmpty() }
-    val ext = MIME_EXTENSION[mime?.trim()?.lowercase(Locale.ROOT)]
+    val ext = mime?.trim()?.lowercase(Locale.ROOT)?.let { MIME_EXTENSION[it] }
     val prefix = if (mime?.startsWith("image/", ignoreCase = true) == true) "shared-image" else "shared-file"
     var name = base ?: buildString {
       append(prefix)

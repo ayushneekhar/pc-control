@@ -54,9 +54,16 @@ def load_config(path: str | None = None) -> dict:
 
 
 def default_notifier(title: str, body: str, link: str | None = None):
+    """Dry-run default: print only. Real pushes need an explicit notifier (pc-api passes its router;
+    standalone scripts can pass pcnotify_notifier), so tests and dry runs can never reach the phone."""
+    print(f"expenses (not pushed): {title} | {body}", file=sys.stderr)
+
+
+def pcnotify_notifier(title: str, body: str, link: str | None = None):
+    """Opt-in real push via ~/remote-pc/lib/pcnotify.py (Expenses category)."""
     sys.path.insert(0, os.path.join(os.path.expanduser("~"), "remote-pc", "lib"))
     import pcnotify  # type: ignore
-    return pcnotify.notify("other", title, body, link=link)
+    return pcnotify.notify("expenses", title, body, link=link)
 
 
 def health_message(source: str, status: str, last_error: str | None) -> str:

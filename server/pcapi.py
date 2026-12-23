@@ -187,9 +187,11 @@ def _sms_store():
 
 
 def _expenses_notify(title, body, link=None):
-    """Expense pushes go through the same router as pcnotify.py, under their own category."""
+    """Expense pushes go through the same router as pcnotify.py, under their own category.
+    Only the running server (main() sets NOTIFY) may push; imported copies (tests, scripts) never do."""
     if NOTIFY is None:
-        return expenses_mod.service.default_notifier(title, body, link)
+        print(f"expenses: push suppressed (no notify router in this process): {title}", file=sys.stderr)
+        return None
     return NOTIFY.send("expenses", title, body, link=link)
 
 

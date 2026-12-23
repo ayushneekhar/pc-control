@@ -1355,3 +1355,31 @@ def test_grocery_sms_already_merged_does_not_trigger_poll(svc):
     svc.collectors["sms_bank_alerts"] = FakeCollector("sms_bank_alerts", C.CollectResult(alerts=[_sms(5)]))
     svc.sync(["sms_bank_alerts"])
     assert svc._trigger_pending == set()
+
+
+def test_imported_pcapi_never_pushes_expenses(monkeypatch):
+    sent = []
+    monkeypatch.setattr(pcapi, "NOTIFY", None)
+    monkeypatch.setitem(sys.modules, "pcnotify", type(sys)("pcnotify"))
+    sys.modules["pcnotify"].notify = lambda *a, **k: sent.append(a)
+    assert pcapi._expenses_notify("t", "b", "pccontrol://expenses") is None
+    from expenses import service as service_mod
+    assert service_mod.default_notifier("t", "b") is None
+    assert sent == []
+    assert os.environ["PCNOTIFY_URL"].startswith("http://127.0.0.1:9/")
+    assert "pc-control-test-" in os.environ["PCAPI_SMS_DB"]
+
+
+def test_sms_ingest_route_without_patched_service_stays_isolated(exp_server, tmp_path, monkeypatch):
+    # Mirrors test_sms.py: the SMS store is patched but EXPENSES is the lazily built default.
+    monkeypatch.setattr(pcapi, "EXPENSES", None)
+    monkeypatch.setattr(pcapi, "NOTIFY", None)
+    store = sms_mod.SmsStore(db_path=str(tmp_path / "s.db"))
+    with mock.patch.object(pcapi, "SMS", store):
+        code, _ = exp_server["req"]("POST", "/pc/api/sms/ingest", {"messages": [
+            {"sender": SMS_SPENDS[8][0], "body": SMS_SPENDS[8][1], "received_at_ms": SMS_T0 * 1000}]})
+    assert code == 200
+    svc = pcapi.EXPENSES
+    assert svc is not None and "pc-control-test-" in svc.db.path
+    assert "pc-control-test-" in C.default_sms_db_path()
+    pcapi.EXPENSES = None

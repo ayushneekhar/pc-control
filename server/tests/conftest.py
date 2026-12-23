@@ -48,6 +48,9 @@ def _isolate_worker_state_paths() -> None:
     os.environ.setdefault("PCAPI_SPLITWISE_CONFIG", os.path.join(base, "splitwise.json"))
     os.environ.setdefault("PCAPI_CASHEW_SEED_DB", os.path.join(base, "no-cashew-seed.db"))
     os.environ.setdefault("PCAPI_EXPENSES_POLLER", "0")
+    os.environ.setdefault("PCAPI_SMS_DB", os.path.join(base, "sms.db"))
+    # pcnotify.py must never reach the live pc-api (and the phone) from a test process.
+    os.environ["PCNOTIFY_URL"] = "http://127.0.0.1:9/pc/api/notify"
 
 
 _patch_fast_serve_forever()

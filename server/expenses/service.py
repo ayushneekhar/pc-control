@@ -17,7 +17,8 @@ from .categorizer import categorize, item_key, normalize_merchant, wallet_for_ca
 from .clients import GmailClient, HeliumClient, WacliClient
 from .db import ExpenseDB
 from .money import fmt_display, fmt_rupees
-from .splitwise import DEFAULT_GROUP_NAME, SplitwiseClient, build_expense_payload, ensure_config_slot
+from .splitwise import (DEFAULT_GROUP_NAME, HeliumSplitwiseTransport, SplitwiseClient, build_expense_payload,
+                        ensure_config_slot)
 
 IST = ZoneInfo("Asia/Kolkata")
 CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".config", "pc-control", "expenses.json")
@@ -36,6 +37,7 @@ MERGE_WINDOW_SECONDS = 6 * 3600
 DUPLICATE_WINDOW_SECONDS = 15 * 60
 ERROR_STATUSES = ("auth_expired", "parse_error", "needs_config", "error")
 TRANSIENT_NOTIFY_AFTER = 3
+SPLITWISE_CHECK_SECONDS = 12 * 3600
 
 
 def load_config(path: str | None = None) -> dict:
@@ -62,14 +64,15 @@ def health_message(source: str, status: str, last_error: str | None) -> str:
         if source in ("swiggy_instamart", "gmail_bank_alerts"):
             return "Gmail access expired. Re-authorize google-workspace-mcp for a.neekhar01@gmail.com."
         if source == "splitwise":
-            return "Splitwise rejected the API key. Paste a new key into ~/.config/pc-control/splitwise.json."
+            return ("Splitwise is logged out. Log in at secure.splitwise.com in the Helium browser (or fix the "
+                    "api_key in ~/.config/pc-control/splitwise.json), then tap Sync.")
         return f"{label} is logged out. Log in again in the Helium browser, then tap Sync."
     if status == "parse_error":
         return f"{label} changed its page or email layout; the parser needs a fix. {last_error or ''}".strip()
     if status == "needs_config":
         if source == "splitwise":
-            return ("Splitwise needs an API key in ~/.config/pc-control/splitwise.json "
-                    "(register an app at secure.splitwise.com/apps; third-party API access needs Splitwise Pro).")
+            return ("Splitwise is not connected: log in at secure.splitwise.com in Helium, or add an api_key to "
+                    "~/.config/pc-control/splitwise.json.")
         return f"{label} needs setup. {last_error or ''}".strip()
     if status == "error":
         return f"{label} sync is failing: {last_error or 'unknown error'}"
@@ -88,7 +91,9 @@ class ExpenseService:
         gmail = gmail or GmailClient()
         helium = helium or HeliumClient()
         wacli = wacli or WacliClient()
-        self.splitwise = splitwise or SplitwiseClient()
+        # API key in splitwise.json wins; otherwise the logged-in helium session is used.
+        self.splitwise = splitwise or SplitwiseClient(session_transport=HeliumSplitwiseTransport(helium))
+        self._last_splitwise_check = 0.0
         self.collectors = {
             "amazon_now": C.AmazonNowCollector(wacli, helium),
             "swiggy_instamart": C.InstamartCollector(gmail),
@@ -134,7 +139,7 @@ class ExpenseService:
                     c.execute("UPDATE collector_health SET notified_status=NULL WHERE source=?", (source,))
             return
         should = notified != status and (status != "error" or fails >= TRANSIENT_NOTIFY_AFTER)
-        if should and source != "splitwise":
+        if should:
             self._notify(f"{C.LABELS.get(source, source)}: {status.replace('_', ' ').upper()}",
                          health_message(source, status, error))
             with self.db.tx() as c:
@@ -150,7 +155,25 @@ class ExpenseService:
         if not self.splitwise.configured():
             return {"status": "needs_config", "last_error": None}
         row = self.db.one("SELECT * FROM collector_health WHERE source='splitwise'")
-        return {"status": row["status"] if row else "ok", "last_error": row["last_error"] if row else None}
+        return {"status": row["status"] if row else "unknown", "last_error": row["last_error"] if row else None}
+
+    def check_splitwise(self, force: bool = False) -> dict:
+        """Read-only probe (get_group) that keeps Splitwise health fresh. -> group info or {"error"}."""
+        if not self.splitwise.configured():
+            return {"error": "not configured", "status": "needs_config"}
+        try:
+            g = self.splitwise.group_members(force=force)
+        except P.CollectorError as e:
+            self._set_health("splitwise", e.status, str(e))
+            return {"error": str(e), "status": e.status}
+        missing = [m["key"] for m in g["members"] if not m["id"]]
+        if missing:
+            err = f"Could not match {', '.join(missing)} in the Splitwise group"
+            self._set_health("splitwise", "parse_error", err)
+            return {**g, "error": err, "status": "parse_error"}
+        self._set_health("splitwise", "ok")
+        self._last_splitwise_check = self.now()
+        return {**g, "error": None, "status": "ok"}
 
     def health(self) -> list[dict]:
         rows = {r["source"]: r for r in self.db.query("SELECT * FROM collector_health")}
@@ -184,7 +207,12 @@ class ExpenseService:
             raise ValueError(f"unknown sources (one of: {', '.join(ALL_SOURCES)})")
         if self._sync_lock.locked():
             return {"started": False, "running": True, "sources": srcs}
-        t = threading.Thread(target=self.sync, args=(srcs, allow_browser), name="expenses-sync", daemon=True)
+        def run():
+            self.sync(srcs, allow_browser)
+            if allow_browser and set(srcs) == set(ALL_SOURCES):
+                self.check_splitwise(force=True)  # manual "Sync all" also re-checks the Splitwise login
+
+        t = threading.Thread(target=run, name="expenses-sync", daemon=True)
         t.start()
         return {"started": True, "running": True, "sources": srcs}
 
@@ -302,6 +330,8 @@ class ExpenseService:
         if self._browser_window_open() and now - self._last_browser >= float(self.cfg["browser_poll_hours"]) * 3600:
             self._last_browser = now
             self.sync(list(BROWSER_SOURCES), allow_browser=True)
+            if now - self._last_splitwise_check >= SPLITWISE_CHECK_SECONDS:
+                self.check_splitwise(force=True)
 
     def _loop(self):
         self._stop.wait(20)  # let pc-api finish booting
@@ -475,23 +505,17 @@ class ExpenseService:
                 "sync": self.sync_state(), "ts": int(self.now())}
 
     def meta(self) -> dict:
-        sw = {"configured": self.splitwise.configured(), "group_id": self.splitwise.group_id,
-              "group_name": DEFAULT_GROUP_NAME, "status": self.splitwise_health()["status"], "error": None}
+        sw = {"configured": self.splitwise.configured(), "mode": self.splitwise.mode,
+              "group_id": self.splitwise.group_id, "group_name": DEFAULT_GROUP_NAME,
+              "status": self.splitwise_health()["status"], "error": None}
         members = [{"key": k, "name": k.title(), "splitwise_id": None} for k in S.MEMBERS]
         if sw["configured"]:
-            try:
-                g = self.splitwise.group_members()
+            g = self.check_splitwise()
+            sw["status"], sw["error"] = g["status"], g.get("error")
+            if g.get("members"):
                 sw["group_name"] = g["group_name"]
                 members = [{"key": m["key"], "name": m["name"] or m["key"].title(), "splitwise_id": m["id"]}
                            for m in g["members"]]
-                missing = [m["key"] for m in members if not m["splitwise_id"]]
-                if missing:
-                    sw["error"] = f"Could not match {', '.join(missing)} in the Splitwise group"
-                self._set_health("splitwise", "ok")
-            except P.CollectorError as e:
-                sw["error"] = str(e)
-                sw["status"] = e.status
-                self._set_health("splitwise", e.status, str(e))
         return {"categories": self.db.categories_tree(), "wallets": self.db.wallet_names(),
                 "members": members, "self_member": S.SELF, "splitwise": sw}
 

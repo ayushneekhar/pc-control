@@ -1,13 +1,18 @@
-"""Splitwise REST API v3.0 client (official endpoints, Bearer API key).
+"""Splitwise REST API v3.0 client.
 
-Config: ~/.config/pc-control/splitwise.json (0600): {"api_key": "...", "group_id": 98264033}
-or env PCAPI_SPLITWISE_API_KEY. Without a key the client reports NEEDS_CONFIG.
+Two deterministic transports for the same /api/v3.0 endpoints:
+  * API key (optional override): ~/.config/pc-control/splitwise.json (0600) {"api_key": "..."} or env
+    PCAPI_SPLITWISE_API_KEY -> Bearer requests from pc-api.
+  * Session (default when no key): Ayush's logged-in secure.splitwise.com session in helium-pilot. A fixed
+    script runs same-origin fetch() with the session cookies + the page's CSRF token (no API key, no Pro).
+A logged-out session raises AuthExpired.
 """
 from __future__ import annotations
 
 import datetime as dt
 import json
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -105,8 +110,10 @@ def build_expense_payload(group_id: int, description: str, details: str, occurre
 
 class SplitwiseClient:
     def __init__(self, config_loader: Callable[[], dict] = load_config,
-                 opener: Callable | None = None, timeout: float = 20.0):
+                 opener: Callable | None = None, timeout: float = 20.0,
+                 session_transport: Optional[Callable[[str, str, Optional[dict]], dict]] = None):
         self._load = config_loader
+        self._session = session_transport
         self._open = opener or urllib.request.urlopen
         self._timeout = timeout
         self._lock = threading.Lock()
@@ -116,17 +123,31 @@ class SplitwiseClient:
     def config(self) -> dict:
         return self._load()
 
-    def configured(self) -> bool:
+    def has_api_key(self) -> bool:
         return bool(str(self.config.get("api_key") or "").strip())
+
+    @property
+    def mode(self) -> str:
+        """api_key (explicit override) | session (helium cookies) | none"""
+        if self.has_api_key():
+            return "api_key"
+        return "session" if self._session is not None else "none"
+
+    def configured(self) -> bool:
+        return self.mode != "none"
 
     @property
     def group_id(self) -> int:
         return int(self.config.get("group_id") or DEFAULT_GROUP_ID)
 
     def _request(self, method: str, path: str, body: dict | None = None) -> dict:
+        if not re.fullmatch(r"(get_current_user|get_group/\d{1,12}|create_expense)", path):
+            raise CollectorError(f"Splitwise path not allowed: {path}")
         key = str(self.config.get("api_key") or "").strip()
         if not key:
-            raise NeedsConfig("Splitwise API key not configured (~/.config/pc-control/splitwise.json)")
+            if self._session is not None:
+                return self._session(method, path, body)
+            raise NeedsConfig("Splitwise not connected (no API key and no helium session transport)")
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(f"{API_BASE}/{path}", data=data, method=method, headers={
             "Authorization": f"Bearer {key}", "Accept": "application/json",
@@ -177,3 +198,62 @@ class SplitwiseClient:
         if not exps:
             raise CollectorError("Splitwise returned no expense")
         return exps[0]
+
+
+# ---------------------------------------------------------------- helium session transport
+
+SPLITWISE_HOME = "https://secure.splitwise.com/"
+_SESSION_JS = """(async()=>{
+const path=%(path)s, method=%(method)s, body=%(body)s;
+if(!/^https:\\/\\/secure\\.splitwise\\.com\\//.test(location.href)||/\\/login/.test(location.pathname))
+  return JSON.stringify({auth:false,url:location.href});
+const meta=document.querySelector('meta[name=csrf-token]');
+const h={'Accept':'application/json','X-Requested-With':'XMLHttpRequest'};
+if(body!==null){h['Content-Type']='application/json';if(meta&&meta.content)h['X-CSRF-Token']=meta.content;}
+const r=await fetch('/api/v3.0/'+path,{method:method,credentials:'include',headers:h,
+  body:body===null?undefined:JSON.stringify(body)});
+return JSON.stringify({auth:true,status:r.status,body:await r.text()});
+})()"""
+
+
+def session_script(method: str, path: str, body: dict | None) -> str:
+    """Fixed fetch script; every dynamic value is a JSON literal (no string concatenation of input)."""
+    return _SESSION_JS % {"path": json.dumps(path), "method": json.dumps(method.upper()),
+                          "body": json.dumps(body) if body is not None else "null"}
+
+
+def parse_session_result(raw) -> dict:
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            raise CollectorError("Splitwise session script returned non-JSON") from None
+    if not isinstance(raw, dict):
+        raise CollectorError("Splitwise session script returned nothing")
+    if not raw.get("auth"):
+        raise AuthExpired("Splitwise is logged out in Helium (secure.splitwise.com redirected to login)")
+    status = int(raw.get("status") or 0)
+    if status in (401, 403):
+        raise AuthExpired(f"Splitwise session rejected (HTTP {status}); log in again in Helium")
+    if status != 200:
+        raise CollectorError(f"Splitwise HTTP {status}")
+    try:
+        return json.loads(raw.get("body") or "{}")
+    except ValueError:
+        raise CollectorError("Splitwise returned non-JSON") from None
+
+
+class HeliumSplitwiseTransport:
+    """Runs Splitwise /api/v3.0 calls inside Ayush's logged-in helium-pilot session (private tab,
+    then Helium goes back to sleep via HeliumClient.session())."""
+
+    def __init__(self, helium):
+        self.helium = helium
+
+    def __call__(self, method: str, path: str, body: dict | None = None) -> dict:
+        with self.helium.session() as tab:
+            raw = self.helium.eval_json([
+                {"op": "goto", "url": SPLITWISE_HOME, "wait_until": "load"},
+                {"op": "eval", "js": session_script(method, path, body)},
+            ], tab_id=tab, timeout=60.0)
+        return parse_session_result(raw)

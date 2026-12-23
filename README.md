@@ -103,8 +103,10 @@ Deterministic pipeline, no LLM anywhere: collectors -> pure parsers -> `~/.local
   always sum to the exact paise. `ExpenseSplitMath.kt` ports the same algorithm for the live summary bar.
 - Collector health (`ok` / `auth_expired` / `parse_error` / `needs_config` / `error`) is in `GET /pc/api/expenses/pending`;
   a transition to an error status sends one push in the Expenses category.
-- Splitwise: put `{"api_key": "..."}` in `~/.config/pc-control/splitwise.json` (0600). Third-party API keys need
-  Splitwise Pro; until then Splitwise shows `needs_config` and Confirm only logs to Cashew.
+- Splitwise: by default calls `/api/v3.0/get_group` + `create_expense` inside the logged-in
+  secure.splitwise.com session in helium-pilot (same-origin fetch with session cookies + CSRF token, no API key or
+  Pro needed). A logged-out session reports `auth_expired` and pushes once; the login is re-checked every 12 h and on
+  a manual Sync. An `api_key` in `~/.config/pc-control/splitwise.json` (0600) overrides the session.
 - Optional tuning: `~/.config/pc-control/expenses.json` (`lookback_days`, `fast_poll_seconds`, `browser_poll_hours`,
   `browser_poll_window`, `trigger_cooldown_seconds`).
 

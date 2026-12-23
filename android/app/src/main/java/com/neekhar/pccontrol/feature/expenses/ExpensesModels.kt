@@ -93,6 +93,7 @@ data class ExpenseMember(
 @Serializable
 data class SplitwiseMeta(
     val configured: Boolean = false,
+    val mode: String = "none",
     @SerialName("group_id") val groupId: Long = 0L,
     @SerialName("group_name") val groupName: String = "Luxtay New",
     val status: String = "unknown",

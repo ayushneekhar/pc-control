@@ -439,7 +439,7 @@ private fun ItemizedSplitCard(
             Column(modifier = Modifier.weight(1f)) {
                 Text("Post to Splitwise (${meta?.splitwise?.groupName ?: "Luxtay New"})", style = type.body, color = colors.text)
                 val hint = when {
-                    !splitwiseConfigured -> "Needs an API key on the laptop"
+                    !splitwiseConfigured -> "Not connected on the laptop"
                     !othersOwe -> "Only you are involved"
                     else -> null
                 }

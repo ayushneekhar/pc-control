@@ -1045,3 +1045,102 @@ def test_http_expenses_require_admin(exp_server):
 
 def test_expenses_notify_category_registered():
     assert "expenses" in pcapi.CAT_IDS
+
+
+# ---------------------------------------------------------------- Splitwise via helium session cookies
+
+GROUP_JSON = {"group": {"id": 98264033, "name": "Luxtay New", "members": [
+    {"id": 74578774, "first_name": "Vansh", "last_name": "Sehgal"},
+    {"id": 53642463, "first_name": "Ayush", "last_name": "Neekhar"},
+    {"id": 66510908, "first_name": "Shivam", "last_name": "Goswami"}]}}
+
+
+def test_session_script_embeds_only_json_literals():
+    js = SW.session_script("post", "create_expense", {"description": "a'b\"</script>\u2028", "cost": "1.00"})
+    assert 'const path="create_expense", method="POST", body={' in js
+    assert "\\u2028" in js and "a'b\\\"</script>" in js
+    assert "X-CSRF-Token" in js and "credentials:'include'" in js
+    assert "body=null" in SW.session_script("GET", "get_group/98264033", None)
+
+
+def test_parse_session_result_statuses():
+    assert SW.parse_session_result(json.dumps({"auth": True, "status": 200, "body": json.dumps(GROUP_JSON)})) == GROUP_JSON
+    with pytest.raises(P.AuthExpired):
+        SW.parse_session_result({"auth": False, "url": "https://www.splitwise.com/login"})
+    for code in (401, 403):
+        with pytest.raises(P.AuthExpired):
+            SW.parse_session_result({"auth": True, "status": code, "body": "{}"})
+    with pytest.raises(P.CollectorError):
+        SW.parse_session_result({"auth": True, "status": 500, "body": ""})
+    with pytest.raises(P.CollectorError):
+        SW.parse_session_result("not json")
+
+
+def test_splitwise_session_mode_and_api_key_override():
+    calls = []
+
+    def transport(method, path, body):
+        calls.append((method, path, body))
+        if path.startswith("get_group/"):
+            return GROUP_JSON
+        return {"expenses": [{"id": 777}], "errors": {}}
+
+    cli = SW.SplitwiseClient(config_loader=lambda: {"api_key": "", "group_id": 98264033}, session_transport=transport)
+    assert cli.mode == "session" and cli.configured() and not cli.has_api_key()
+    g = cli.group_members()
+    assert g["ids"] == {"ayush": 53642463, "shivam": 66510908, "vansh": 74578774}
+    assert [m["name"] for m in g["members"]] == ["Ayush Neekhar", "Shivam Goswami", "Vansh Sehgal"]
+    assert cli.create_expense({"cost": "1.00"})["id"] == 777
+    assert calls == [("GET", "get_group/98264033", None), ("POST", "create_expense", {"cost": "1.00"})]
+    with pytest.raises(P.CollectorError):
+        cli._request("GET", "delete_group/98264033")  # only whitelisted endpoints
+    api_calls = []
+    keyed = SW.SplitwiseClient(config_loader=lambda: {"api_key": "k"}, opener=fake_splitwise_opener(api_calls),
+                               session_transport=transport)
+    assert keyed.mode == "api_key"
+    keyed.group_members()
+    assert len(api_calls) == 1 and len(calls) == 2  # key wins, helium untouched
+    assert SW.SplitwiseClient(config_loader=lambda: {}).mode == "none"
+
+
+def test_helium_splitwise_transport_uses_private_session():
+    seen = []
+
+    def responder(steps):
+        seen.append(steps)
+        return json.dumps({"auth": True, "status": 200, "body": json.dumps(GROUP_JSON)})
+
+    hel = FakeHelium(responder)
+    res = SW.HeliumSplitwiseTransport(hel)("GET", "get_group/98264033", None)
+    assert res == GROUP_JSON and hel.sessions == hel.released == 1
+    assert seen[0][0] == {"op": "goto", "url": "https://secure.splitwise.com/", "wait_until": "load"}
+    logged_out = FakeHelium(lambda steps: {"auth": False, "url": "https://www.splitwise.com/"})
+    with pytest.raises(P.AuthExpired):
+        SW.HeliumSplitwiseTransport(logged_out)("GET", "get_group/98264033", None)
+    assert logged_out.released == 1
+
+
+def test_service_splitwise_health_via_session(db):
+    notes = []
+    state = {"auth": True}
+
+    def transport(method, path, body):
+        if not state["auth"]:
+            raise P.AuthExpired("Splitwise is logged out in Helium")
+        return GROUP_JSON
+
+    svc = ExpenseService(db, splitwise=SW.SplitwiseClient(config_loader=lambda: {}, session_transport=transport),
+                         notifier=lambda t, b, link=None: notes.append(t), config=dict(DEFAULTS_FOR_TEST))
+    sw = lambda: {h["source"]: h for h in svc.health()}["splitwise"]  # noqa: E731
+    assert sw()["status"] == "unknown" and not sw()["actionable"]
+    meta = svc.meta()
+    assert meta["splitwise"]["status"] == "ok" and meta["splitwise"]["mode"] == "session"
+    assert [m["splitwise_id"] for m in meta["members"]] == [53642463, 66510908, 74578774]
+    assert sw()["status"] == "ok"
+    state["auth"] = False
+    assert svc.check_splitwise(force=True)["status"] == "auth_expired"
+    svc.check_splitwise(force=True)
+    assert sw()["status"] == "auth_expired" and "Log in at secure.splitwise.com" in sw()["message"]
+    assert notes.count("Splitwise: AUTH EXPIRED") == 1
+    state["auth"] = True
+    assert svc.check_splitwise(force=True)["status"] == "ok"

@@ -448,6 +448,15 @@ def test_bank_alerts_known_banks():
 def test_bank_alert_non_debit_and_unknown_format():
     assert P.parse_bank_alert("We have received credits on your HSBC credit card", "hsbc", "credited", 0, "m") is None
     assert P.parse_bank_alert("Your statement", "x", "Statement attached", 0, "m") is None
+    # SBI Card OTP mail: its boilerplate ("cannot be used for any other transaction") matches
+    # ALERT_SUBJECT_RE; it must be ignored as noise, not raise ParseError.
+    assert P.parse_bank_alert("One Time Password (OTP) for your online transaction at DISTRICT D",
+                              "onlinesbicard@sbicard.com",
+                              "Dear Cardholder, The One Time Password (OTP) for your transaction at DISTRICT D "
+                              "of INR 9258.29 with your SBI Credit Card ending 1803 is 895413. This OTP is valid "
+                              "for 10 minutes or 1 successful attempt, whichever is earlier. Please note that this "
+                              "OTP is valid only for this transaction and cannot be used for any other transaction.",
+                              0, "m") is None
     with pytest.raises(P.ParseError):
         P.parse_bank_alert("Transaction Alert", "alerts@newbank", "Something new happened with INR 5", 0, "m")
     a = P.parse_bank_alert("Transaction Alert", "sbi", "Rs.250.00 spent on your SBI Credit Card ending 1803 at "

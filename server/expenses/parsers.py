@@ -553,6 +553,9 @@ _BANK_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
         r"PNB.{0,40}?(?:ending|XX)\s*(?:with )?(?P<card>\d{4}).{0,40}? at (?P<merchant>.+?) on ", re.I | re.S)),
 )
 _CREDIT_HINT = re.compile(r"\b(received credits?|credited|refund(?:ed)?|payment received|reversal)\b", re.I)
+# OTP / verification mails are noise, never spend alerts (their boilerplate contains "used for",
+# which ALERT_SUBJECT_RE would otherwise match).
+_OTP_NOISE = re.compile(r"\bone[- ]?time password\b|\bOTP\b|verification code", re.I)
 ALERT_SUBJECT_RE = re.compile(r"transaction alert|transaction notification|spent on your|used for", re.I)
 
 
@@ -560,7 +563,8 @@ def parse_bank_alert(subject: str, sender: str, body_text: str, email_ts: int, m
     """-> ParsedAlert, None for non-debit mails (credits, statements). ParseError if it looks like a
     transaction alert but no deterministic pattern matched."""
     text = re.sub(r"\s+", " ", body_text or "")
-    if _CREDIT_HINT.search(subject or "") or not ALERT_SUBJECT_RE.search(f"{subject} {text[:400]}"):
+    if _CREDIT_HINT.search(subject or "") or _OTP_NOISE.search(subject or "") \
+            or not ALERT_SUBJECT_RE.search(f"{subject} {text[:400]}"):
         return None
     for bank, pat in _BANK_PATTERNS:
         m = pat.search(text)

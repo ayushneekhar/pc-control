@@ -48,9 +48,11 @@ data class SharePayload(
   val target: SharedTarget? = null,
   val attachments: List<SharedAttachment> = emptyList(),
   val mimeType: String? = null,
+  /** User-facing note about shared files that were skipped while staging (too large / unreadable). */
+  val notice: String? = null,
 ) {
   val isEmpty: Boolean
-    get() = text.isNullOrBlank() && target == null && attachments.isEmpty()
+    get() = text.isNullOrBlank() && target == null && attachments.isEmpty() && notice.isNullOrBlank()
 
   val hasImages: Boolean
     get() = attachments.any { it.isImage }

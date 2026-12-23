@@ -20,16 +20,23 @@ import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import com.neekhar.pccontrol.core.platform.PcNotifier
+import com.neekhar.pccontrol.core.platform.ShareFiles
 import com.neekhar.pccontrol.core.platform.ShareIntentParser
 import com.neekhar.pccontrol.core.platform.SharePayload
+import com.neekhar.pccontrol.core.platform.ShareStager
+import com.neekhar.pccontrol.feature.chat.MAX_ATTACHMENT_BYTES
 import com.neekhar.pccontrol.core.theme.PcControlTheme
 import com.neekhar.pccontrol.core.theme.PcTheme
 import com.neekhar.pccontrol.core.theme.ThemeMode
 import com.neekhar.pccontrol.navigation.DeepLinkParser
 import com.neekhar.pccontrol.navigation.DeepLinkTarget
 import com.neekhar.pccontrol.navigation.PcAppShell
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Single-activity Compose host extending [FragmentActivity] so AndroidX BiometricPrompt
@@ -42,6 +49,9 @@ class MainActivity : FragmentActivity() {
     private val pendingDeepLink = MutableStateFlow<DeepLinkTarget?>(null)
     private val pendingShare = MutableStateFlow<SharePayload?>(null)
     private val inPipMode = MutableStateFlow(false)
+
+    /** Fingerprint of the last share intent imported, persisted so restores don't re-import it. */
+    private var lastShareFingerprint: String? = null
 
     @Volatile
     private var autoPipEnabled: Boolean = false
@@ -60,7 +70,8 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        consumeIntent(intent)
+        lastShareFingerprint = savedInstanceState?.getString(STATE_LAST_SHARE_FP)
+        consumeIntent(intent, isRestoring = savedInstanceState != null)
         maybeRequestNotificationPermission()
 
         val app = application as PcControlApp
@@ -103,7 +114,12 @@ class MainActivity : FragmentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        consumeIntent(intent)
+        consumeIntent(intent, isRestoring = false)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        lastShareFingerprint?.let { outState.putString(STATE_LAST_SHARE_FP, it) }
     }
 
     override fun onPictureInPictureModeChanged(
@@ -166,7 +182,7 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun consumeIntent(intent: Intent?) {
+    private fun consumeIntent(intent: Intent?, isRestoring: Boolean) {
         if (intent == null) return
         if (PcNotifier.isChatDeepLink(intent)) {
             PcNotifier.clearAllChatNotifications(applicationContext)
@@ -179,11 +195,40 @@ class MainActivity : FragmentActivity() {
                 }
             }
             Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE -> {
-                ShareIntentParser.parseIntent(intent, context = this, consume = true)?.let { payload ->
-                    pendingShare.value = payload
+                val fingerprint = ShareIntentParser.fingerprint(intent) ?: return
+                val fromHistory = (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+                if (!ShareFiles.shouldImport(fingerprint, lastShareFingerprint, isRestoring, fromHistory)) {
+                    ShareIntentParser.parseIntent(intent, context = null, consume = true)
+                    return
                 }
+                lastShareFingerprint = fingerprint
+                val payload = ShareIntentParser.parseIntent(intent, context = this, consume = true) ?: return
+                stageShare(payload)
             }
         }
+    }
+
+    /**
+     * Copies shared URIs into app cache before publishing the payload: the sender's read grant is
+     * tied to this activity and can be gone by the time the user signs in or Chat finishes loading.
+     */
+    private fun stageShare(payload: SharePayload) {
+        if (payload.attachments.isEmpty()) {
+            pendingShare.value = payload
+            return
+        }
+        val appContext = applicationContext
+        lifecycleScope.launch {
+            val staged = withContext(Dispatchers.IO) {
+                runCatching { ShareStager.stage(appContext, payload, MAX_ATTACHMENT_BYTES.toLong()) }.getOrNull()
+            }
+            pendingShare.value = staged?.payload
+                ?: payload.copy(attachments = emptyList(), notice = "Couldn't read the shared files.")
+        }
+    }
+
+    private companion object {
+        const val STATE_LAST_SHARE_FP = "pcc.lastShareFingerprint"
     }
 
     private fun maybeRequestNotificationPermission() {

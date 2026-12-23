@@ -162,24 +162,27 @@ object ShareIntentParser {
     if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return null
 
     val mimeType = intent.type
-    val text = intent.getStringExtra(Intent.EXTRA_TEXT)
-    val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)
+    val subject = intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString()
+    var text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
     val uris = linkedSetOf<Uri>()
 
-    when (action) {
-      Intent.ACTION_SEND -> {
-        getStreamUri(intent)?.let { uris.add(it) }
-      }
-      Intent.ACTION_SEND_MULTIPLE -> {
-        getStreamUris(intent).forEach { uris.add(it) }
+    // Malformed extras from third-party senders (wrong parcelable type) must not crash the app.
+    runCatching {
+      when (action) {
+        Intent.ACTION_SEND -> getStreamUri(intent)?.let { uris.add(it) }
+        Intent.ACTION_SEND_MULTIPLE -> getStreamUris(intent).forEach { uris.add(it) }
       }
     }
 
     val clip = intent.clipData
     if (clip != null) {
+      val clipTexts = mutableListOf<String>()
       for (i in 0 until clip.itemCount) {
-        clip.getItemAt(i)?.uri?.let { uris.add(it) }
+        val item = clip.getItemAt(i) ?: continue
+        item.uri?.let { uris.add(it) }
+        if (item.uri == null) item.text?.toString()?.takeIf { it.isNotBlank() }?.let { clipTexts += it }
       }
+      if (text.isNullOrBlank() && clipTexts.isNotEmpty()) text = clipTexts.joinToString("\n")
     }
 
     val attachments = uris.take(MAX_ATTACHMENTS).map { uri ->
@@ -203,6 +206,31 @@ object ShareIntentParser {
     }
 
     return payload
+  }
+
+  /** Content fingerprint of a share [intent] (see [ShareFiles.fingerprint]), or null for non-share intents. */
+  fun fingerprint(intent: Intent?): String? {
+    if (intent == null) return null
+    val action = intent.action
+    if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return null
+    val uris = linkedSetOf<String>()
+    runCatching {
+      if (action == Intent.ACTION_SEND) {
+        getStreamUri(intent)?.let { uris.add(it.toString()) }
+      } else {
+        getStreamUris(intent).forEach { uris.add(it.toString()) }
+      }
+    }
+    intent.clipData?.let { clip ->
+      for (i in 0 until clip.itemCount) clip.getItemAt(i)?.uri?.let { uris.add(it.toString()) }
+    }
+    return ShareFiles.fingerprint(
+      action = action,
+      type = intent.type,
+      text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString(),
+      subject = intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString(),
+      uris = uris.toList(),
+    )
   }
 
   private fun getStreamUri(intent: Intent): Uri? =
@@ -261,11 +289,9 @@ object ShareIntentParser {
       }
     }
 
-    val finalMime = resolvedMime
-      ?: fallbackMime?.trim()?.takeIf { it.isNotEmpty() && it != "*/*" }
-      ?: "application/octet-stream"
     val finalName = displayName
       ?: uri.lastPathSegment?.substringAfterLast('/')?.trim()?.takeIf { it.isNotEmpty() }
+    val finalMime = ShareFiles.resolveMime(resolvedMime, fallbackMime, finalName)
 
     return SharedAttachment(
       uriString = uri.toString(),

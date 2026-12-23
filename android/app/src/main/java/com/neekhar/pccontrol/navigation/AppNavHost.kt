@@ -3,6 +3,7 @@ package com.neekhar.pccontrol.navigation
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
@@ -118,6 +119,7 @@ import androidx.navigation.toRoute
 import com.neekhar.pccontrol.AppContainer
 import com.neekhar.pccontrol.core.platform.PcNotifier
 import com.neekhar.pccontrol.core.platform.ShareDestination
+import com.neekhar.pccontrol.core.platform.ShareFiles
 import com.neekhar.pccontrol.core.platform.SharePayload
 import com.neekhar.pccontrol.core.platform.SharedAttachment
 import com.neekhar.pccontrol.core.platform.SharedTarget
@@ -150,6 +152,7 @@ import com.neekhar.pccontrol.feature.auth.AuthStatus
 import com.neekhar.pccontrol.feature.cams.CamsScreen
 import com.neekhar.pccontrol.feature.chat.ChatScreen
 import com.neekhar.pccontrol.feature.chat.ChatViewModel
+import com.neekhar.pccontrol.feature.chat.MAX_ATTACHMENT_BYTES
 import com.neekhar.pccontrol.feature.chat.PickedLocalFile
 import com.neekhar.pccontrol.feature.downloads.DownloadsScreen
 import com.neekhar.pccontrol.feature.expenses.ExpensesScreen
@@ -236,29 +239,35 @@ private inline fun <reified VM : ViewModel> simpleViewModelFactory(
     override fun <T : ViewModel> create(modelClass: Class<T>): T = creator() as T
 }
 
-private const val MAX_SHARED_FILE_BYTES = 20L * 1024L * 1024L
-
+/**
+ * Reads attachments that [com.neekhar.pccontrol.core.platform.ShareStager] already copied into app
+ * cache. Returns the readable files plus the names of any that were skipped.
+ */
 private suspend fun readSharedAttachments(
     context: Context,
     attachments: List<SharedAttachment>,
-): List<PickedLocalFile> = withContext(Dispatchers.IO) {
+): Pair<List<PickedLocalFile>, List<String>> = withContext(Dispatchers.IO) {
     val resolver = context.contentResolver
-    attachments.mapNotNull { att ->
-        runCatching {
+    val skipped = mutableListOf<String>()
+    val files = attachments.mapIndexedNotNull { index, att ->
+        val safeName = ShareFiles.sanitizeFileName(att.displayName, att.mimeType, index)
+        val file = runCatching {
             val uri = Uri.parse(att.uriString)
-            val bytes = resolver.openInputStream(uri)?.use { stream ->
+            resolver.openInputStream(uri)?.use { stream ->
                 val data = stream.readBytes()
-                if (data.size.toLong() > MAX_SHARED_FILE_BYTES) null else data
-            } ?: return@runCatching null
-            val safeName = att.displayName?.takeIf { it.isNotBlank() }
-                ?: if (att.isImage) "shared-image.jpg" else "shared-file"
+                if (data.size > MAX_ATTACHMENT_BYTES) null else data
+            }
+        }.getOrNull()?.let { bytes ->
             PickedLocalFile(
                 name = safeName,
-                mimeType = att.mimeType.ifBlank { "application/octet-stream" },
+                mimeType = ShareFiles.resolveMime(att.mimeType, null, safeName),
                 bytes = bytes,
             )
-        }.getOrNull()
+        }
+        if (file == null) skipped += safeName
+        file
     }
+    files to skipped
 }
 
 /**
@@ -769,29 +778,37 @@ fun PcAppShell(
 
             ShareDestination.CHAT -> {
                 onShareConsumed()
-                if (!authSession.capabilities.chat) return@LaunchedEffect
+                if (!authSession.capabilities.chat) {
+                    Toast.makeText(context, "Chat isn't enabled for this account, so the share was dropped.", Toast.LENGTH_LONG).show()
+                    return@LaunchedEffect
+                }
                 navController.navigateToDeepLink(PcRoute.Chat, visibleTabs)
-                val sharedText = buildString {
-                    val existing = chatViewModel.draftState.text.toString().trim()
-                    if (existing.isNotEmpty()) append(existing).append("\n")
-                    val incoming = when (val t = payload.target) {
-                        is SharedTarget.WebUrl -> t.url
-                        is SharedTarget.PlainText -> t.text
-                        is SharedTarget.YouTube -> t.url
-                        is SharedTarget.Media -> t.url
-                        is SharedTarget.Magnet -> t.uri
-                        null -> payload.text.orEmpty()
-                    }.trim()
-                    if (incoming.isNotEmpty()) append(incoming)
+                // Keep the full shared text (captions, link + title) rather than only the parsed URL.
+                val incoming = payload.text ?: when (val t = payload.target) {
+                    is SharedTarget.WebUrl -> t.url
+                    is SharedTarget.PlainText -> t.text
+                    is SharedTarget.YouTube -> t.url
+                    is SharedTarget.Media -> t.url
+                    is SharedTarget.Magnet -> t.uri
+                    null -> null
                 }
-                if (sharedText.isNotEmpty()) {
-                    chatViewModel.setDraftText(sharedText)
+                val existing = chatViewModel.draftState.text.toString()
+                val nextDraft = ShareFiles.composeDraft(existing, payload.subject, incoming)
+                if (nextDraft != existing.trim()) {
+                    chatViewModel.setDraftText(nextDraft)
                 }
+                val notices = mutableListOf<String>()
+                payload.notice?.let { notices += it }
                 if (payload.attachments.isNotEmpty()) {
-                    val files = readSharedAttachments(context, payload.attachments)
+                    val (files, skipped) = readSharedAttachments(context, payload.attachments)
                     if (files.isNotEmpty()) {
                         chatViewModel.uploadFiles(files)
                     }
+                    ShareFiles.skippedNotice(emptyList(), skipped, MAX_ATTACHMENT_BYTES / (1024 * 1024))
+                        ?.let { notices += it }
+                }
+                if (notices.isNotEmpty()) {
+                    chatViewModel.showError(notices.joinToString(" "))
                 }
             }
         }

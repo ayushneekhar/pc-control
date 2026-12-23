@@ -670,6 +670,11 @@ class ChatViewModel(
         }
     }
 
+    /** Surfaces [message] in the composer's existing error banner (e.g. skipped shared files). */
+    fun showError(message: String) {
+        _uiState.update { it.copy(error = message) }
+    }
+
     fun dismissError() {
         _uiState.update { it.copy(error = null) }
     }

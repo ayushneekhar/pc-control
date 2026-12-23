@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import re
+import sqlite3
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional
@@ -35,6 +37,7 @@ LABELS = {
     "blinkit": "Blinkit",
     "zepto": "Zepto",
     "gmail_bank_alerts": "Bank alerts (Gmail)",
+    "sms_bank_alerts": "Bank alerts (SMS)",
     "splitwise": "Splitwise",
 }
 
@@ -405,3 +408,52 @@ class ZeptoCollector:
         if not isinstance(listing, dict):
             raise P.ParseError("Zepto: order list is not a JSON object")
         return listing
+
+
+# ---------------------------------------------------------------- Bank / card SMS (synced by the phone)
+
+def default_sms_db_path() -> str:
+    return (os.environ.get("PCAPI_SMS_DB") or "").strip() or os.path.join(
+        os.path.expanduser("~"), ".local", "state", "pc-control", "sms.db")
+
+
+class SmsAlertCollector:
+    """Reads new non-OTP rows from the phone-synced sms.db (read-only, id cursor) and parses debit SMS."""
+    name = "sms_bank_alerts"
+    browser = False
+
+    def __init__(self, db_path: str | None = None):
+        self.db_path = db_path
+
+    def collect(self, ctx: CollectContext) -> CollectResult:
+        res = CollectResult()
+        path = self.db_path or default_sms_db_path()
+        if not os.path.exists(path):
+            res.fail(P.NeedsConfig("SMS sync has not created sms.db yet (enable SMS sync in the app)"))
+            return res
+        st = ctx.db.get_state(self.name)
+        last_id = int(st.get("last_id") or 0)
+        floor_ms = int((ctx.now() - ctx.lookback_days * 86400) * 1000)
+        try:
+            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+            try:
+                rows = conn.execute(
+                    "SELECT id, sender, body, received_at_ms FROM sms_messages "
+                    "WHERE is_otp = 0 AND id > ? AND received_at_ms >= ? ORDER BY id LIMIT 1000",
+                    (last_id, floor_ms)).fetchall()
+            finally:
+                conn.close()
+        except sqlite3.Error as e:
+            res.fail(P.CollectorError(f"sms.db unreadable: {type(e).__name__}"))
+            return res
+        unknown = int(st.get("unparsed_debits") or 0)
+        for sid, sender, body, received_ms in rows:
+            alert = P.parse_bank_sms(sender, body, received_ms, sid)
+            if alert:
+                res.alerts.append(alert)
+            elif P.looks_like_debit_sms(body):
+                unknown += 1
+            last_id = max(last_id, int(sid))
+        st.update(last_id=last_id, unparsed_debits=unknown)
+        ctx.db.set_state(self.name, st)
+        return res

@@ -710,9 +710,11 @@ def test_health_transitions_notify_once_and_isolate_failures(svc):
         "swiggy_instamart": FakeCollector("swiggy_instamart", C.CollectResult(
             error=P.ParseError("Swiggy Instamart: Grand Total missing"))),
         "amazon_now": FakeCollector("amazon_now", C.CollectResult(orders=[amazon_order()])),
+        "sms_bank_alerts": FakeCollector("sms_bank_alerts"),
     }
     summary = svc.sync()
-    assert summary["sources"] == {"gmail_bank_alerts": "ok", "blinkit": "auth_expired", "zepto": "error",
+    assert summary["sources"] == {"sms_bank_alerts": "ok", "gmail_bank_alerts": "ok", "blinkit": "auth_expired",
+                                  "zepto": "error",
                                   "swiggy_instamart": "parse_error", "amazon_now": "ok"}
     health = {h["source"]: h for h in svc.pending()["health"]}
     assert health["blinkit"]["status"] == "auth_expired" and "Log in again" in health["blinkit"]["message"]
@@ -740,7 +742,8 @@ def test_health_transitions_notify_once_and_isolate_failures(svc):
 
 
 def test_grocery_alert_triggers_merchant_poll(svc):
-    svc.collectors = {k: FakeCollector(k) for k in ("amazon_now", "swiggy_instamart", "blinkit", "zepto")}
+    svc.collectors = {k: FakeCollector(k) for k in ("amazon_now", "swiggy_instamart", "blinkit", "zepto",
+                                                    "sms_bank_alerts")}
     svc.collectors["gmail_bank_alerts"] = FakeCollector("gmail_bank_alerts", C.CollectResult(alerts=[
         P.ParsedAlert("gmail_bank_alerts", "YES BANK", 41485, "4309", "UPI_BLINKIT", 1797856000, "b1")]))
     svc.sync(["gmail_bank_alerts"])
@@ -754,7 +757,7 @@ def test_grocery_alert_triggers_merchant_poll(svc):
 
 def test_poll_schedule_fast_and_browser(svc):
     svc.collectors = {k: FakeCollector(k) for k in ("amazon_now", "swiggy_instamart", "gmail_bank_alerts",
-                                                    "blinkit", "zepto")}
+                                                    "blinkit", "zepto", "sms_bank_alerts")}
     svc.poll_once()
     assert all(svc.collectors[k].calls == 1 for k in svc.collectors)
     svc.clock["t"] += 301
@@ -975,7 +978,7 @@ def exp_server(tmp_path, db):
                                                               opener=fake_splitwise_opener(calls)),
                              notifier=lambda *a, **k: None, config=dict(DEFAULTS_FOR_TEST))
     service.collectors = {k: FakeCollector(k) for k in ("amazon_now", "swiggy_instamart", "gmail_bank_alerts",
-                                                        "blinkit", "zepto")}
+                                                        "blinkit", "zepto", "sms_bank_alerts")}
     srv = pcapi.Server(("127.0.0.1", 0), pcapi.H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{srv.server_address[1]}"
@@ -1144,3 +1147,211 @@ def test_service_splitwise_health_via_session(db):
     assert notes.count("Splitwise: AUTH EXPIRED") == 1
     state["auth"] = True
     assert svc.check_splitwise(force=True)["status"] == "ok"
+
+
+# ---------------------------------------------------------------- bank / card SMS (sanitized synthetic copies of
+# the real templates in sms.db: amounts, refs, balances and payees are made up)
+
+import sms as sms_mod  # noqa: E402
+
+SMS_T0 = 1797856400  # 2026-12-21 18:03:20 IST
+SMS_SPENDS = [
+    # (sender, body, bank, card, merchant, amount_paise, wallet)
+    ("VM-PNBSMS-S", "A/c X1234 debited INR 1180.00 Dt 22-11-26 18:19:54 to TEST SHOP NAME thru UPI:600000000001."
+     "Bal INR 1000.00 Not u?Fwd this SMS to 9000000000 to block UPI.-PNB", "PNB", None, "TEST SHOP NAME", 118000, "Bank"),
+    ("VA-PNBCCD-S", "PNB Credit Card 3807 debited with Rs.80 [CODE:AB1234] at PRIME TOLL on 15-12-2026 20:46 through "
+     "UPI: 600000000002 Avl limit Rs. 1000.00. -PNB", "PNB Card", "3807", "PRIME TOLL", 8000, "CC: 3807 PNB"),
+    ("VM-PNBCCD-S", "Your PNB Credit Card 3807 debited with Rs.511.93 [CODE:CD5678] at ZOMATOCYBS             NEWDEL on "
+     "04-12-2026 13:51. Your available credit limit is Rs 1000.00. PNB", "PNB Card", "3807", "ZOMATOCYBS", 51193,
+     "CC: 3807 PNB"),
+    ("JM-HSBCIN-S", "HSBC Credit Card xx4167 used at RAZ*AMUL for INR 4500.00 on 23/12/26. Avl limit INR 1000.00; due "
+     "INR 10.00. Call +910000000000 to report fraud.", "HSBC", "4167", "RAZ*AMUL", 450000, "CC: 4167 Live+"),
+    ("JM-HSBCIN-S", "HSBC Credit Card xx4167 used for INR 1500.00 at COUNTRY DELIGHT on 11/12/26 without additional "
+     "factor authentication. If not you, call 18000000000.", "HSBC", "4167", "COUNTRY DELIGHT", 150000, "CC: 4167 Live+"),
+    ("BP-ICICIT-S", "INR 945.00 spent using ICICI Bank Card XX7001 on 21-Dec-26 on AMAZON PAY IN G. Avl Limit: INR "
+     "1,000.00. If not you, call 1800 0000/SMS BLOCK 7001 to 9000000000.", "ICICI", "7001", "AMAZON PAY IN G", 94500,
+     "CC: 7001 Amazon"),
+    ("BP-ICICIT-S", "Rs 30,652.76 spent on ICICI Bank Card XX7001 on 20-Dec-26 at HDFC ERGO GIC O. Avl Lmt: Rs 1,000.00. "
+     "To dispute, call 18000000/SMS BLOCK 7001 to 9000000000. To convert this txn to EMI give a missed call on "
+     "9000000000.", "ICICI", "7001", "HDFC ERGO GIC O", 3065276, "CC: 7001 Amazon"),
+    ("VM-SBICRD-S", "Rs.414.85 spent on your SBI Credit Card ending 1803 at RSPBLINKMERCEPVT on 11/12/26. Trxn. not "
+     "done by you? Report at https://example.invalid/Dispute", "SBI Card", "1803", "RSPBLINKMERCEPVT", 41485,
+     "SBI Eternal: 1803"),
+    ("AX-YESBNK-S", "INR 90.00 spent on YES BANK Card X4309 @UPI_CHAI SUTTA BAR 15-12-2026 12:28:32 am. Avl Lmt INR "
+     "1,000.00. SMS BLKCC 4309 to 9000000000 if not you", "YES BANK", "4309", "CHAI SUTTA BAR", 9000, "CC: 4309 Kiwi"),
+    ("AX-YESBNK-S", "INR 489.00 spent on YES BANK Card X4309 @UPA_GOOGLE PLAY 19-12-2026 10:02:22 am. Avl Lmt INR "
+     "1,000.00. SMS BLKCC 4309 to 9000000000 if not you", "YES BANK", "4309", "GOOGLE PLAY", 48900, "CC: 4309 Kiwi"),
+]
+
+SMS_NOISE_CASES = [
+    "A/c X1234 debited INR 291550.00 Dt 23-12-26 11:40:24 to MUTUAL FUNDS IC thru UPI:600000000003.Bal INR 1.00 -PNB",
+    "A/c X1234 debited INR 59395.94 Dt 03-12-26 08:13:50 to CRED Club thru UPI:600000000004.Bal INR 1.00 -PNB",
+    "A/c X1234 debited INR 9636.00 Dt 16-12-26 12:58:26 to GROWW INVEST TE thru UPI:600000000005.Bal INR 1.00 -PNB",
+    "A/c X1234 debited INR 1.00 Dt 30-11-26 20:26:10 to SBI CREDIT CARD thru UPI:600000000006.Bal INR 1.00 -PNB",
+    "A/c X1234 credited INR 500.00 Dt 23-12-26 by UPI from TEST PERSON.Bal INR 1.00 -PNB",
+    "Payment of Rs 18403.45 received as payment towards your credit card ending 4167 via CRED CCBP. Thank you.",
+    "Dear Customer, we have received a payment of INR 18403.45 for credit card ending 4167 on 30-NOV-26.",
+    "Your COUNTRYDELIG Merchant payment e-mandate MIN - X1 for Rs 1500 is due on 11/12/2026 and will be processed "
+    "through HSBC card ending with 4167.",
+    "Rs.299 will be debited from your A/c X1234 on 25-12-2026 towards Apple Services UPI AutoPay.",
+    "Your RuPay Credit Card has been successfully debited with Rs.489.00 on 19/12/2026 towards Google Play UPI AutoPay, "
+    "x@bank.-Yes Bank",
+    "Dear Customer, your transaction of JPY 100.00 on ICICI Bank Credit Card XX7001 at GOOGLE dated 09-Dec-26 has been "
+    "reversed.",
+    "USD 2.89 spent using ICICI Bank Card XX7001 on 04-Dec-26 on GOOGLE *GOOGLE*. Avl Limit: INR 1,000.00.",
+    "JPY200 spent on your SBI Credit Card ending 1803 at GOOGLETEMPORARYHOLD on 16/12/26.",
+    "Dear SBI Cardholder, Txn of USD1.95 on Card ending with XX1803 at GOOGLE on 17-12-26 has been declined.",
+    "INR 2.00 transaction failed: incorrect PIN. Retry with correct PIN.",
+    "123456 is your OTP for a transaction of INR 945.00 on ICICI Bank Card XX7001. Do not share.",
+    "Congrats! You've earned INR 915.00 cashback on your HSBC Live+ Credit Card for Nov26 statement spends.",
+    "HSBC Credit Card ending 4167 : Total due: 18403.45, minimum due: 195.63; pay by 12-Dec-26.",
+    "Ac XX1234 Debited with Rs.100000.00,02-12-2026 14:23:30 via NEFT Ref:TEST/1/Ay.Charges Rs.0. Avl Bal Rs.1.00",
+    "Ac XX1234 Debited with Rs.30000.00, 01-12-2026 08:57:27. Aval Bal Rs.1.00 CR. Helpline 1800-PNB",
+    "Convert your purchase of Rs 13,926 to EMI at 13% p.a. Give a missed call on 9000000000.",
+]
+
+
+@pytest.mark.parametrize("sender,body,bank,card,merchant,amount,wallet", SMS_SPENDS)
+def test_bank_sms_templates(sender, body, bank, card, merchant, amount, wallet):
+    a = P.parse_bank_sms(sender, body, SMS_T0 * 1000, 7)
+    assert a is not None
+    assert (a.source, a.bank, a.card_last4, a.merchant_raw, a.amount_paise, a.occurred_at, a.message_id) == (
+        "sms_bank_alerts", bank, card, merchant, amount, SMS_T0, "7")
+
+
+@pytest.mark.parametrize("sender,body,bank,card,merchant,amount,wallet", SMS_SPENDS)
+def test_bank_sms_wallets_after_ingest(svc, sender, body, bank, card, merchant, amount, wallet):
+    r = svc.ingest_alert(P.parse_bank_sms(sender, body, SMS_T0 * 1000, 7))
+    row = svc.db.one("SELECT wallet, dedupe_key FROM pending_expenses WHERE id=?", (r["id"],))
+    assert row["wallet"] == wallet and row["dedupe_key"] == "sms:7"
+
+
+@pytest.mark.parametrize("body", SMS_NOISE_CASES)
+def test_bank_sms_noise_ignored(body):
+    assert P.parse_bank_sms("XX-BANK-S", body, SMS_T0 * 1000, 1) is None
+
+
+def _sms(i, minutes=0):
+    s, b = SMS_SPENDS[i][0], SMS_SPENDS[i][1]
+    return P.parse_bank_sms(s, b, (SMS_T0 + minutes * 60) * 1000, 100 + i * 10 + minutes)
+
+
+def test_sms_and_gmail_alerts_for_same_charge_dedupe_both_ways(svc):
+    gmail = icici_alert(mid="g1", ts=SMS_T0)
+    first = svc.ingest_alert(gmail)
+    dup = svc.ingest_alert(_sms(5, minutes=3))  # ICICI "AMAZON PAY IN G" 945 vs email "AMAZON PAY IN GROCERY"
+    assert first["status"] == "pending" and dup["status"] == "merged" and dup["merged_into"] == first["id"]
+    hsbc_sms = svc.ingest_alert(_sms(3))
+    hsbc_mail = svc.ingest_alert(P.ParsedAlert("gmail_bank_alerts", "HSBC", 450000, "4167", "RAZ*AMUL CYBS",
+                                               SMS_T0 + 600, "g2"))
+    assert hsbc_sms["status"] == "pending" and hsbc_mail["status"] == "merged"
+    assert hsbc_mail["merged_into"] == hsbc_sms["id"]
+    assert len(svc.pending()["expenses"]) == 2
+
+
+def test_sms_dedupe_respects_window_card_and_amount(svc):
+    base = svc.ingest_alert(_sms(3))
+    later = svc.ingest_alert(_sms(3, minutes=20))                          # outside ±15 min
+    other_card = svc.ingest_alert(P.ParsedAlert("gmail_bank_alerts", "ICICI", 450000, "7001", "RAZ*AMUL",
+                                                SMS_T0 + 60, "g3"))       # same amount, other card
+    other_amt = svc.ingest_alert(P.ParsedAlert("gmail_bank_alerts", "HSBC", 450001, "4167", "RAZ*AMUL",
+                                               SMS_T0 + 60, "g4"))       # 1 paisa off
+    assert [x["status"] for x in (base, later, other_card, other_amt)] == ["pending"] * 4
+    repeat = svc.ingest_alert(P.parse_bank_sms(SMS_SPENDS[3][0], SMS_SPENDS[3][1], (SMS_T0 + 5) * 1000, 999))
+    assert repeat["status"] == "merged" and repeat["merged_into"] == base["id"]  # same SMS stored twice
+    bank1 = svc.ingest_alert(_sms(0))
+    bank_mail = svc.ingest_alert(P.ParsedAlert("gmail_bank_alerts", "PNB", 118000, None, "TEST SHOP", SMS_T0 + 30,
+                                               "g5", wallet="Bank"))
+    assert bank1["status"] == "pending" and bank_mail["merged_into"] == bank1["id"]  # no card -> wallet match
+
+
+def test_sms_merges_into_grocery_order_and_triggers_poll(svc):
+    order_id = svc.ingest_order(amazon_order())["id"]
+    r = svc.ingest_alert(_sms(5))
+    assert r["status"] == "merged" and r["merged_into"] == order_id
+    svc.collectors = {k: FakeCollector(k) for k in ("amazon_now", "swiggy_instamart", "gmail_bank_alerts",
+                                                    "blinkit", "zepto")}
+    svc.collectors["sms_bank_alerts"] = FakeCollector("sms_bank_alerts", C.CollectResult(alerts=[_sms(7)]))
+    svc.sync(["sms_bank_alerts"])
+    assert svc._trigger_pending == {"blinkit"}  # SBI "RSPBLINKMERCEPVT" -> Blinkit fast poll
+
+
+def _sms_store(tmp_path, rows):
+    store = sms_mod.SmsStore(db_path=str(tmp_path / "sms.db"))
+    store.ingest([{"sender": s, "body": b, "received_at_ms": t} for s, b, t in rows])
+    return store
+
+
+def test_sms_collector_reads_new_rows_with_cursor(tmp_path, db):
+    store = _sms_store(tmp_path, [
+        (SMS_SPENDS[3][0], SMS_SPENDS[3][1], SMS_T0 * 1000),
+        ("AX-YESBNK-S", SMS_NOISE_CASES[9], SMS_T0 * 1000 + 1),
+        ("BP-ICICIT-S", "123456 is your OTP for login. Do not share.", SMS_T0 * 1000 + 2),
+        (SMS_SPENDS[8][0], SMS_SPENDS[8][1], (SMS_T0 - 10 * 86400) * 1000),  # outside lookback
+    ])
+    col = C.SmsAlertCollector(db_path=store.db_path)
+    ctx = C.CollectContext(db=db, lookback_days=3, now=lambda: SMS_T0 + 60)
+    res = col.collect(ctx)
+    assert res.error is None and [(a.bank, a.amount_paise) for a in res.alerts] == [("HSBC", 450000)]
+    assert col.collect(ctx).alerts == []  # cursor advanced
+    store.ingest([{"sender": SMS_SPENDS[5][0], "body": SMS_SPENDS[5][1], "received_at_ms": SMS_T0 * 1000 + 5}])
+    assert [a.bank for a in col.collect(ctx).alerts] == ["ICICI"]
+    res = C.SmsAlertCollector(db_path=str(tmp_path / "missing.db")).collect(ctx)
+    assert isinstance(res.error, P.NeedsConfig)
+
+
+def test_sms_ingest_route_feeds_expenses_within_seconds(exp_server, tmp_path):
+    import time as _time
+    req, service = exp_server["req"], exp_server["service"]
+    store = sms_mod.SmsStore(db_path=str(tmp_path / "live-sms.db"))
+    service.collectors["sms_bank_alerts"] = C.SmsAlertCollector(db_path=store.db_path)
+    service.now = lambda: SMS_T0 + 30
+    with mock.patch.object(pcapi, "SMS", store):
+        code, res = req("POST", "/pc/api/sms/ingest", {"messages": [
+            {"sender": SMS_SPENDS[8][0], "body": SMS_SPENDS[8][1], "received_at_ms": SMS_T0 * 1000}]})
+        assert code == 200 and res["inserted"] == 1
+        deadline = _time.time() + 2.0
+        pend = []
+        while _time.time() < deadline:
+            pend = service.pending()["expenses"]
+            if pend:
+                break
+            _time.sleep(0.02)
+        assert [(e["merchant"], e["total_paise"], e["wallet"]) for e in pend] == [
+            ("Chai Sutta Bar", 9000, "CC: 4309 Kiwi")]
+        code, res = req("POST", "/pc/api/sms/ingest", {"messages": [
+            {"sender": SMS_SPENDS[8][0], "body": SMS_SPENDS[8][1], "received_at_ms": SMS_T0 * 1000}]})
+        assert res["inserted"] == 0  # duplicate SMS: no kick needed
+
+
+def test_kick_sms_coalesces_bursts(svc):
+    started = threading.Event()
+    release = threading.Event()
+
+    class Slow(FakeCollector):
+        def collect(self, ctx):
+            self.calls += 1
+            started.set()
+            release.wait(2)
+            return C.CollectResult()
+
+    svc.collectors["sms_bank_alerts"] = Slow("sms_bank_alerts")
+    assert svc.kick_sms() is True
+    started.wait(2)
+    assert svc.kick_sms() is True     # one more run queued behind the running one
+    assert svc.kick_sms() is False    # further kicks coalesce
+    release.set()
+    for _ in range(100):
+        if svc.collectors["sms_bank_alerts"].calls >= 2 and not svc.sync_state()["running"]:
+            break
+        threading.Event().wait(0.02)
+    assert svc.collectors["sms_bank_alerts"].calls == 2
+
+
+def test_grocery_sms_already_merged_does_not_trigger_poll(svc):
+    svc.ingest_order(amazon_order())
+    svc.collectors = {k: FakeCollector(k) for k in ("amazon_now", "swiggy_instamart", "gmail_bank_alerts",
+                                                    "blinkit", "zepto")}
+    svc.collectors["sms_bank_alerts"] = FakeCollector("sms_bank_alerts", C.CollectResult(alerts=[_sms(5)]))
+    svc.sync(["sms_bank_alerts"])
+    assert svc._trigger_pending == set()

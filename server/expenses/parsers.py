@@ -78,6 +78,7 @@ class ParsedAlert:
     merchant_raw: str
     occurred_at: int
     message_id: str
+    wallet: Optional[str] = None  # forced wallet (bank-account debits -> "Bank")
 
 
 # ---------------------------------------------------------------- shared helpers
@@ -574,9 +575,11 @@ def parse_bank_alert(subject: str, sender: str, body_text: str, email_ts: int, m
 
 
 GROCERY_ALERT_HINTS: tuple[tuple[str, str], ...] = (
-    ("amazon pay in grocery", "amazon_now"),
+    ("amazon pay in g", "amazon_now"),  # ICICI SMS truncates "AMAZON PAY IN GROCERY" to "AMAZON PAY IN G"
     ("amazon now", "amazon_now"),
     ("blinkit", "blinkit"),
+    ("blink commerce", "blinkit"),
+    ("blinkmerce", "blinkit"),
     ("grofers", "blinkit"),
     ("zepto", "zepto"),
     ("kiranakart", "zepto"),
@@ -590,3 +593,95 @@ def grocery_source_for_merchant(merchant_raw: str) -> Optional[str]:
         if hint in low:
             return src
     return None
+
+
+
+# ---------------------------------------------------------------- bank / card SMS (synced sms.db)
+
+# Debit templates, one per bank/card. Amount is always the INR charge; foreign-currency SMS are skipped
+# (the INR amount only arrives on the statement / email).
+_AMT = r"(?P<amt>[\d,]+(?:\.\d{1,2})?)"
+SMS_PATTERNS: tuple[tuple[str, Optional[str], re.Pattern], ...] = (
+    # PNB savings account UPI debit (A/c X2082) -> Bank
+    ("PNB", "Bank", re.compile(
+        r"^A/c X\d{3,6} debited INR\s*" + _AMT + r" Dt [\d-]+ [\d:]+ to (?P<merchant>.+?) thru UPI", re.I | re.S)),
+    # PNB credit card 3807 (UPI and POS variants)
+    ("PNB Card", None, re.compile(
+        r"PNB Credit Card (?P<card>\d{4}) debited with Rs\.?\s*" + _AMT + r" \[CODE:[^\]]*\] at (?P<merchant>.+?) on \d",
+        re.I | re.S)),
+    # HSBC Live+ 4167: "used at X for INR n" and "used for INR n at X"
+    ("HSBC", None, re.compile(
+        r"HSBC Credit Card xx(?P<card>\d{4}) used at (?P<merchant>.+?) for INR\s*" + _AMT + r" on \d", re.I | re.S)),
+    ("HSBC", None, re.compile(
+        r"HSBC Credit Card xx(?P<card>\d{4}) used for INR\s*" + _AMT + r" at (?P<merchant>.+?) on \d", re.I | re.S)),
+    # ICICI Amazon Pay 7001: "INR n spent using ICICI Bank Card XX7001 on <date> on X." / "Rs n spent on ... at X."
+    ("ICICI", None, re.compile(
+        r"^(?:INR|Rs\.?)\s*" + _AMT + r" spent (?:using|on) ICICI Bank Card XX(?P<card>\d{4}) on [\w-]+ (?:on|at) "
+        r"(?P<merchant>.+?)\. Avl", re.I | re.S)),
+    # SBI Eternal 1803
+    ("SBI Card", None, re.compile(
+        r"^Rs\.?\s*" + _AMT + r" spent on your SBI Credit Card ending (?P<card>\d{4}) at (?P<merchant>.+?) on \d",
+        re.I | re.S)),
+    # YES BANK Kiwi 4309: "@UPI_<merchant> dd-mm-yyyy" (UPA_ = UPI AutoPay)
+    ("YES BANK", None, re.compile(
+        r"^INR\s*" + _AMT + r" spent on YES BANK Card X(?P<card>\d{4}) @(?:UPI_|UPA_)?(?P<merchant>.+?) \d{2}-\d{2}-\d{4}",
+        re.I | re.S)),
+)
+
+# Never expenses: credits, reversals, declines, bill payments, investments, reminders, OTPs, promos.
+SMS_NOISE = re.compile(
+    r"\bcredited\b|\breversed\b|\bdeclined\b|\bfailed\b|will be debited|will be processed|is due on|"
+    r"received (?:a )?payment|received as payment|payment of INR|towards your .*credit card|\bCCBP\b|"
+    r"\bOTP\b|one time password|verification code|\bcashback\b|statement|minimum due|total due|"
+    r"successfully debited with .* AutoPay|\bvia (?:NEFT|IMPS|RTGS)\b|"
+    r"^Ac XX\d+ Debited with Rs\.?[\d.,]+, ?[\d-]+ [\d:]+\. Aval Bal",
+    re.I,
+)
+# Bank-account (UPI) payees that are transfers, card bills or investments, not spending.
+SMS_PAYEE_IGNORE = re.compile(
+    r"MUTUAL FUNDS?|\bCRED\b|CRED CLUB|CREDIT CARD|\bGROWW\b|ZERODHA|\bINDMONEY\b|\bKUVERA\b|ICCL|NSE CLEARING|"
+    r"a\.neekhar01",
+    re.I,
+)
+_NON_INR = re.compile(r"^(?:USD|JPY|EUR|GBP|AED|SGD)\s*[\d.,]+\s+spent|Txn of (?:USD|JPY|EUR)", re.I)
+
+
+def clean_sms_merchant(raw: str) -> str:
+    m = re.split(r"\s{2,}", raw.strip())[0]  # "AMAZONPAYINDIAPVTLTD   Bangal" -> drop the city column
+    return re.sub(r"\s+", " ", m).strip(" .")[:80]
+
+
+def parse_bank_sms(sender: str, body: str, received_at_ms: int, sms_id) -> Optional[ParsedAlert]:
+    """One synced SMS -> ParsedAlert for a real INR spend, else None (noise / non-INR / not a bank SMS)."""
+    text = re.sub(r"\s+", " ", str(body or "")).strip()
+    if not text or SMS_NOISE.search(text) or _NON_INR.search(text):
+        return None
+    for bank, wallet, pat in SMS_PATTERNS:
+        m = pat.search(text)
+        if not m:
+            continue
+        merchant = clean_sms_merchant(m.group("merchant"))
+        if bank == "PNB Card":
+            # POS variant pads the merchant into a fixed-width column followed by the city:
+            # "AMAZONPAYINDIAPVTLTD   Bangal". Find it in the raw body and drop the city column.
+            raw = re.search(r"\s+".join(map(re.escape, merchant.split(" "))), str(body))
+            if raw:
+                merchant = clean_sms_merchant(re.split(r"\s{2,}", raw.group(0))[0])
+        if wallet == "Bank" and SMS_PAYEE_IGNORE.search(merchant):
+            return None
+        amount = to_paise(m.group("amt"))
+        if amount <= 0:
+            return None
+        card = m.groupdict().get("card")
+        return ParsedAlert(source="sms_bank_alerts", bank=bank, amount_paise=amount, card_last4=card,
+                           merchant_raw=merchant, occurred_at=int(received_at_ms) // 1000,
+                           message_id=str(sms_id), wallet=wallet)
+    return None
+
+
+def looks_like_debit_sms(body: str) -> bool:
+    """Debit-shaped SMS that no template matched (reported as a count, never guessed at)."""
+    t = re.sub(r"\s+", " ", str(body or ""))
+    return bool(re.search(r"(?:INR|Rs\.?)\s*[\d,]+(?:\.\d+)?.{0,40}\b(debited|spent|used)\b|"
+                          r"\b(debited|spent|used)\b.{0,40}(?:INR|Rs\.?)\s*[\d,]+", t, re.I)) \
+        and not SMS_NOISE.search(t) and not _NON_INR.search(t) and not SMS_PAYEE_IGNORE.search(t)

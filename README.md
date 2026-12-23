@@ -89,6 +89,7 @@ Deterministic pipeline, no LLM anywhere: collectors -> pure parsers -> `~/.local
 
 | Source | How it is read | Poll |
 | --- | --- | --- |
+| Bank / card SMS | phone-synced `~/.local/state/pc-control/sms.db` (PNB A/c + CC 3807, HSBC 4167, ICICI 7001, SBI 1803, YES 4309); credits, bill payments, MF/Groww debits, reminders, reversals, OTPs ignored | instantly on `/pc/api/sms/ingest`, plus 5 min |
 | Bank / card alerts | Gmail API (`a.neekhar01@gmail.com`, google-workspace-mcp refresh token, read-only) | 5 min |
 | Swiggy Instamart | Gmail itemized "order was successfully delivered" emails | 5 min |
 | Amazon Now | `wacli` (Amazon Now WhatsApp chat) -> one helium-pilot visit per delivered order | 5 min |
@@ -97,6 +98,7 @@ Deterministic pipeline, no LLM anywhere: collectors -> pure parsers -> `~/.local
 
 - Helium collectors run in their own tab, then close it and put the browser to sleep (unless another client is using it).
 - Card alerts merge into the matching grocery order (amount +-Rs 1, 6 h window) and set the wallet from the card's last 4.
+  SMS and email alerts for the same charge collapse into one (exact amount, same card / wallet, +-15 min).
 - Categories: learned rules > built-in grocery rules > Cashew history > Cashew associated titles (seeded once from
   `~/.config/pc-control/cashew-seed.db`). Per-item split defaults (`shared_3` / `self` / custom) are learned on confirm.
 - Fees, discounts, cashback and refunds are spread pro rata by item subtotal; shares use largest-remainder rounding and

@@ -29,12 +29,13 @@ DEFAULTS = {
     "browser_poll_window": [8, 24],
     "trigger_cooldown_seconds": 600,
 }
-FAST_SOURCES = ("gmail_bank_alerts", "swiggy_instamart", "amazon_now")
+FAST_SOURCES = ("sms_bank_alerts", "gmail_bank_alerts", "swiggy_instamart", "amazon_now")
+ALERT_SOURCES = ("sms_bank_alerts", "gmail_bank_alerts")
 BROWSER_SOURCES = ("blinkit", "zepto")
 ALL_SOURCES = FAST_SOURCES + BROWSER_SOURCES
 MERGE_AMOUNT_TOLERANCE = 100       # paise
 MERGE_WINDOW_SECONDS = 6 * 3600
-DUPLICATE_WINDOW_SECONDS = 15 * 60
+DUPLICATE_WINDOW_SECONDS = 15 * 60  # SMS <-> email alerts for the same charge
 ERROR_STATUSES = ("auth_expired", "parse_error", "needs_config", "error")
 TRANSIENT_NOTIFY_AFTER = 3
 SPLITWISE_CHECK_SECONDS = 12 * 3600
@@ -98,10 +99,13 @@ class ExpenseService:
             "amazon_now": C.AmazonNowCollector(wacli, helium),
             "swiggy_instamart": C.InstamartCollector(gmail),
             "gmail_bank_alerts": C.BankAlertCollector(gmail),
+            "sms_bank_alerts": C.SmsAlertCollector(),
             "blinkit": C.BlinkitCollector(helium),
             "zepto": C.ZeptoCollector(helium),
         }
         self._sync_lock = threading.Lock()
+        self._sms_kick_lock = threading.Lock()
+        self._sms_kick_queued = False
         self._state_lock = threading.Lock()
         self._sync_state = {"running": False, "sources": [], "started_at": None, "finished_at": None,
                             "last_summary": None}
@@ -216,26 +220,49 @@ class ExpenseService:
         t.start()
         return {"started": True, "running": True, "sources": srcs}
 
+    def kick_sms(self) -> bool:
+        """Called right after /pc/api/sms/ingest stores new SMS: parse them in the background now
+        instead of waiting for the 5-min poll. Coalesces bursts into one queued run. -> queued?"""
+        with self._sms_kick_lock:
+            if self._sms_kick_queued:
+                return False
+            self._sms_kick_queued = True
+
+        def run():
+            with self._sync_lock:  # wait for any running sync, then take this burst's SMS in one pass
+                with self._sms_kick_lock:
+                    self._sms_kick_queued = False
+                try:
+                    self._sync_locked(["sms_bank_alerts"], allow_browser=False)
+                except Exception:
+                    traceback.print_exc()
+
+        threading.Thread(target=run, name="expenses-sms-kick", daemon=True).start()
+        return True
+
     def sync(self, sources: Sequence[str] | None = None, allow_browser: bool = True) -> dict:
-        srcs = [s for s in (sources or ALL_SOURCES) if s in ALL_SOURCES]
         with self._sync_lock:
+            return self._sync_locked(sources, allow_browser)
+
+    def _sync_locked(self, sources: Sequence[str] | None, allow_browser: bool) -> dict:
+        srcs = [s for s in (sources or ALL_SOURCES) if s in ALL_SOURCES]
+        with self._state_lock:
+            self._sync_state.update(running=True, sources=srcs, started_at=int(self.now()))
+        summary = {"new": [], "merged": 0, "sources": {}}
+        try:
+            ctx = C.CollectContext(db=self.db, lookback_days=int(self.cfg["lookback_days"]),
+                                   allow_browser=allow_browser, now=self.now)
+            # Bank alerts first so grocery orders can merge with them in the same run.
+            ordered = sorted(srcs, key=lambda s: 0 if s in ALERT_SOURCES else 1)
+            for src in ordered:
+                summary["sources"][src] = self._run_collector(src, ctx, summary)
+        finally:
             with self._state_lock:
-                self._sync_state.update(running=True, sources=srcs, started_at=int(self.now()))
-            summary = {"new": [], "merged": 0, "sources": {}}
-            try:
-                ctx = C.CollectContext(db=self.db, lookback_days=int(self.cfg["lookback_days"]),
-                                       allow_browser=allow_browser, now=self.now)
-                # Bank alerts first so grocery orders can merge with them in the same run.
-                ordered = sorted(srcs, key=lambda s: 0 if s == "gmail_bank_alerts" else 1)
-                for src in ordered:
-                    summary["sources"][src] = self._run_collector(src, ctx, summary)
-            finally:
-                with self._state_lock:
-                    self._sync_state.update(running=False, finished_at=int(self.now()), last_summary={
-                        "new": len(summary["new"]), "merged": summary["merged"],
-                        "sources": summary["sources"]})
-            self._notify_new(summary["new"])
-            return summary
+                self._sync_state.update(running=False, finished_at=int(self.now()), last_summary={
+                    "new": len(summary["new"]), "merged": summary["merged"],
+                    "sources": summary["sources"]})
+        self._notify_new(summary["new"])
+        return summary
 
     def _run_collector(self, src: str, ctx: C.CollectContext, summary: dict) -> str:
         col = self.collectors[src]
@@ -251,7 +278,8 @@ class ExpenseService:
             elif r.get("status") == "merged":
                 summary["merged"] += 1
             grocery = P.grocery_source_for_merchant(alert.merchant_raw)
-            if grocery and r.get("created") and grocery in ALL_SOURCES:
+            # Unmatched grocery charge (no order captured yet) -> poll that merchant now.
+            if grocery and r.get("created") and r.get("status") == "pending" and grocery in ALL_SOURCES:
                 self._trigger(grocery)
         for order in res.orders:
             r = self.ingest_order(order)
@@ -321,7 +349,7 @@ class ExpenseService:
             self._last_fast = now
             # Amazon Now's helium visit only happens for freshly delivered orders, and not while
             # its session is known to be logged out (manual Sync retries those).
-            self.sync(["gmail_bank_alerts", "swiggy_instamart"], allow_browser=False)
+            self.sync(["sms_bank_alerts", "gmail_bank_alerts", "swiggy_instamart"], allow_browser=False)
             self.sync(["amazon_now"], allow_browser=self._health_ok("amazon_now"))
         due = sorted(self._trigger_pending)
         if due:
@@ -423,12 +451,18 @@ class ExpenseService:
         return None
 
     def ingest_alert(self, alert: P.ParsedAlert) -> dict:
-        key = f"alert:{alert.message_id}"
+        key = f"sms:{alert.message_id}" if alert.source == "sms_bank_alerts" else f"alert:{alert.message_id}"
         existing = self.db.one("SELECT id,status FROM pending_expenses WHERE dedupe_key=?", (key,))
         if existing:
             return {"id": existing["id"], "status": existing["status"], "created": False}
         now = int(self.now())
         merged_into = None
+        cat = self._categorize([alert.merchant_raw], alert.card_last4, None)
+        wallet_names = self.db.wallet_names()
+        if alert.wallet and alert.wallet in wallet_names:
+            alert_wallet, wallet_reason = alert.wallet, "account"
+        else:
+            alert_wallet, wallet_reason = cat.wallet, cat.wallet_reason
         # 1) Same charge already captured as an itemized grocery order?
         grocery = P.grocery_source_for_merchant(alert.merchant_raw)
         cands = self.db.query(
@@ -448,14 +482,16 @@ class ExpenseService:
                             c.execute("UPDATE pending_expenses SET wallet=?,wallet_reason='bank_alert',card_last4=?,"
                                       "updated_at=? WHERE id=?", (w, alert.card_last4, now, r["id"]))
                 break
-            # 2) Duplicate alert for the same charge (amount + card + merchant within 15 min)?
+            # 2) Duplicate alert for the same charge: exact amount + same card/wallet within 15 min.
+            #    Across channels (SMS vs email) merchant strings differ ("AMAZON PAY IN G" vs
+            #    "AMAZON PAY IN GROCERY"), so only same-channel repeats also need the same merchant.
             if r["kind"] == "simple" and r["total_paise"] == alert.amount_paise and \
-                    r["card_last4"] == alert.card_last4 and \
+                    r["card_last4"] == alert.card_last4 and (alert.card_last4 or r["wallet"] == alert_wallet) and \
                     abs(r["occurred_at"] - alert.occurred_at) <= DUPLICATE_WINDOW_SECONDS and \
-                    normalize_merchant(r["merchant_raw"]) == normalize_merchant(alert.merchant_raw):
+                    (r["source"] != alert.source or
+                     normalize_merchant(r["merchant_raw"]) == normalize_merchant(alert.merchant_raw)):
                 merged_into = r["id"]
                 break
-        cat = self._categorize([alert.merchant_raw], alert.card_last4, None)
         title = cat.title or _clean_title(alert.merchant_raw)
         with self.db.tx() as c:
             cur = c.execute(
@@ -463,8 +499,8 @@ class ExpenseService:
                 "card_last4,merchant_raw,category,subcategory,wallet,wallet_reason,status,merged_into,raw_json,"
                 "created_at,updated_at) VALUES (?,?,'simple',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (key, alert.source, _clean_title(alert.merchant_raw), alert.message_id, title, alert.occurred_at,
-                 alert.amount_paise, alert.card_last4, alert.merchant_raw, cat.category, cat.subcategory, cat.wallet,
-                 cat.wallet_reason, "merged" if merged_into else "pending", merged_into,
+                 alert.amount_paise, alert.card_last4, alert.merchant_raw, cat.category, cat.subcategory, alert_wallet,
+                 wallet_reason, "merged" if merged_into else "pending", merged_into,
                  json.dumps({"bank": alert.bank, "merchant_raw": alert.merchant_raw}), now, now))
         return {"id": cur.lastrowid, "status": "merged" if merged_into else "pending", "created": True,
                 "merged_into": merged_into}

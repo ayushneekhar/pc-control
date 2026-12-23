@@ -12978,7 +12978,13 @@ class H(BaseHTTPRequestHandler):
                                                    b.get("cam"), b.get("ts")))
             if path == "/api/crash": return self.send_json(*CRASHES.store(b))
             if path == "/api/sms/ingest":
-                return self.send_json(*_sms_store().handle_ingest(b))
+                code, res = _sms_store().handle_ingest(b)
+                if code == 200 and int(res.get("inserted") or 0) > 0:
+                    try:  # new bank SMS reach the Expenses queue in ~1 s, not on the next 5-min poll
+                        _expenses_service().kick_sms()
+                    except Exception as e:
+                        print(f"expenses: sms kick failed: {type(e).__name__}", file=sys.stderr)
+                return self.send_json(code, res)
             if path.startswith("/api/expenses/"):
                 r_exp = _expenses_post(path, b)
                 if r_exp is not None:

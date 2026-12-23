@@ -318,7 +318,7 @@ private fun MetaChip(label: String, value: String?, onClick: () -> Unit, modifie
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 8.dp),
     ) {
-        Text(label, style = type.micro, color = colors.textFaint)
+        Text(label, style = type.micro, color = colors.textFaint, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Text(
             value ?: "Choose",
             style = type.label,
@@ -327,6 +327,17 @@ private fun MetaChip(label: String, value: String?, onClick: () -> Unit, modifie
             overflow = TextOverflow.Ellipsis,
         )
     }
+}
+
+@Composable
+private fun CategoryChip(expense: PendingExpense, draft: ExpenseDraft, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val guessed = expense.categoryGuessed && !draft.categoryEdited
+    MetaChip(
+        label = if (guessed) "Category (guess)" else "Category",
+        value = ExpenseQuickLog.categoryLabel(draft.category, draft.subcategory),
+        onClick = onClick,
+        modifier = modifier,
+    )
 }
 
 @Composable
@@ -431,7 +442,7 @@ private fun ItemizedSplitCard(
         ShareSummary(shares, names)
         Spacer(Modifier.height(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            MetaChip("Category", draft.category?.let { c -> draft.subcategory?.let { "$c · $it" } ?: c }, onPickCategory, Modifier.weight(1f))
+            CategoryChip(expense, draft, onPickCategory, Modifier.weight(1f))
             MetaChip("Account", draft.wallet, onPickWallet, Modifier.weight(1f))
         }
         Spacer(Modifier.height(6.dp))
@@ -509,7 +520,7 @@ private fun SimpleExpenseCard(
         }
         Spacer(Modifier.height(12.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            MetaChip("Category", draft.category?.let { c -> draft.subcategory?.let { "$c · $it" } ?: c }, onPickCategory, Modifier.weight(1f))
+            CategoryChip(expense, draft, onPickCategory, Modifier.weight(1f))
             MetaChip("Account", draft.wallet, onPickWallet, Modifier.weight(1f))
         }
         Spacer(Modifier.height(12.dp))

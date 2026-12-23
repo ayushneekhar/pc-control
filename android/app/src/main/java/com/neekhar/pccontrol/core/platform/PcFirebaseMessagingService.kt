@@ -4,6 +4,7 @@ import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import com.neekhar.pccontrol.PcControlApp
 import com.neekhar.pccontrol.feature.chat.ChatPushPayload
+import com.neekhar.pccontrol.feature.expenses.ExpensePushMeta
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
@@ -12,7 +13,7 @@ import kotlinx.coroutines.withTimeoutOrNull
  * FCM entry point for PC Control.
  *
  * `pc-api` sends data-only messages (`kind`, `id`, `title`, `body`, and optional metadata such as
- * `expires`, `cat`, `image`, `link`, `cam`, `ts`, `chat_*`), so this service runs in the background
+ * `expires`, `cat`, `image`, `link`, `cam`, `ts`, `chat_*`, `expense_id`), so this service runs in the background
  * as well as the foreground and selects the appropriate notification channel and deep-link action.
  * For `cat="chat"`, it also seeds the local chat cache immediately from structured metadata and
  * runs a bounded background sync before returning so tapping the notification renders the new
@@ -172,6 +173,7 @@ class PcFirebaseMessagingService : FirebaseMessagingService() {
           link = link,
           cam = cam,
           ts = ts,
+          expense = ExpensePushMeta.fromFcmData(d),
         )
       }
     }

@@ -120,6 +120,15 @@
             </intent-filter>
         </receiver>
 
+        <!-- "Log" action on expense notifications -->
+        <receiver
+            android:name=".core.platform.ExpenseLogReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.neekhar.pccontrol.ACTION_LOG_EXPENSE" />
+            </intent-filter>
+        </receiver>
+
         <!-- Privacy-first financial SMS & temporary live OTP receiver -->
         <receiver
             android:name=".core.platform.SmsReceiver"

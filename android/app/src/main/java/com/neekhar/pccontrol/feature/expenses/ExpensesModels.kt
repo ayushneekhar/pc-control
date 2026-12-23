@@ -43,11 +43,14 @@ data class PendingExpense(
     @SerialName("merchant_raw") val merchantRaw: String? = null,
     val category: String? = null,
     val subcategory: String? = null,
+    /** "memory", or "keyword" / "fallback" when the server guessed the category. */
+    @SerialName("category_source") val categorySource: String? = null,
     val wallet: String = "Bank",
     val items: List<ExpenseItem> = emptyList(),
 ) {
     val isItemized: Boolean get() = kind == "itemized" && items.isNotEmpty()
     val creditsPaise: Long get() = cashbackPaise + refundPaise
+    val categoryGuessed: Boolean get() = categorySource == "keyword" || categorySource == "fallback"
 }
 
 @Serializable
@@ -119,9 +122,10 @@ data class ConfirmItemAssignment(
 data class ConfirmExpenseRequest(
     val items: List<ConfirmItemAssignment> = emptyList(),
     val members: List<String> = emptyList(),
-    val category: String,
+    /** Null lets the server use merchant memory or its guess; a null [wallet] keeps the suggested account. */
+    val category: String? = null,
     val subcategory: String? = null,
-    val wallet: String,
+    val wallet: String? = null,
     val title: String? = null,
     @SerialName("post_to_splitwise") val postToSplitwise: Boolean = false,
 )
@@ -136,6 +140,11 @@ data class SplitwiseResult(
 data class ConfirmExpenseResponse(
     val ok: Boolean = false,
     val id: Long = 0L,
+    @SerialName("already_confirmed") val alreadyConfirmed: Boolean = false,
+    val merchant: String? = null,
+    val category: String? = null,
+    val subcategory: String? = null,
+    @SerialName("category_guessed") val categoryGuessed: Boolean = false,
     @SerialName("ayush_share_paise") val ayushSharePaise: Long? = null,
     @SerialName("cashew_url") val cashewUrl: String? = null,
     @SerialName("cashew_edit_url") val cashewEditUrl: String? = null,

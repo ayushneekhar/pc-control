@@ -29,6 +29,8 @@ data class ExpenseDraft(
     val simpleMembers: List<String> = listOf(ExpenseSplitMath.SELF),
     val category: String? = null,
     val subcategory: String? = null,
+    /** False while [category] is still the server's suggestion. */
+    val categoryEdited: Boolean = false,
     val wallet: String = "Bank",
     val postToSplitwise: Boolean = true,
 )
@@ -113,7 +115,7 @@ class ExpensesViewModel(
                 _uiState.update { st ->
                     st.copy(
                         meta = res.data,
-                        drafts = st.expenses.associate { e -> e.id to (st.drafts[e.id] ?: draftFor(e, res.data)) },
+                        drafts = st.expenses.associate { e -> e.id to refreshDraft(st.drafts[e.id], e, res.data) },
                     )
                 }
             }
@@ -130,7 +132,7 @@ class ExpensesViewModel(
                         expenses = res.data.expenses,
                         health = res.data.health,
                         sync = res.data.sync,
-                        drafts = res.data.expenses.associate { e -> e.id to (st.drafts[e.id] ?: draftFor(e, st.meta)) },
+                        drafts = res.data.expenses.associate { e -> e.id to refreshDraft(st.drafts[e.id], e, st.meta) },
                         loading = false,
                         error = null,
                         lastLoadedAt = System.currentTimeMillis(),
@@ -197,7 +199,7 @@ class ExpensesViewModel(
     }
 
     fun setCategory(expenseId: Long, category: String, subcategory: String?) =
-        editDraft(expenseId) { it.copy(category = category, subcategory = subcategory) }
+        editDraft(expenseId) { it.copy(category = category, subcategory = subcategory, categoryEdited = true) }
 
     fun setWallet(expenseId: Long, wallet: String) = editDraft(expenseId) { it.copy(wallet = wallet) }
 
@@ -208,17 +210,12 @@ class ExpensesViewModel(
         val st = _uiState.value
         val e = st.expenses.firstOrNull { it.id == expenseId } ?: return
         val d = st.drafts[expenseId] ?: draftFor(e, st.meta)
-        val category = d.category
-        if (category.isNullOrBlank()) {
-            _uiState.update { it.copy(message = "Pick a category first") }
-            return
-        }
         val shares = ExpenseSplitMath.sharesFor(e, d.assignments, d.simpleMembers)
         val othersOwe = shares.any { (k, v) -> k != ExpenseSplitMath.SELF && v > 0 }
         val req = ConfirmExpenseRequest(
             items = e.items.map { ConfirmItemAssignment(it.id, d.assignments[it.id] ?: it.members) },
             members = if (e.isItemized) emptyList() else d.simpleMembers,
-            category = category,
+            category = d.category, // null: the server guesses
             subcategory = d.subcategory,
             wallet = d.wallet,
             postToSplitwise = d.postToSplitwise && othersOwe && (st.meta?.splitwise?.configured == true),
@@ -286,6 +283,13 @@ class ExpensesViewModel(
             wallet = e.wallet,
             postToSplitwise = meta?.splitwise?.configured ?: false,
         )
+
+        /** Keeps the user's edits, but lets an untouched category follow the server's latest suggestion. */
+        fun refreshDraft(draft: ExpenseDraft?, e: PendingExpense, meta: ExpensesMetaResponse?): ExpenseDraft = when {
+            draft == null -> draftFor(e, meta)
+            draft.categoryEdited || e.category == null -> draft
+            else -> draft.copy(category = e.category, subcategory = e.subcategory)
+        }
 
         fun factory(api: PcApiClient, cache: LocalCache): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {

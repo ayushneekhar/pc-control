@@ -121,13 +121,14 @@
         </receiver>
 
         <!-- "Log" action on expense notifications -->
-        <receiver
-            android:name=".core.platform.ExpenseLogReceiver"
-            android:exported="false">
-            <intent-filter>
-                <action android:name="com.neekhar.pccontrol.ACTION_LOG_EXPENSE" />
-            </intent-filter>
-        </receiver>
+        <activity
+            android:name=".core.platform.ExpenseLogActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:launchMode="singleTop" />
 
         <!-- Privacy-first financial SMS & temporary live OTP receiver -->
         <receiver

@@ -29,9 +29,6 @@ data class ExpensePushMeta(
     }
 }
 
-/** What the notification says after a one-tap log. [cashewUrl] is null when nothing is left to add to Cashew. */
-data class ExpenseLoggedNotice(val title: String, val body: String, val cashewUrl: String?)
-
 object ExpenseQuickLog {
     private const val CASHEW_HOST = "cashewapp.web.app"
 
@@ -44,29 +41,5 @@ object ExpenseQuickLog {
     fun isCashewUrl(url: String?): Boolean {
         val uri = runCatching { URI(url.orEmpty()) }.getOrNull() ?: return false
         return uri.scheme == "https" && uri.host == CASHEW_HOST
-    }
-
-    /**
-     * Cashew has no server API: the entry only exists once its App Link is opened, so the notice never claims
-     * that the expense is already in Cashew.
-     */
-    fun notice(res: ConfirmExpenseResponse, fallbackLabel: String): ExpenseLoggedNotice {
-        val amount = res.ayushSharePaise?.takeIf { it > 0L }?.let { ExpenseSplitMath.formatRupees(it) }
-        val label = res.merchant?.takeIf { it.isNotBlank() }
-            ?.let { m -> if (amount == null) m else "$m $amount" }
-            ?: fallbackLabel
-        val category = categoryLabel(res.category, res.subcategory)
-            ?.let { if (res.categoryGuessed) "$it (guess)" else it }
-        val url = res.cashewUrl?.takeIf { isCashewUrl(it) }
-        val next = when {
-            url == null -> "Nothing to add to Cashew"
-            res.alreadyConfirmed -> "Was already confirmed. Tap to add to Cashew if it isn't there yet"
-            else -> "Tap to add to Cashew"
-        }
-        return ExpenseLoggedNotice(
-            title = if (url == null) "Logged $label" else "Confirmed $label",
-            body = listOfNotNull(category, next).joinToString(" · "),
-            cashewUrl = url,
-        )
     }
 }

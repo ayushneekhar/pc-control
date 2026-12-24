@@ -23,23 +23,15 @@ class ExpenseQuickLogTest {
     }
 
     @Test
-    fun noticeShowsGuessAndCashewStep() {
-        val res = ConfirmExpenseResponse(
-            ok = true, merchant = "Chai Point", category = "Dining", subcategory = "Snacks",
-            categoryGuessed = true, ayushSharePaise = 8000L, cashewUrl = cashew,
-        )
-        val n = ExpenseQuickLog.notice(res, "x")
-        assertEquals("Confirmed Chai Point ${ExpenseSplitMath.formatRupees(8000L)}", n.title)
-        assertEquals("Dining · Snacks (guess) · Tap to add to Cashew", n.body)
-        assertEquals(cashew, n.cashewUrl)
-        assertTrue(ExpenseQuickLog.notice(res.copy(alreadyConfirmed = true), "x").body.contains("already confirmed"))
+    fun quickLogLeavesCategoryAndWalletToServer() {
+        assertEquals(ConfirmExpenseRequest(members = listOf(ExpenseSplitMath.SELF)), ExpenseQuickLog.request())
     }
 
     @Test
-    fun noticeWithoutUsableCashewLink() {
-        val n = ExpenseQuickLog.notice(ConfirmExpenseResponse(ok = true, cashewUrl = "https://evil.example/x"), "Shop ₹5")
-        assertEquals("Logged Shop ₹5", n.title)
-        assertNull(n.cashewUrl)
+    fun onlyCashewHttpsLinksCanOpen() {
+        assertTrue(ExpenseQuickLog.isCashewUrl(cashew))
+        assertFalse(ExpenseQuickLog.isCashewUrl("https://cashewapp.web.app.evil.example/x"))
+        assertFalse(ExpenseQuickLog.isCashewUrl("https://cashewapp.web.app@evil.example/x"))
         assertFalse(ExpenseQuickLog.isCashewUrl(null))
         assertFalse(ExpenseQuickLog.isCashewUrl("http://cashewapp.web.app/addTransaction"))
     }

@@ -14,7 +14,6 @@ import android.os.Bundle
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.RemoteInput
-import com.neekhar.pccontrol.feature.expenses.ExpenseLoggedNotice
 import com.neekhar.pccontrol.feature.expenses.ExpensePushMeta
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
@@ -397,15 +396,16 @@ object PcNotifier {
     expense: ExpensePushMeta,
     label: String,
   ): NotificationCompat.Action {
-    val intent = Intent(ctx, ExpenseLogReceiver::class.java).apply {
-      action = ExpenseLogReceiver.ACTION_LOG_EXPENSE
-      putExtra(ExpenseLogReceiver.EXTRA_NOTIF_TAG, tag)
-      putExtra(ExpenseLogReceiver.EXTRA_EXPENSE_ID, expense.expenseId)
-      putExtra(ExpenseLogReceiver.EXTRA_MERCHANT, expense.merchant)
-      putExtra(ExpenseLogReceiver.EXTRA_AMOUNT, expense.amount)
-      putExtra(ExpenseLogReceiver.EXTRA_ITEMIZED, expense.itemized)
+    val intent = Intent(ctx, ExpenseLogActivity::class.java).apply {
+      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      action = ExpenseLogActivity.ACTION_LOG_EXPENSE
+      putExtra(ExpenseLogActivity.EXTRA_NOTIF_TAG, tag)
+      putExtra(ExpenseLogActivity.EXTRA_EXPENSE_ID, expense.expenseId)
+      putExtra(ExpenseLogActivity.EXTRA_MERCHANT, expense.merchant)
+      putExtra(ExpenseLogActivity.EXTRA_AMOUNT, expense.amount)
+      putExtra(ExpenseLogActivity.EXTRA_ITEMIZED, expense.itemized)
     }
-    val pendingIntent = PendingIntent.getBroadcast(
+    val pendingIntent = PendingIntent.getActivity(
       ctx,
       ("expense_log_${expense.expenseId}").hashCode(),
       intent,
@@ -418,37 +418,10 @@ object PcNotifier {
     baseBuilder(ctx, "cat_expenses", title, body)
       .setContentIntent(deepLinkIntent(ctx, "expenses", tag.hashCode()))
 
-  /** Replaces the expense notification while its Log request runs; without an action it can't be tapped twice. */
-  fun showExpenseLogging(ctx: Context, tag: String, expense: ExpensePushMeta) {
-    val builder = expenseStatusBuilder(ctx, "Logging ${expense.label}…", "Sending to the laptop", tag)
-      .setPriority(NotificationCompat.PRIORITY_LOW)
-      .setSilent(true)
-      .setProgress(0, 0, true)
-    post(ctx, tag, ID_MESSAGE, builder)
+  fun cancelExpense(ctx: Context, tag: String) {
+    NotificationManagerCompat.from(ctx).cancel(tag, ID_MESSAGE)
   }
 
-  /** Quiet confirmation. While a Cashew link is left to open it stays in the shade and a tap opens that link. */
-  fun showExpenseLogged(ctx: Context, tag: String, expense: ExpensePushMeta, notice: ExpenseLoggedNotice) {
-    val builder = expenseStatusBuilder(ctx, notice.title, notice.body, tag)
-      .setPriority(NotificationCompat.PRIORITY_LOW)
-      .setSilent(true)
-    if (notice.cashewUrl != null) {
-      val intent = Intent(Intent.ACTION_VIEW, Uri.parse(notice.cashewUrl)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-      builder.setContentIntent(
-        PendingIntent.getActivity(
-          ctx,
-          ("expense_cashew_${expense.expenseId}").hashCode(),
-          intent,
-          PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        ),
-      )
-    } else {
-      builder.setTimeoutAfter(15_000L)
-    }
-    post(ctx, tag, ID_MESSAGE, builder)
-  }
-
-  /** The Log request failed: say why, and offer a retry when one could succeed. */
   fun showExpenseLogError(
     ctx: Context,
     tag: String,

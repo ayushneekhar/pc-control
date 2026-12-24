@@ -20,6 +20,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -140,6 +141,7 @@ private sealed interface SheetPhase {
  * Bottom sheet that authorizes a Jellyfin client (TV, projector, browser) waiting on a
  * Quick Connect code, signing it in as the current Watch user's Jellyfin account.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun QuickConnectSheet(
     repository: QuickConnectRepository,

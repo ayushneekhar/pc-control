@@ -11768,7 +11768,7 @@ class H(BaseHTTPRequestHandler):
         )]
 
     def send_json(self, code, obj, extra_headers=None):
-        body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode()
+        body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8", errors="replace")
         use_gzip = len(body) >= 1024 and _accepts_gzip(self.headers.get("Accept-Encoding") or "")
         if use_gzip:
             body = gzip.compress(body, compresslevel=2)
@@ -13603,7 +13603,7 @@ class H(BaseHTTPRequestHandler):
         if mgr is not None and event_id is not None and hasattr(mgr, "encode_sse_frame"):
             return mgr.encode_sse_frame(event_id, event, data)
         prefix = f"id: {event_id}\n" if event_id is not None else ""
-        return f"{prefix}event: {event}\ndata: {json.dumps(data, ensure_ascii=False, separators=(',', ':'))}\n\n".encode()
+        return f"{prefix}event: {event}\ndata: {json.dumps(data, ensure_ascii=False, separators=(',', ':'))}\n\n".encode("utf-8", errors="replace")
 
     def sse_chat(self):
         mgr = _chat_manager()
@@ -13728,7 +13728,7 @@ class H(BaseHTTPRequestHandler):
 
     def write_event(self, event, data, event_id=None):
         prefix = f"id: {event_id}\n" if event_id is not None else ""
-        self.wfile.write(f"{prefix}event: {event}\ndata: {json.dumps(data, ensure_ascii=False, separators=(',', ':'))}\n\n".encode())
+        self.wfile.write(f"{prefix}event: {event}\ndata: {json.dumps(data, ensure_ascii=False, separators=(',', ':'))}\n\n".encode("utf-8", errors="replace"))
         self.wfile.flush()
 
     def do_GET(self):

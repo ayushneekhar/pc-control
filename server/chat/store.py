@@ -158,7 +158,7 @@ class ChatHistoryStore:
             if parent:
                 os.makedirs(parent, mode=0o700, exist_ok=True)
             self._parent_ensured = True
-        line = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        line = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8", errors="replace")
         fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
             view = memoryview(line)
@@ -192,7 +192,7 @@ class ChatHistoryStore:
         try:
             with os.fdopen(fd, "wb") as f:
                 for m in kept:
-                    raw = (json.dumps(m, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+                    raw = (json.dumps(m, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8", errors="replace")
                     f.write(raw)
                     written_bytes += len(raw)
                 f.flush()

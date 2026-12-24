@@ -230,7 +230,7 @@ class T3DeliveryStateStore:
                     if parent:
                         os.makedirs(parent, mode=0o700, exist_ok=True)
                     self._parent_ensured = True
-                raw = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+                raw = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8", errors="replace")
                 tmp = f"{self.path}.{os.getpid()}.{threading.get_ident()}.tmp"
                 fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 try:

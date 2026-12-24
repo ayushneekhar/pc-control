@@ -75,7 +75,7 @@ class ChatSseMixin:
         frame = (
             f"id: {event_id}\nevent: {event}\n"
             f"data: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
-        ).encode("utf-8")
+        ).encode("utf-8", errors="replace")
         with self._lock:
             if is_delta:
                 self._delta_frame_cache[event_id] = frame
@@ -102,7 +102,7 @@ class ChatSseMixin:
             frame = (
                 f"id: {seq}\nevent: {event}\n"
                 f"data: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
-            ).encode("utf-8")
+            ).encode("utf-8", errors="replace")
             with self._lock:
                 if is_delta:
                     self._delta_frame_cache[seq] = frame

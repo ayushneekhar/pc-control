@@ -37,8 +37,25 @@ except Exception:  # pragma: no cover
     _http_pool_mod = None
 
 HOME = os.path.expanduser("~")
-T3_MCP_URL = os.environ.get("T3_MCP_URL") or os.environ.get(
-    "GEMINI_AGENT_T3_URL", "http://127.0.0.1:3773/mcp"
+
+
+def _discover_t3_origin(default: str = "http://127.0.0.1:3773") -> str:
+    runtime_path = os.path.join(HOME, ".t3", "userdata", "server-runtime.json")
+    try:
+        with open(runtime_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        origin = data.get("origin") if isinstance(data, dict) else None
+        if isinstance(origin, str) and origin.strip().startswith(("http://", "https://")):
+            return origin.strip().rstrip("/")
+    except Exception:
+        pass
+    return default
+
+
+T3_MCP_URL = (
+    os.environ.get("T3_MCP_URL")
+    or os.environ.get("GEMINI_AGENT_T3_URL")
+    or f"{_discover_t3_origin()}/mcp"
 )
 T3_CREDENTIALS_FILE = os.environ.get(
     "GEMINI_AGENT_T3_CREDENTIALS_FILE",

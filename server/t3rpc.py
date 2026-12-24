@@ -27,7 +27,22 @@ import urllib.request
 from typing import Any
 
 HOME = os.path.expanduser("~")
-T3_BASE_URL = os.environ.get("PCAPI_T3_BASE_URL", "http://127.0.0.1:3773").rstrip("/")
+
+
+def _discover_t3_base_url(default: str = "http://127.0.0.1:3773") -> str:
+    runtime_path = os.path.join(HOME, ".t3", "userdata", "server-runtime.json")
+    try:
+        with open(runtime_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        origin = data.get("origin") if isinstance(data, dict) else None
+        if isinstance(origin, str) and origin.strip().startswith(("http://", "https://")):
+            return origin.strip().rstrip("/")
+    except Exception:
+        pass
+    return default
+
+
+T3_BASE_URL = (os.environ.get("PCAPI_T3_BASE_URL") or _discover_t3_base_url()).rstrip("/")
 T3_CLI_PATH = os.environ.get("T3CODE_CLI_PATH") or os.path.join(HOME, ".t3", "bin", "t3")
 T3_RPC_SESSION_FILE = os.environ.get(
     "PCAPI_T3_RPC_SESSION_FILE",

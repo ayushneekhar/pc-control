@@ -60,6 +60,7 @@ import androidx.compose.material.icons.rounded.CollectionsBookmark
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Info
@@ -194,6 +195,7 @@ fun SeerrScreen(
     onJoinSyncPlayOnPhone: (groupId: String, jellyfinItemId: String?, mediaType: String?) -> Unit = { _, _, _ -> },
     tvRemoteViewModel: TvRemoteViewModel? = null,
     onOpenTvRemote: () -> Unit = {},
+    onOpenQuickConnect: (() -> Unit)? = null,
     voiceChatManager: VoiceChatManager? = null,
     mediaDetailPane: (@Composable (
         mediaType: String,
@@ -531,6 +533,14 @@ fun SeerrScreen(
                                 tvConnected -> colors.surface
                                 else -> Color.Transparent
                             },
+                        )
+                    }
+                    if (onOpenQuickConnect != null && !state.isSearchMode) {
+                        PcIconButton(
+                            icon = Icons.Rounded.Devices,
+                            contentDescription = "Quick Connect a device",
+                            onClick = onOpenQuickConnect,
+                            tint = colors.textDim,
                         )
                     }
                 },

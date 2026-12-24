@@ -134,6 +134,7 @@ import com.neekhar.pccontrol.feature.tvremote.TvRemoteScreen
 import com.neekhar.pccontrol.feature.tvremote.TvRemoteViewModel
 import com.neekhar.pccontrol.feature.watch.player.WatchPlayerScreen
 import com.neekhar.pccontrol.feature.watch.player.WatchPlayerViewModel
+import com.neekhar.pccontrol.feature.watch.quickconnect.QuickConnectSheet
 import com.neekhar.pccontrol.feature.watch.voice.PersistentVoiceCallBar
 import com.neekhar.pccontrol.feature.watch.voice.RoomChatManager
 import com.neekhar.watch.BuildConfig
@@ -284,6 +285,7 @@ fun WatchAppShell(
     var pendingInviteInput by remember { mutableStateOf<String?>(null) }
     var showAuthOverlay by remember { mutableStateOf(false) }
     var showPreAuthConnection by remember { mutableStateOf(false) }
+    var showQuickConnect by remember { mutableStateOf(false) }
     var reducedMotion by remember(context) { mutableStateOf(context.isSystemReducedMotion()) }
 
     LifecycleStartEffect(context, container.authSessionManager) {
@@ -347,6 +349,7 @@ fun WatchAppShell(
                     },
                     tvRemoteViewModel = tvRemoteViewModel,
                     onOpenTvRemote = { nav.navigateToTopTab(WatchRoute.Remote) },
+                    onOpenQuickConnect = { showQuickConnect = true },
                     voiceChatManager = container.voiceChatManager,
                     mediaDetailPane = { mediaType, id, seed, onClosePane, onSelectMedia, onSelectPerson ->
                         if (seed != null) seerrItemSeeds["$mediaType:$id"] = seed
@@ -502,6 +505,7 @@ fun WatchAppShell(
                         pendingInviteInput = null
                         showAuthOverlay = true
                     },
+                    onOpenQuickConnect = { showQuickConnect = true },
                 )
             },
             seerrDetail = { nav, route ->
@@ -861,6 +865,13 @@ fun WatchAppShell(
                     }
                 }
             }
+        }
+
+        if (showQuickConnect && authSession.isAuthenticated && !showAuthOverlay) {
+            QuickConnectSheet(
+                repository = container.quickConnectRepository,
+                onDismiss = { showQuickConnect = false },
+            )
         }
     }
 }

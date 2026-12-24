@@ -8,6 +8,7 @@ from .downloads import DownloadsMixin
 from .home import HomeMixin
 from .jellyfin_client import JellyfinClientMixin
 from .playback import PlaybackMixin
+from .quick_connect import QuickConnectMixin
 from .subtitles import SubtitlesMixin
 from .syncplay import SyncPlayMixin
 from .transcoder import TranscoderMixin
@@ -23,6 +24,7 @@ class WatchService(
     PlaybackMixin,
     SyncPlayMixin,
     TranscoderMixin,
+    QuickConnectMixin,
 ):
     """Netflix-style Watch hub service backed by Jellyfin, Seerr, Radarr, and Sonarr."""
 

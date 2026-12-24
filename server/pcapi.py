@@ -3,6 +3,7 @@
 
 GET  /pc/api/info                     host, rootd status, latest APK/GitHub release info
 GET  /pc/api/watch/info               standalone Watch app release info (strictly watch-v* / neekhar-watch.apk)
+POST /pc/api/watch/quick-connect/authorize {code} authorize a Jellyfin Quick Connect code as the caller's Jellyfin user
 GET  /pc/api/routes[?all=1]           tailscale serve routes + app tiles as friendly cards (API-only/HIDDEN hidden)
 GET  /pc/api/services                 user systemd units from ~/.config/systemd/user
 POST /pc/api/services/<unit>/restart
@@ -11630,6 +11631,8 @@ def route_round4_post(path, b, qs=None):
         return _watch_service().transcoder_start_job(b)
     if path == "/api/watch/syncplay/session":
         return _watch_service().syncplay_session(b)
+    if path == "/api/watch/quick-connect/authorize":
+        return _watch_service().quick_connect_authorize(b)
     return None
 
 

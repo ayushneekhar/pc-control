@@ -18,6 +18,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ExitToApp
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Refresh
@@ -71,6 +72,7 @@ import com.neekhar.pccontrol.feature.watch.downloads.WatchOfflineHelpers
 /**
  * Account & Watch Settings tab:
  * - Signed-in user identity + Sign Out / Switch Account
+ * - Jellyfin Quick Connect (authorize a TV / projector / browser by code)
  * - Tailscale / Cloudflare transport status & server URL config (with 1-tap Tailscale auto-sync)
  * - Offline download quality preference
  * - Appearance (Dark / Light / System)
@@ -83,6 +85,7 @@ fun WatchAccountScreen(
     authSession: AuthSessionState,
     onOpenConnectionSettings: () -> Unit,
     onOpenSignIn: () -> Unit,
+    onOpenQuickConnect: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -216,6 +219,21 @@ fun WatchAccountScreen(
             }
             state.publicApiError?.takeIf { it.isNotBlank() }?.let { err ->
                 PcErrorBanner(message = err)
+            }
+        }
+    }
+
+    val devicesSection: @Composable () -> Unit = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            PcSectionLabel(label = "Devices")
+            PcListCard {
+                PcListRow(
+                    title = "Quick Connect",
+                    subtitle = "Sign in a TV, projector or browser with its code",
+                    icon = Icons.Rounded.Devices,
+                    onClick = onOpenQuickConnect,
+                    showDivider = false,
+                )
             }
         }
     }
@@ -474,6 +492,7 @@ fun WatchAccountScreen(
                         verticalGap = 22.dp,
                         left = {
                             accountSection()
+                            devicesSection()
                             connectionSection()
                             downloadsSection()
                         },
@@ -486,6 +505,7 @@ fun WatchAccountScreen(
                 }
             } else {
                 item(key = "sec_account") { accountSection() }
+                item(key = "sec_devices") { devicesSection() }
                 item(key = "sec_connection") { connectionSection() }
                 item(key = "sec_downloads") { downloadsSection() }
                 item(key = "sec_updates") { updatesSection() }

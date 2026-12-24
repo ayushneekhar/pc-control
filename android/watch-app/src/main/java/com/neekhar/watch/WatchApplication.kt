@@ -34,6 +34,7 @@ import com.neekhar.pccontrol.feature.watch.WatchHostApplication
 import com.neekhar.pccontrol.feature.watch.WatchNotificationDestination
 import com.neekhar.pccontrol.feature.watch.downloads.WatchDownloadManager
 import com.neekhar.pccontrol.feature.watch.player.WatchPlayerRepository
+import com.neekhar.pccontrol.feature.watch.quickconnect.QuickConnectRepository
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayClient
 import com.neekhar.pccontrol.feature.watch.syncplay.SyncPlayManager
 import com.neekhar.pccontrol.feature.watch.voice.RoomChatManager
@@ -145,6 +146,7 @@ class WatchContainer(
     val seerrRepository: SeerrRepository = SeerrRepository(apiClient, cache)
     val watchPlayerRepository: WatchPlayerRepository = WatchPlayerRepository(apiClient)
     val tvRemoteRepository: TvRemoteRepository = TvRemoteRepository(apiClient)
+    val quickConnectRepository: QuickConnectRepository = QuickConnectRepository(apiClient)
     val watchDownloadManager: WatchDownloadManager by lazy {
         WatchDownloadManager(
             context = appContext,

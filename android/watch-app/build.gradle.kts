@@ -64,8 +64,8 @@ android {
         applicationId = "com.neekhar.watch"
         minSdk = 30
         targetSdk = 35
-        versionCode = (findProperty("watch.versionCode") as? String)?.toIntOrNull() ?: 3
-        versionName = (findProperty("watch.versionName") as? String)?.takeIf { it.isNotBlank() } ?: "1.1.0"
+        versionCode = (findProperty("watch.versionCode") as? String)?.toIntOrNull() ?: 4
+        versionName = (findProperty("watch.versionName") as? String)?.takeIf { it.isNotBlank() } ?: "1.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

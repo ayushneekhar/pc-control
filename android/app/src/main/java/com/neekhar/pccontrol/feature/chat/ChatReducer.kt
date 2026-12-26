@@ -65,6 +65,8 @@ data class ChatUiState(
     val handoffEventId: Long? = null,
     val activeBrowserHandoffId: String? = null,
     val handoffActionBusyIds: Set<String> = emptySet(),
+    val lastSseEventId: Long? = null,
+    val sseServerId: String? = null,
 ) {
     val activeSearchMessageId: String?
         get() = searchHits.getOrNull(activeSearchHitIndex)?.messageId
@@ -280,6 +282,13 @@ object ChatReducer {
         return messages.filterNot { it.isStreaming && it.id != keepId }
     }
 
+    private fun advanceEventId(current: Long?, incoming: Long?): Long? = when {
+        incoming == null -> current
+        current == null -> incoming
+        incoming > current -> incoming
+        else -> current
+    }
+
     /**
      * Apply an immediate FCM push-seeded message (`pushSeeded = true`) to live UI state so the
      * reply is visible at frame 0 even before the background HTTP sync completes. Never downgrades
@@ -318,6 +327,44 @@ object ChatReducer {
         response: ChatMessagesResponse,
         optimisticSteeredIds: Set<String> = emptySet(),
     ): ChatUiState {
+        val sameBoot = state.sseServerId == null || response.serverId == null || state.sseServerId == response.serverId
+        val staleBySeq = sameBoot &&
+            state.lastSseEventId != null &&
+            response.lastEventId != null &&
+            response.lastEventId < state.lastSseEventId
+        if (staleBySeq) {
+            // Live SSE already delivered newer events from this server boot: backfill any missing
+            // history (or reconcile pushSeeded copies) without clobbering live state or deleting
+            // newer SSE messages.
+            val byId = state.messages.associateBy { it.id }
+            val existingClientIds = state.messages.mapNotNullTo(HashSet()) { it.clientId?.takeIf { c -> c.isNotEmpty() } }
+            val additions = response.messages.filter { incoming ->
+                val existing = byId[incoming.id]
+                when {
+                    existing != null -> existing.pushSeeded || existing.optimistic
+                    !incoming.clientId.isNullOrEmpty() && incoming.clientId in existingClientIds -> false
+                    else -> true
+                }
+            }
+            val merged = if (additions.isEmpty()) {
+                state.messages
+            } else {
+                ChatLogic.preserveOptimisticSteers(
+                    ChatLogic.mergeDeltaMessages(state.messages, additions),
+                    optimisticSteeredIds,
+                )
+            }
+            return state.copy(
+                messages = merged,
+                hasMore = state.hasMore || response.hasMore,
+                loadingInitial = false,
+                error = null,
+                sseServerId = state.sseServerId ?: response.serverId?.takeIf { it.isNotBlank() },
+            )
+        }
+
+        val preserveInFlightSend = state.sendingCount > 0 && !response.running
+        val effectiveRunning = if (preserveInFlightSend) state.running else response.running
         val baseMerged = if (response.delta && response.afterFound == true) {
             ChatLogic.mergeDeltaMessages(state.messages, response.messages)
         } else {
@@ -330,7 +377,7 @@ object ChatReducer {
                 optimistic = false,
             )
             ChatLogic.upsertChatMessage(stripStaleStreaming(baseMerged, keepId = streamMsg.id), streamMsg)
-        } else if (!response.running) {
+        } else if (!effectiveRunning) {
             stripStaleStreaming(baseMerged)
         } else {
             baseMerged
@@ -344,32 +391,48 @@ object ChatReducer {
         } else {
             response.hasMore
         }
-        val nextProgress = if (response.running) ChatLogic.mergeProgress(state.activeProgress, response.progress) else null
+        val nextProgress = when {
+            preserveInFlightSend -> state.activeProgress
+            effectiveRunning -> ChatLogic.mergeProgress(state.activeProgress, response.progress)
+            else -> null
+        }
         // A message fetch can finish after a newer handoff was delivered on the stream.
-        val stale = state.handoffEventId != null && response.lastEventId != null &&
+        val staleHandoff = sameBoot && state.handoffEventId != null && response.lastEventId != null &&
             response.lastEventId < state.handoffEventId
-        val withHandoffs = if (!stale && response.browserHandoffs != null) {
+        val withHandoffs = if (!staleHandoff && response.browserHandoffs != null) {
             onBrowserHandoffsLoaded(state, response.browserHandoffs)
         } else state
+        val nextServerId = response.serverId?.takeIf { it.isNotBlank() } ?: state.sseServerId
+        val nextEventId = if (response.serverId != null && state.sseServerId != null && response.serverId != state.sseServerId) {
+            response.lastEventId
+        } else {
+            advanceEventId(state.lastSseEventId, response.lastEventId)
+        }
         return withHandoffs.copy(
             messages = merged,
-            queuedIds = deriveQueuedIds(merged, response.running),
+            queuedIds = if (preserveInFlightSend) state.queuedIds else deriveQueuedIds(merged, effectiveRunning),
             engine = ChatEngines.normalize(response.engine),
-            running = response.running,
-            busyKind = if (response.running) response.busyKind else null,
-            busyReason = if (response.running) response.busyReason else null,
-            busySince = resolveNextBusySince(
-                running = response.running,
-                incomingBusySince = response.busySince,
-                incomingProgress = nextProgress,
-                prevRunning = state.running,
-                prevBusySince = state.busySince,
-            ),
-            backgroundTasks = if (response.running) response.backgroundTasks else emptyList(),
+            running = effectiveRunning,
+            busyKind = if (preserveInFlightSend) state.busyKind else if (effectiveRunning) response.busyKind else null,
+            busyReason = if (preserveInFlightSend) state.busyReason else if (effectiveRunning) response.busyReason else null,
+            busySince = if (preserveInFlightSend) {
+                state.busySince
+            } else {
+                resolveNextBusySince(
+                    running = effectiveRunning,
+                    incomingBusySince = response.busySince,
+                    incomingProgress = nextProgress,
+                    prevRunning = state.running,
+                    prevBusySince = state.busySince,
+                )
+            },
+            backgroundTasks = if (preserveInFlightSend) state.backgroundTasks else if (effectiveRunning) response.backgroundTasks else emptyList(),
             activeProgress = nextProgress,
             hasMore = nextHasMore,
             loadingInitial = false,
             error = null,
+            lastSseEventId = nextEventId,
+            sseServerId = nextServerId,
         )
     }
 
@@ -697,6 +760,8 @@ object ChatReducer {
                 t3QueuedRuns = event.queuedRuns ?: state.t3QueuedRuns,
                 pendingRequests = event.pendingInputs ?: state.pendingRequests,
                 handoffEventId = event.lastEventId,
+                lastSseEventId = event.lastEventId,
+                sseServerId = event.serverId ?: state.sseServerId,
             )
         }
 
@@ -704,16 +769,26 @@ object ChatReducer {
             if (event.eventId != null && state.handoffEventId != null && event.eventId <= state.handoffEventId) {
                 state
             } else {
-                onBrowserHandoffsLoaded(state, event.sessions).copy(handoffEventId = event.eventId)
+                onBrowserHandoffsLoaded(state, event.sessions).copy(
+                    handoffEventId = event.eventId,
+                    lastSseEventId = advanceEventId(state.lastSseEventId, event.eventId),
+                )
             }
         }
 
-        is ChatSseEvent.PendingInputs -> onPendingInputs(state, event.inputs, event.backgroundTasks)
+        is ChatSseEvent.PendingInputs -> {
+            val updated = onPendingInputs(state, event.inputs, event.backgroundTasks)
+            val nextEvId = advanceEventId(updated.lastSseEventId, event.eventId)
+            if (nextEvId == updated.lastSseEventId) updated else updated.copy(lastSseEventId = nextEvId)
+        }
 
-        is ChatSseEvent.Queue -> if (event.items == state.t3QueuedRuns) {
-            state
-        } else {
-            state.copy(t3QueuedRuns = event.items)
+        is ChatSseEvent.Queue -> {
+            val nextEvId = advanceEventId(state.lastSseEventId, event.eventId)
+            if (event.items == state.t3QueuedRuns && nextEvId == state.lastSseEventId) {
+                state
+            } else {
+                state.copy(t3QueuedRuns = event.items, lastSseEventId = nextEvId)
+            }
         }
 
         is ChatSseEvent.Message -> {
@@ -749,16 +824,18 @@ object ChatReducer {
                 messages = nextMessages,
                 queuedIds = deriveQueuedIds(nextMessages, event.running),
                 unreadCount = if (shouldIncrementUnread) state.unreadCount + 1 else state.unreadCount,
+                lastSseEventId = advanceEventId(state.lastSseEventId, event.eventId),
             )
         }
 
         is ChatSseEvent.Delta -> {
             val nextEngine = event.engine?.let { ChatEngines.normalize(it) } ?: state.engine
+            val nextEvId = advanceEventId(state.lastSseEventId, event.eventId)
             val existingIdx = state.messages.indexOfLast { it.id == event.id }
             val existing = if (existingIdx >= 0) state.messages[existingIdx] else null
             // Never overwrite an already-completed message with a late delta.
             if (existing != null && !existing.isStreaming && existing.status == ChatStatuses.DONE) {
-                state
+                if (nextEvId == state.lastSseEventId) state else state.copy(lastSseEventId = nextEvId)
             } else {
                 val createdAt = when {
                     existing != null && existing.createdAt > 0.0 -> existing.createdAt
@@ -787,7 +864,8 @@ object ChatReducer {
                 )
                 val hasStaleStreaming = state.messages.any { it.isStreaming && it.id != event.id }
                 if (existing != null && !hasStaleStreaming && existing == streamMsg &&
-                    state.engine == nextEngine && state.running == event.running
+                    state.engine == nextEngine && state.running == event.running &&
+                    nextEvId == state.lastSseEventId
                 ) {
                     state
                 } else {
@@ -813,6 +891,7 @@ object ChatReducer {
                         engine = nextEngine,
                         running = event.running,
                         messages = nextMessages,
+                        lastSseEventId = nextEvId,
                     )
                 }
             }
@@ -830,12 +909,17 @@ object ChatReducer {
                 null
             },
             queuedIds = if (event.running) state.queuedIds else emptySet(),
+            lastSseEventId = advanceEventId(state.lastSseEventId, event.eventId),
         )
 
-        is ChatSseEvent.MessageDeleted -> onMessageDeleted(
-            state = state,
-            deletedId = event.id,
-        )
+        is ChatSseEvent.MessageDeleted -> {
+            val updated = onMessageDeleted(
+                state = state,
+                deletedId = event.id,
+            )
+            val nextEvId = advanceEventId(updated.lastSseEventId, event.eventId)
+            if (nextEvId == updated.lastSseEventId) updated else updated.copy(lastSseEventId = nextEvId)
+        }
 
         is ChatSseEvent.State -> {
             val baseMsgs = if (!event.running) stripStaleStreaming(state.messages) else state.messages
@@ -862,6 +946,7 @@ object ChatReducer {
                 activeProgress = nextProgress,
                 messages = reconciled,
                 queuedIds = if (event.running) event.queuedIds.toSet() else emptySet(),
+                lastSseEventId = advanceEventId(state.lastSseEventId, event.eventId),
             )
         }
     }

@@ -294,6 +294,7 @@ data class ChatMessagesResponse(
     @SerialName("after_found") val afterFound: Boolean? = null,
     @SerialName("last_event_id") val lastEventId: Long? = null,
     val ts: Long = 0L,
+    @SerialName("server_id") val serverId: String? = null,
 )
 
 @Serializable
@@ -386,6 +387,7 @@ sealed interface ChatSseEvent {
         val queuedRuns: List<QueuedRunItem>? = null,
         /** `null` when the server predates remote browser handoffs (keep current state). */
         val browserHandoffs: List<BrowserHandoffSession>? = null,
+        val serverId: String? = null,
     ) : ChatSseEvent
 
     /** `browser_handoff`: live remote browser handoff created/updated/completed/cancelled/expired. */
@@ -402,12 +404,14 @@ sealed interface ChatSseEvent {
         val inputs: List<PendingUserRequest>,
         val backgroundTasks: List<ChatBackgroundTask>,
         val ts: Long,
+        val eventId: Long? = null,
     ) : ChatSseEvent
 
     /** `queue`: queued T3 runs changed (pushed over Chat SSE). */
     data class Queue(
         val items: List<QueuedRunItem>,
         val ts: Long,
+        val eventId: Long? = null,
     ) : ChatSseEvent
 
     data class Message(
@@ -419,6 +423,7 @@ sealed interface ChatSseEvent {
         val steered: Boolean?,
         val removedMessageId: String?,
         val ts: Long,
+        val eventId: Long? = null,
     ) : ChatSseEvent
 
     data class Delta(
@@ -431,17 +436,20 @@ sealed interface ChatSseEvent {
         val running: Boolean,
         val ts: Long,
         val htmlRenders: List<HtmlRenderPayload> = emptyList(),
+        val eventId: Long? = null,
     ) : ChatSseEvent
 
     data class Progress(
         val running: Boolean,
         val progress: ChatProgress?,
         val ts: Long,
+        val eventId: Long? = null,
     ) : ChatSseEvent
 
     data class MessageDeleted(
         val id: String,
         val ts: Long,
+        val eventId: Long? = null,
     ) : ChatSseEvent
 
     data class State(
@@ -453,6 +461,7 @@ sealed interface ChatSseEvent {
         val busyReason: String? = null,
         val busySince: Double? = null,
         val backgroundTasks: List<ChatBackgroundTask> = emptyList(),
+        val eventId: Long? = null,
     ) : ChatSseEvent
 }
 

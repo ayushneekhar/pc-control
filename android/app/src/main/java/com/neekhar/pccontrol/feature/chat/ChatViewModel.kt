@@ -92,6 +92,9 @@ class ChatViewModel(
     private var pendingScrollToBottomOnResume: Boolean = false
 
     private var sseJob: Job? = null
+    private var refreshMessagesJob: Job? = null
+    private var refreshMessagesSeq: Long = 0L
+    private var lastRefreshPreferDelta: Boolean = true
     private var pauseGraceJob: Job? = null
     private var pollJob: Job? = null
     private var pendingQueuePollJob: Job? = null
@@ -412,6 +415,15 @@ class ChatViewModel(
 
     // ---------------------------------------------------------------- SSE & fallback polling
 
+    /** Immediately cancels SSE backoff and re-establishes the live stream + reconciles state. */
+    fun reconnectNow() {
+        startSseStream()
+        val hasAuthoritativeMessages = ChatLogic.latestAuthoritativeMessageId(_uiState.value.messages) != null
+        refreshMessages(silent = true, preferDelta = hasAuthoritativeMessages)
+        refreshPendingRequestsAndQueue()
+        refreshBrowserHandoffs()
+    }
+
     private fun startSseStream() {
         sseJob?.cancel()
         sseJob = viewModelScope.launch {
@@ -579,12 +591,16 @@ class ChatViewModel(
     // ---------------------------------------------------------------- Messages loading & pagination
 
     fun refreshMessages(silent: Boolean = false, preferDelta: Boolean = false) {
-        viewModelScope.launch {
+        val effectivePreferDelta = preferDelta && !(refreshMessagesJob?.isActive == true && !lastRefreshPreferDelta)
+        lastRefreshPreferDelta = effectivePreferDelta
+        val seq = ++refreshMessagesSeq
+        refreshMessagesJob?.cancel()
+        refreshMessagesJob = viewModelScope.launch {
             if (!silent) {
                 _uiState.update { it.copy(error = null) }
             }
             try {
-                val afterId = if (preferDelta) {
+                val afterId = if (effectivePreferDelta) {
                     ChatLogic.latestAuthoritativeMessageId(_uiState.value.messages)
                 } else {
                     null
@@ -595,6 +611,7 @@ class ChatViewModel(
                     after = afterId,
                     compact = afterId == null,
                 )
+                if (seq != refreshMessagesSeq) return@launch
                 val loaded = ChatReducer.onMessagesLoaded(
                     state = _uiState.value,
                     response = res,
@@ -619,6 +636,7 @@ class ChatViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                if (seq != refreshMessagesSeq) return@launch
                 _uiState.update {
                     it.copy(
                         loadingInitial = false,
@@ -2168,6 +2186,7 @@ class ChatViewModel(
         handoffInputQueue.close()
         pauseGraceJob?.cancel()
         sseJob?.cancel()
+        refreshMessagesJob?.cancel()
         pollJob?.cancel()
         pendingQueuePollJob?.cancel()
         persistJob?.cancel()

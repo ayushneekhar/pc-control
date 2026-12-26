@@ -1241,7 +1241,12 @@ class T3Client:
                 pass
         try:
             while stop_event is None or not stop_event.is_set():
-                raw_line = resp.readline()
+                try:
+                    raw_line = resp.readline()
+                except (TimeoutError, socket.timeout):
+                    # Normal idle read timeout on a quiet SSE stream: return cleanly so the
+                    # watcher reconnects with its saved cursor without treating it as an error.
+                    break
                 if not raw_line:
                     break
                 line = raw_line.decode("utf-8", errors="replace").strip()

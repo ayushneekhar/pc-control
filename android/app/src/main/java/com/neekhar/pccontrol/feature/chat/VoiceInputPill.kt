@@ -112,12 +112,11 @@ fun rememberVoiceInputController(
     }
 
     fun releaseRecognizer() {
-        runCatching {
-            recognizerHolder[0]?.stopListening()
-            recognizerHolder[0]?.cancel()
-            recognizerHolder[0]?.destroy()
-        }
+        val sr = recognizerHolder[0] ?: return
         recognizerHolder[0] = null
+        runCatching { sr.stopListening() }
+        runCatching { sr.cancel() }
+        runCatching { sr.destroy() }
     }
 
     fun beginSession() {
@@ -141,14 +140,17 @@ fun rememberVoiceInputController(
 
         sr.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
+                if (recognizerHolder[0] !== sr) return
                 ctrl.listening = true
             }
 
             override fun onBeginningOfSpeech() {
+                if (recognizerHolder[0] !== sr) return
                 ctrl.listening = true
             }
 
             override fun onRmsChanged(rmsdB: Float) {
+                if (recognizerHolder[0] !== sr) return
                 val scaled = ((rmsdB + 2f) / 12f).coerceIn(0.12f, 1f)
                 ctrl.audioLevel = scaled
             }
@@ -156,10 +158,12 @@ fun rememberVoiceInputController(
             override fun onBufferReceived(buffer: ByteArray?) = Unit
 
             override fun onEndOfSpeech() {
+                if (recognizerHolder[0] !== sr) return
                 ctrl.audioLevel = 0.15f
             }
 
             override fun onError(error: Int) {
+                if (recognizerHolder[0] !== sr) return
                 ctrl.listening = false
                 ctrl.audioLevel = 0.12f
                 releaseRecognizer()
@@ -179,6 +183,7 @@ fun rememberVoiceInputController(
             }
 
             override fun onResults(results: Bundle?) {
+                if (recognizerHolder[0] !== sr) return
                 val top = results
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()
@@ -193,6 +198,7 @@ fun rememberVoiceInputController(
             }
 
             override fun onPartialResults(partialResults: Bundle?) {
+                if (recognizerHolder[0] !== sr) return
                 val partial = partialResults
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()
@@ -257,12 +263,13 @@ fun rememberVoiceInputController(
             },
             finishAction = {
                 val ctrl = controllerHolder[0]
-                runCatching { recognizerHolder[0]?.stopListening() }
+                releaseRecognizer()
                 if (ctrl != null) {
                     if (ctrl.liveTranscript.isNotBlank()) {
                         updateCallback(mergeWithPrefix(ctrl.liveTranscript))
                     }
                     ctrl.listening = false
+                    ctrl.liveTranscript = ""
                     ctrl.audioLevel = 0.12f
                 }
             },

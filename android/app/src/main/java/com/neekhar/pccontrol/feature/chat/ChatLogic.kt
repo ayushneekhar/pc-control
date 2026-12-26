@@ -650,6 +650,8 @@ object ChatLogic {
                 null
             } ?: continue
 
+            val blockEventId = blockId?.toLongOrNull()
+
             when (eventName) {
                 "snapshot" -> {
                     val engine = ChatEngines.normalize((obj["engine"] as? JsonPrimitive)?.contentOrNull)
@@ -665,6 +667,7 @@ object ChatLogic {
                         ?: emptyList()
                     val lastEvId = (obj["last_event_id"] as? JsonPrimitive)?.longOrNull
                     val replayGap = (obj["replay_gap"] as? JsonPrimitive)?.booleanOrNull ?: false
+                    val serverId = (obj["server_id"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
                     val busyKind = (obj["busy_kind"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
                     val busyReason = (obj["busy_reason"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
                     val busySince = normalizeEpochSeconds((obj["busy_since"] as? JsonPrimitive)?.doubleOrNull)
@@ -699,6 +702,7 @@ object ChatLogic {
                             pendingInputs = pendingInputs,
                             queuedRuns = queuedRuns,
                             browserHandoffs = browserHandoffs,
+                            serverId = serverId,
                         )
                     )
                 }
@@ -720,7 +724,7 @@ object ChatLogic {
                             session = session,
                             sessions = sessions,
                             ts = (obj["ts"] as? JsonPrimitive)?.longOrNull ?: 0L,
-                            eventId = blockId?.toLongOrNull(),
+                            eventId = blockEventId,
                         ),
                     )
                 }
@@ -738,6 +742,7 @@ object ChatLogic {
                             inputs = inputs,
                             backgroundTasks = bg,
                             ts = (obj["ts"] as? JsonPrimitive)?.longOrNull ?: 0L,
+                            eventId = blockEventId,
                         ),
                     )
                 }
@@ -750,6 +755,7 @@ object ChatLogic {
                         ChatSseEvent.Queue(
                             items = items,
                             ts = (obj["ts"] as? JsonPrimitive)?.longOrNull ?: 0L,
+                            eventId = blockEventId,
                         ),
                     )
                 }
@@ -788,6 +794,7 @@ object ChatLogic {
                                 running = running,
                                 ts = ts,
                                 htmlRenders = htmlRenders,
+                                eventId = blockEventId,
                             )
                         )
                     }
@@ -823,6 +830,7 @@ object ChatLogic {
                             steered = steered,
                             removedMessageId = removedId,
                             ts = ts,
+                            eventId = blockEventId,
                         )
                     )
                 }
@@ -838,6 +846,7 @@ object ChatLogic {
                             running = running,
                             progress = progress,
                             ts = ts,
+                            eventId = blockEventId,
                         )
                     )
                 }
@@ -846,7 +855,7 @@ object ChatLogic {
                     val id = (obj["id"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
                     if (id.isNotEmpty()) {
                         val ts = (obj["ts"] as? JsonPrimitive)?.longOrNull ?: 0L
-                        events.add(ChatSseEvent.MessageDeleted(id = id, ts = ts))
+                        events.add(ChatSseEvent.MessageDeleted(id = id, ts = ts, eventId = blockEventId))
                     }
                 }
 
@@ -881,6 +890,7 @@ object ChatLogic {
                             busyReason = busyReason,
                             busySince = busySince,
                             backgroundTasks = backgroundTasks,
+                            eventId = blockEventId,
                         )
                     )
                 }

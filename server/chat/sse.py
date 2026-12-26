@@ -27,6 +27,8 @@ class ChatSseMixin:
     def subscribe_with_replay(
         self,
         last_event_id: int | None = None,
+        *,
+        server_id: str | None = None,
     ) -> tuple[
         queue.Queue[tuple[int, str, dict[str, Any]] | None],
         list[tuple[int, str, dict[str, Any]]],
@@ -37,9 +39,13 @@ class ChatSseMixin:
         q: queue.Queue[tuple[int, str, dict[str, Any]] | None] = queue.Queue(maxsize=256)
         replay: list[tuple[int, str, dict[str, Any]]] = []
         replay_gap = False
+        boot_mismatch = bool(server_id and server_id != self._boot_id)
         with self._lock:
             current_seq = self._event_seq
-            if last_event_id is not None and last_event_id >= 0:
+            if boot_mismatch:
+                # Server restarted since the client last connected (even if new seq >= old seq).
+                replay_gap = True
+            elif last_event_id is not None and last_event_id >= 0:
                 if last_event_id > current_seq:
                     # Server restarted with a lower sequence counter.
                     replay_gap = True
@@ -564,8 +570,27 @@ class ChatSseMixin:
     def snapshot_state(self) -> dict[str, Any]:
         cur_engine = self._current_engine()
         state = self._compute_live_busy_state(cur_engine, emit_on_change=False)
+        state["server_id"] = self._boot_id
         state["ts"] = int(self.clock())
         return state
+
+    def emit_state_change(self, engine: str | None = None) -> None:
+        """Broadcast a full, non-destructive `state` SSE frame (preserving queued_ids & busy metadata)."""
+        eng = engine if engine in VALID_ENGINES else self._current_engine()
+        live = self._compute_live_busy_state(eng, emit_on_change=False)
+        self._emit(
+            "state",
+            {
+                "running": bool(live["running"]),
+                "busy_kind": live["busy_kind"],
+                "busy_reason": live["busy_reason"],
+                "busy_since": live["busy_since"],
+                "background_tasks": list(live["background_tasks"]),
+                "engine": eng,
+                "queued_ids": list(live["queued_ids"]),
+                "ts": int(self.clock()),
+            },
+        )
 
     @staticmethod
     def _build_chat_push_extra(

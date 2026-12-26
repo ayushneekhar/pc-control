@@ -985,6 +985,7 @@ class ChatRepository(
         val activeTransportRef = AtomicReference<ApiTransport?>(null)
         val transportSwitched = AtomicBoolean(false)
         val lastEventIdRef = AtomicReference<String?>(null)
+        val serverIdRef = AtomicReference<String?>(null)
 
         val transportWatcher = launch(Dispatchers.IO) {
             apiClient.activeTransport.drop(1).collect { newTransport ->
@@ -1009,6 +1010,9 @@ class ChatRepository(
                     .header("User-Agent", PcApiClient.USER_AGENT)
                 lastEventIdRef.get()?.takeIf { it.isNotBlank() }?.let { lastId ->
                     reqBuilder.header("Last-Event-ID", lastId)
+                    serverIdRef.get()?.takeIf { it.isNotBlank() }?.let { sid ->
+                        reqBuilder.header("X-Chat-Server-ID", sid)
+                    }
                 }
                 for ((k, v) in target.headers) {
                     reqBuilder.header(k, v)
@@ -1046,8 +1050,11 @@ class ChatRepository(
                                 buf.append(parsed.rest)
                                 parsed.lastEventId?.let { lastEventIdRef.set(it) }
                                 for (ev in parsed.events) {
-                                    if (ev is ChatSseEvent.Snapshot && ev.lastEventId != null) {
-                                        lastEventIdRef.set(ev.lastEventId.toString())
+                                    if (ev is ChatSseEvent.Snapshot) {
+                                        if (ev.lastEventId != null) {
+                                            lastEventIdRef.set(ev.lastEventId.toString())
+                                        }
+                                        ev.serverId?.takeIf { it.isNotBlank() }?.let { serverIdRef.set(it) }
                                     }
                                     retryDelayMs = SSE_INITIAL_RETRY_MS
                                     if (!connectedEmitted) {

@@ -13,8 +13,14 @@ from typing import Any, Callable, Iterable
 from .activity import _callback_accepts_kwarg
 from .delivery import T3DeliveryStateStore, T3RunCoordinator
 
+
 class T3RunEventWatcher:
-    """Event-driven MCP `events/stream` subscriber for active T3 chat threads and external watched threads."""
+    """Event-driven MCP `events/stream` subscriber with isolated main-chat and external-watch supervisors.
+
+    Separating persistent main chat thread streams from ephemeral `t3-watch` external streams
+    guarantees that adding/completing watched child threads NEVER tears down main chat SSE
+    streams or discards their `thread.run_settled` replay cursor.
+    """
 
     def __init__(
         self,
@@ -48,14 +54,17 @@ class T3RunEventWatcher:
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._refresh_event = threading.Event()
-        self._active_resps: set[Any] = set()
+        self._ext_refresh_event = threading.Event()
+        self._chat_resps: set[Any] = set()
+        self._ext_resps: set[Any] = set()
         self._watched_keys: tuple[str, ...] = ()
         self._external_watches: dict[str, dict[str, Any]] = (
             delivery_store.get_external_watches() if hasattr(delivery_store, "get_external_watches") else {}
         )
         self._external_keys: tuple[str, ...] = ()
         self._watch_generation = 0
-        self._open_generation = -1
+        self._ext_watch_generation = 0
+        self._ext_open_generation = -1
         self._external_ready_waiters: list[tuple[set[str], threading.Event]] = []
         self._open_settled_tids: set[str] = set()
         self._open_needs_input_tids: set[str] = set()
@@ -66,6 +75,7 @@ class T3RunEventWatcher:
         self._last_event_at: float | None = None
         self._last_reconnect_at: float | None = None
         self._supervisor_thread: threading.Thread | None = None
+        self._ext_supervisor_thread: threading.Thread | None = None
         self._delivery_thread: threading.Thread | None = None
         self._started = False
 
@@ -85,27 +95,33 @@ class T3RunEventWatcher:
                 name="pcapi-t3-events",
                 daemon=True,
             )
+            self._ext_supervisor_thread = threading.Thread(
+                target=self._ext_supervisor_loop,
+                name="pcapi-t3-ext-events",
+                daemon=True,
+            )
             self._delivery_thread.start()
             self._supervisor_thread.start()
+            self._ext_supervisor_thread.start()
 
     def stop(self, timeout: float = 3.0) -> None:
         self._stop_event.set()
         self._refresh_event.set()
+        self._ext_refresh_event.set()
         with self._lock:
             for _, evt in self._external_ready_waiters:
                 evt.set()
             self._external_ready_waiters.clear()
-        self._close_active_responses()
+        self._close_chat_responses()
+        self._close_ext_responses()
         try:
             self._delivery_queue.put_nowait(None)
         except Exception:
             pass
-        sup = self._supervisor_thread
-        dlv = self._delivery_thread
-        if sup is not None and sup.is_alive() and sup is not threading.current_thread():
-            sup.join(timeout=timeout)
-        if dlv is not None and dlv.is_alive() and dlv is not threading.current_thread():
-            dlv.join(timeout=timeout)
+        cur = threading.current_thread()
+        for t in (self._supervisor_thread, self._ext_supervisor_thread, self._delivery_thread):
+            if t is not None and t.is_alive() and t is not cur:
+                t.join(timeout=timeout)
 
     @staticmethod
     def _force_close_resp(resp: Any) -> None:
@@ -125,35 +141,47 @@ class T3RunEventWatcher:
         except Exception:
             pass
 
-    def _close_active_responses(self) -> None:
+    def _close_chat_responses(self) -> None:
         with self._lock:
-            resps = list(self._active_resps)
-            self._active_resps.clear()
+            resps = list(self._chat_resps)
+            self._chat_resps.clear()
+        for resp in resps:
+            self._force_close_resp(resp)
+
+    def _close_ext_responses(self) -> None:
+        with self._lock:
+            resps = list(self._ext_resps)
+            self._ext_resps.clear()
             self._open_settled_tids.clear()
             self._open_needs_input_tids.clear()
         for resp in resps:
             self._force_close_resp(resp)
 
-    def _register_resp(self, resp: Any) -> None:
+    def _register_resp(self, resp: Any, *, is_external: bool = False) -> None:
         should_close = False
         with self._lock:
             if self._stop_event.is_set():
                 should_close = True
+            elif is_external:
+                self._ext_resps.add(resp)
             else:
-                self._active_resps.add(resp)
+                self._chat_resps.add(resp)
         if should_close:
             self._force_close_resp(resp)
 
-    def _unregister_resp(self, resp: Any) -> None:
+    def _unregister_resp(self, resp: Any, *, is_external: bool = False) -> None:
         with self._lock:
-            self._active_resps.discard(resp)
+            if is_external:
+                self._ext_resps.discard(resp)
+            else:
+                self._chat_resps.discard(resp)
 
-    def _mark_stream_open(
+    def _mark_ext_stream_open(
         self,
         event_name: str,
         tids: list[str],
         *,
-        gen: int | None = None,
+        gen: int,
         local_stop: threading.Event | None = None,
     ) -> None:
         if local_stop is not None and local_stop.is_set():
@@ -161,10 +189,10 @@ class T3RunEventWatcher:
         with self._lock:
             if self._stop_event.is_set() or (local_stop is not None and local_stop.is_set()):
                 return
-            if gen is not None and gen != self._watch_generation:
+            if gen != self._ext_watch_generation:
                 return
-            if gen is not None and gen != self._open_generation:
-                self._open_generation = gen
+            if gen != self._ext_open_generation:
+                self._ext_open_generation = gen
                 self._open_settled_tids.clear()
                 self._open_needs_input_tids.clear()
             if event_name == "thread.run_settled":
@@ -179,6 +207,15 @@ class T3RunEventWatcher:
                     remaining.append((req_tids, evt))
             self._external_ready_waiters = remaining
 
+    def _mark_ext_stream_closed(self, event_name: str, tids: list[str], *, gen: int) -> None:
+        with self._lock:
+            if gen != self._ext_watch_generation:
+                return
+            if event_name == "thread.run_settled":
+                self._open_settled_tids.difference_update(tids)
+            elif event_name == "thread.needs_input":
+                self._open_needs_input_tids.difference_update(tids)
+
     def wait_streams_ready(self, thread_ids: Iterable[str], *, timeout: float = 5.0) -> bool:
         """Wait until both `thread.run_settled` and `thread.needs_input` streams cover `thread_ids`."""
         req = {t.strip() for t in thread_ids if isinstance(t, str) and t.strip()}
@@ -187,7 +224,7 @@ class T3RunEventWatcher:
         ready_evt = threading.Event()
         with self._lock:
             if (
-                not self._refresh_event.is_set()
+                not self._ext_refresh_event.is_set()
                 and req.issubset(self._open_settled_tids)
                 and req.issubset(self._open_needs_input_tids)
             ):
@@ -227,7 +264,7 @@ class T3RunEventWatcher:
         ready_evt = threading.Event()
         with self._lock:
             already_open = (
-                not self._refresh_event.is_set()
+                not self._ext_refresh_event.is_set()
                 and req_set.issubset(self._external_watches.keys())
                 and req_set.issubset(self._open_settled_tids)
                 and req_set.issubset(self._open_needs_input_tids)
@@ -237,8 +274,8 @@ class T3RunEventWatcher:
                 ready_evt.set()
             else:
                 self._external_ready_waiters.append((req_set, ready_evt))
-                self._watch_generation += 1
-                self._refresh_event.set()
+                self._ext_watch_generation += 1
+                self._ext_refresh_event.set()
         if hasattr(self.delivery_store, "set_external_watches"):
             self.delivery_store.set_external_watches(cleaned)
         elif hasattr(self.delivery_store, "set_external_watch"):
@@ -297,8 +334,8 @@ class T3RunEventWatcher:
             popped_wid = str(cur.get("_watch_id") or "") or expected_watch_id
             meta = self._external_watches.pop(tid, None)
             if meta is not None:
-                self._watch_generation += 1
-                self._refresh_event.set()
+                self._ext_watch_generation += 1
+                self._ext_refresh_event.set()
         if meta is not None and hasattr(self.delivery_store, "pop_external_watch"):
             if _callback_accepts_kwarg(self.delivery_store.pop_external_watch, "expected_watch_id"):
                 self.delivery_store.pop_external_watch(tid, expected_watch_id=popped_wid)
@@ -320,8 +357,8 @@ class T3RunEventWatcher:
                 if self._external_watches.pop(tid, None) is not None:
                     removed.append(tid)
             if removed:
-                self._watch_generation += 1
-                self._refresh_event.set()
+                self._ext_watch_generation += 1
+                self._ext_refresh_event.set()
         if removed:
             if hasattr(self.delivery_store, "pop_external_watches"):
                 self.delivery_store.pop_external_watches(removed)
@@ -348,13 +385,16 @@ class T3RunEventWatcher:
             return {
                 "started": self._started,
                 "supervisor_alive": bool(self._supervisor_thread and self._supervisor_thread.is_alive()),
+                "ext_supervisor_alive": bool(self._ext_supervisor_thread and self._ext_supervisor_thread.is_alive()),
                 "delivery_alive": bool(self._delivery_thread and self._delivery_thread.is_alive()),
-                "watch_generation": self._watch_generation,
+                "watch_generation": self._watch_generation + self._ext_watch_generation,
+                "chat_watch_generation": self._watch_generation,
+                "ext_watch_generation": self._ext_watch_generation,
                 "watched_chat_threads": len(self._watched_keys),
                 "watched_external_count": len(self._external_watches),
                 "open_settled_count": len(self._open_settled_tids),
                 "open_needs_input_count": len(self._open_needs_input_tids),
-                "active_streams": len(self._active_resps),
+                "active_streams": len(self._chat_resps) + len(self._ext_resps),
                 "pending_deliveries": self._pending_deliveries,
                 "reconnect_count": self._reconnect_count,
                 "event_count": self._event_count,
@@ -387,17 +427,21 @@ class T3RunEventWatcher:
             return self._pending_deliveries > 0
 
     def refresh_threads(self) -> None:
-        """Re-check active T3 thread IDs; only reconnect streams if the watched set changed."""
+        """Re-check active T3 thread IDs; only reconnect chat/external streams whose own set changed."""
         try:
             current = tuple(sorted(self.get_watched_threads().keys()))
         except Exception:
             return
         with self._lock:
-            ext_keys = tuple(sorted(self._external_watches.keys()))
-            if not self._started or (current == self._watched_keys and ext_keys == self._external_keys):
+            if not self._started:
                 return
-            self._watch_generation += 1
-            self._refresh_event.set()
+            if current != self._watched_keys:
+                self._watch_generation += 1
+                self._refresh_event.set()
+            ext_keys = tuple(sorted(self._external_watches.keys()))
+            if ext_keys != self._external_keys:
+                self._ext_watch_generation += 1
+                self._ext_refresh_event.set()
 
     def _enqueue_thread_settled(
         self,
@@ -461,10 +505,11 @@ class T3RunEventWatcher:
         chat_thread_map: dict[str, tuple[str, Any]],
         local_stop: threading.Event,
         *,
-        gen: int | None = None,
+        is_external: bool = False,
+        ext_gen: int = 0,
     ) -> None:
         sorted_tids = sorted(set(thread_ids))
-        use_cursor = event_name == "thread.run_settled" and bool(chat_thread_map)
+        use_cursor = (not is_external) and event_name == "thread.run_settled" and bool(chat_thread_map)
         accepts_on_open = _callback_accepts_kwarg(client.stream_events, "on_open")
         backoff = self.reconnect_base_s
         had_disconnect = False
@@ -475,20 +520,22 @@ class T3RunEventWatcher:
                 cursor = None
             saw_active = False
             saw_terminated = False
+            opened_at = time.monotonic()
             current_resp: list[Any] = []
 
             def _on_open(
                 resp: Any,
                 _resps: list[Any] = current_resp,
                 _local_stop: threading.Event = local_stop,
-                _gen: int | None = gen,
+                _ext_gen: int = ext_gen,
             ) -> None:
                 if self._stop_event.is_set() or _local_stop.is_set():
                     self._force_close_resp(resp)
                     return
                 _resps.append(resp)
-                self._register_resp(resp)
-                self._mark_stream_open(event_name, sorted_tids, gen=_gen, local_stop=_local_stop)
+                self._register_resp(resp, is_external=is_external)
+                if is_external:
+                    self._mark_ext_stream_open(event_name, sorted_tids, gen=_ext_gen, local_stop=_local_stop)
 
             try:
                 stream_kwargs: dict[str, Any] = {
@@ -514,7 +561,8 @@ class T3RunEventWatcher:
                     if method == "notifications/events/active":
                         saw_active = True
                         backoff = self.reconnect_base_s
-                        self._mark_stream_open(event_name, sorted_tids, gen=gen, local_stop=local_stop)
+                        if is_external:
+                            self._mark_ext_stream_open(event_name, sorted_tids, gen=ext_gen, local_stop=local_stop)
                         if had_disconnect:
                             had_disconnect = False
                             with self._lock:
@@ -544,11 +592,12 @@ class T3RunEventWatcher:
                         tid = str(data.get("threadId") or "").strip()
                         rid = str(data.get("runId") or "").strip()
                         outcome = str(data.get("outcome") or data.get("status") or "").strip().lower()
-                        if tid and event_name in ("thread.run_settled", "thread.needs_input"):
-                            ext_meta = self.get_external_watch(tid)
-                            if ext_meta is not None:
-                                self._enqueue_external_event(tid, event_name, data, ext_meta)
-                        if event_name == "thread.run_settled" and tid and rid and tid in chat_thread_map:
+                        if is_external:
+                            if tid and event_name in ("thread.run_settled", "thread.needs_input"):
+                                ext_meta = self.get_external_watch(tid)
+                                if ext_meta is not None:
+                                    self._enqueue_external_event(tid, event_name, data, ext_meta)
+                        elif event_name == "thread.run_settled" and tid and rid and tid in chat_thread_map:
                             engine, adapter = chat_thread_map[tid]
                             should_deliver = self.coordinator.on_run_settled(tid, rid, outcome)
                             if should_deliver:
@@ -598,16 +647,38 @@ class T3RunEventWatcher:
                 continue
             finally:
                 for resp in current_resp:
-                    self._unregister_resp(resp)
+                    self._unregister_resp(resp, is_external=is_external)
+                if is_external:
+                    self._mark_ext_stream_closed(event_name, sorted_tids, gen=ext_gen)
 
             if self._stop_event.is_set() or local_stop.is_set():
                 return
             had_disconnect = True
-            if saw_terminated:
+            elapsed = time.monotonic() - opened_at
+            if saw_terminated or (saw_active and elapsed >= max(1.0, self.stream_timeout_s * 0.5)):
+                # Clean server termination or routine idle read-timeout rollover: reconnect immediately with cursor.
                 backoff = self.reconnect_base_s
                 continue
             local_stop.wait(backoff)
             backoff = min(backoff * 2.0, self.reconnect_max_s)
+
+    def _resolve_ext_client(self) -> Any:
+        try:
+            thread_map = self.get_watched_threads()
+        except Exception:
+            thread_map = {}
+        for _, adapter in thread_map.values():
+            client = getattr(adapter, "client", None)
+            if client is not None and hasattr(client, "stream_events"):
+                return client
+        if self.get_default_client is not None:
+            try:
+                cand = self.get_default_client()
+                if cand is not None and hasattr(cand, "stream_events"):
+                    return cand
+            except Exception:
+                return None
+        return None
 
     def _supervisor_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -629,44 +700,25 @@ class T3RunEventWatcher:
                     self._refresh_event.clear()
                     gen = self._watch_generation
                     self._watched_keys = keys
-                    ext_tids = sorted(self._external_watches.keys())
-                    self._external_keys = tuple(ext_tids)
 
-                if not thread_map and not ext_tids:
+                if not thread_map:
                     if watched_failed:
                         self._refresh_event.wait(timeout=self.reconnect_base_s)
                     else:
                         self._refresh_event.wait()
                     continue
 
-                # Group chat threads by distinct client instance.
+                # Group persistent chat threads by distinct client instance.
                 groups: dict[int, tuple[Any, dict[str, tuple[str, Any]], list[str]]] = {}
-                default_client: Any = None
                 for tid, (eng, adapter) in thread_map.items():
                     client = getattr(adapter, "client", None)
                     if client is None or not hasattr(client, "stream_events"):
                         continue
-                    if default_client is None:
-                        default_client = client
                     cid = id(client)
                     if cid not in groups:
                         groups[cid] = (client, {}, [])
                     groups[cid][1][tid] = (eng, adapter)
                     groups[cid][2].append(tid)
-
-                if ext_tids:
-                    if default_client is None and self.get_default_client is not None:
-                        try:
-                            cand = self.get_default_client()
-                            if cand is not None and hasattr(cand, "stream_events"):
-                                default_client = cand
-                        except Exception:
-                            default_client = None
-                    if default_client is not None:
-                        cid = id(default_client)
-                        if cid not in groups:
-                            groups[cid] = (default_client, {}, [])
-                        groups[cid][2].extend(ext_tids)
 
                 if not groups:
                     if watched_failed:
@@ -677,7 +729,6 @@ class T3RunEventWatcher:
 
                 local_stop = threading.Event()
                 workers: list[threading.Thread] = []
-                needs_input_covered_clients: set[int] = set()
 
                 def _spawn_worker(
                     c: Any,
@@ -691,7 +742,7 @@ class T3RunEventWatcher:
                 ) -> None:
                     def _run(_ev: threading.Event = _stop, _g: int = _gen) -> None:
                         try:
-                            self._stream_group(c, ev_name, tids, smap, _ev, gen=_g)
+                            self._stream_group(c, ev_name, tids, smap, _ev, is_external=False)
                         finally:
                             if not _ev.is_set() and not self._stop_event.is_set():
                                 self._refresh_event.set()
@@ -703,14 +754,10 @@ class T3RunEventWatcher:
                 for idx, (client, sub_map, sub_tids) in enumerate(groups.values()):
                     _spawn_worker(client, "thread.run_settled", sub_tids, sub_map, f"pcapi-t3-settled-{idx}")
                     if getattr(client, "supports_multi_event_streams", False):
-                        needs_input_covered_clients.add(id(client))
                         _spawn_worker(client, "thread.needs_input", sub_tids, sub_map, f"pcapi-t3-needs-input-{idx}")
                         _spawn_worker(client, "thread.input_resolved", sub_tids, sub_map, f"pcapi-t3-input-res-{idx}")
 
-                if ext_tids and default_client is not None and id(default_client) not in needs_input_covered_clients:
-                    _spawn_worker(default_client, "thread.needs_input", ext_tids, {}, "pcapi-t3-needs-input")
-
-                # Block indefinitely until refresh, stop, or any worker exits unexpectedly (0 idle wakeups/day!).
+                # Block indefinitely until chat thread set changes, stop, or any worker exits unexpectedly.
                 while not self._stop_event.is_set() and not self._refresh_event.is_set():
                     with self._lock:
                         if self._watch_generation != gen:
@@ -720,7 +767,7 @@ class T3RunEventWatcher:
                     self._refresh_event.wait()
 
                 local_stop.set()
-                self._close_active_responses()
+                self._close_chat_responses()
                 join_deadline = time.monotonic() + 2.0
                 for wt in workers:
                     rem = max(0.0, join_deadline - time.monotonic())
@@ -728,6 +775,80 @@ class T3RunEventWatcher:
             except Exception as exc:
                 print(
                     f"chat t3 events supervisor error: {type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                self._stop_event.wait(self.reconnect_base_s)
+
+    def _ext_supervisor_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                with self._lock:
+                    self._ext_refresh_event.clear()
+                    ext_gen = self._ext_watch_generation
+                    ext_tids = sorted(self._external_watches.keys())
+                    self._external_keys = tuple(ext_tids)
+
+                if not ext_tids:
+                    self._ext_refresh_event.wait()
+                    continue
+
+                ext_client = self._resolve_ext_client()
+                if ext_client is None:
+                    self._ext_refresh_event.wait(timeout=self.reconnect_base_s)
+                    continue
+
+                local_stop = threading.Event()
+                workers: list[threading.Thread] = []
+
+                def _spawn_ext(
+                    ev_name: str,
+                    wname: str,
+                    _c: Any = ext_client,
+                    _tids: list[str] = ext_tids,
+                    _stop: threading.Event = local_stop,
+                    _gen: int = ext_gen,
+                    _workers: list[threading.Thread] = workers,
+                ) -> None:
+                    def _run(_ev: threading.Event = _stop) -> None:
+                        try:
+                            self._stream_group(
+                                _c,
+                                ev_name,
+                                _tids,
+                                {},
+                                _ev,
+                                is_external=True,
+                                ext_gen=_gen,
+                            )
+                        finally:
+                            if not _ev.is_set() and not self._stop_event.is_set():
+                                self._ext_refresh_event.set()
+
+                    wt = threading.Thread(target=_run, name=wname, daemon=True)
+                    wt.start()
+                    _workers.append(wt)
+
+                _spawn_ext("thread.run_settled", "pcapi-t3-ext-settled")
+                _spawn_ext("thread.needs_input", "pcapi-t3-ext-needs-input")
+
+                while not self._stop_event.is_set() and not self._ext_refresh_event.is_set():
+                    with self._lock:
+                        if self._ext_watch_generation != ext_gen:
+                            break
+                    if not any(w.is_alive() for w in workers):
+                        break
+                    self._ext_refresh_event.wait()
+
+                local_stop.set()
+                self._close_ext_responses()
+                join_deadline = time.monotonic() + 2.0
+                for wt in workers:
+                    rem = max(0.0, join_deadline - time.monotonic())
+                    wt.join(timeout=rem)
+            except Exception as exc:
+                print(
+                    f"chat t3 ext-events supervisor error: {type(exc).__name__}: {exc}",
                     file=sys.stderr,
                     flush=True,
                 )

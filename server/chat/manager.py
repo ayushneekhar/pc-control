@@ -115,6 +115,7 @@ class ChatManager(
         self._stop = False
         self._subscribers: set[queue.Queue[tuple[str, dict[str, Any]] | None]] = set()
         self._seq_subscribers: set[queue.Queue[tuple[int, str, dict[str, Any]] | None]] = set()
+        self._boot_id: str = secrets.token_hex(4)
         self._event_seq: int = 0
         self._event_ring: collections.deque[tuple[int, str, dict[str, Any]]] = collections.deque(
             maxlen=SSE_EVENT_RING_SIZE

@@ -106,6 +106,10 @@ class _MiniWebSocket:
             path = f"{path}?{parts.query}"
         sock = socket.create_connection((host, port), timeout=timeout)
         try:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
             key = base64.b64encode(os.urandom(16)).decode("ascii")
             lines = [
                 f"GET {path} HTTP/1.1",
@@ -257,6 +261,7 @@ class T3NativeClient:
         self._rpc_seq = 0
 
     def _maybe_refresh_base_url(self) -> bool:
+        """Re-read `~/.t3/userdata/server-runtime.json` if T3 Code restarted on a new port."""
         if not self._auto_discover:
             return False
         new_base = _discover_t3_base_url(default="", runtime_file=self._runtime_file).rstrip("/")
@@ -354,7 +359,9 @@ class T3NativeClient:
 
         def _do(token: str) -> dict[str, Any]:
             for attempt in range(2):
-                url = f"{self.base_url}/api/orchestration/threads/{quoted}/bounded"
+                with self._lock:
+                    base = self.base_url
+                url = f"{base}/api/orchestration/threads/{quoted}/bounded"
                 req = urllib.request.Request(
                     url,
                     headers={
@@ -366,8 +373,6 @@ class T3NativeClient:
                 try:
                     with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                         data = json.loads(resp.read())
-                    proj = data.get("projection") if isinstance(data, dict) else None
-                    return proj if isinstance(proj, dict) else {}
                 except urllib.error.HTTPError as exc:
                     if exc.code in (401, 403):
                         raise T3RpcAuthError(f"T3 API auth rejected ({exc.code})", status=exc.code) from None
@@ -376,6 +381,8 @@ class T3NativeClient:
                     if attempt == 0 and isinstance(exc, OSError) and self._maybe_refresh_base_url():
                         continue
                     raise T3RpcError(f"T3 API unreachable: {type(exc).__name__}") from None
+                proj = data.get("projection") if isinstance(data, dict) else None
+                return proj if isinstance(proj, dict) else {}
             return {}
 
         return self._with_auth_retry(_do)
@@ -395,7 +402,9 @@ class T3NativeClient:
                 req_id = str(self._rpc_seq)
             ws: _MiniWebSocket | None = None
             for attempt in range(2):
-                url = f"{self.base_url.replace('http://', 'ws://', 1).replace('https://', 'wss://', 1)}/ws?orchestrationProtocol={ORCHESTRATION_PROTOCOL}"
+                with self._lock:
+                    base = self.base_url
+                url = f"{base.replace('http://', 'ws://', 1).replace('https://', 'wss://', 1)}/ws?orchestrationProtocol={ORCHESTRATION_PROTOCOL}"
                 try:
                     ws = _MiniWebSocket.connect(url, {"Authorization": f"Bearer {token}"}, timeout=wait_s)
                     break

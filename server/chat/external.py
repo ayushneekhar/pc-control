@@ -380,297 +380,330 @@ class ChatExternalMixin:
                 "stream_id_by_key": {},
                 "active_stream_key": None,
                 "last_delta_text": "",
+                "last_raw_delta_text": "",
                 "media_cache": {},
             }
             with self._lock:
                 self._ext_tail_state[engine] = st
 
-        args: dict[str, Any] = {
-            "threadId": thread_id,
-            "view": "activity",
-            "limit": 50,
-            "maxCharsPerItem": 20000,
-        }
-        if st["after_pos"] is not None:
-            args["afterPosition"] = int(st["after_pos"])
-        try:
-            res = client.call_tool("t3_thread_read", args)
-        except Exception:
-            return True
-        if not isinstance(res, dict):
-            return True
-
-        items = res.get("items") if isinstance(res.get("items"), list) else []
-        if st["after_pos"] is None and len(items) > 1 and all(
-            isinstance(it, dict) and isinstance(it.get("position"), int) for it in items
-        ):
-            items = sorted(items, key=lambda it: int(it["position"]))
-
-        has_more = bool(res.get("hasMore"))
-        int_positions = [
-            int(it["position"])
-            for it in items
-            if isinstance(it, dict) and isinstance(it.get("position"), int)
-        ]
-        max_item_pos = max(int_positions) if int_positions else -1
-
         hit_in_progress = False
         cur_after = st["after_pos"]
+        page_cursor = cur_after
         steps_changed = False
         is_pcapi_submitted_run, _ = self.delivery_store.get_submitted_user_id(thread_id, active_run_id)
+        last_res: dict[str, Any] | None = None
 
-        for idx, item in enumerate(items):
-            if not isinstance(item, dict):
-                continue
-            pos = item.get("position")
-            status = str(item.get("status") or "").strip().lower()
-            item_type = str(item.get("type") or "").strip().lower()
-            is_in_progress = status in _T3_IN_PROGRESS_STATUSES
-            has_subsequent = has_more or (
-                (isinstance(pos, int) and max_item_pos > pos)
-                or (pos is None and idx < len(items) - 1)
-            )
-            if item_type == "assistant_message":
-                is_finalized_asst = _is_t3_assistant_message_finalized(
-                    item, has_subsequent_item=has_subsequent
+        for _page in range(5):
+            args: dict[str, Any] = {
+                "threadId": thread_id,
+                "view": "activity",
+                "limit": 50,
+                "maxCharsPerItem": 20000,
+            }
+            if page_cursor is not None:
+                args["afterPosition"] = int(page_cursor)
+            try:
+                res = client.call_tool("t3_thread_read", args)
+            except Exception:
+                return True
+            if not isinstance(res, dict):
+                return True
+            last_res = res
+
+            items = res.get("items") if isinstance(res.get("items"), list) else []
+            if page_cursor is None and len(items) > 1 and all(
+                isinstance(it, dict) and isinstance(it.get("position"), int) for it in items
+            ):
+                items = sorted(items, key=lambda it: int(it["position"]))
+
+            has_more = bool(res.get("hasMore"))
+            int_positions = [
+                int(it["position"])
+                for it in items
+                if isinstance(it, dict) and isinstance(it.get("position"), int)
+            ]
+            max_item_pos = max(int_positions) if int_positions else -1
+            page_max_pos = page_cursor
+
+            for idx, item in enumerate(items):
+                if not isinstance(item, dict):
+                    continue
+                pos = item.get("position")
+                status = str(item.get("status") or "").strip().lower()
+                item_type = str(item.get("type") or "").strip().lower()
+                is_in_progress = status in _T3_IN_PROGRESS_STATUSES
+                has_subsequent = has_more or (
+                    (isinstance(pos, int) and max_item_pos > pos)
+                    or (pos is None and idx < len(items) - 1)
                 )
-                if not is_finalized_asst:
-                    is_in_progress = True
-            else:
-                is_finalized_asst = False
-
-            if is_in_progress:
-                hit_in_progress = True
-            elif not hit_in_progress and isinstance(pos, int) and (cur_after is None or pos > cur_after):
-                cur_after = pos
-
-            item_run_id = item.get("runId")
-            if isinstance(item_run_id, str) and item_run_id and item_run_id != active_run_id:
-                continue
-
-            if self.run_coordinator.is_run_owned(thread_id, active_run_id):
-                return False
-
-            if item_type == "user_message":
-                with self._delivery_lock:
-                    self._ingest_direct_t3_user_item(
-                        engine,
-                        adapter,
-                        thread_id,
-                        item,
-                        require_explicit=is_pcapi_submitted_run,
-                        running=True,
+                if item_type == "assistant_message":
+                    is_finalized_asst = _is_t3_assistant_message_finalized(
+                        item, has_subsequent_item=has_subsequent
                     )
-                continue
+                    if not is_finalized_asst:
+                        is_in_progress = True
+                else:
+                    is_finalized_asst = False
 
-            if item_type == "assistant_message":
-                all_mids = _t3_item_all_message_ids(item)
-                primary_mid = _t3_item_message_id(item)
-                raw_id = item.get("itemId")
-                aid = (
-                    str(raw_id).strip()
-                    if isinstance(raw_id, str) and raw_id.strip()
-                    else (primary_mid or (f"pos:{pos}" if isinstance(pos, int) else "assistant:0"))
-                )
-                if is_finalized_asst:
-                    if any(m in st["seen_finalized_messages"] for m in all_mids):
-                        continue
-                    full_text = (
-                        adapter._read_full_item_text(thread_id, item).strip()
-                        if hasattr(adapter, "_read_full_item_text")
-                        else str(item.get("text") or "").strip()
-                    )
-                    if not full_text:
-                        continue
-                    with self._delivery_lock:
-                        if all_mids and not self.delivery_store.claim_message(thread_id, all_mids):
-                            st["seen_finalized_messages"].update(all_mids)
-                            continue
-                    st["seen_finalized_messages"].update(all_mids)
-                    reuse_id: str | None = None
-                    reuse_ts: float | None = None
-                    with self._lock:
-                        for k in (aid, primary_mid, *all_mids):
-                            if isinstance(k, str) and k in st["stream_id_by_key"]:
-                                reuse_id, reuse_ts = st["stream_id_by_key"][k]
-                                break
-                    drained_steps = list(st["raw_steps"])
-                    drained_renders = [dict(r) for r in st["html_renders"]]
-                    prev_phase = float(st["phase_started_ts"])
-                    st["raw_steps"].clear()
-                    st["step_index_by_id"].clear()
-                    st["html_renders"].clear()
-                    st["html_render_index_by_id"].clear()
-                    next_phase = max(float(self.clock()), prev_phase + 0.001)
-                    st["phase_started_ts"] = next_phase
-                    if st.get("active_stream_key") == aid:
-                        st["active_stream_key"] = None
-                        st["last_delta_text"] = ""
-                    steps_changed = False
+                if is_in_progress:
+                    hit_in_progress = True
+                elif not hit_in_progress and isinstance(pos, int) and (cur_after is None or pos > cur_after):
+                    cur_after = pos
+                if isinstance(pos, int) and (page_max_pos is None or pos > page_max_pos):
+                    page_max_pos = pos
 
-                    bubble_progress = T3ThreadAdapter._build_activity_trace_from_steps(
-                        [
-                            {
-                                **s,
-                                "status": "done" if s.get("status") == "running" else s.get("status", "done"),
-                            }
-                            for s in drained_steps
-                        ]
-                    )
-                    if bubble_progress is not None:
-                        bubble_progress["started"] = prev_phase
-                        bubble_progress["duration_s"] = max(
-                            1, int(round(max(0.0, float(self.clock()) - prev_phase)))
-                        )
-                    fresh_prog = {
-                        "engine": engine,
-                        "started": next_phase,
-                        "steps": [],
-                    }
-                    with self._lock:
-                        cur_s = self._ext_stream.get(engine)
-                        if cur_s is not None and (reuse_id is None or cur_s.get("id") == reuse_id):
-                            self._ext_stream.pop(engine, None)
-                        self._ext_progress[engine] = dict(fresh_prog)
-
-                    self._append_and_push_standalone(
-                        engine=engine,
-                        text=full_text,
-                        progress=bubble_progress,
-                        html_renders=drained_renders or None,
-                        origin="unsolicited",
-                        channel=self._read_last_channel(),
-                        push=True,
-                        msg_id=reuse_id,
-                        created_at=reuse_ts,
-                        running_override=True,
-                        sse_progress=fresh_prog,
-                        include_sse_progress=True,
-                    )
+                item_run_id = item.get("runId")
+                if isinstance(item_run_id, str) and item_run_id and item_run_id != active_run_id:
                     continue
 
-                # Non-finalized external assistant_message: stream delta without prematurely committing!
-                raw_text = str(item.get("text") or "")
-                if raw_text and not any(m in st["seen_finalized_messages"] for m in all_mids):
-                    if st.get("active_stream_key") != aid or st.get("last_delta_text") != raw_text:
-                        pair = st["stream_id_by_key"].get(aid)
-                        if pair is None:
-                            sid = self._new_id()
-                            s_ts = self._monotonic_now()
-                            st["stream_id_by_key"][aid] = (sid, s_ts)
-                        else:
-                            sid, s_ts = pair
-                        display_text, _ = self._prepare_assistant_media(
-                            raw_text, cache=st["media_cache"], streaming=True
+                if self.run_coordinator.is_run_owned(thread_id, active_run_id):
+                    return False
+
+                if item_type == "user_message":
+                    with self._delivery_lock:
+                        self._ingest_direct_t3_user_item(
+                            engine,
+                            adapter,
+                            thread_id,
+                            item,
+                            require_explicit=is_pcapi_submitted_run,
+                            running=True,
                         )
-                        prev_d = st["last_delta_text"] if st.get("active_stream_key") == aid else ""
-                        delta_suffix = (
-                            display_text[len(prev_d):]
-                            if prev_d and display_text.startswith(prev_d)
-                            else None
+                    continue
+
+                if item_type == "assistant_message":
+                    all_mids = _t3_item_all_message_ids(item)
+                    primary_mid = _t3_item_message_id(item)
+                    raw_id = item.get("itemId")
+                    aid = (
+                        str(raw_id).strip()
+                        if isinstance(raw_id, str) and raw_id.strip()
+                        else (primary_mid or (f"pos:{pos}" if isinstance(pos, int) else "assistant:0"))
+                    )
+                    if is_finalized_asst:
+                        if any(m in st["seen_finalized_messages"] for m in all_mids):
+                            continue
+                        full_text = (
+                            adapter._read_full_item_text(thread_id, item).strip()
+                            if hasattr(adapter, "_read_full_item_text")
+                            else str(item.get("text") or "").strip()
                         )
-                        st["active_stream_key"] = aid
-                        st["last_delta_text"] = display_text
-                        renders_snap = [dict(r) for r in st["html_renders"]]
-                        stream_snap: dict[str, Any] = {
-                            "id": sid,
-                            "role": "assistant",
-                            "engine": engine,
-                            "text": display_text,
-                            "created_at": s_ts,
-                            "status": "streaming",
-                        }
-                        if renders_snap:
-                            stream_snap["htmlRenders"] = renders_snap
+                        if not full_text:
+                            continue
+                        with self._delivery_lock:
+                            if all_mids and not self.delivery_store.claim_message(thread_id, all_mids):
+                                st["seen_finalized_messages"].update(all_mids)
+                                continue
+                        st["seen_finalized_messages"].update(all_mids)
+                        reuse_id: str | None = None
+                        reuse_ts: float | None = None
                         with self._lock:
-                            self._ext_stream[engine] = stream_snap
-                        payload_d: dict[str, Any] = {
-                            "id": sid,
+                            for k in (aid, primary_mid, *all_mids):
+                                if isinstance(k, str) and k in st["stream_id_by_key"]:
+                                    reuse_id, reuse_ts = st["stream_id_by_key"][k]
+                                    break
+                        drained_steps = list(st["raw_steps"])
+                        drained_renders = [dict(r) for r in st["html_renders"]]
+                        prev_phase = float(st["phase_started_ts"])
+                        st["raw_steps"].clear()
+                        st["step_index_by_id"].clear()
+                        st["html_renders"].clear()
+                        st["html_render_index_by_id"].clear()
+                        next_phase = max(float(self.clock()), prev_phase + 0.001)
+                        st["phase_started_ts"] = next_phase
+                        if st.get("active_stream_key") == aid:
+                            st["active_stream_key"] = None
+                            st["last_delta_text"] = ""
+                            st["last_raw_delta_text"] = ""
+                        steps_changed = False
+
+                        bubble_progress = T3ThreadAdapter._build_activity_trace_from_steps(
+                            [
+                                {
+                                    **s,
+                                    "status": "done" if s.get("status") == "running" else s.get("status", "done"),
+                                }
+                                for s in drained_steps
+                            ]
+                        )
+                        if bubble_progress is not None:
+                            bubble_progress["started"] = prev_phase
+                            bubble_progress["duration_s"] = max(
+                                1, int(round(max(0.0, float(self.clock()) - prev_phase)))
+                            )
+                        fresh_prog = {
                             "engine": engine,
-                            "text": display_text,
-                            "delta": delta_suffix,
-                            "created_at": s_ts,
-                            "running": True,
-                            "ts": int(self.clock()),
+                            "started": next_phase,
+                            "steps": [],
                         }
-                        if renders_snap:
-                            payload_d["htmlRenders"] = renders_snap
-                        self._emit("delta", payload_d)
-                continue
+                        with self._lock:
+                            cur_s = self._ext_stream.get(engine)
+                            if cur_s is not None and (reuse_id is None or cur_s.get("id") == reuse_id):
+                                self._ext_stream.pop(engine, None)
+                            self._ext_progress[engine] = dict(fresh_prog)
 
-            raw_id = item.get("itemId")
-            step_id = str(raw_id) if isinstance(raw_id, str) and raw_id else (
-                f"pos:{pos}" if isinstance(pos, int) else None
-            )
-            seen_done = st.setdefault("seen_done_items", set())
-            if not is_in_progress and step_id is not None and step_id in seen_done:
-                continue
+                        self._append_and_push_standalone(
+                            engine=engine,
+                            text=full_text,
+                            progress=bubble_progress,
+                            html_renders=drained_renders or None,
+                            origin="unsolicited",
+                            channel=self._read_last_channel(),
+                            push=True,
+                            msg_id=reuse_id,
+                            created_at=reuse_ts,
+                            running_override=True,
+                            sse_progress=fresh_prog,
+                            include_sse_progress=True,
+                        )
+                        continue
 
-            parsed_json: Any = _UNSET_PARSED
-            if item_type not in ("user_message", "checkpoint", "assistant_message", "reasoning", "command_execution", "file_change", "web_search", ""):
-                raw_t = str(item.get("text") or "").strip()
-                if raw_t.startswith("{"):
-                    parsed_json = _parse_json_object_text(raw_t)
+                    # Non-finalized external assistant_message: stream delta without prematurely committing!
+                    raw_text = str(item.get("text") or "")
+                    if raw_text and not any(m in st["seen_finalized_messages"] for m in all_mids):
+                        same_key = st.get("active_stream_key") == aid
+                        if not same_key or st.get("last_raw_delta_text") != raw_text:
+                            st["last_raw_delta_text"] = raw_text
+                            display_text, _ = self._prepare_assistant_media(
+                                raw_text, cache=st["media_cache"], streaming=True
+                            )
+                            prev_d = st["last_delta_text"] if same_key else ""
+                            if same_key and display_text == prev_d:
+                                continue
+                            pair = st["stream_id_by_key"].get(aid)
+                            if pair is None:
+                                sid = self._new_id()
+                                s_ts = self._monotonic_now()
+                                st["stream_id_by_key"][aid] = (sid, s_ts)
+                            else:
+                                sid, s_ts = pair
+                            delta_suffix = (
+                                display_text[len(prev_d):]
+                                if prev_d and display_text.startswith(prev_d)
+                                else None
+                            )
+                            st["active_stream_key"] = aid
+                            st["last_delta_text"] = display_text
+                            renders_snap = [dict(r) for r in st["html_renders"]]
+                            stream_snap: dict[str, Any] = {
+                                "id": sid,
+                                "role": "assistant",
+                                "engine": engine,
+                                "text": display_text,
+                                "created_at": s_ts,
+                                "status": "streaming",
+                            }
+                            if renders_snap:
+                                stream_snap["htmlRenders"] = renders_snap
+                            with self._lock:
+                                self._ext_stream[engine] = stream_snap
+                            payload_d: dict[str, Any] = {
+                                "id": sid,
+                                "engine": engine,
+                                "text": display_text,
+                                "delta": delta_suffix,
+                                "created_at": s_ts,
+                                "running": True,
+                                "ts": int(self.clock()),
+                            }
+                            if renders_snap:
+                                payload_d["htmlRenders"] = renders_snap
+                            self._emit("delta", payload_d)
+                    continue
 
-            render = (
-                extract_html_render_from_activity_item(item, _parsed_text=parsed_json)
-                if parsed_json is not _UNSET_PARSED
-                else extract_html_render_from_activity_item(item)
-            )
-            if render is not None:
-                rrid = render["id"]
-                sig = len(render["html"])
-                if st["seen_html_renders"].get(rrid) != sig:
-                    st["seen_html_renders"][rrid] = sig
-                    if rrid in st["html_render_index_by_id"]:
-                        st["html_renders"][st["html_render_index_by_id"][rrid]] = render
-                    elif len(st["html_renders"]) < MAX_HTML_RENDERS_PER_MSG:
-                        st["html_render_index_by_id"][rrid] = len(st["html_renders"])
-                        st["html_renders"].append(render)
+                raw_id = item.get("itemId")
+                step_id = str(raw_id) if isinstance(raw_id, str) and raw_id else (
+                    f"pos:{pos}" if isinstance(pos, int) else None
+                )
+                seen_done = st.setdefault("seen_done_items", set())
+                if not is_in_progress and step_id is not None and step_id in seen_done:
+                    continue
 
-            parsed_step = (
-                parse_t3_activity_step(item, _parsed_text=parsed_json)
-                if parsed_json is not _UNSET_PARSED
-                else parse_t3_activity_step(item)
-            )
-            if parsed_step is None:
-                if not is_in_progress and step_id is not None:
-                    seen_done.add(step_id)
-                continue
-            dedupe_val = f"{parsed_step['text']}|{parsed_step.get('status')}|{len(str(parsed_step.get('output') or ''))}"
-            if step_id is not None:
-                if st["seen_items"].get(step_id) == dedupe_val:
-                    if not is_in_progress:
+                parsed_json: Any = _UNSET_PARSED
+                if item_type not in ("user_message", "checkpoint", "assistant_message", "reasoning", "command_execution", "file_change", "web_search", ""):
+                    raw_t = str(item.get("text") or "").strip()
+                    if raw_t.startswith("{"):
+                        parsed_json = _parse_json_object_text(raw_t)
+
+                render = (
+                    extract_html_render_from_activity_item(item, _parsed_text=parsed_json)
+                    if parsed_json is not _UNSET_PARSED
+                    else extract_html_render_from_activity_item(item)
+                )
+                if render is not None:
+                    rrid = render["id"]
+                    sig = len(render["html"])
+                    if st["seen_html_renders"].get(rrid) != sig:
+                        st["seen_html_renders"][rrid] = sig
+                        if rrid in st["html_render_index_by_id"]:
+                            st["html_renders"][st["html_render_index_by_id"][rrid]] = render
+                        elif len(st["html_renders"]) < MAX_HTML_RENDERS_PER_MSG:
+                            st["html_render_index_by_id"][rrid] = len(st["html_renders"])
+                            st["html_renders"].append(render)
+
+                parsed_step = (
+                    parse_t3_activity_step(item, _parsed_text=parsed_json)
+                    if parsed_json is not _UNSET_PARSED
+                    else parse_t3_activity_step(item)
+                )
+                if parsed_step is None:
+                    if not is_in_progress and step_id is not None:
                         seen_done.add(step_id)
                     continue
-                st["seen_items"][step_id] = dedupe_val
-            now_epoch = float(self.clock())
-            step_entry: dict[str, Any] = {
-                "t": float(parsed_step.get("startedAt") or now_epoch),
-                "text": parsed_step["text"],
-                "summary": parsed_step["summary"],
-                "kind": parsed_step["kind"],
-                "toolName": parsed_step["toolName"],
-                "category": parsed_step["category"],
-                "startedAt": float(parsed_step.get("startedAt") or now_epoch),
-                "status": parsed_step.get("status") or "done",
-            }
-            if parsed_step.get("command"):
-                step_entry["command"] = parsed_step["command"]
-            if parsed_step.get("output"):
-                step_entry["output"] = parsed_step["output"]
-            if parsed_step.get("elapsedMs") is not None:
-                step_entry["elapsedMs"] = int(parsed_step["elapsedMs"])
-            if step_id and step_id in st["step_index_by_id"]:
-                st["raw_steps"][st["step_index_by_id"][step_id]] = step_entry
-            else:
-                st["raw_steps"].append(step_entry)
-                if step_id:
-                    st["step_index_by_id"][step_id] = len(st["raw_steps"]) - 1
-            if not is_in_progress and step_id is not None:
-                seen_done.add(step_id)
-            steps_changed = True
+                dedupe_val = (
+                    f"{parsed_step['text']}|{parsed_step.get('status')}|"
+                    f"{len(str(parsed_step.get('output') or ''))}|"
+                    f"{len(str(parsed_step.get('fullText') or ''))}"
+                )
+                if step_id is not None:
+                    if st["seen_items"].get(step_id) == dedupe_val:
+                        if not is_in_progress:
+                            seen_done.add(step_id)
+                        continue
+                    st["seen_items"][step_id] = dedupe_val
+                now_epoch = float(self.clock())
+                step_entry: dict[str, Any] = {
+                    "t": float(parsed_step.get("startedAt") or now_epoch),
+                    "text": parsed_step["text"],
+                    "summary": parsed_step["summary"],
+                    "kind": parsed_step["kind"],
+                    "toolName": parsed_step["toolName"],
+                    "category": parsed_step["category"],
+                    "startedAt": float(parsed_step.get("startedAt") or now_epoch),
+                    "status": parsed_step.get("status") or "done",
+                }
+                if parsed_step.get("command"):
+                    step_entry["command"] = parsed_step["command"]
+                if parsed_step.get("output"):
+                    step_entry["output"] = parsed_step["output"]
+                if parsed_step.get("fullText"):
+                    step_entry["fullText"] = parsed_step["fullText"]
+                if parsed_step.get("elapsedMs") is not None:
+                    step_entry["elapsedMs"] = int(parsed_step["elapsedMs"])
+                if step_id and step_id in st["step_index_by_id"]:
+                    st["raw_steps"][st["step_index_by_id"][step_id]] = step_entry
+                else:
+                    st["raw_steps"].append(step_entry)
+                    if step_id:
+                        st["step_index_by_id"][step_id] = len(st["raw_steps"]) - 1
+                if not is_in_progress and step_id is not None:
+                    seen_done.add(step_id)
+                steps_changed = True
 
+            next_pos = res.get("nextPosition")
+            if page_cursor is None or not has_more:
+                break
+            candidates = [page_cursor]
+            if isinstance(page_max_pos, int):
+                candidates.append(page_max_pos)
+            if isinstance(next_pos, int):
+                candidates.append(next_pos)
+            next_cursor = max(candidates)
+            if next_cursor <= page_cursor:
+                break
+            page_cursor = next_cursor
+
+        res = last_res if last_res is not None else {}
         st["after_pos"] = cur_after
 
         if steps_changed:
@@ -1051,15 +1084,24 @@ class ChatExternalMixin:
                 return False
 
             # Keep adapter's last known runId fresh so fast-path sends don't compare against a stale run.
-            last_known_map = getattr(adapter, "_last_known_run_id", None)
-            if isinstance(last_known_map, dict):
-                prev_known = last_known_map.get(tid)
+            if hasattr(adapter, "_get_last_known_run_id") and hasattr(adapter, "_set_last_known_run_id"):
+                prev_known = adapter._get_last_known_run_id(tid)
                 prev_ord = T3ThreadAdapter._run_ordinal(prev_known)
                 cur_ord = T3ThreadAdapter._run_ordinal(rid)
                 if not prev_known or (
                     cur_ord is not None and (prev_ord is None or cur_ord > prev_ord)
                 ):
-                    last_known_map[tid] = rid
+                    adapter._set_last_known_run_id(tid, rid)
+            else:
+                last_known_map = getattr(adapter, "_last_known_run_id", None)
+                if isinstance(last_known_map, dict):
+                    prev_known = last_known_map.get(tid)
+                    prev_ord = T3ThreadAdapter._run_ordinal(prev_known)
+                    cur_ord = T3ThreadAdapter._run_ordinal(rid)
+                    if not prev_known or (
+                        cur_ord is not None and (prev_ord is None or cur_ord > prev_ord)
+                    ):
+                        last_known_map[tid] = rid
 
             all_positions = [
                 int(it["position"]) if isinstance(it.get("position"), int) else None
@@ -1528,7 +1570,15 @@ class ChatExternalMixin:
                         self._in_flight = max(0, self._in_flight - total_purged)
                 still_running = self._in_flight > 0 or bool(self._queue) or self.store.has_pending()
             if total_purged and not still_running:
-                self._emit("state", {"running": False, "engine": self._current_engine(), "ts": int(self.clock())})
+                self._emit(
+                    "state",
+                    {
+                        "running": False,
+                        "engine": self._current_engine(),
+                        "queued_ids": [],
+                        "ts": int(self.clock()),
+                    },
+                )
             return 200, {
                 "ok": True,
                 "results": [
@@ -1585,6 +1635,7 @@ class ChatExternalMixin:
                 {
                     "running": False,
                     "engine": self._current_engine(),
+                    "queued_ids": [],
                     "ts": int(self.clock()),
                 },
             )

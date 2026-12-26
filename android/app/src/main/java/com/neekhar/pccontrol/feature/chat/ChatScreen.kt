@@ -444,7 +444,7 @@ fun ChatScreen(
         if (listItems.isNotEmpty() && !hasInitialScrolled) {
             hasInitialScrolled = true
             scrollToAbsoluteBottom(animated = false)
-        } else if (listItems.isNotEmpty() && isNearBottom && !isManualJumpingToBottom && !state.searchActive) {
+        } else if (listItems.isNotEmpty() && isNearBottom && !isManualJumpingToBottom && !listState.isScrollInProgress && !state.searchActive) {
             scrollToAbsoluteBottom(animated = true)
         }
     }
@@ -463,7 +463,7 @@ fun ChatScreen(
             hasUnreadStreamActivity = false
         }
 
-        if (listItems.isNotEmpty() && isNearBottom && !isManualJumpingToBottom && !state.searchActive) {
+        if (listItems.isNotEmpty() && isNearBottom && !isManualJumpingToBottom && !listState.isScrollInProgress && !state.searchActive) {
             scrollToAbsoluteBottom(animated = streamingTextLen == 0)
         }
     }
@@ -684,10 +684,10 @@ fun ChatScreen(
     val onItemNotify = remember(viewModel) {
         { message: String -> viewModel.notifyCopied(message) }
     }
-    val onItemStreamingRevealGrow = remember(scope, viewModel) {
+    val onItemStreamingRevealGrow = remember(scope, viewModel, listState) {
         {
             val cur = viewModel.uiState.value
-            if (cur.listItems.isNotEmpty() && isNearBottom && !isManualJumpingToBottom && !cur.searchActive) {
+            if (cur.listItems.isNotEmpty() && isNearBottom && !isManualJumpingToBottom && !listState.isScrollInProgress && !cur.searchActive) {
                 scope.launch {
                     scrollToAbsoluteBottom(animated = false)
                 }
@@ -1185,7 +1185,16 @@ fun ChatScreen(
                     )
                 } else {
                     val errMsg = state.error?.takeIf { it.isNotBlank() }
-                    val showOfflinePill = errMsg == null && !state.sseConnected && !state.loadingInitial
+                    val rawOffline = errMsg == null && !state.sseConnected && !state.loadingInitial
+                    var showOfflinePill by remember { mutableStateOf(false) }
+                    LaunchedEffect(rawOffline) {
+                        if (rawOffline) {
+                            delay(1_200L)
+                            showOfflinePill = true
+                        } else {
+                            showOfflinePill = false
+                        }
+                    }
 
                     PcAnimatedVisibility(
                         visible = errMsg != null || showOfflinePill,
@@ -1244,6 +1253,11 @@ fun ChatScreen(
                                     .clip(RoundedCornerShape(999.dp))
                                     .background(colors.surfaceRaised.copy(alpha = 0.92f))
                                     .border(0.5.dp, colors.hairline, RoundedCornerShape(999.dp))
+                                    .pcHoverHighlight()
+                                    .clickable(onClickLabel = "Reconnect now") {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        viewModel.reconnectNow()
+                                    }
                                     .padding(horizontal = 12.dp, vertical = 6.dp),
                             ) {
                                 PcStatusDot(color = colors.warn, size = 6.dp)

@@ -123,11 +123,13 @@ class T3DeliveryStateStore:
             "submitted_runs": {},
         }
 
-    def _prune_threads_locked(self) -> None:
+    def _prune_threads_locked(self, *, keep_thread_id: str | None = None) -> None:
         """Evict oldest inactive historical threads so chat-t3-delivery.json stays bounded."""
         if len(self._threads) <= self.max_threads:
             return
         protected = set(self._external_watches.keys()) | set(self._stream_thread_ids)
+        if keep_thread_id:
+            protected.add(keep_thread_id)
         # Pass 1: evict oldest non-protected threads with no pending submitted_runs.
         for tid in list(self._threads.keys()):
             if len(self._threads) <= self.max_threads:
@@ -151,7 +153,7 @@ class T3DeliveryStateStore:
         if entry is None:
             entry = self._empty_entry()
             self._threads[thread_id] = entry
-            self._prune_threads_locked()
+            self._prune_threads_locked(keep_thread_id=thread_id)
         else:
             self._threads.move_to_end(thread_id)
         return entry
@@ -432,6 +434,16 @@ class T3DeliveryStateStore:
                 return None
             lp = entry["last_position"]
             return int(lp) if isinstance(lp, int) else None
+
+    def last_delivered_run_id(self, thread_id: str) -> str | None:
+        if not thread_id:
+            return None
+        with self._lock:
+            entry = self._threads.get(thread_id)
+            if not entry or not entry["delivered_run_ids"]:
+                return None
+            rid = entry["delivered_run_ids"][-1]
+            return str(rid) if isinstance(rid, str) and rid else None
 
     def record_submitted(
         self,

@@ -131,7 +131,26 @@ class T3ThreadAdapter:
             if continuation_grace_s is not None
             else DEFAULT_CONTINUATION_GRACE_S
         )
+        self._run_id_lock = threading.Lock()
         self._last_known_run_id: dict[str, str] = {}
+
+    def _get_last_known_run_id(self, thread_id: str) -> str | None:
+        with self._run_id_lock:
+            return self._last_known_run_id.get(thread_id)
+
+    def _set_last_known_run_id(self, thread_id: str, run_id: str) -> None:
+        if not thread_id or not run_id:
+            return
+        with self._run_id_lock:
+            self._last_known_run_id[thread_id] = run_id
+            if len(self._last_known_run_id) > 64:
+                oldest = next(iter(self._last_known_run_id))
+                if oldest != thread_id:
+                    self._last_known_run_id.pop(oldest, None)
+
+    def _pop_last_known_run_id(self, thread_id: str) -> None:
+        with self._run_id_lock:
+            self._last_known_run_id.pop(thread_id, None)
 
     def _read_thread_state(self) -> dict[str, Any]:
         if self.thread_file is not None:
@@ -196,9 +215,9 @@ class T3ThreadAdapter:
             }
         )
         self._write_thread_state(new_state)
-        self._last_known_run_id.pop(new_tid_str, None)
+        self._pop_last_known_run_id(new_tid_str)
         if old_tid_str and old_tid_str != new_tid_str:
-            self._last_known_run_id.pop(old_tid_str, None)
+            self._pop_last_known_run_id(old_tid_str)
             if archive_old:
                 def _archive() -> None:
                     try:
@@ -227,7 +246,7 @@ class T3ThreadAdapter:
                 head_thread = head.get("thread") if isinstance(head.get("thread"), dict) else {}
                 prev_rid = head_thread.get("latestRunId")
                 if isinstance(prev_rid, str) and prev_rid.strip():
-                    self._last_known_run_id[tid] = prev_rid.strip()
+                    self._set_last_known_run_id(tid, prev_rid.strip())
                 items = head.get("items") if isinstance(head.get("items"), list) else []
                 pos: int | None = None
                 if items and isinstance(items[0], dict) and isinstance(items[0].get("position"), int):
@@ -823,9 +842,10 @@ class T3ThreadAdapter:
                     seen_done_items.add(item_id)
 
             next_pos = res.get("nextPosition")
-            if not has_more or not isinstance(next_pos, int) or next_pos <= page_cursor:
+            next_cursor = max(page_max_pos, next_pos) if isinstance(next_pos, int) else page_max_pos
+            if not has_more or next_cursor <= page_cursor:
                 break
-            page_cursor = max(page_cursor, page_max_pos)
+            page_cursor = next_cursor
         return return_after
 
     @staticmethod
@@ -1890,7 +1910,9 @@ class T3ThreadAdapter:
                     if cached_pos is not None and not fresh:
                         # Fast path: reuse cached thread position and last known runId to skip a blocking pre-send read.
                         start_pos = int(cached_pos)
-                        prev_latest_run_id = self._last_known_run_id.get(thread_id)
+                        prev_latest_run_id = self._get_last_known_run_id(thread_id)
+                        if not prev_latest_run_id and coordinator is not None:
+                            prev_latest_run_id = coordinator.delivery_store.last_delivered_run_id(thread_id)
                     else:
                         head = self.client.call_tool(
                             "t3_thread_read",
@@ -2413,7 +2435,7 @@ class T3ThreadAdapter:
                 cur_msgs = next_msgs
 
             if cur_run_id and thread_id:
-                self._last_known_run_id[thread_id] = cur_run_id
+                self._set_last_known_run_id(thread_id, cur_run_id)
 
             if on_assistant_message is not None:
                 undelivered = [it for it in pending_bubble_items if not _is_item_already_delivered(it)]

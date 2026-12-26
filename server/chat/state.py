@@ -85,16 +85,40 @@ def chat_token_authorized(headers: Any, token_file: str | None = None) -> bool:
     return bool(cand) and secrets.compare_digest(cand, tok)
 
 
+_ENGINE_FILE_CACHE_LOCK = threading.Lock()
+_ENGINE_FILE_CACHE: dict[str, tuple[tuple[int, int, int], str]] = {}
+
+
 def active_engine(engine_file: str | None = None) -> str:
-    """Read active engine from ~/remote-pc/agent-engine ('claude' or 'gemini', default 'claude')."""
-    path = engine_file if engine_file is not None else AGENT_ENGINE_FILE
+    """Read active engine from ~/remote-pc/agent-engine (stat-cached, default 'claude')."""
+    raw_path = engine_file if engine_file is not None else AGENT_ENGINE_FILE
+    path = os.path.abspath(os.path.expanduser(str(raw_path)))
     try:
-        val = Path(path).read_text(encoding="utf-8").strip().lower()
-        if val in VALID_ENGINES:
-            return val
+        st = os.stat(path)
     except OSError:
-        pass
-    return "claude"
+        with _ENGINE_FILE_CACHE_LOCK:
+            _ENGINE_FILE_CACHE.pop(path, None)
+        return "claude"
+    sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+    with _ENGINE_FILE_CACHE_LOCK:
+        cached = _ENGINE_FILE_CACHE.get(path)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+    try:
+        with open(path, encoding="utf-8") as f:
+            fst = os.fstat(f.fileno())
+            sig = (fst.st_ino, fst.st_mtime_ns, fst.st_size)
+            val = f.read().strip().lower()
+    except OSError:
+        with _ENGINE_FILE_CACHE_LOCK:
+            _ENGINE_FILE_CACHE.pop(path, None)
+        return "claude"
+    resolved = val if val in VALID_ENGINES else "claude"
+    with _ENGINE_FILE_CACHE_LOCK:
+        if len(_ENGINE_FILE_CACHE) >= 32:
+            _ENGINE_FILE_CACHE.clear()
+        _ENGINE_FILE_CACHE[path] = (sig, resolved)
+    return resolved
 
 
 

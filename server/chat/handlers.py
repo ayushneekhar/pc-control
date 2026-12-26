@@ -83,6 +83,7 @@ class ChatHandlersMixin:
             "queued_ids": live["queued_ids"],
             "has_more": has_more,
             "last_event_id": event_seq,
+            "server_id": self._boot_id,
             "ts": int(self.clock()),
         }
         if after_found is not None:
@@ -563,11 +564,9 @@ class ChatHandlersMixin:
                     **({"job_attachments": resolved_jobs} if resolved_jobs else {}),
                 }
             )
-            self._cond.notify()
 
-        self.store.persist_record(user_msg)
-        self._record_last_channel(now, channel=channel)
-        self._pending_poll_wake.set()
+        # Emit the user message BEFORE waking the worker or doing disk I/O so SSE clients
+        # always observe the user bubble before any assistant progress/delta/reply events.
         pub_user = _public_message(user_msg)
         self._emit(
             "message",
@@ -578,6 +577,12 @@ class ChatHandlersMixin:
                 "ts": int(now),
             },
         )
+        with self._lock:
+            self._cond.notify_all()
+
+        self.store.persist_record(user_msg)
+        self._record_last_channel(now, channel=channel)
+        self._pending_poll_wake.set()
 
         return 202, {
             "ok": True,
@@ -1260,13 +1265,40 @@ class ChatHandlersMixin:
                     "wake_enqueued_mono": time.monotonic(),
                 }
             )
+            queued_ids = self._queued_message_ids_locked()
+            cached_busy = self._t3_busy_cache.get(engine)
+            busy_kind = (
+                cached_busy.get("busy_kind")
+                if isinstance(cached_busy, dict) and cached_busy.get("busy")
+                else "running"
+            )
+            busy_reason = (
+                cached_busy.get("reason")
+                if isinstance(cached_busy, dict) and cached_busy.get("busy")
+                else None
+            )
+            busy_since = (
+                cached_busy.get("busy_since")
+                if isinstance(cached_busy, dict) and cached_busy.get("busy")
+                else None
+            )
+            bg_tasks = (
+                list(cached_busy.get("background_tasks") or [])
+                if isinstance(cached_busy, dict) and cached_busy.get("busy")
+                else []
+            )
             self._cond.notify_all()
 
         self._emit(
             "state",
             {
                 "running": True,
+                "busy_kind": busy_kind,
+                "busy_reason": busy_reason,
+                "busy_since": busy_since,
+                "background_tasks": bg_tasks,
                 "engine": engine,
+                "queued_ids": queued_ids,
                 "ts": int(now_ts),
             },
         )

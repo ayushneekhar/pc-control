@@ -1111,10 +1111,15 @@ class Push:
         sig = sa["key"].sign(signing.encode(), padding.PKCS1v15(), hashes.SHA256())
         form = urllib.parse.urlencode({"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
                                        "assertion": signing + "." + b64url(sig)}).encode()
-        req = urllib.request.Request(sa["token_uri"], data=form,
-                                     headers={"Content-Type": "application/x-www-form-urlencoded"})
         try:
-            with urllib.request.urlopen(req, timeout=20) as r: d = json.load(r)
+            _, _, raw = http_pool_mod.request_bytes(
+                "POST",
+                sa["token_uri"],
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                body=form,
+                timeout=20.0,
+            )
+            d = json.loads(raw)
         except urllib.error.HTTPError as e:
             try: err = json.load(e).get("error", "")
             except ValueError: err = ""
@@ -1132,11 +1137,14 @@ class Push:
         body = json.dumps(msg, ensure_ascii=False).encode()
         url = f"{self.api}/v1/projects/{sa['project']}/messages:send"
         for attempt in (0, 1):
-            req = urllib.request.Request(url, data=body, headers={
+            headers = {
                 "Authorization": "Bearer " + self.access_token(force=attempt > 0),
-                "Content-Type": "application/json; charset=utf-8"})
+                "Content-Type": "application/json; charset=utf-8",
+            }
             try:
-                with urllib.request.urlopen(req, timeout=20) as r: json.load(r)
+                _, _, raw = http_pool_mod.request_bytes("POST", url, headers=headers, body=body, timeout=20.0)
+                if raw:
+                    json.loads(raw)
                 return True, None, False
             except urllib.error.HTTPError as e:
                 try: err = json.load(e).get("error", {})
@@ -1264,6 +1272,7 @@ CATEGORIES = [
      True, "progress-download"),
 ]
 CAT_IDS = [c[0] for c in CATEGORIES]
+_CAT_APP_DEFAULTS = {c[0]: c[3] for c in CATEGORIES}
 NON_NOTIFY_CATS = {"live"}  # live progress is woken via live_kick(), not /pc/api/notify
 CHANNELS = ("app", "echo")
 HOOK_SECRET_FILE = os.environ.get("PCAPI_HOOK_SECRET", os.path.join(CONF_DIR, "hook-secret"))
@@ -1435,10 +1444,22 @@ class Notify:
         return 200, self.settings()
 
     def wants(self, cat):
-        """-> {"app": bool, "echo": bool} after master switches."""
-        s = self.settings()
-        row = next(x for x in s["categories"] if x["id"] == cat)
-        return {ch: s["masters"][ch] and row[ch] for ch in CHANNELS}
+        """-> {"app": bool, "echo": bool} after master switches (fast O(1) lock read, no status probes)."""
+        if cat not in _CAT_APP_DEFAULTS:
+            raise StopIteration(cat)
+        d_app = _CAT_APP_DEFAULTS[cat]
+        with self.lock:
+            m = self.s.get("masters") or {}
+            c = self.s.get("categories") or {}
+            cur = c.get(cat) or {}
+            master_app = bool(m.get("app", True))
+            has_master_echo = "echo" in m
+            master_echo = bool(m["echo"]) if has_master_echo else False
+            row_app = bool(cur.get("app", d_app))
+            row_echo = False if cat in NON_NOTIFY_CATS else bool(cur.get("echo", False))
+        if not has_master_echo and row_echo:
+            master_echo = self._echo_configured()
+        return {"app": master_app and row_app, "echo": master_echo and row_echo}
 
     # ---- images (kept so the phone can fetch a big picture over the tailnet)
     def store_image(self, nid, data):
@@ -2819,7 +2840,10 @@ class AgentManager:
         state = self._build_state(engine)
         if CHAT is not None:
             try:
-                CHAT._emit("state", {"running": CHAT.is_running(), "engine": engine, "ts": int(time.time())})
+                if hasattr(CHAT, "emit_state_change"):
+                    CHAT.emit_state_change(engine=engine)
+                else:
+                    CHAT._emit("state", {"running": CHAT.is_running(), "engine": engine, "ts": int(time.time())})
             except Exception:
                 pass
         EVENT_BUS.publish("agent", "agent", state)
@@ -13455,9 +13479,18 @@ class H(BaseHTTPRequestHandler):
         with open(p, "rb") as f:
             while chunk := f.read(256 * 1024): self.wfile.write(chunk)
 
+    def _enable_sse_nodelay(self):
+        sock = getattr(self, "connection", None)
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
     def sse(self):
         q = HUB.subscribe()
         try:
+            self._enable_sse_nodelay()
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-store")
@@ -13506,6 +13539,7 @@ class H(BaseHTTPRequestHandler):
         qparams = {k: (v[0] if isinstance(v, list) and v else v) for k, v in qs.items()}
         sub_id, q, resolved = EVENT_BUS.subscribe(topics, query_params=qparams)
         try:
+            self._enable_sse_nodelay()
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-store")
@@ -13547,6 +13581,7 @@ class H(BaseHTTPRequestHandler):
         mgr = _gdrive_offload_manager()
         q = mgr.subscribe()
         try:
+            self._enable_sse_nodelay()
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-store")
@@ -13623,12 +13658,21 @@ class H(BaseHTTPRequestHandler):
                 last_event_id = int(raw_last_id)
             except ValueError:
                 last_event_id = None
+        raw_server_id = (
+            self.headers.get("X-Chat-Server-ID")
+            or (qs.get("server_id") or [""])[0]
+            or ""
+        ).strip() or None
         if hasattr(mgr, "subscribe_with_replay"):
-            q, replay, replay_gap, current_seq = mgr.subscribe_with_replay(last_event_id)
+            if raw_server_id is not None and chat_mod._callback_accepts_kwarg(mgr.subscribe_with_replay, "server_id"):
+                q, replay, replay_gap, current_seq = mgr.subscribe_with_replay(last_event_id, server_id=raw_server_id)
+            else:
+                q, replay, replay_gap, current_seq = mgr.subscribe_with_replay(last_event_id)
         else:
             q = mgr.subscribe()
             replay, replay_gap, current_seq = [], False, None
         try:
+            self._enable_sse_nodelay()
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-store")
@@ -13686,6 +13730,7 @@ class H(BaseHTTPRequestHandler):
         hub = _tv_session_hub()
         q = hub.subscribe(session_id=session_id, device_name=device_name)
         try:
+            self._enable_sse_nodelay()
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-store")

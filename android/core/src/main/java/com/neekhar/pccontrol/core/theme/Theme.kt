@@ -14,8 +14,9 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.ReadOnlyComposable
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
@@ -78,8 +79,8 @@ val DarkPcColors = PcColors(
     hairline = Color(0xFF262626),
     meterTrack = Color(0xFF2C2C2C),
     text = Color(0xFFF5F5F5),
-    textDim = Color(0xFFB2B5B4),
-    textFaint = Color(0xFFB2B5B4),
+    textDim = Color(0xFFA8A8A8),
+    textFaint = Color(0xFF707070),
     accent = Color(0xFF3DDC97),
     accentSoft = Color(0x293DDC97), // rgba(61, 220, 151, 0.16)
     onAccent = Color(0xFF000000),
@@ -107,7 +108,7 @@ val LightPcColors = PcColors(
     meterTrack = Color(0xFFE0E0E0),
     text = Color(0xFF111111),
     textDim = Color(0xFF555555),
-    textFaint = Color(0xFF626463),
+    textFaint = Color(0xFF8A8A8A),
     accent = Color(0xFF159A63),
     accentSoft = Color(0x1F159A63), // rgba(21, 154, 99, 0.12)
     onAccent = Color(0xFF000000),
@@ -234,8 +235,8 @@ fun PcControlTheme(
     }
     val view = LocalView.current
     if (!view.isInEditMode) {
-        SideEffect {
-            val window = view.context.findActivity()?.window ?: return@SideEffect
+        LaunchedEffect(view, isDark) {
+            val window = view.context.findActivity()?.window ?: return@LaunchedEffect
             val insetsController = WindowInsetsControllerCompat(window, view)
             insetsController.isAppearanceLightStatusBars = !isDark
             insetsController.isAppearanceLightNavigationBars = !isDark
@@ -243,22 +244,25 @@ fun PcControlTheme(
     }
     val colors = if (isDark) DarkPcColors else LightPcColors
     val type = if (isDark) DarkPcType else LightPcType
-    val rippleConfig = RippleConfiguration(
-        color = colors.text,
-        rippleAlpha = RippleAlpha(
-            draggedAlpha = 0.06f,
-            focusedAlpha = 0.06f,
-            hoveredAlpha = 0.04f,
-            pressedAlpha = 0.07f,
-        ),
-    )
+    val scheme = remember(colors) { colors.toMaterialColorScheme() }
+    val rippleConfig = remember(colors) {
+        RippleConfiguration(
+            color = colors.text,
+            rippleAlpha = RippleAlpha(
+                draggedAlpha = 0.06f,
+                focusedAlpha = 0.06f,
+                hoveredAlpha = 0.04f,
+                pressedAlpha = 0.07f,
+            ),
+        )
+    }
 
     CompositionLocalProvider(
         LocalPcColors provides colors,
         LocalPcType provides type,
     ) {
         MaterialTheme(
-            colorScheme = colors.toMaterialColorScheme(),
+            colorScheme = scheme,
             typography = PcTypography,
         ) {
             CompositionLocalProvider(

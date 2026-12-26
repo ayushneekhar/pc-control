@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.network.PcApiClient
 import com.neekhar.pccontrol.core.storage.LocalCache
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -17,6 +18,7 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -61,11 +63,18 @@ class ExpensesViewModel(
     private val cache: LocalCache,
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(initialState())
+    private val _uiState = MutableStateFlow(ExpensesUiState())
     val uiState: StateFlow<ExpensesUiState> = _uiState.asStateFlow()
     private val _events = Channel<ExpensesEvent>(Channel.BUFFERED)
     val events = _events.receiveAsFlow()
     private var pollJob: Job? = null
+
+    private var refreshJob: Job? = null
+    private var resumed = false
+    private val hydration = viewModelScope.launch {
+        val cached = withContext(Dispatchers.IO) { initialState() }
+        _uiState.update { cached.copy(refreshing = it.refreshing) }
+    }
 
     private fun initialState(): ExpensesUiState {
         val cached = cache.get<PendingExpensesResponse>(CACHE_PENDING)
@@ -80,38 +89,46 @@ class ExpensesViewModel(
     }
 
     fun onResume() {
+        resumed = true
         refresh()
         startPolling()
     }
 
     fun onPause() {
+        resumed = false
         pollJob?.cancel()
         pollJob = null
     }
 
     private fun startPolling() {
+        if (!resumed) return
         pollJob?.cancel()
         pollJob = viewModelScope.launch {
             while (isActive) {
                 delay(if (_uiState.value.sync.running) 3_000L else 30_000L)
-                loadPending(silent = true)
+                if (refreshJob?.isActive != true) loadPending(silent = true)
             }
         }
     }
 
     fun refresh(pull: Boolean = false) {
-        viewModelScope.launch {
+        if (refreshJob?.isActive == true) return
+        refreshJob = viewModelScope.launch {
             if (pull) _uiState.update { it.copy(refreshing = true) }
-            if (_uiState.value.meta == null || pull) loadMeta()
-            loadPending(silent = false)
-            _uiState.update { it.copy(refreshing = false) }
+            try {
+                hydration.join()
+                if (_uiState.value.meta == null || pull) loadMeta()
+                loadPending(silent = false)
+            } finally {
+                _uiState.update { it.copy(refreshing = false) }
+            }
         }
     }
 
     private suspend fun loadMeta() {
         when (val res = api.getJson<ExpensesMetaResponse>("/pc/api/expenses/meta", timeoutMs = 20_000L)) {
             is ApiResult.Success -> {
-                cache.put(CACHE_META, res.data)
+                cache.putAsync(CACHE_META, res.data)
                 _uiState.update { st ->
                     st.copy(
                         meta = res.data,
@@ -126,7 +143,7 @@ class ExpensesViewModel(
     private suspend fun loadPending(silent: Boolean) {
         when (val res = api.getJson<PendingExpensesResponse>("/pc/api/expenses/pending", timeoutMs = 20_000L)) {
             is ApiResult.Success -> {
-                cache.put(CACHE_PENDING, res.data)
+                cache.putAsync(CACHE_PENDING, res.data)
                 _uiState.update { st ->
                     st.copy(
                         expenses = res.data.expenses,

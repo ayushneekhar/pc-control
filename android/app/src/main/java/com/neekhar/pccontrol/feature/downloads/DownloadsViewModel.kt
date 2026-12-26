@@ -15,6 +15,9 @@ import com.neekhar.pccontrol.feature.home.TransferJob
 import com.neekhar.pccontrol.feature.home.activeTransferJobs
 import com.neekhar.pccontrol.feature.home.mergeEnqueuedJobs
 import com.neekhar.pccontrol.feature.home.visibleDownloadDriveJobs
+import java.net.URLEncoder
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -25,9 +28,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.decodeFromString
-import java.net.URLEncoder
-import java.util.concurrent.atomic.AtomicLong
 
 @Immutable
 data class DownloadsUiState(
@@ -46,7 +48,7 @@ data class DownloadsUiState(
     val hasStuckArr: Boolean
         get() = (data?.radarr?.needsAction ?: 0) > 0 || (data?.sonarr?.needsAction ?: 0) > 0
     val visibleDriveJobs: List<TransferJob> get() = visibleDownloadDriveJobs(driveJobs)
-    val activeDriveJobs: List<TransferJob> get() = activeTransferJobs(visibleDriveJobs)
+    val activeDriveJobs: List<TransferJob> get() = activeTransferJobs(driveJobs)
     val activeDriveSpeedBps: Double
         get() = activeDriveJobs.sumOf { if (it.status == "copying" && it.speedBps > 0.0) it.speedBps else 0.0 }
 }
@@ -58,11 +60,23 @@ class DownloadsViewModel(
     private val canSpace: Boolean = true,
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(loadCachedInitialState())
+    private val _uiState = MutableStateFlow(DownloadsUiState(baseUrl = api.baseUrl))
     val uiState: StateFlow<DownloadsUiState> = _uiState.asStateFlow()
 
     private val driveSeq = AtomicLong(0L)
     private var sseJob: Job? = null
+
+    init {
+        viewModelScope.launch {
+            val cached = withContext(Dispatchers.IO) { loadCachedInitialState() }
+            _uiState.update { cur ->
+                cur.copy(
+                    data = cur.data ?: cached.data,
+                    driveJobs = if (driveSeq.get() == 0L) cached.driveJobs else cur.driveJobs,
+                )
+            }
+        }
+    }
 
     private fun loadCachedInitialState(): DownloadsUiState {
         val cachedDownloads = cache.get<DownloadsAllResponse>(CACHE_DOWNLOADS_ALL)
@@ -91,6 +105,7 @@ class DownloadsViewModel(
     }
 
     fun refresh() {
+        if (_uiState.value.isRefreshing) return
         viewModelScope.launch {
             _uiState.update { it.copy(isRefreshing = true, baseUrl = api.baseUrl) }
             try {
@@ -232,28 +247,24 @@ class DownloadsViewModel(
                             _uiState.update { it.copy(error = null) }
                         }
                         is SseMessage.Reconnecting -> {
-                            if (!msg.error.isNullOrBlank()) {
-                                _uiState.update { cur ->
-                                    if (cur.data == null) cur.copy(error = msg.error) else cur
-                                }
-                            }
+                            _uiState.update { it.copy(error = msg.error ?: "Reconnecting to downloads…") }
                         }
                         is SseMessage.Event -> {
                             when (msg.event.event) {
                                 "downloads" -> {
-                                    val payload = runCatching {
-                                        api.json.decodeFromString<DownloadsAllResponse>(msg.event.data)
-                                    }.getOrNull() ?: return@collect
-                                    cache.putAsync(CACHE_DOWNLOADS_ALL, payload)
+                                    val payload = withContext(Dispatchers.Default) {
+                                        runCatching { api.json.decodeFromString<DownloadsAllResponse>(msg.event.data) }.getOrNull()
+                                    } ?: return@collect
                                     _uiState.update { it.copy(data = payload, error = null) }
+                                    cache.putAsync(CACHE_DOWNLOADS_ALL, payload)
                                 }
                                 "space_jobs", "snapshot", "jobs" -> {
-                                    val payload = runCatching {
-                                        api.json.decodeFromString<SpaceJobsSsePayload>(msg.event.data)
-                                    }.getOrNull() ?: return@collect
+                                    val payload = withContext(Dispatchers.Default) {
+                                        runCatching { api.json.decodeFromString<SpaceJobsSsePayload>(msg.event.data) }.getOrNull()
+                                    } ?: return@collect
                                     driveSeq.incrementAndGet()
-                                    cache.putAsync(CACHE_DRIVE_JOBS, payload.jobs)
                                     _uiState.update { it.copy(driveJobs = payload.jobs) }
+                                    cache.putAsync(CACHE_DRIVE_JOBS, payload.jobs)
                                 }
                             }
                         }
@@ -278,9 +289,9 @@ class DownloadsViewModel(
         val seqBefore = driveSeq.get()
         val res = api.getJson<SpaceJobsSsePayload>("/pc/api/space/jobs", timeoutMs = 8_000L)
         if (res is ApiResult.Success) {
-            cache.putAsync(CACHE_DRIVE_JOBS, res.data.jobs)
             if (driveSeq.compareAndSet(seqBefore, seqBefore + 1L)) {
                 _uiState.update { it.copy(driveJobs = res.data.jobs) }
+                cache.putAsync(CACHE_DRIVE_JOBS, res.data.jobs)
             }
         }
     }

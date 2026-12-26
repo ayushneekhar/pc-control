@@ -2,10 +2,10 @@ package com.neekhar.pccontrol.feature.jobs
 
 import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.network.PcApiClient
+import com.neekhar.pccontrol.core.network.SseMessage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.decodeFromString
 import java.io.File
@@ -198,13 +198,13 @@ class JobsRepository(
         }
     }
 
-    /** Emits every `jobs` SSE event payload while collected (shared socket, ref-counted). */
-    fun events(): Flow<JobsSseEvent> =
-        api.sharedSseEventFlow(STREAM_PATH)
-            .filter { it.event == "jobs" }
-            .map { ev ->
-                runCatching { api.json.decodeFromString<JobsSseEvent>(ev.data) }.getOrNull() ?: JobsSseEvent()
-            }
+    /** Only a valid jobs event proves the server is publishing this topic. */
+    fun events(onDisconnect: () -> Unit): Flow<JobsSseEvent> =
+        api.sseStatusFlow(STREAM_PATH, maxRetryMs = 20_000L).mapNotNull { message ->
+            if (message is SseMessage.Reconnecting) onDisconnect()
+            if (message !is SseMessage.Event || message.event.event != "jobs") return@mapNotNull null
+            runCatching { api.json.decodeFromString<JobsSseEvent>(message.event.data) }.getOrNull()
+        }
 }
 
 internal fun safePathSegment(raw: String): String =

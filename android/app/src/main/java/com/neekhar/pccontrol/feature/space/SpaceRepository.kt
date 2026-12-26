@@ -4,12 +4,14 @@ import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.network.PcApiClient
 import com.neekhar.pccontrol.core.network.SseMessage
 import com.neekhar.pccontrol.core.storage.LocalCache
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.mapNotNull
-import kotlinx.serialization.builtins.MapSerializer
-import kotlinx.serialization.builtins.serializer
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.builtins.MapSerializer
+import kotlinx.serialization.builtins.serializer
 
 sealed interface SpaceJobsStreamUpdate {
     data object Connected : SpaceJobsStreamUpdate
@@ -68,6 +70,7 @@ class SpaceRepository(
 
         val mediaType = if (kind == "season" || kind == "tv") "tv" else "movie"
         var resolved: String? = null
+        var lookupFailed = false
 
         if (tmdbId != null && tmdbId > 0) {
             val res = api.getJson<SpacePosterDetailsResponse>(
@@ -76,7 +79,7 @@ class SpaceRepository(
             )
             if (res is ApiResult.Success) {
                 resolved = resolveSpacePosterUrl(poster = res.data.poster)
-            }
+            } else lookupFailed = true
         }
 
         if (resolved == null && title.isNotBlank()) {
@@ -92,7 +95,7 @@ class SpaceRepository(
                     title = title,
                     year = year,
                 )
-            }
+            } else lookupFailed = true
         }
 
         if (resolved != null) {
@@ -101,7 +104,7 @@ class SpaceRepository(
             return key to resolved
         }
 
-        missedPosterKeys.add(key)
+        if (!lookupFailed) missedPosterKeys.add(key)
         return null
     }
 
@@ -112,7 +115,7 @@ class SpaceRepository(
             timeoutMs = GET_SPACE_TIMEOUT_MS,
         )
         if (result is ApiResult.Success) {
-            saveCachedSpace(scope, result.data)
+            withContext(Dispatchers.IO) { saveCachedSpace(scope, result.data) }
         }
         return result
     }
@@ -132,7 +135,7 @@ class SpaceRepository(
             timeoutMs = GET_DRIVE_TIMEOUT_MS,
         )
         if (result is ApiResult.Success) {
-            saveCachedDrive(result.data)
+            withContext(Dispatchers.IO) { saveCachedDrive(result.data) }
         }
         return result
     }
@@ -245,6 +248,7 @@ class SpaceRepository(
         }
     }
 
+    @Synchronized
     private fun saveCachedPosters() {
         val localCache = cache ?: return
         runCatching {

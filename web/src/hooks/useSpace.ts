@@ -42,33 +42,45 @@ export function useSpace(enabled: boolean): SpaceState {
   const [toast, setToast] = useState<string | null>(null);
   const prevActiveCountRef = useRef(0);
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    window.setTimeout(() => {
-      setToast((cur) => (cur === msg ? null : cur));
-    }, 4500);
-  }, []);
+  const requestRef = useRef<AbortController | null>(null);
+  const jobsVersion = useRef(0);
+
+  const showToast = useCallback((msg: string) => setToast(msg), []);
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), 4500);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
 
   const refresh = useCallback(
     async (forceDriveRefresh = false) => {
       if (!enabled) return;
+      requestRef.current?.abort();
+      const request = new AbortController();
+      requestRef.current = request;
+      const { signal } = request;
+      const version = jobsVersion.current;
       setLoading(true);
       setError(null);
-      try {
-        const [sp, dr] = await Promise.all([
-          api.getSpace('all'),
-          api.getSpaceDrive(forceDriveRefresh),
-        ]);
-        setLocalSpace(sp);
-        setDrive(dr);
-        if (Array.isArray(dr.jobs)) {
-          setJobs(dr.jobs);
-        }
-      } catch (err) {
-        setError(err instanceof Error ? err.message : 'Failed to load storage info');
-      } finally {
-        setLoading(false);
-      }
+      // Publish either source as soon as it arrives, retaining the other snapshot on failure.
+      const results = await Promise.allSettled([
+        api.getSpace('all', signal).then((local) => {
+          if (!signal.aborted) setLocalSpace(local);
+        }),
+        api.getSpaceDrive(forceDriveRefresh, signal).then((next) => {
+          if (signal.aborted) return;
+          setDrive(next);
+          if (version === jobsVersion.current && Array.isArray(next.jobs)) setJobs(next.jobs);
+        }),
+      ]);
+      if (signal.aborted) return;
+      const errors = results.flatMap((result, i) =>
+        result.status === 'rejected'
+          ? [`${i === 0 ? 'Local storage' : 'Google Drive'} · ${result.reason?.message || 'Unavailable'}`]
+          : [],
+      );
+      setError(errors.join(' · ') || null);
+      setLoading(false);
     },
     [enabled],
   );
@@ -84,6 +96,7 @@ export function useSpace(enabled: boolean): SpaceState {
         try {
           const parsed = JSON.parse(data) as { jobs?: TransferJob[] };
           if (Array.isArray(parsed.jobs)) {
+            jobsVersion.current++;
             setJobs(parsed.jobs);
             const activeNow = parsed.jobs.filter((j) => isJobActive(j.status)).length;
             if (prevActiveCountRef.current > 0 && activeNow < prevActiveCountRef.current) {
@@ -97,7 +110,11 @@ export function useSpace(enabled: boolean): SpaceState {
         }
       },
     });
-    return disconnect;
+    return () => {
+      requestRef.current?.abort();
+      setLoading(false);
+      disconnect();
+    };
   }, [enabled, refresh]);
 
   const findLocalForItem = useCallback(
@@ -153,6 +170,7 @@ export function useSpace(enabled: boolean): SpaceState {
           return false;
         }
         if (res.jobs?.length) {
+          jobsVersion.current++;
           setJobs((prev) => {
             const byId = new Map(prev.map((j) => [j.id, j]));
             res.jobs.forEach((j) => byId.set(j.id, j));
@@ -185,6 +203,7 @@ export function useSpace(enabled: boolean): SpaceState {
           return false;
         }
         if (res.jobs?.length) {
+          jobsVersion.current++;
           setJobs((prev) => {
             const byId = new Map(prev.map((j) => [j.id, j]));
             res.jobs.forEach((j) => byId.set(j.id, j));

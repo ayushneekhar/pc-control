@@ -17,24 +17,50 @@ import {
   setStoredToken,
   subscribeAuthRequired,
 } from './lib/api';
+import { usePageActivity } from './hooks/usePageActivity';
 import { useProjector } from './hooks/useProjector';
 import { useSpace } from './hooks/useSpace';
+import { clearAuthImageCache } from './components/AuthImage';
 import { AuthGate } from './components/AuthGate';
 import { MiniPlayerBar } from './components/MiniPlayerBar';
-import { ItemDetailModal, type DetailTarget } from './components/ItemDetailModal';
+import type { DetailTarget } from './components/ItemDetailModal';
 import type { WebPlaybackStopSnapshot, WebPlayerTarget } from './components/WebVideoPlayer';
-import { WatchPage } from './pages/WatchPage';
-import { RemotePage } from './pages/RemotePage';
-import { DiscoverPage } from './pages/DiscoverPage';
-import { SpacePage } from './pages/SpacePage';
 import { isJobsPath, jobsUrlForProfile, profileFromLocation } from './lib/jobsRoute';
 import type { WhoAmIResponse } from './types/api';
 
+const WatchPage = lazy(() => import('./pages/WatchPage').then((m) => ({ default: m.WatchPage })));
+const RemotePage = lazy(() => import('./pages/RemotePage').then((m) => ({ default: m.RemotePage })));
+const DiscoverPage = lazy(() => import('./pages/DiscoverPage').then((m) => ({ default: m.DiscoverPage })));
+const SpacePage = lazy(() => import('./pages/SpacePage').then((m) => ({ default: m.SpacePage })));
+const ItemDetailModal = lazy(() => import('./components/ItemDetailModal').then((m) => ({ default: m.ItemDetailModal })));
 const JobsPage = lazy(() => import('./pages/JobsPage'));
 
 const WebVideoPlayer = lazy(() =>
   import('./components/WebVideoPlayer').then((m) => ({ default: m.WebVideoPlayer })),
 );
+
+class LoadBoundary extends React.Component<React.PropsWithChildren<{ onDismiss?: () => void }>, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div className={this.props.onDismiss ? 'toast' : 'banner banner-warn'} role="alert">
+        This view could not load. Check your connection and reload the page.
+        <button type="button" className="btn btn-subtle btn-sm" onClick={() => window.location.reload()}>
+          Reload
+        </button>
+        {this.props.onDismiss && (
+          <button type="button" className="btn btn-subtle btn-sm" onClick={this.props.onDismiss}>Close</button>
+        )}
+      </div>
+    );
+  }
+}
 
 type AppTab = 'watch' | 'remote' | 'discover' | 'space' | 'jobs';
 
@@ -93,7 +119,7 @@ export const App: React.FC = () => {
   const [inviteCode, setInviteCode] = useState<string | null>(() =>
     inviteCodeFromPath(window.location.pathname),
   );
-  const [authState, setAuthState] = useState<'checking' | 'ready' | 'needs_token'>(() =>
+  const [authState, setAuthState] = useState<'checking' | 'ready' | 'needs_token' | 'unreachable'>(() =>
     inviteCodeFromPath(window.location.pathname) || isLoginPath(window.location.pathname)
       ? 'needs_token'
       : 'checking',
@@ -102,24 +128,16 @@ export const App: React.FC = () => {
   const [whoami, setWhoami] = useState<WhoAmIResponse | null>(null);
 
   const [tab, setTab] = useState<AppTab>(() => tabFromPath(window.location.pathname));
-  const [detailTarget, setDetailTarget] = useState<DetailTarget | null>(null);
-  const [playerTarget, setPlayerTarget] = useState<WebPlayerTarget | null>(null);
-  const [latestStopSnapshot, setLatestStopSnapshot] = useState<WebPlaybackStopSnapshot | null>(null);
-  const returnDetailRef = useRef<DetailTarget | null>(null);
-  const [toast, setToast] = useState<string | null>(null);
-
-  const notify = useCallback((msg: string) => {
-    setToast(msg);
-    window.setTimeout(() => {
-      setToast((cur) => (cur === msg ? null : cur));
-    }, 4200);
-  }, []);
-
+  const authRequest = useRef<AbortController | null>(null);
   const checkAuth = useCallback(async () => {
+    authRequest.current?.abort();
+    const request = new AbortController();
+    authRequest.current = request;
     setAuthState('checking');
     setAuthMsg(null);
     try {
-      const me = await api.whoami(true);
+      const me = await api.whoami(true, request.signal);
+      if (request.signal.aborted) return;
       setWhoami(me);
       setAuthState('ready');
       if (isLoginPath(window.location.pathname) || inviteCodeFromPath(window.location.pathname)) {
@@ -128,11 +146,12 @@ export const App: React.FC = () => {
         setTab(me.role === 'member' ? 'jobs' : 'watch');
       }
     } catch (err) {
+      if (request.signal.aborted) return;
       if (err instanceof ApiError && (err.authRequired || err.status === 401 || err.status === 403)) {
         setAuthState('needs_token');
       } else {
-        setAuthMsg(err instanceof Error ? err.message : 'Unable to reach pc-api');
-        setAuthState('needs_token');
+        setAuthMsg(err instanceof Error ? err.message : 'Unable to reach PC Control');
+        setAuthState('unreachable');
       }
     }
   }, []);
@@ -141,15 +160,26 @@ export const App: React.FC = () => {
     if (!inviteCode && !isLoginPath(window.location.pathname)) {
       void checkAuth();
     }
-    return subscribeAuthRequired(() => {
+    const unsubscribe = subscribeAuthRequired(() => {
+      authRequest.current?.abort();
       setAuthMsg('Session expired — please sign in.');
       setAuthState('needs_token');
     });
+    return () => {
+      unsubscribe();
+      authRequest.current?.abort();
+    };
   }, [checkAuth, inviteCode]);
+
+  useEffect(() => {
+    if (authState !== 'unreachable') return;
+    const retry = () => void checkAuth();
+    window.addEventListener('online', retry);
+    return () => window.removeEventListener('online', retry);
+  }, [authState, checkAuth]);
 
   const isAdmin = whoami?.role !== 'member' && (whoami?.capabilities?.admin ?? true);
   const canSpace = Boolean(whoami?.capabilities?.space ?? isAdmin);
-  const navItems = NAV_ITEMS.filter((item) => item.id !== 'space' || canSpace);
 
   // Ensure a member cannot stay on the Space tab (e.g. via deep link)
   useEffect(() => {
@@ -202,9 +232,20 @@ export const App: React.FC = () => {
     setAuthState('needs_token');
   }, []);
 
-  const isReady = authState === 'ready';
-  const projector = useProjector(isReady, tab === 'remote');
-  const space = useSpace(isReady && canSpace);
+  if (authState === 'unreachable') {
+    return (
+      <div className="auth-screen">
+        <section className="card card-pad col" role="alert">
+          <h1 className="page-title">Can’t reach PC Control</h1>
+          <p className="text-dim">{authMsg}</p>
+          <button type="button" className="btn btn-primary" onClick={() => void checkAuth()}>Retry</button>
+          <button type="button" className="btn btn-subtle" onClick={() => setAuthState('needs_token')}>
+            Sign in with another account
+          </button>
+        </section>
+      </div>
+    );
+  }
 
   if (authState === 'checking') {
     return (
@@ -229,12 +270,59 @@ export const App: React.FC = () => {
           }
         }}
         onAuthenticated={() => {
+          // Clearing an invite triggers the auth effect, except on the explicit login route.
           setInviteCode(null);
-          void checkAuth();
+          if (!inviteCode || isLoginPath(window.location.pathname)) void checkAuth();
         }}
       />
     );
   }
+
+  return (
+    <Dashboard
+      tab={tab}
+      whoami={whoami}
+      isAdmin={isAdmin}
+      canSpace={canSpace}
+      navigateTab={navigateTab}
+      handleSignOut={handleSignOut}
+      onSignIn={() => setAuthState('needs_token')}
+    />
+  );
+};
+
+// Unmount the live sessions, storage snapshots and playback targets together on sign-out.
+function Dashboard({ tab, whoami, isAdmin, canSpace, navigateTab, handleSignOut, onSignIn }: {
+  tab: AppTab;
+  whoami: WhoAmIResponse | null;
+  isAdmin: boolean;
+  canSpace: boolean;
+  navigateTab: (tab: AppTab) => void;
+  handleSignOut: () => Promise<void>;
+  onSignIn: () => void;
+}) {
+  useEffect(() => clearAuthImageCache, []);
+  const navItems = NAV_ITEMS.filter((item) => item.id !== 'space' || canSpace);
+  const [detailTarget, setDetailTarget] = useState<DetailTarget | null>(null);
+  const [playerTarget, setPlayerTarget] = useState<WebPlayerTarget | null>(null);
+  const [latestStopSnapshot, setLatestStopSnapshot] = useState<WebPlaybackStopSnapshot | null>(null);
+  const returnDetailRef = useRef<DetailTarget | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const notify = useCallback((msg: string) => {
+    setToast(msg);
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), 4200);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  const pageActive = usePageActivity();
+  const projector = useProjector(pageActive, tab === 'remote');
+  const needsSpace = tab === 'space' || tab === 'watch' || detailTarget !== null;
+  const space = useSpace(canSpace && pageActive && needsSpace);
 
   const showMiniBar =
     tab !== 'remote' &&
@@ -266,6 +354,7 @@ export const App: React.FC = () => {
               <button
                 key={item.id}
                 type="button"
+                aria-current={active ? 'page' : undefined}
                 className={`sidebar-item ${active ? 'active' : ''}`}
                 onClick={() => navigateTab(item.id)}
               >
@@ -299,7 +388,7 @@ export const App: React.FC = () => {
               type="button"
               className="sidebar-item"
               style={{ height: 36, fontSize: 13 }}
-              onClick={() => setAuthState('needs_token')}
+              onClick={onSignIn}
             >
               <KeyRound size={16} />
               <span>Sign in / Token</span>
@@ -334,46 +423,42 @@ export const App: React.FC = () => {
             </button>
           </div>
         )}
-        {tab === 'watch' && (
-          <WatchPage
-            projector={projector}
-            space={space}
-            onOpenDetail={setDetailTarget}
-            onPlayHere={setPlayerTarget}
-            onNotify={notify}
-          />
+        {!pageActive && !document.hidden && (
+          <div className="banner banner-warn" role="status">Offline. Live updates will resume when you reconnect.</div>
         )}
-        {tab === 'remote' && (
-          <RemotePage
-            projector={projector}
-            onOpenDetail={setDetailTarget}
-            onNotify={notify}
-          />
-        )}
-        {tab === 'discover' && (
-          <DiscoverPage
-            onOpenDetail={setDetailTarget}
-            onNotify={notify}
-          />
-        )}
-        {tab === 'space' && canSpace && (
-          <SpacePage
-            space={space}
-            onOpenDetail={setDetailTarget}
-          />
-        )}
-        {tab === 'jobs' && (
-          <Suspense
-            fallback={
-              <div className="row text-dim" style={{ padding: 24 }}>
-                <span className="spinner" />
-                <span>Loading Jobs…</span>
-              </div>
-            }
-          >
-            <JobsPage onNotify={notify} whoami={whoami} />
+        <LoadBoundary key={tab}>
+          <Suspense fallback={<div className="row text-dim" role="status"><span className="spinner" />Loading…</div>}>
+            {tab === 'watch' && (
+              <WatchPage
+                projector={projector}
+                space={space}
+                onOpenDetail={setDetailTarget}
+                onPlayHere={setPlayerTarget}
+                onNotify={notify}
+              />
+            )}
+            {tab === 'remote' && (
+              <RemotePage
+                projector={projector}
+                onOpenDetail={setDetailTarget}
+                onNotify={notify}
+              />
+            )}
+            {tab === 'discover' && (
+              <DiscoverPage
+                onOpenDetail={setDetailTarget}
+                onNotify={notify}
+              />
+            )}
+            {tab === 'space' && canSpace && (
+              <SpacePage
+                space={space}
+                onOpenDetail={setDetailTarget}
+              />
+            )}
+            {tab === 'jobs' && <JobsPage onNotify={notify} whoami={whoami} />}
           </Suspense>
-        )}
+        </LoadBoundary>
       </main>
 
       {/* Persistent Projector Mini-Player Bar */}
@@ -393,6 +478,7 @@ export const App: React.FC = () => {
             <button
               key={item.id}
               type="button"
+              aria-current={active ? 'page' : undefined}
               className={`bottom-nav-item ${active ? 'active' : ''}`}
               onClick={() => navigateTab(item.id)}
             >
@@ -407,68 +493,78 @@ export const App: React.FC = () => {
 
       {/* Item Detail Modal */}
       {detailTarget && (
-        <ItemDetailModal
-          target={detailTarget}
-          projector={projector}
-          space={space}
-          canSpace={canSpace}
-          latestStopSnapshot={latestStopSnapshot}
-          onClose={() => {
-            setDetailTarget(null);
-            setLatestStopSnapshot(null);
-          }}
-          onNavigateItem={(next) => {
-            setLatestStopSnapshot(null);
-            setDetailTarget(next);
-          }}
-          onPlayHere={(pt) => {
-            returnDetailRef.current = detailTarget;
-            setDetailTarget(null);
-            setPlayerTarget(pt);
-          }}
-          onNotify={notify}
-        />
+        <LoadBoundary onDismiss={() => setDetailTarget(null)}>
+          <Suspense fallback={<div className="toast" role="status">Loading details…</div>}>
+            <ItemDetailModal
+              target={detailTarget}
+              projector={projector}
+              space={space}
+              canSpace={canSpace}
+              latestStopSnapshot={latestStopSnapshot}
+              onClose={() => {
+                setDetailTarget(null);
+                setLatestStopSnapshot(null);
+              }}
+              onNavigateItem={(next) => {
+                setLatestStopSnapshot(null);
+                setDetailTarget(next);
+              }}
+              onPlayHere={(pt) => {
+                returnDetailRef.current = detailTarget;
+                setDetailTarget(null);
+                setPlayerTarget(pt);
+              }}
+              onNotify={notify}
+            />
+          </Suspense>
+        </LoadBoundary>
       )}
 
       {/* Full-Screen Built-In Web Video Player (lazy-loaded with hls.js) */}
       {playerTarget && (
-        <Suspense
-          fallback={
-            <div className="player-overlay" style={{ alignItems: 'center', justifyContent: 'center' }}>
-              <div className="row text-dim">
-                <span className="spinner" />
-                <span>Loading player…</span>
+        <LoadBoundary onDismiss={() => {
+          setPlayerTarget(null);
+          setDetailTarget(returnDetailRef.current);
+          returnDetailRef.current = null;
+        }}>
+          <Suspense
+            fallback={
+              <div className="player-overlay" style={{ alignItems: 'center', justifyContent: 'center' }}>
+                <div className="row text-dim">
+                  <span className="spinner" />
+                  <span>Loading player…</span>
+                </div>
               </div>
-            </div>
-          }
-        >
-          <WebVideoPlayer
-            target={playerTarget}
-            projectorName={projector.projectorName}
-            onClose={(stopSnapshot) => {
-              setPlayerTarget(null);
-              if (stopSnapshot) {
-                setLatestStopSnapshot(stopSnapshot);
-              }
-              const returnDetail = returnDetailRef.current;
-              returnDetailRef.current = null;
-              if (returnDetail) {
-                setDetailTarget(returnDetail);
-              }
-            }}
-            onPlayNext={(next) => setPlayerTarget(next)}
-            onHandoffToProjector={async (req) => {
-              await projector.playOnProjector({
-                jellyfinItemId: req.jellyfinItemId,
-                mediaType: req.mediaType,
-                title: req.title,
-                startPositionTicks: req.startPositionTicks,
-                syncPlayGroupId: req.syncPlayGroupId,
-              });
-              notify(`Handed off ${req.title} to ${projector.projectorName}`);
-            }}
-          />
-        </Suspense>
+            }
+          >
+            <WebVideoPlayer
+              target={playerTarget}
+              projectorName={projector.projectorName}
+              onClose={(stopSnapshot) => {
+                setPlayerTarget(null);
+                if (stopSnapshot) {
+                  setLatestStopSnapshot(stopSnapshot);
+                }
+                const returnDetail = returnDetailRef.current;
+                returnDetailRef.current = null;
+                if (returnDetail) {
+                  setDetailTarget(returnDetail);
+                }
+              }}
+              onPlayNext={(next) => setPlayerTarget(next)}
+              onHandoffToProjector={async (req) => {
+                await projector.playOnProjector({
+                  jellyfinItemId: req.jellyfinItemId,
+                  mediaType: req.mediaType,
+                  title: req.title,
+                  startPositionTicks: req.startPositionTicks,
+                  syncPlayGroupId: req.syncPlayGroupId,
+                });
+                notify(`Handed off ${req.title} to ${projector.projectorName}`);
+              }}
+            />
+          </Suspense>
+        </LoadBoundary>
       )}
 
       {/* Toast Notification */}
@@ -492,6 +588,6 @@ export const App: React.FC = () => {
       )}
     </div>
   );
-};
+}
 
 export default App;

@@ -184,10 +184,11 @@ class SpaceViewModel(
     val uiState: StateFlow<SpaceUiState> = _uiState.asStateFlow()
 
     private var sseJob: Job? = null
+    private var streamRequested = false
     private var fallbackPollJob: Job? = null
     private var loadAllJob: Job? = null
     private val posterSemaphore = Semaphore(permits = 4)
-    private val attemptedPosterKeys = ConcurrentHashMap.newKeySet<String>()
+    private val inFlightPosterKeys = ConcurrentHashMap.newKeySet<String>()
     private var jobsSeq: Long = 0L
     private var prevJobStatuses: Map<String, String> = emptyMap()
 
@@ -200,14 +201,14 @@ class SpaceViewModel(
                     repository.getCachedPosters(),
                 )
             }
-            if (prevJobStatuses.isEmpty() && cachedDrive != null) {
+            if (jobsSeq == 0L && cachedDrive != null) {
                 prevJobStatuses = cachedDrive.jobs.associate { it.id to it.status }
             }
             _uiState.update { cur ->
                 cur.copy(
                     localData = cur.localData ?: cachedLocal,
                     driveData = cur.driveData ?: cachedDrive,
-                    jobs = cur.jobs.ifEmpty { cachedDrive?.jobs.orEmpty() },
+                    jobs = if (jobsSeq == 0L) cachedDrive?.jobs.orEmpty() else cur.jobs,
                     posterUrls = if (cur.posterUrls.isEmpty()) cachedPosters else (cachedPosters + cur.posterUrls),
                 )
             }
@@ -218,13 +219,13 @@ class SpaceViewModel(
     }
 
     fun onScreenResume() {
-        _uiState.value.localData?.candidates?.let { resolveMissingCandidatePosters(it) }
-        _uiState.value.driveData?.items?.let { resolveMissingDrivePosters(it) }
+        reconcileFallbackPolling()
         if (loadAllJob?.isActive == true || _uiState.value.isRefreshing) return
         loadAll(forceDrive = false)
     }
 
     fun startStream() {
+        streamRequested = true
         if (sseJob?.isActive == true) return
         sseJob = viewModelScope.launch {
             repository.streamSpaceJobs()
@@ -257,6 +258,7 @@ class SpaceViewModel(
     }
 
     fun stopStream() {
+        streamRequested = false
         sseJob?.cancel()
         sseJob = null
         cancelFallbackPolling()
@@ -270,7 +272,7 @@ class SpaceViewModel(
 
     private fun reconcileFallbackPolling() {
         val state = _uiState.value
-        if (state.sseConnected || state.activeJobs.isEmpty()) {
+        if (!streamRequested || state.sseConnected || state.activeJobs.isEmpty()) {
             cancelFallbackPolling()
             return
         }
@@ -280,7 +282,7 @@ class SpaceViewModel(
                 delay(FALLBACK_POLL_MS)
                 val cur = _uiState.value
                 if (cur.sseConnected || cur.activeJobs.isEmpty()) break
-                loadDrive(forceRefresh = false)
+                loadDriveSuspend(forceRefresh = false)
             }
         }
     }
@@ -334,7 +336,6 @@ class SpaceViewModel(
                         },
                     )
                 }
-                resolveMissingCandidatePosters(data.candidates)
             }
             is ApiResult.Error -> {
                 _uiState.update { state ->
@@ -377,7 +378,7 @@ class SpaceViewModel(
                         selectedDrivePaths = pruneDisabledSelection(prunedPaths, lockedDrive),
                     )
                 }
-                resolveMissingDrivePosters(data.items)
+                reconcileFallbackPolling()
             }
             is ApiResult.Error -> {
                 _uiState.update { state ->
@@ -607,6 +608,7 @@ class SpaceViewModel(
                                 state.copy(jobs = mergeEnqueuedJobs(state.jobs, listOf(updatedJob)))
                             }
                         }
+                        reconcileFallbackPolling()
                         loadDrive(forceRefresh = false)
                     }
                     is ApiResult.Error -> {
@@ -707,6 +709,7 @@ class SpaceViewModel(
                         ),
                     )
                 }
+                reconcileFallbackPolling()
                 loadDrive(forceRefresh = false)
             }
             is ApiResult.Error -> {
@@ -743,6 +746,7 @@ class SpaceViewModel(
                         ),
                     )
                 }
+                reconcileFallbackPolling()
                 loadDrive(forceRefresh = false)
             }
             is ApiResult.Error -> {
@@ -784,60 +788,19 @@ class SpaceViewModel(
         super.onCleared()
     }
 
-    private fun resolveMissingCandidatePosters(items: List<SpaceCandidate>) {
-        val currentMap = _uiState.value.posterUrls
-        val requests = items
-            .asSequence()
-            .filter { it.resolvedPosterUrl == null && it.posterCacheKey !in currentMap }
-            .distinctBy { it.posterCacheKey }
-            .map { PosterRequest(key = it.posterCacheKey, kind = it.kind, title = it.title, year = it.year, tmdbId = it.tmdbId) }
-            .toList()
-        enqueuePosterLookups(requests)
-    }
-
-    private fun resolveMissingDrivePosters(items: List<DriveItem>) {
-        val currentMap = _uiState.value.posterUrls
-        val requests = items
-            .asSequence()
-            .filter { it.resolvedPosterUrl == null && it.posterCacheKey !in currentMap }
-            .distinctBy { it.posterCacheKey }
-            .map { PosterRequest(key = it.posterCacheKey, kind = it.kind, title = it.title, year = it.year, tmdbId = it.tmdbId) }
-            .toList()
-        enqueuePosterLookups(requests)
-    }
-
-    private fun enqueuePosterLookups(requests: List<PosterRequest>) {
-        for (req in requests) {
-            if (!attemptedPosterKeys.add(req.key)) continue
-            viewModelScope.launch {
-                val resolved = posterSemaphore.withPermit {
-                    repository.resolvePoster(
-                        kind = req.kind,
-                        title = req.title,
-                        year = req.year,
-                        tmdbId = req.tmdbId,
-                    )
-                }
-                if (resolved != null) {
-                    _uiState.update { state ->
-                        if (state.posterUrls[resolved.first] == resolved.second) {
-                            state
-                        } else {
-                            state.copy(posterUrls = state.posterUrls + resolved)
-                        }
-                    }
-                }
-            }
+    // Called by composed rows only. Leaving the viewport cancels queued lookups.
+    suspend fun resolvePoster(kind: String, title: String, year: Int?, tmdbId: Int?) {
+        val key = spacePosterCacheKey(kind, title, year, tmdbId)
+        if (key in _uiState.value.posterUrls || !inFlightPosterKeys.add(key)) return
+        try {
+            val resolved = posterSemaphore.withPermit {
+                withContext(Dispatchers.IO) { repository.resolvePoster(kind, title, year, tmdbId) }
+            } ?: return
+            _uiState.update { state -> state.copy(posterUrls = state.posterUrls + resolved) }
+        } finally {
+            inFlightPosterKeys.remove(key)
         }
     }
-
-    private data class PosterRequest(
-        val key: String,
-        val kind: String,
-        val title: String,
-        val year: Int?,
-        val tmdbId: Int?,
-    )
 
     companion object {
         private const val FALLBACK_POLL_MS = 4_000L

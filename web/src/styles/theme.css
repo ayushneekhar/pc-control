@@ -39,7 +39,8 @@ body,
   min-height: 100%;
   background: var(--bg);
   color: var(--text);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-family: Roboto, system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
   font-weight: 400;
   font-size: 14px;
   line-height: 1.45;
@@ -57,6 +58,7 @@ input,
 select,
 textarea {
   font: inherit;
+  font-variant-numeric: tabular-nums;
   color: inherit;
 }
 
@@ -103,6 +105,7 @@ input[type="range"] {
   left: 0;
   bottom: 0;
   width: var(--sidebar-w);
+  overflow-y: auto;
   background: var(--bg);
   border-right: 1px solid var(--border-subtle);
   display: flex;
@@ -179,6 +182,14 @@ input[type="range"] {
 
 .main-area.has-mini-bar {
   padding-bottom: 120px;
+}
+
+/* Keep both panes usable in a resized desktop or landscape tablet window. */
+@media (min-width: 768px) and (max-width: 1180px) {
+  :root { --sidebar-w: 164px; }
+  .sidebar { padding: 16px 8px; }
+  .sidebar-item { padding: 0 8px; gap: 8px; }
+  .main-area { padding-inline: 18px; }
 }
 
 /* Mobile bottom navigation */
@@ -316,7 +327,6 @@ input[type="range"] {
 
 .card {
   background: var(--surface);
-  border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg);
 }
 
@@ -326,7 +336,6 @@ input[type="range"] {
 
 .list-card {
   background: var(--surface);
-  border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg);
   overflow: hidden;
 }
@@ -349,7 +358,6 @@ input[type="range"] {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   background: var(--surface);
-  border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg);
   overflow: hidden;
 }
@@ -1026,14 +1034,12 @@ input[type="range"] {
   to { opacity: 1; }
 }
 
-/* Legibility scrim: black only, fading into the page canvas at the bottom. */
+/* Keep white controls legible even on bright artwork. */
 .watch-hero-scrim {
   position: absolute;
   inset: 0;
   pointer-events: none;
-  background:
-    linear-gradient(to top, #000000 0%, rgba(0, 0, 0, 0.72) 22%, rgba(0, 0, 0, 0) 58%),
-    linear-gradient(to right, rgba(0, 0, 0, 0.82) 0%, rgba(0, 0, 0, 0.5) 34%, rgba(0, 0, 0, 0) 66%);
+  background: rgba(0, 0, 0, 0.56);
 }
 
 .watch-hero-content {
@@ -1199,11 +1205,6 @@ input[type="range"] {
 @media (max-width: 767px) {
   .watch-hero {
     height: clamp(400px, 60vh, 520px);
-  }
-
-  .watch-hero-scrim {
-    background:
-      linear-gradient(to top, #000000 0%, rgba(0, 0, 0, 0.8) 34%, rgba(0, 0, 0, 0.1) 72%, rgba(0, 0, 0, 0) 100%);
   }
 
   .watch-hero-content {

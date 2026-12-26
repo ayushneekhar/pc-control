@@ -66,9 +66,11 @@ class McpServersViewModel(private val api: PcApiClient) : ViewModel() {
     val uiState: StateFlow<McpServersUiState> = _uiState.asStateFlow()
 
     private var pollJob: Job? = null
+    private var visible = false
 
     /** Load the list; silent when data is already shown (used by Settings for the row subtitle). */
     fun load() {
+        visible = true
         viewModelScope.launch {
             if (_uiState.value.data == null) _uiState.update { it.copy(loading = true) }
             apply(api.getJson<McpServersResponse>("/pc/api/mcp"))
@@ -113,6 +115,7 @@ class McpServersViewModel(private val api: PcApiClient) : ViewModel() {
     fun dismissError() = _uiState.update { it.copy(error = null) }
 
     fun onPause() {
+        visible = false
         pollJob?.cancel()
         pollJob = null
     }
@@ -129,7 +132,7 @@ class McpServersViewModel(private val api: PcApiClient) : ViewModel() {
 
     /** Subscribe to server-pushed `mcp_servers` SSE while background probes are running. */
     private fun pollWhileProbing(data: McpServersResponse) {
-        if (!data.probing) {
+        if (!visible || !data.probing) {
             pollJob?.cancel()
             pollJob = null
             return

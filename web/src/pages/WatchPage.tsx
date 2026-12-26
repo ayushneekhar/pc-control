@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bookmark,
   ChevronLeft,
@@ -79,22 +79,31 @@ export const WatchPage: React.FC<WatchPageProps> = ({
   const [busyTvKey, setBusyTvKey] = useState<string | null>(null);
   const [surpriseBusy, setSurpriseBusy] = useState(false);
 
+  const homeRequest = useRef<AbortController | null>(null);
+  const libraryRequest = useRef<AbortController | null>(null);
+
   const loadHome = useCallback(async (forceRefresh = false) => {
+    homeRequest.current?.abort();
+    const request = new AbortController();
+    homeRequest.current = request;
     setHomeLoading(true);
     setHomeError(null);
     try {
-      const res = await api.getWatchHome(forceRefresh);
+      const res = await api.getWatchHome(forceRefresh, request.signal);
+      if (request.signal.aborted) return;
       setHome(res);
       setHeroIdx(0);
     } catch (err) {
+      if (request.signal.aborted) return;
       setHomeError(err instanceof Error ? err.message : 'Failed to load Watch home');
     } finally {
-      setHomeLoading(false);
+      if (!request.signal.aborted) setHomeLoading(false);
     }
   }, []);
 
   useEffect(() => {
     void loadHome(false);
+    return () => homeRequest.current?.abort();
   }, [loadHome]);
 
   // Debounced instant search
@@ -131,6 +140,9 @@ export const WatchPage: React.FC<WatchPageProps> = ({
   // Load library browse
   const loadLibrary = useCallback(
     async (page = 1, append = false) => {
+      libraryRequest.current?.abort();
+      const request = new AbortController();
+      libraryRequest.current = request;
       setLibLoading(true);
       try {
         const res = await api.getWatchDiscover({
@@ -138,7 +150,8 @@ export const WatchPage: React.FC<WatchPageProps> = ({
           mediaType: libType === 'all' ? null : libType,
           sort: libSort,
           page,
-        });
+        }, request.signal);
+        if (request.signal.aborted) return;
         setLibData((prev) =>
           append && prev
             ? { ...res, items: [...prev.items, ...res.items] }
@@ -146,9 +159,9 @@ export const WatchPage: React.FC<WatchPageProps> = ({
         );
         setLibPage(page);
       } catch (err) {
-        onNotify(err instanceof Error ? err.message : 'Failed to load library');
+        if (!request.signal.aborted) onNotify(err instanceof Error ? err.message : 'Failed to load library');
       } finally {
-        setLibLoading(false);
+        if (!request.signal.aborted) setLibLoading(false);
       }
     },
     [libType, libSort, onNotify],
@@ -157,19 +170,28 @@ export const WatchPage: React.FC<WatchPageProps> = ({
   useEffect(() => {
     if (subView === 'library') {
       void loadLibrary(1, false);
+      return () => libraryRequest.current?.abort();
     }
   }, [subView, loadLibrary]);
 
   // Load My List
   useEffect(() => {
     if (subView !== 'watchlist') return;
+    const request = new AbortController();
     setWatchlistLoading(true);
     void api
-      .getWatchDiscover({ category: 'watchlist' })
-      .then((res) => setWatchlistItems(res.items || []))
-      .catch(() => setWatchlistItems([]))
-      .finally(() => setWatchlistLoading(false));
-  }, [subView]);
+      .getWatchDiscover({ category: 'watchlist' }, request.signal)
+      .then((res) => {
+        if (!request.signal.aborted) setWatchlistItems(res.items || []);
+      })
+      .catch(() => {
+        if (!request.signal.aborted) onNotify('Unable to refresh My List');
+      })
+      .finally(() => {
+        if (!request.signal.aborted) setWatchlistLoading(false);
+      });
+    return () => request.abort();
+  }, [subView, onNotify]);
 
   const heroItems = useMemo(() => {
     if (!home) return [];
@@ -181,15 +203,15 @@ export const WatchPage: React.FC<WatchPageProps> = ({
 
   const heroLocal = useMemo(
     () => (activeHero ? space.findLocalForItem(activeHero.id, activeHero.mediaType) : []),
-    [space, activeHero],
+    [space.findLocalForItem, activeHero],
   );
   const heroDrive = useMemo(
     () => (activeHero ? space.findDriveForItem(activeHero.id, activeHero.mediaType) : []),
-    [space, activeHero],
+    [space.findDriveForItem, activeHero],
   );
   const heroActiveJob = useMemo(
     () => space.findActiveJobForCandidates(heroLocal, heroDrive),
-    [space, heroLocal, heroDrive],
+    [space.findActiveJobForCandidates, heroLocal, heroDrive],
   );
 
   const continueWatching = useMemo(
@@ -597,6 +619,7 @@ export const WatchPage: React.FC<WatchPageProps> = ({
                 <section className="watch-hero" aria-label="Featured title" aria-roledescription="carousel">
                   <div className="watch-hero-media" key={`${activeHero.mediaType}-${activeHero.id}`}>
                     <AuthImage
+                      loading="eager"
                       src={activeHero.backdrop || activeHero.poster}
                       alt=""
                       fallback={<div className="watch-hero-fallback" />}

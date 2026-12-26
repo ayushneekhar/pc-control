@@ -4,6 +4,16 @@ import { authHeaders, getStoredToken } from '../lib/api';
 const blobUrlCache = new Map<string, string>();
 const inFlightCache = new Map<string, Promise<string | null>>();
 
+const pendingImages = new Set<AbortController>();
+
+export function clearAuthImageCache() {
+  for (const request of pendingImages) request.abort();
+  pendingImages.clear();
+  inFlightCache.clear();
+  for (const url of blobUrlCache.values()) URL.revokeObjectURL(url);
+  blobUrlCache.clear();
+}
+
 function needsBearerFetch(url: string): boolean {
   return Boolean(getStoredToken()) && url.startsWith('/pc/api/');
 }
@@ -15,17 +25,21 @@ async function loadAuthenticatedBlob(url: string): Promise<string | null> {
   const inflight = inFlightCache.get(url);
   if (inflight) return inflight;
 
+  const request = new AbortController();
+  pendingImages.add(request);
   const p = (async () => {
     try {
       const res = await fetch(url, {
+        signal: request.signal,
         headers: authHeaders(),
         credentials: 'same-origin',
       });
       if (!res.ok) return null;
       const blob = await res.blob();
+      if (request.signal.aborted) return null;
       const objUrl = URL.createObjectURL(blob);
       // Keep cache bounded
-      if (blobUrlCache.size > 300) {
+      if (blobUrlCache.size >= 300) {
         const firstKey = blobUrlCache.keys().next().value;
         if (firstKey) {
           const old = blobUrlCache.get(firstKey);
@@ -38,7 +52,8 @@ async function loadAuthenticatedBlob(url: string): Promise<string | null> {
     } catch {
       return null;
     } finally {
-      inFlightCache.delete(url);
+      pendingImages.delete(request);
+      if (!request.signal.aborted) inFlightCache.delete(url);
     }
   })();
 
@@ -77,6 +92,7 @@ export const AuthImage: React.FC<AuthImageProps> = ({ src, alt, fallback, ...res
       setResolvedSrc(cached);
       return;
     }
+    setResolvedSrc(null);
     let cancelled = false;
     void loadAuthenticatedBlob(cleanSrc).then((url) => {
       if (!cancelled) {

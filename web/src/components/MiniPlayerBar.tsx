@@ -1,7 +1,7 @@
 import React from 'react';
 import { Pause, Play, RotateCcw, RotateCw, Tv } from 'lucide-react';
 import { formatTimeSec, tvPrimaryTitle, tvSecondarySubtitle } from '../lib/format';
-import type { ProjectorState } from '../hooks/useProjector';
+import { usePlaybackPosition, type ProjectorState } from '../hooks/useProjector';
 import { AuthImage } from './AuthImage';
 
 interface MiniPlayerBarProps {
@@ -10,7 +10,8 @@ interface MiniPlayerBarProps {
 }
 
 export const MiniPlayerBar: React.FC<MiniPlayerBarProps> = ({ projector, onOpenRemote }) => {
-  const { session, displayedPositionMs, sendTvCommand } = projector;
+  const displayedPositionMs = usePlaybackPosition(projector);
+  const { session, sendTvCommand } = projector;
   if (!session?.connected || !session.isPlaying || !session.nowPlaying) {
     return null;
   }

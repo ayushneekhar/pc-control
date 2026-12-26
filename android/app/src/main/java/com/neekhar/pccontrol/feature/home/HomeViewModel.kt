@@ -4,7 +4,6 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
-import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.network.PcApiClient
 import com.neekhar.pccontrol.core.network.getOrNull
 import com.neekhar.pccontrol.core.storage.LocalCache
@@ -62,6 +61,7 @@ class HomeViewModel(
     val uiState: StateFlow<HomeUiState> = _uiState.asStateFlow()
 
     private var sseJobsJob: Job? = null
+    private var receivedJobs = false
     private var refreshJob: Job? = null
 
     init {
@@ -115,7 +115,7 @@ class HomeViewModel(
                     routes = cur.routes.ifEmpty { cached.routes },
                     detectState = cur.detectState ?: cached.detectState,
                     downloads = cur.downloads ?: cached.downloads,
-                    driveJobs = cur.driveJobs.ifEmpty { cached.driveJobs },
+                    driveJobs = if (receivedJobs) cur.driveJobs else cached.driveJobs,
                     catCam = cached.catCam,
                 )
             }
@@ -172,10 +172,6 @@ class HomeViewModel(
             val downloads = downloadsDef.await()
             val visibleRoutes = routesResp?.routes?.filter { !it.hidden }
 
-            if (info != null) cache.putAsync(CACHE_INFO, info)
-            if (visibleRoutes != null) cache.putAsync(CACHE_ROUTES, visibleRoutes)
-            if (downloads != null) cache.putAsync(CACHE_DOWNLOADS, downloads)
-
             val offline = info == null && routesResp == null && downloads == null
             _uiState.update { cur ->
                 cur.copy(
@@ -193,10 +189,11 @@ class HomeViewModel(
                     offlineError = offline,
                 )
             }
+            if (info != null) cache.putAsync(CACHE_INFO, info)
+            if (visibleRoutes != null) cache.putAsync(CACHE_ROUTES, visibleRoutes)
+            if (downloads != null) cache.putAsync(CACHE_DOWNLOADS, downloads)
             return@coroutineScope
         }
-
-        val wasCamEnabled = _uiState.value.catCamEnabled
 
         val infoDef = async { api.getJson<InfoResponse>("/pc/api/info").getOrNull() }
         val vitalsDef = async { api.getJson<VitalsResponse>("/pc/api/vitals").getOrNull() }
@@ -206,7 +203,9 @@ class HomeViewModel(
         val catCamDef = async { api.getJson<CatCamState>("/pc/api/catcam").getOrNull() }
         val keyringDef = async { api.getJson<KeyringStatus>("/pc/api/keyring").getOrNull() }
         val detDef = async {
-            if (wasCamEnabled) api.getJson<DetectState>("/pc/api/detect/state").getOrNull() else null
+            if (catCamDef.await()?.enabled ?: _uiState.value.catCamEnabled) {
+                api.getJson<DetectState>("/pc/api/detect/state").getOrNull()
+            } else null
         }
 
         val info = infoDef.await()
@@ -216,17 +215,8 @@ class HomeViewModel(
         val downloads = downloadsDef.await()
         val catCam = catCamDef.await()
         val keyring = keyringDef.await()
-        val det = detDef.await()
 
         val visibleRoutes = routesResp?.routes?.filter { !it.hidden }
-
-        if (info != null) cache.putAsync(CACHE_INFO, info)
-        if (vitals != null) cache.putAsync(CACHE_VITALS, vitals)
-        if (health != null) cache.putAsync(CACHE_HEALTH, health)
-        if (visibleRoutes != null) cache.putAsync(CACHE_ROUTES, visibleRoutes)
-        if (det != null) cache.putAsync(CACHE_DET, det)
-        if (downloads != null) cache.putAsync(CACHE_DOWNLOADS, downloads)
-        if (catCam != null) cache.putAsync(CACHE_CATCAM, catCam)
 
         val offline = info == null && vitals == null && routesResp == null
 
@@ -237,13 +227,23 @@ class HomeViewModel(
                 vitals = vitals ?: cur.vitals,
                 health = health ?: cur.health,
                 routes = visibleRoutes ?: cur.routes,
-                detectState = det ?: cur.detectState,
+                detectState = if (catCam?.enabled == false) null else cur.detectState,
                 downloads = downloads ?: cur.downloads,
                 catCam = catCam ?: cur.catCam,
                 keyring = keyring ?: cur.keyring,
                 loaded = true,
                 offlineError = offline,
             )
+        }
+        if (info != null) cache.putAsync(CACHE_INFO, info)
+        if (vitals != null) cache.putAsync(CACHE_VITALS, vitals)
+        if (health != null) cache.putAsync(CACHE_HEALTH, health)
+        if (visibleRoutes != null) cache.putAsync(CACHE_ROUTES, visibleRoutes)
+        if (downloads != null) cache.putAsync(CACHE_DOWNLOADS, downloads)
+        if (catCam != null) cache.putAsync(CACHE_CATCAM, catCam)
+        detDef.await()?.let { det ->
+            _uiState.update { it.copy(detectState = det) }
+            cache.putAsync(CACHE_DET, det)
         }
     }
 
@@ -254,11 +254,13 @@ class HomeViewModel(
                 .catch { /* sseFlow handles automatic reconnects; ignore terminal errors */ }
                 .collect { event ->
                     if (event.event == "snapshot" || event.event == "jobs") {
-                        val payload = runCatching {
-                            api.json.decodeFromString<SpaceJobsSsePayload>(event.data)
-                        }.getOrNull() ?: return@collect
-                        cache.putAsync(CACHE_DRIVE_JOBS, payload.jobs)
+                        val payload = withContext(Dispatchers.Default) {
+                            runCatching { api.json.decodeFromString<SpaceJobsSsePayload>(event.data) }.getOrNull()
+                        } ?: return@collect
+                        if (receivedJobs && _uiState.value.driveJobs == payload.jobs) return@collect
+                        receivedJobs = true
                         _uiState.update { it.copy(driveJobs = payload.jobs) }
+                        cache.putAsync(CACHE_DRIVE_JOBS, payload.jobs)
                     }
                 }
         }

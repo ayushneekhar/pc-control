@@ -102,8 +102,11 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.neekhar.pccontrol.core.theme.PcDimens
 import com.neekhar.pccontrol.core.theme.PcTheme
 import com.neekhar.pccontrol.core.theme.TabularNumStyle
@@ -131,11 +134,11 @@ import com.neekhar.pccontrol.core.ui.pcHorizontalWheelScroll
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 import com.neekhar.pccontrol.feature.chat.ChatJobAttachment
 import com.neekhar.pccontrol.feature.home.PcFormatters
-import kotlinx.coroutines.delay
 import java.io.File
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
 
 /** Number of LazyColumn items rendered above the first job card (see [JobsList]). */
 private const val LEADING_LIST_ITEMS = 1
@@ -201,6 +204,7 @@ fun JobsScreen(
         }
     }
 
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(viewModel, context) {
         viewModel.pdfEvents.collect { ev ->
             val error = launchPdf(context, ev.file, ev.share)
@@ -208,10 +212,12 @@ fun JobsScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(30_000L)
-            nowMs = System.currentTimeMillis()
+    LaunchedEffect(lifecycle, viewModel) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                nowMs = System.currentTimeMillis()
+                delay(30_000L)
+            }
         }
     }
 
@@ -224,15 +230,20 @@ fun JobsScreen(
     }
 
     // Keep the keyboard-selected row visible on DeX.
-    LaunchedEffect(state.selectedId, isDesktopMasterDetail) {
-        if (!isDesktopMasterDetail) return@LaunchedEffect
-        val idx = state.jobs.indexOfFirst { it.id == state.selectedId }
-        if (idx < 0) return@LaunchedEffect
-        val target = idx + LEADING_LIST_ITEMS
-        val visible = listState.layoutInfo.visibleItemsInfo
-        val fullyVisible = visible.any { it.index == target } &&
-            visible.firstOrNull()?.index != target && visible.lastOrNull()?.index != target
-        if (!fullyVisible) listState.animateScrollToItem((target - 1).coerceAtLeast(0))
+    val selectedIndex = remember(state.selectedId, state.jobs, isDesktopMasterDetail) {
+        if (!isDesktopMasterDetail || state.selectedId == null) -1
+        else state.jobs.indexOfFirst { it.id == state.selectedId }
+    }
+    LaunchedEffect(state.selectedId, selectedIndex) {
+        if (selectedIndex < 0) return@LaunchedEffect
+        val target = selectedIndex + LEADING_LIST_ITEMS
+        val layout = listState.layoutInfo
+        val row = layout.visibleItemsInfo.firstOrNull { it.index == target }
+        if (row == null || row.offset < layout.viewportStartOffset ||
+            row.offset + row.size > layout.viewportEndOffset
+        ) {
+            listState.animateScrollToItem(target)
+        }
     }
 
     LaunchedEffect(isDesktopMasterDetail) {

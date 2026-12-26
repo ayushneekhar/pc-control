@@ -34,8 +34,8 @@ import com.neekhar.pccontrol.core.ui.PcSegmentedControl
 import com.neekhar.pccontrol.core.ui.PcTone
 import com.neekhar.pccontrol.core.ui.PcTwoPaneLayout
 import com.neekhar.pccontrol.core.ui.pcDesktopSegmentedWidth
-import kotlinx.coroutines.launch
 import java.net.URLEncoder
+import kotlinx.coroutines.launch
 
 fun resolveSystemTab(raw: String?): SystemTab = when (raw?.lowercase()) {
     "services", "health" -> SystemTab.SERVICES
@@ -101,10 +101,8 @@ fun SystemScreen(
     // Lifecycle-aware polling: only poll the visible tab while the screen is RESUMED.
     LifecycleResumeEffect(vitalsViewModel, servicesViewModel, currentTab) {
         if (currentTab == SystemTab.VITALS) {
-            servicesViewModel.stopPolling()
             vitalsViewModel.startPolling()
         } else {
-            vitalsViewModel.stopPolling()
             servicesViewModel.startPolling()
         }
         onPauseOrDispose {
@@ -160,7 +158,6 @@ fun SystemScreen(
         val topPad = innerPadding.calculateTopPadding()
         HorizontalPager(
             state = pagerState,
-            beyondViewportPageCount = 1,
             modifier = Modifier.fillMaxSize(),
         ) { page ->
             when (SystemTab.entries[page]) {
@@ -220,6 +217,8 @@ fun SystemScreen(
                                             cache = cache,
                                             onBack = {},
                                             embeddedInPane = true,
+                                            paneVisible = currentTab == SystemTab.SERVICES,
+                                            paneService = availableUnits.firstOrNull { it.unit == effectiveSelected },
                                         )
                                     } else {
                                         Box(
@@ -400,6 +399,7 @@ fun ServicesScreen(
                                 cache = cache,
                                 onBack = {},
                                 embeddedInPane = true,
+                                paneService = availableUnits.firstOrNull { it.unit == effectiveSelected },
                             )
                         } else {
                             Box(

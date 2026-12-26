@@ -53,7 +53,6 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -67,12 +66,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.neekhar.pccontrol.core.platform.ApkUpdateState
 import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.MonoTextStyle
 import com.neekhar.pccontrol.core.theme.tabular
-import com.neekhar.pccontrol.feature.home.CatCamState
 import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcBottomSheet
 import com.neekhar.pccontrol.core.ui.PcButton
@@ -89,6 +88,7 @@ import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 import com.neekhar.pccontrol.feature.auth.AuthSessionManager
 import com.neekhar.pccontrol.feature.auth.AuthSessionState
+import com.neekhar.pccontrol.feature.home.CatCamState
 import com.neekhar.pccontrol.feature.root.RootViewModel
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -108,7 +108,7 @@ fun SettingsScreen(
     authSessionManager: AuthSessionManager? = null,
     onOpenSignIn: () -> Unit = {},
 ) {
-    val state by viewModel.uiState.collectAsState()
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
     val colors = LocalPcColors.current
     val isMember = authSession?.isMember == true
     val isAdmin = authSession == null || authSession.isAdmin
@@ -135,7 +135,7 @@ fun SettingsScreen(
             rootViewModel.refreshEnrollmentState()
             sharedAccessRefreshNonce += 1
         }
-        onPauseOrDispose {}
+        onPauseOrDispose { viewModel.onScreenPause() }
     }
 
     if (!isMember && showInlineConnectionScreen && onOpenConnectionSettings == null) {
@@ -257,7 +257,7 @@ fun SettingsScreen(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 PcSectionLabel(label = "PC controls")
                 PcListCard {
-                    val root by rootViewModel.uiState.collectAsState()
+                    val root by rootViewModel.uiState.collectAsStateWithLifecycle()
                     PcListRow(
                         icon = Icons.Rounded.Shield,
                         title = "Root approvals",

@@ -361,7 +361,7 @@ private class SafeVideoEncoderFactory(
  * - Talk links are sendonly audio from phone mic to go2rtc `talk` backchannel.
  */
 class WebRtcCamLink(
-    private val context: Context,
+    context: Context,
     private val okHttpClient: OkHttpClient,
     private val baseUrl: String,
     val src: String,
@@ -370,6 +370,7 @@ class WebRtcCamLink(
     private val maxAttempts: Int? = null,
     private val onStateCallback: ((LinkState) -> Unit)? = null,
 ) {
+    private val appContext = context.applicationContext
     private val rtcDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val scope = CoroutineScope(SupervisorJob() + rtcDispatcher)
     private val json = Json { ignoreUnknownKeys = true }
@@ -475,15 +476,17 @@ class WebRtcCamLink(
 
     private fun scheduleRetry(reason: String, forGen: Int) {
         scope.launch {
-            if (forGen != gen.get()) return@launch
+            // Reserve the retry before teardown. A stop during native disposal must win.
+            val nextGen = forGen + 1
+            if (!gen.compareAndSet(forGen, nextGen)) return@launch
             teardown()
+            if (nextGen != gen.get()) return@launch
             fails++
             if (maxAttempts != null && fails >= maxAttempts) {
                 updateState { it.copy(phase = LinkPhase.ERROR, error = reason, fps = 0, retryIn = null) }
                 return@launch
             }
             val backoffMs = BACKOFF_MS[minOf(fails - 1, BACKOFF_MS.lastIndex)]
-            val nextGen = gen.incrementAndGet()
             updateState {
                 it.copy(
                     phase = LinkPhase.RETRYING,
@@ -520,7 +523,7 @@ class WebRtcCamLink(
         }
 
         val factory = try {
-            WebRtcRuntime.ensureFactory(context)
+            WebRtcRuntime.ensureFactory(appContext)
         } catch (t: Throwable) {
             Log.e(TAG, "PeerConnectionFactory init failed", t)
             updateState { it.copy(phase = LinkPhase.ERROR, error = t.message ?: "WebRTC unavailable", retryIn = null) }

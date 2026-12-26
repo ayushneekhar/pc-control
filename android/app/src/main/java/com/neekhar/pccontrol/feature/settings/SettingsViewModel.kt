@@ -169,6 +169,7 @@ class SettingsViewModel(
     private var refreshJob: Job? = null
     private var pushDiagJob: Job? = null
     private var otpCountdownJob: Job? = null
+    private var screenResumed = false
     private var smsSyncJob: Job? = null
     private var pushCheckInFlight: Boolean = false
     private var lastVerifiedPushToken: String? = null
@@ -269,7 +270,15 @@ class SettingsViewModel(
         }
     }
 
+    fun onScreenPause() {
+        screenResumed = false
+        otpCountdownJob?.cancel()
+    }
+
     fun onScreenResume() {
+        screenResumed = true
+        val current = prefs.current.value
+        syncOtpCountdown(current.smsSyncEnabled, current.smsTempOtpUntilMs)
         val granted = platform.hasSmsPermissions()
         _uiState.update { cur ->
             cur.copy(
@@ -1033,6 +1042,7 @@ class SettingsViewModel(
             return
         }
         _uiState.update { it.copy(smsTempOtpRemainingMs = initialRem) }
+        if (!screenResumed) return
         otpCountdownJob = viewModelScope.launch {
             while (true) {
                 val rem = (untilMs - System.currentTimeMillis()).coerceAtLeast(0L)

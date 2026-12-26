@@ -15,6 +15,7 @@ import {
   SkipForward,
   X,
 } from 'lucide-react';
+import { usePageActivity } from '../hooks/usePageActivity';
 import { ApiError, connectSse } from '../lib/api';
 import {
   compactSalary,
@@ -575,6 +576,10 @@ const PdfPreview: React.FC<{ url: string; name: string; pageCount: number; creat
     setError(null);
     fetchPdfObjectUrl(url, ctrl.signal)
       .then((u) => {
+        if (ctrl.signal.aborted) {
+          URL.revokeObjectURL(u);
+          return;
+        }
         created = u;
         setObjUrl(u);
       })
@@ -1206,6 +1211,19 @@ const Inspector: React.FC<InspectorProps> = ({
 
 // ---------------------------------------------------------------- page
 
+function PollElapsed({ startedAt }: { startedAt?: number | null }) {
+  const active = usePageActivity();
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!active || !startedAt) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [active, startedAt]);
+  const elapsed = startedAt ? Math.max(0, Math.round(now / 1000 - startedAt)) : 0;
+  return <span className="tabular text-dim">{Math.floor(elapsed / 60)}:{String(elapsed % 60).padStart(2, '0')}</span>;
+}
+
 export const JobsPage: React.FC<JobsPageProps> = ({ onNotify, whoami }) => {
   const canSwitchProfiles =
     whoami?.role !== 'member' && (whoami?.capabilities?.jobsAllProfiles ?? true);
@@ -1243,6 +1261,7 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify, whoami }) => {
   const [confirmBlock, setConfirmBlock] = useState<JobSummary | null>(null);
   const [blocking, setBlocking] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+  const pageActive = usePageActivity();
 
   const profileInfo = profiles?.find((p) => p.id === profile) || null;
   const kind: JobsProfileKind = profileInfo?.kind || STATIC_PROFILES[profile].kind;
@@ -1254,6 +1273,8 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify, whoami }) => {
   const searchRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const outreachNameRef = useRef<HTMLInputElement>(null);
+  const statsAbort = useRef<AbortController | null>(null);
+  const profilesAbort = useRef<AbortController | null>(null);
   const listAbort = useRef<AbortController | null>(null);
   const detailAbort = useRef<AbortController | null>(null);
   const jobsRef = useRef<JobSummary[]>([]);
@@ -1292,16 +1313,26 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify, whoami }) => {
 
   const loadProfiles = useCallback(async () => {
     try {
-      const res = await jobsApi.profiles();
-      if (Array.isArray(res.profiles)) setProfiles(res.profiles);
+      profilesAbort.current?.abort();
+      const ctrl = new AbortController();
+      profilesAbort.current = ctrl;
+      const res = await jobsApi.profiles(ctrl.signal);
+      if (!ctrl.signal.aborted && Array.isArray(res.profiles)) setProfiles(res.profiles);
     } catch {
       // Static labels keep the switcher usable.
     }
   }, []);
 
   useEffect(() => {
+    if (!pageActive) return;
     void loadProfiles();
-  }, [loadProfiles]);
+    return () => {
+      profilesAbort.current?.abort();
+      statsAbort.current?.abort();
+      listAbort.current?.abort();
+      detailAbort.current?.abort();
+    };
+  }, [loadProfiles, pageActive]);
 
   const loadList = useCallback(async (opts?: { quiet?: boolean }) => {
     listAbort.current?.abort();
@@ -1334,8 +1365,11 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify, whoami }) => {
   const loadStats = useCallback(async () => {
     const reqProfile = profileRef.current;
     try {
-      const st = await jobsApi.stats(reqProfile);
-      if (profileRef.current !== reqProfile) return;
+      statsAbort.current?.abort();
+      const ctrl = new AbortController();
+      statsAbort.current = ctrl;
+      const st = await jobsApi.stats(reqProfile, ctrl.signal);
+      if (ctrl.signal.aborted || profileRef.current !== reqProfile) return;
       setStats(st);
       setPoll(st.poll);
     } catch {
@@ -1367,12 +1401,12 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify, whoami }) => {
   }, []);
 
   useEffect(() => {
-    void loadList();
-  }, [query, profile, loadList]);
+    if (pageActive) void loadList();
+  }, [query, profile, loadList, pageActive]);
 
   useEffect(() => {
-    void loadStats();
-  }, [profile, loadStats]);
+    if (pageActive) void loadStats();
+  }, [profile, loadStats, pageActive]);
 
   /** Switch profile: reset that profile's filters, clear selection/detail/PDF, reload stats + list. */
   const applyProfile = useCallback((next: JobsProfileId) => {
@@ -1439,11 +1473,14 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify, whoami }) => {
       setDetail(null);
       return;
     }
-    void loadDetail(selectedId);
-  }, [selectedId, loadDetail]);
+    if (pageActive) void loadDetail(selectedId);
+    return () => detailAbort.current?.abort();
+  }, [selectedId, loadDetail, pageActive]);
 
   // Live updates over the unified SSE bus
   useEffect(() => {
+    if (!pageActive) return;
+    let missedUpdates = false;
     let timer = 0;
     let profilesTimer = 0;
     let pendingDetail = false;
@@ -1463,6 +1500,15 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify, whoami }) => {
         }, 800);
     };
     const stop = connectSse('/pc/api/stream?topics=jobs', {
+      onError: () => { missedUpdates = true; },
+      onOpen: () => {
+        // The snapshot covers poll state only. Reconcile changes missed while disconnected.
+        if (!missedUpdates) return;
+        missedUpdates = false;
+        pendingDetail = true;
+        refreshProfiles();
+        if (!timer) timer = window.setTimeout(flush, 450);
+      },
       onEvent: (event, data) => {
         if (event !== 'jobs') return;
         let ev: JobsEvent;
@@ -1512,13 +1558,15 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify, whoami }) => {
       if (timer) window.clearTimeout(timer);
       if (profilesTimer) window.clearTimeout(profilesTimer);
     };
-  }, [loadList, loadStats, loadDetail, loadProfiles, onNotify]);
+  }, [loadList, loadStats, loadDetail, loadProfiles, onNotify, pageActive]);
 
-  // Clock for relative times; ticks every second only while a poll runs
+  // Only the small elapsed label needs a one-second clock.
   useEffect(() => {
-    const t = window.setInterval(() => setNow(Date.now()), poll?.running ? 1000 : 30_000);
+    if (!pageActive) return;
+    setNow(Date.now());
+    const t = window.setInterval(() => setNow(Date.now()), 30_000);
     return () => window.clearInterval(t);
-  }, [poll?.running]);
+  }, [pageActive]);
 
   const selectedJob = useMemo(
     () => jobs.find((j) => j.id === selectedId) || (detail && detail.id === selectedId ? detail : null),
@@ -1725,7 +1773,6 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify, whoami }) => {
   const floorLpa = Number(stats?.comp_floor?.min_tc_lpa ?? 80);
   const floorLabel = `₹${Math.round(floorLpa)}L`;
   const pollRunning = Boolean(poll?.running);
-  const pollElapsed = pollRunning && poll?.started_at ? Math.max(0, Math.round(now / 1000 - poll.started_at)) : 0;
   const lastPolled = stats?.last_poll_at ? relativeTime(stats.last_poll_at, now) : 'never';
   const saved = stats?.status_funnel.saved ?? 0;
   const applied = (stats?.status_funnel.applied ?? 0) + (stats?.status_funnel.interviewing ?? 0) + (stats?.status_funnel.offer ?? 0);
@@ -1834,9 +1881,7 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify, whoami }) => {
                 <>
                   <span className="spinner" />
                   <span>Polling</span>
-                  <span className="tabular text-dim">
-                    {Math.floor(pollElapsed / 60)}:{String(pollElapsed % 60).padStart(2, '0')}
-                  </span>
+                  <PollElapsed startedAt={poll?.started_at} />
                 </>
               ) : (
                 <>
@@ -2150,7 +2195,13 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify, whoami }) => {
 
       <div className="jobs-split">
         <div className="jobs-list-pane" ref={listRef} role="listbox" aria-label={isLaw ? 'Roles' : 'Jobs'}>
-          {unavailable && isLaw ? (
+          {listError && jobs.length > 0 && (
+            <div className="banner banner-warn" role="status">
+              Showing the last results. {listError}
+              <button type="button" className="btn btn-subtle btn-sm" onClick={() => void loadList()}>Retry</button>
+            </div>
+          )}
+          {unavailable && !jobs.length && isLaw ? (
             <div className="jobs-empty" title={unavailable}>
               <Scale size={22} className="text-faint" />
               <div className="fs-15 fw-500 mt-8">{profileLabel}'s law engine isn't running yet</div>
@@ -2161,7 +2212,7 @@ export const JobsPage: React.FC<JobsPageProps> = ({ onNotify, whoami }) => {
                 Check again
               </button>
             </div>
-          ) : unavailable ? (
+          ) : unavailable && !jobs.length ? (
             <div className="jobs-empty">
               <div className="fs-15 fw-500">Job-search engine unavailable</div>
               <div className="fs-13 text-faint mt-8">{unavailable}</div>

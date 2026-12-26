@@ -3,13 +3,6 @@ package com.neekhar.pccontrol.feature.home
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -30,7 +23,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -39,8 +31,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.ShoppingCart
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.VideocamOff
@@ -58,7 +50,6 @@ import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -68,11 +59,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
@@ -113,23 +100,18 @@ import com.neekhar.pccontrol.core.ui.PcTone
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import com.neekhar.pccontrol.core.ui.pcPressScale
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
-import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 import com.neekhar.pccontrol.feature.cams.LinkKind
 import com.neekhar.pccontrol.feature.cams.WebRtcCamLink
 import com.neekhar.pccontrol.feature.cams.WebRtcLivePlayer
 import com.neekhar.pccontrol.feature.cams.WebRtcRuntime
 import com.neekhar.pccontrol.feature.system.ServiceHelpers
+import java.util.Locale
+import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.isActive
 import okhttp3.OkHttpClient
 import org.webrtc.VideoTrack
-import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
-import kotlin.math.roundToInt
-
-/** Process-scoped last-frame cache for the 3 Home camera tiles so tab switches never flash blank. */
-private val homeCamLastPainters = ConcurrentHashMap<String, Painter>()
 
 @Composable
 fun HomeScreen(
@@ -682,8 +664,8 @@ private fun CamerasMosaicCard(
 ) {
     val colors = LocalPcColors.current
     val type = LocalPcType.current
-    val loadedCams = remember { mutableStateMapOf<String, Boolean>() }
-    val liveCount = HOME_CAMS.count { loadedCams[it.id] == true }
+    val loadedCams = remember(baseUrl) { mutableStateMapOf<String, Boolean>() }
+    val liveCount = if (snapshotsEnabled) HOME_CAMS.count { loadedCams[it.id] == true } else 0
 
     // Local 3.5s snapshot ticker scoped to CamerasMosaicCard so HomeScreenContent never recomposes on ticks.
     var tick by remember { mutableLongStateOf(1L) }
@@ -825,29 +807,24 @@ private fun CameraHeroLiveTile(
         onDispose { link?.stop() }
     }
 
-    val rawVideoTrack by (link?.videoTrack ?: idleTrack).collectAsState()
+    val rawVideoTrack by (link?.videoTrack ?: idleTrack).collectAsStateWithLifecycle()
     val videoTrack = if (activeSrc != null) rawVideoTrack else null
     var firstFrameRendered by remember(cam.id, videoTrack) { mutableStateOf(false) }
     val videoLive = videoTrack != null && firstFrameRendered
 
-    var lastPainter by remember(cam.id) { mutableStateOf(homeCamLastPainters[cam.id]) }
-    var failed by remember(cam.id) { mutableStateOf(false) }
+    var lastPainter by remember(baseUrl, cam.id) { mutableStateOf<Painter?>(null) }
+    var failed by remember(baseUrl, cam.id) { mutableStateOf(false) }
 
-    LaunchedEffect(cam.id, lastPainter, videoLive) {
-        if (videoLive || lastPainter != null) {
-            onLoadState(true)
-        }
+    LaunchedEffect(videoLive) {
+        if (videoLive) onLoadState(true)
     }
 
     // Keep refreshing JPEG fallback while waiting for first WebRTC frame (or in safe mode);
     // freeze JPEG polling once WebRTC video is actively rendering frames.
-    var snapshotTick by remember(cam.id) { mutableStateOf(tick) }
-    if (!videoLive) {
-        snapshotTick = tick
-    }
+    val snapshotTick = if (videoLive) null else tick
 
     val url = remember(baseUrl, cam.id, snapshotTick, snapshotsEnabled) {
-        if (!snapshotsEnabled || baseUrl.isBlank()) null else "$baseUrl/api/frame.jpeg?src=${cam.id}&t=$snapshotTick"
+        if (snapshotTick == null || !snapshotsEnabled || baseUrl.isBlank()) null else "$baseUrl/api/frame.jpeg?src=${cam.id}&t=$snapshotTick"
     }
 
     val request = remember(url, context) {
@@ -861,20 +838,13 @@ private fun CameraHeroLiveTile(
         }
     }
 
-    val reducedMotion = rememberReducedMotion()
-    val snapshotOverlayAlpha by animateFloatAsState(
-        targetValue = if (videoLive) 0f else 1f,
-        animationSpec = PcMotion.fadeSpec(PcMotion.FadeStandard, reducedMotion),
-        label = "home_hero_snapshot_fade",
-    )
-
     Box(
         modifier = modifier
             .background(colors.media)
             .clip(RoundedCornerShape(0.dp)),
     ) {
         val cached = lastPainter
-        if (cached != null) {
+        if (cached != null && !videoLive) {
             Image(
                 painter = cached,
                 contentDescription = null,
@@ -886,7 +856,7 @@ private fun CameraHeroLiveTile(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color(0xFF161616)),
+                        .background(colors.surface),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
@@ -897,7 +867,7 @@ private fun CameraHeroLiveTile(
                     )
                 }
             } else {
-                CameraTileShimmer(modifier = Modifier.fillMaxSize())
+                Box(Modifier.fillMaxSize().background(colors.surface))
             }
         }
 
@@ -910,7 +880,7 @@ private fun CameraHeroLiveTile(
             )
         }
 
-        if (request != null && snapshotOverlayAlpha > 0.01f) {
+        if (request != null) {
             AsyncImage(
                 model = request,
                 contentDescription = cam.name,
@@ -918,20 +888,17 @@ private fun CameraHeroLiveTile(
                 placeholder = cached,
                 error = cached,
                 onSuccess = { result ->
-                    homeCamLastPainters[cam.id] = result.painter
                     lastPainter = result.painter
                     failed = false
                     onLoadState(true)
                 },
                 onError = {
-                    if (lastPainter == null && !videoLive) {
+                    if (!videoLive) {
                         failed = true
                         onLoadState(false)
                     }
                 },
-                modifier = Modifier
-                    .fillMaxSize()
-                    .alpha(snapshotOverlayAlpha),
+                modifier = Modifier.fillMaxSize(),
             )
         }
 
@@ -973,14 +940,8 @@ private fun CameraSnapshotTile(
     val colors = LocalPcColors.current
     val type = LocalPcType.current
     val context = LocalContext.current
-    var lastPainter by remember(cam.id) { mutableStateOf(homeCamLastPainters[cam.id]) }
-    var failed by remember(cam.id) { mutableStateOf(false) }
-
-    LaunchedEffect(cam.id, lastPainter) {
-        if (lastPainter != null) {
-            onLoadState(true)
-        }
-    }
+    var lastPainter by remember(baseUrl, cam.id) { mutableStateOf<Painter?>(null) }
+    var failed by remember(baseUrl, cam.id) { mutableStateOf(false) }
 
     val url = remember(baseUrl, cam.id, tick, snapshotsEnabled) {
         if (!snapshotsEnabled || baseUrl.isBlank()) null else "$baseUrl/api/frame.jpeg?src=${cam.id}&t=$tick"
@@ -1007,7 +968,7 @@ private fun CameraSnapshotTile(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color(0xFF161616)),
+                        .background(colors.surface),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
@@ -1018,11 +979,18 @@ private fun CameraSnapshotTile(
                     )
                 }
             } else {
-                CameraTileShimmer(modifier = Modifier.fillMaxSize())
+                Box(Modifier.fillMaxSize().background(colors.surface))
             }
         }
 
-        if (request != null) {
+        if (request == null && lastPainter != null) {
+            Image(
+                painter = requireNotNull(lastPainter),
+                contentDescription = cam.name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else if (request != null) {
             AsyncImage(
                 model = request,
                 contentDescription = cam.name,
@@ -1030,22 +998,19 @@ private fun CameraSnapshotTile(
                 placeholder = lastPainter,
                 error = lastPainter,
                 onSuccess = { result ->
-                    homeCamLastPainters[cam.id] = result.painter
                     lastPainter = result.painter
                     failed = false
                     onLoadState(true)
                 },
                 onError = {
-                    if (lastPainter == null) {
-                        failed = true
-                        onLoadState(false)
-                    }
+                    failed = true
+                    onLoadState(false)
                 },
                 modifier = Modifier.fillMaxSize(),
             )
         }
 
-        // Dark pill label always sits above both live frames and loading shimmer placeholders
+        // Dark pill label always sits above both live frames and loading placeholders
         Box(
             modifier = Modifier
                 .align(Alignment.BottomStart)
@@ -1064,31 +1029,6 @@ private fun CameraSnapshotTile(
             )
         }
     }
-}
-
-@Composable
-private fun CameraTileShimmer(modifier: Modifier = Modifier) {
-    val transition = rememberInfiniteTransition(label = "home_cam_shimmer")
-    val progress by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1350, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "home_cam_shimmer_progress",
-    )
-    val startX = -260f + progress * 720f
-    val brush = Brush.linearGradient(
-        colors = listOf(
-            Color(0xFF161616),
-            Color(0xFF252525),
-            Color(0xFF161616),
-        ),
-        start = Offset(startX, 0f),
-        end = Offset(startX + 260f, 160f),
-    )
-    Box(modifier = modifier.background(brush))
 }
 
 private data class HomeRoute(
@@ -1126,7 +1066,7 @@ private fun HomeRoutes(
         mutableStateOf(preferences.getString(prefKey, null)?.split('|') ?: fallbackShortcuts)
     }
     var editing by remember { mutableStateOf(false) }
-    val transfers = state.transfersSummary
+    val transfers = remember(state.downloads, state.driveJobs) { state.transfersSummary }
     val routes = buildList<HomeRoute> {
         val downloadStatus = transfers.subtitle ?: if (isMember) "Download status" else "qBittorrent & Drive transfers"
         add(HomeRoute("downloads", "Downloads", Icons.Rounded.Download, downloadStatus, onOpenDownloads))

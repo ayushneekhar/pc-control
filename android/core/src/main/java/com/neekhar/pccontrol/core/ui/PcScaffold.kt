@@ -53,20 +53,19 @@ import com.neekhar.pccontrol.core.theme.PcDimens
 import com.neekhar.pccontrol.core.theme.PcTheme
 import com.neekhar.pccontrol.core.theme.tabular
 
-private val HEADER_FADE_TAIL_DP = 24.dp
+private val HEADER_BOTTOM_PADDING = 12.dp
 
 /**
  * Shared screen scaffold for all PC Control screens.
  *
  * Features:
- * - Seamless fading header overlaid on top of scrolling content (`bg` 0%..65% -> `bg` 50% at 85%
- *   -> transparent at 100%, extending ~24.dp below the title row) with zero hard divider seam.
+ * - Solid header overlaid on top of scrolling content.
  * - Optional collapsing large title (`30.sp` SemiBold -> `18.sp` SemiBold on scroll) driven by
  *   either [listState] or an automatic [NestedScrollConnection].
  * - Optional back button cleanly vertically centered with the title (guaranteed `48.dp` touch
  *   target) and trailing [actions].
  * - Passes the header's height as top [PaddingValues] to [content] so initial items start cleanly
- *   below the header and scroll smoothly underneath the fade.
+ *   below the header and scroll smoothly underneath it.
  */
 @Composable
 fun PcScaffold(
@@ -128,7 +127,7 @@ fun PcScaffold(
             else -> 64.dp
         }
         val estimatedBottomDp = if (headerBottom != null) 52.dp else 0.dp
-        statusBarTopDp + estimatedRowDp + estimatedBottomDp + HEADER_FADE_TAIL_DP
+        statusBarTopDp + estimatedRowDp + estimatedBottomDp + HEADER_BOTTOM_PADDING
     } else {
         0.dp
     }
@@ -210,8 +209,7 @@ fun PcScaffold(
             bottomBar()
         }
 
-        // For headerless screens, overlay the solid status-bar band + soft gradient scrim
-        // at the very top so scrolling content never clashes with the status bar clock.
+        // Keep scrolling content clear of the status bar clock.
         if (title == null && showStatusBarScrim) {
             PcStatusBarScrim(
                 color = containerColor,
@@ -223,13 +221,13 @@ fun PcScaffold(
 
 /**
  * Top status-bar gradient scrim: solid [color] across the status-bar inset fading smoothly to
- * transparent over [fadeHeight] (default `24.dp`).
+ * transparent only when an overlay explicitly requests [fadeHeight].
  */
 @Composable
 fun PcStatusBarScrim(
     modifier: Modifier = Modifier,
     color: Color = PcTheme.colors.bg,
-    fadeHeight: Dp = 24.dp,
+    fadeHeight: Dp = 0.dp,
 ) {
     Column(modifier = modifier.fillMaxWidth()) {
         Box(
@@ -238,7 +236,7 @@ fun PcStatusBarScrim(
                 .windowInsetsTopHeight(WindowInsets.statusBars)
                 .background(color),
         )
-        Box(
+        if (fadeHeight > 0.dp) Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(fadeHeight)
@@ -439,18 +437,6 @@ private fun PcScaffoldTopBar(
             }
         }
 
-        // Soft bottom fade tail so scrolling cards dissolve smoothly behind the title
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(HEADER_FADE_TAIL_DP)
-                .background(
-                    Brush.verticalGradient(
-                        0.00f to containerColor,
-                        0.50f to containerColor.copy(alpha = 0.5f),
-                        1.00f to Color.Transparent,
-                    ),
-                ),
-        )
+        Box(Modifier.fillMaxWidth().height(HEADER_BOTTOM_PADDING).background(containerColor))
     }
 }

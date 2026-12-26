@@ -15,7 +15,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.browser.customtabs.CustomTabsIntent
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
@@ -26,10 +26,10 @@ import com.neekhar.pccontrol.core.platform.ShareFiles
 import com.neekhar.pccontrol.core.platform.ShareIntentParser
 import com.neekhar.pccontrol.core.platform.SharePayload
 import com.neekhar.pccontrol.core.platform.ShareStager
-import com.neekhar.pccontrol.feature.chat.MAX_ATTACHMENT_BYTES
 import com.neekhar.pccontrol.core.theme.PcControlTheme
 import com.neekhar.pccontrol.core.theme.PcTheme
 import com.neekhar.pccontrol.core.theme.ThemeMode
+import com.neekhar.pccontrol.feature.chat.MAX_ATTACHMENT_BYTES
 import com.neekhar.pccontrol.navigation.DeepLinkParser
 import com.neekhar.pccontrol.navigation.DeepLinkTarget
 import com.neekhar.pccontrol.navigation.PcAppShell
@@ -85,7 +85,7 @@ class MainActivity : FragmentActivity() {
 
             PcControlTheme(themeMode = themeMode) {
                 val isDark = PcTheme.colors.isDark
-                SideEffect {
+                LaunchedEffect(isDark) {
                     val barStyle = if (isDark) {
                         SystemBarStyle.dark(AndroidColor.TRANSPARENT)
                     } else {

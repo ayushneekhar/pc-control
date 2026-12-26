@@ -73,9 +73,9 @@ class VitalsViewModel(
                     }
                     is SseMessage.Event -> {
                         if (msg.event.event != "vitals") return@collect
-                        val data = runCatching {
-                            api.json.decodeFromString<VitalsResponse>(msg.event.data)
-                        }.getOrNull() ?: return@collect
+                        val data = withContext(Dispatchers.Default) {
+                            runCatching { api.json.decodeFromString<VitalsResponse>(msg.event.data) }.getOrNull()
+                        } ?: return@collect
                         applyVitalsSample(data)
                     }
                 }
@@ -125,6 +125,7 @@ class VitalsViewModel(
     }
 
     fun stopPolling() {
+        if (pollingJob == null) return
         pollingJob?.cancel()
         pollingJob = null
         staleJob?.cancel()

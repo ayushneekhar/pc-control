@@ -198,11 +198,11 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
   // Storage matching (Local HDD vs Google Drive Archive — admin only)
   const localCandidates = useMemo(
     () => (canSpace ? space.findLocalForItem(target.id, target.mediaType) : []),
-    [canSpace, space, target.id, target.mediaType],
+    [canSpace, space.findLocalForItem, target.id, target.mediaType],
   );
   const driveItems = useMemo(
     () => (canSpace ? space.findDriveForItem(target.id, target.mediaType) : []),
-    [canSpace, space, target.id, target.mediaType],
+    [canSpace, space.findDriveForItem, target.id, target.mediaType],
   );
   const archiveRelPaths = useMemo(() => {
     if (!canSpace) return [];
@@ -218,7 +218,7 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
           item?.gdriveArchive?.activeJobs?.[0] ||
           null
         : null,
-    [canSpace, space, localCandidates, driveItems, item?.gdriveArchive?.activeJobs],
+    [canSpace, space.findActiveJobForCandidates, localCandidates, driveItems, item?.gdriveArchive?.activeJobs],
   );
 
   const isArchived = Boolean(canSpace && (item?.gdriveArchive?.archived || archiveRelPaths.length > 0));

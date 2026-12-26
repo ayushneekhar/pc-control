@@ -154,13 +154,12 @@ class AppContainer(
     val chatRepository: ChatRepository = ChatRepository(apiClient, cache)
     val browserHandoffRepository: BrowserHandoffRepository = BrowserHandoffRepository(apiClient)
     val jobsRepository: JobsRepository = JobsRepository(apiClient, appContext.cacheDir)
-    val camsRepository: CamsRepository = CamsRepository(apiClient, cache)
-    val spaceRepository: SpaceRepository = SpaceRepository(apiClient, cache)
+    val camsRepository: CamsRepository by lazy { CamsRepository(apiClient, cache) }
+    val spaceRepository: SpaceRepository by lazy { SpaceRepository(apiClient, cache) }
 
     init {
         installPlatformPrefHooks()
         syncPrefsToPlatformStorage()
-        authSessionManager.start()
         pushManager.onTokenRefreshed = { token ->
             appScope.launch(Dispatchers.IO) {
                 runCatching { prefs.setPushStatus(token, null) }
@@ -231,7 +230,7 @@ class AppContainer(
     }
 
     fun startBackgroundTasks() {
-        notifier.ensureChannels(appContext)
+        appScope.launch(Dispatchers.IO) { notifier.ensureChannels(appContext) }
         appScope.launch(Dispatchers.IO) {
             runCatching {
                 val snap = prefs.awaitLoaded()

@@ -9,6 +9,7 @@ import com.neekhar.pccontrol.core.network.SseMessage
 import com.neekhar.pccontrol.core.network.getOrNull
 import com.neekhar.pccontrol.core.storage.LocalCache
 import com.neekhar.pccontrol.feature.home.CatCamState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -18,6 +19,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.decodeFromString
 
 class ServicesViewModel(
@@ -25,32 +27,35 @@ class ServicesViewModel(
     private val cache: LocalCache,
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(loadCachedInitialState())
+    private val _uiState = MutableStateFlow(ServicesUiState())
     val uiState: StateFlow<ServicesUiState> = _uiState.asStateFlow()
 
     private var pollingJob: Job? = null
 
-    private fun loadCachedInitialState(): ServicesUiState {
-        val cachedHealth = cache.get<HealthResponse>(CACHE_HEALTH)
-        val cachedCatCam = cache.get<CatCamState>(CACHE_CATCAM)
-        return ServicesUiState(
-            health = cachedHealth,
-            catCamEnabled = cachedCatCam?.enabled ?: true,
-        )
+    private var receivedCamState = false
+
+    init {
+        viewModelScope.launch {
+            val health = cache.getAsync<HealthResponse>(CACHE_HEALTH)
+            val cam = cache.getAsync<CatCamState>(CACHE_CATCAM)
+            _uiState.update { cur ->
+                cur.copy(
+                    health = cur.health ?: health,
+                    catCamEnabled = if (receivedCamState) cur.catCamEnabled else cam?.enabled ?: cur.catCamEnabled,
+                )
+            }
+        }
     }
 
     fun startPolling() {
         if (pollingJob?.isActive == true) return
-        // One-shot check of optional catcam visibility toggle; all service/health updates
-        // stream live over unified SSE (backed by systemd session D-Bus signals on laptop).
-        viewModelScope.launch {
-            val catCam = api.getJson<CatCamState>("/pc/api/catcam").getOrNull()
-            if (catCam != null) {
-                cache.putAsync(CACHE_CATCAM, catCam)
-                _uiState.update { it.copy(catCamEnabled = catCam.enabled) }
-            }
-        }
         pollingJob = viewModelScope.launch {
+            launch cam@{
+                val catCam = api.getJson<CatCamState>("/pc/api/catcam").getOrNull() ?: return@cam
+                receivedCamState = true
+                _uiState.update { it.copy(catCamEnabled = catCam.enabled) }
+                cache.putAsync(CACHE_CATCAM, catCam)
+            }
             api.sseStatusFlow(
                 url = "/pc/api/stream?topics=services",
                 initialRetryMs = 1_500L,
@@ -63,21 +68,15 @@ class ServicesViewModel(
                         _uiState.update { it.copy(error = null) }
                     }
                     is SseMessage.Reconnecting -> {
-                        if (!msg.error.isNullOrBlank()) {
-                            _uiState.update { cur ->
-                                if (cur.health == null) cur.copy(error = msg.error) else cur
-                            }
-                        }
+                        _uiState.update { it.copy(error = msg.error ?: "Reconnecting to services…") }
                     }
                     is SseMessage.Event -> {
                         if (msg.event.event == "health") {
-                            val health = runCatching {
-                                api.json.decodeFromString<HealthResponse>(msg.event.data)
-                            }.getOrNull() ?: return@collect
+                            val health = withContext(Dispatchers.Default) {
+                                runCatching { api.json.decodeFromString<HealthResponse>(msg.event.data) }.getOrNull()
+                            } ?: return@collect
+                            _uiState.update { it.copy(health = health, error = null) }
                             cache.putAsync(CACHE_HEALTH, health)
-                            _uiState.update { cur ->
-                                cur.copy(health = health, error = null)
-                            }
                         }
                     }
                 }
@@ -91,6 +90,7 @@ class ServicesViewModel(
     }
 
     fun refresh() {
+        if (_uiState.value.isRefreshing) return
         viewModelScope.launch {
             _uiState.update { it.copy(isRefreshing = true) }
             try {
@@ -117,6 +117,7 @@ class ServicesViewModel(
         val catCam = catCamDef?.await()
 
         if (catCam != null) {
+            receivedCamState = true
             cache.putAsync(CACHE_CATCAM, catCam)
         }
 

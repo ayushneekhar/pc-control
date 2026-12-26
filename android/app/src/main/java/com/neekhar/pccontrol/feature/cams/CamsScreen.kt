@@ -56,7 +56,6 @@ import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -67,7 +66,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -84,6 +82,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.neekhar.pccontrol.MainActivity
 import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.network.PcApiClient
@@ -112,11 +111,11 @@ import com.neekhar.pccontrol.core.ui.pcPressScale
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
 import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 import com.neekhar.pccontrol.feature.cams.CamsMediaTools.findActivity
+import kotlin.math.max
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlin.math.max
 
 private data class CamsToast(
     val message: String,
@@ -950,36 +949,6 @@ fun CamsScreen(
                     }
                 }
 
-                // Seamless top vertical fade under the segmented tabs
-                if (!inReplayFullscreen && stackActive) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .fillMaxWidth()
-                            .height(14.dp)
-                            .background(
-                                Brush.verticalGradient(
-                                    colors = listOf(colors.bg, Color.Transparent),
-                                ),
-                            ),
-                    )
-                }
-
-                // Seamless bottom vertical fade above the Listen / Hold-to-Talk bar
-                if (showAudioBar) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
-                            .height(20.dp)
-                            .background(
-                                Brush.verticalGradient(
-                                    colors = listOf(Color.Transparent, colors.bg),
-                                ),
-                            ),
-                    )
-                }
-
                 // Floating toast banner
                 CamsToastBanner(
                     toast = toast,
@@ -1370,8 +1339,8 @@ private fun rememberLiveCamFeed(
         onDispose { link?.stop() }
     }
 
-    val linkState by (link?.state ?: idleState).collectAsState()
-    val track by (link?.videoTrack ?: idleTrack).collectAsState()
+    val linkState by (link?.state ?: idleState).collectAsStateWithLifecycle()
+    val track by (link?.videoTrack ?: idleTrack).collectAsStateWithLifecycle()
 
     return LiveCamFeed(
         camId = camId,
@@ -1417,7 +1386,7 @@ private fun rememberAudioWebRtcLink(
         onDispose { link?.stop() }
     }
 
-    val state by (link?.state ?: idleState).collectAsState()
+    val state by (link?.state ?: idleState).collectAsStateWithLifecycle()
     return if (src != null) state else LinkState()
 }
 

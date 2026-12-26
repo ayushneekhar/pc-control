@@ -155,6 +155,7 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
 
   const resumeSeekRef = useRef<number | null>(null);
   const hideControlsTimerRef = useRef<number>(0);
+  const playbackRequest = useRef<AbortController | null>(null);
   const lastProgressReportRef = useRef<number>(0);
   const stopReportedRef = useRef<{ itemId: string; completed: boolean } | null>(null);
   const syncIntentionalLeaveRef = useRef<boolean>(true);
@@ -168,10 +169,15 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
 
   const flashBanner = useCallback((msg: string) => {
     setStatusBanner(msg);
-    window.setTimeout(() => {
-      setStatusBanner((cur) => (cur === msg ? null : cur));
-    }, 3500);
   }, []);
+
+  useEffect(() => {
+    if (!statusBanner) return;
+    const timer = window.setTimeout(() => setStatusBanner(null), 3500);
+    return () => window.clearTimeout(timer);
+  }, [statusBanner]);
+
+  useEffect(() => () => window.clearTimeout(hideControlsTimerRef.current), []);
 
   const bumpControls = useCallback(() => {
     setControlsVisible(true);
@@ -186,6 +192,9 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
   // 1. Fetch playback-info
   const loadPlaybackInfo = useCallback(
     async (opts?: { audioStreamIndex?: number | null; preserveTimeSec?: number | null }) => {
+      playbackRequest.current?.abort();
+      const request = new AbortController();
+      playbackRequest.current = request;
       setLoading(true);
       setError(null);
       setTailscaleBlocked(false);
@@ -198,7 +207,8 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
           episode: target.episode ?? undefined,
           audioStreamIndex: opts?.audioStreamIndex ?? undefined,
           mediaSourceId: target.mediaSourceId || undefined,
-        });
+        }, request.signal);
+        if (request.signal.aborted) return;
         setInfo(res);
         setSubtitleTracks(res.subtitleTracks || []);
 
@@ -242,6 +252,7 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
         const dur = ticksToMs(res.runtimeTicks) / 1000;
         if (dur > 0) setDurationSec(dur);
       } catch (err) {
+        if (request.signal.aborted) return;
         if (err instanceof ApiError && err.tailscaleRequired) {
           setTailscaleBlocked(true);
           setError(err.message);
@@ -249,7 +260,7 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
           setError(err instanceof Error ? err.message : 'Failed to load stream');
         }
       } finally {
-        setLoading(false);
+        if (!request.signal.aborted) setLoading(false);
       }
     },
     [target],
@@ -257,6 +268,7 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
 
   useEffect(() => {
     void loadPlaybackInfo();
+    return () => playbackRequest.current?.abort();
   }, [loadPlaybackInfo]);
 
   const activeQuality: WatchQualityOption | null = useMemo(() => {
@@ -272,7 +284,7 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
   // 2. Attach HLS / Direct stream to <video>
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || !activeQuality || !info) return;
+    if (!video || !activeQuality || !info || error) return;
 
     if (hlsRef.current) {
       hlsRef.current.destroy();
@@ -293,7 +305,6 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
       }
       const effectiveTimeSec = Number.isFinite(video.currentTime) ? video.currentTime : (seekTarget || 0);
       setCurrentTimeSec(effectiveTimeSec);
-      setPreciseTimeMs(Math.round(effectiveTimeSec * 1000));
       if (Number.isFinite(video.duration) && video.duration > 0) {
         setDurationSec(video.duration);
       }
@@ -317,9 +328,12 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
       hlsRef.current = hls;
       hls.loadSource(streamUrl);
       hls.attachMedia(video);
+      let recoveries = 0;
       hls.on(Hls.Events.ERROR, (_ev, data) => {
         if (data.fatal) {
-          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+          if (++recoveries > 3) {
+            setError('The stream was interrupted. Check your connection and try again.');
+          } else if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
             hls.startLoad();
           } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
             hls.recoverMediaError();
@@ -342,7 +356,7 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeQuality?.streamUrl, activeQuality?.isHls, info?.playSessionId]);
+  }, [activeQuality?.streamUrl, activeQuality?.isHls, info?.playSessionId, error]);
 
   // 3. ZERO-RELOAD WebVTT subtitle loader (NEVER touches <video> or HLS!)
   const activeSubTrack = useMemo(
@@ -387,34 +401,35 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
     return () => controller.abort();
   }, [activeSubTrack?.deliveryUrl, subCacheRev, flashBanner]);
 
-  // High-precision frame loop for subtitle overlay timing
-  const [preciseTimeMs, setPreciseTimeMs] = useState(0);
+  // Keep frame-accurate subtitles without re-rendering the player on every frame.
+  const [activeCues, setActiveCues] = useState<ParsedCue[]>([]);
   useEffect(() => {
-    let rafId = 0;
-    const tick = () => {
-      const v = videoRef.current;
-      if (v) {
-        setPreciseTimeMs(Math.round(v.currentTime * 1000));
-      }
-      if (playing) {
-        rafId = window.requestAnimationFrame(tick);
-      }
-    };
-    if (playing) {
-      rafId = window.requestAnimationFrame(tick);
+    const video = videoRef.current;
+    if (!video || selectedSubIdx < 0 || !parsedCues.length) {
+      setActiveCues([]);
+      return;
     }
-    return () => {
-      if (rafId) window.cancelAnimationFrame(rafId);
+    let previous: ParsedCue[] | undefined;
+    let frame = 0;
+    const update = () => {
+      const next = findActiveCues(parsedCues, Math.round(video.currentTime * 1000), subOffsetMs);
+      if (!previous || previous.length !== next.length || next.some((cue, i) => cue !== previous?.[i])) {
+        previous = next;
+        setActiveCues(next);
+      }
     };
-  }, [playing]);
-
-  const activeCues = useMemo(
-    () =>
-      selectedSubIdx >= 0
-        ? findActiveCues(parsedCues, preciseTimeMs, subOffsetMs)
-        : [],
-    [selectedSubIdx, parsedCues, preciseTimeMs, subOffsetMs],
-  );
+    const tick = () => {
+      update();
+      frame = window.requestAnimationFrame(tick);
+    };
+    update();
+    video.addEventListener('seeked', update);
+    if (playing && !buffering) frame = window.requestAnimationFrame(tick);
+    return () => {
+      video.removeEventListener('seeked', update);
+      window.cancelAnimationFrame(frame);
+    };
+  }, [playing, buffering, selectedSubIdx, parsedCues, subOffsetMs, error, info?.playSessionId]);
 
   // 4. Progress reporting back to Jellyfin via /pc/api/watch/progress
   const sendProgress = useCallback(
@@ -469,16 +484,20 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
     [info, durationSec, currentTimeSec, target.tmdbId, target.mediaType],
   );
 
+  // Time updates change sendProgress's fallback position, not the session lifetime.
+  const progressRef = useRef(sendProgress);
   useEffect(() => {
-    stopReportedRef.current = null;
-  }, [info?.jellyfinItemId]);
+    progressRef.current = sendProgress;
+  }, [sendProgress]);
 
   useEffect(() => {
+    stopReportedRef.current = null;
+    lastProgressReportRef.current = 0;
     if (!info) return;
     return () => {
-      sendProgress('stop');
+      progressRef.current('stop');
     };
-  }, [info, sendProgress]);
+  }, [info?.jellyfinItemId, info?.playSessionId]);
 
   // 5. Playback helpers
   const togglePlay = useCallback(() => {
@@ -501,7 +520,6 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
       const next = Math.max(0, Math.min(maxDur || Infinity, v.currentTime + deltaSec));
       v.currentTime = next;
       setCurrentTimeSec(next);
-      setPreciseTimeMs(Math.round(next * 1000));
     },
     [bumpControls, durationSec],
   );
@@ -513,7 +531,6 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
       const clamped = Math.max(0, sec);
       v.currentTime = clamped;
       setCurrentTimeSec(clamped);
-      setPreciseTimeMs(Math.round(clamped * 1000));
     },
     [],
   );
@@ -586,6 +603,8 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
       if (syncIntentionalLeaveRef.current || stickySyncGroupRef.current?.groupId !== group.groupId) {
         return;
       }
+      window.clearTimeout(syncRejoinTimerRef.current);
+      syncRejoinTimerRef.current = 0;
       syncSilentRejoinRef.current = silentRejoin;
       setSyncConnState(silentRejoin ? 'reconnecting' : 'connecting');
 
@@ -593,11 +612,12 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
         if (syncIntentionalLeaveRef.current || !stickySyncGroupRef.current) return;
         setSyncConnState('reconnecting');
         if (syncRejoinTimerRef.current) window.clearTimeout(syncRejoinTimerRef.current);
+        if (!navigator.onLine) return; // The online listener will reconnect.
         const waitMs = syncBackoffMsRef.current;
         syncBackoffMsRef.current = Math.min(15_000, waitMs * 2);
         syncRejoinTimerRef.current = window.setTimeout(() => {
           const targetGroup = stickySyncGroupRef.current;
-          if (!syncIntentionalLeaveRef.current && targetGroup) {
+          if (navigator.onLine && !syncIntentionalLeaveRef.current && targetGroup) {
             void connectAndJoinStickySyncPlay(targetGroup, true);
           }
         }, waitMs);
@@ -628,6 +648,7 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
           syncWsRef.current = ws;
 
           ws.onmessage = (ev) => {
+            if (syncWsRef.current !== ws) return;
             try {
               const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
               const mType = String(msg.MessageType || '');
@@ -718,7 +739,8 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
           };
 
           ws.onclose = () => {
-            if (syncWsRef.current === ws) syncWsRef.current = null;
+            if (syncWsRef.current !== ws) return;
+            syncWsRef.current = null;
             if (!syncIntentionalLeaveRef.current && stickySyncGroupRef.current) {
               scheduleRetry();
             }
@@ -737,6 +759,7 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
           headers: { 'Content-Type': 'application/json', Authorization: auth },
           body: JSON.stringify({ GroupId: group.groupId }),
         });
+        if (syncIntentionalLeaveRef.current || stickySyncGroupRef.current?.groupId !== group.groupId) return;
         if (res.status === 404) {
           void leaveSyncPlayRoom(false);
           flashBanner('SyncPlay room ended');
@@ -938,6 +961,16 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
                 : 'Try switching quality or playing on the projector instead.'}
             </p>
             <div className="row-wrap">
+              {!tailscaleBlocked && (
+                <button
+                  type="button"
+                  className="btn btn-subtle btn-sm"
+                  disabled={loading}
+                  onClick={() => void loadPlaybackInfo({ preserveTimeSec: currentTimeSec })}
+                >
+                  Retry
+                </button>
+              )}
               {(target.jellyfinItemId || target.tmdbId) && (
                 <button
                   type="button"
@@ -975,12 +1008,10 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
               onSeeked={(e) => {
                 const v = e.currentTarget;
                 setCurrentTimeSec(v.currentTime);
-                setPreciseTimeMs(Math.round(v.currentTime * 1000));
               }}
               onTimeUpdate={(e) => {
                 const v = e.currentTarget;
                 setCurrentTimeSec(v.currentTime);
-                setPreciseTimeMs(Math.round(v.currentTime * 1000));
                 if (Number.isFinite(v.duration) && v.duration > 0) {
                   setDurationSec(v.duration);
                 }
@@ -1075,7 +1106,7 @@ export const WebVideoPlayer: React.FC<WebVideoPlayerProps> = ({
                   zIndex: 29,
                   background: 'rgba(20, 20, 20, 0.88)',
                   border: '1px solid rgba(255, 193, 7, 0.5)',
-                  color: '#ffd54f',
+                  color: 'var(--warn)',
                   pointerEvents: 'none',
                 }}
               >

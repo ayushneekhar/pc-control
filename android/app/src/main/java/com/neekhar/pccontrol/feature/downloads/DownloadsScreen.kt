@@ -80,11 +80,11 @@ import com.neekhar.pccontrol.core.ui.PcErrorBanner
 import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcProgressBar
 import com.neekhar.pccontrol.core.ui.PcScaffold
+import com.neekhar.pccontrol.core.ui.PcSectionLabel
+import com.neekhar.pccontrol.core.ui.PcTone
 import com.neekhar.pccontrol.core.ui.onSecondaryClick
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
 import com.neekhar.pccontrol.core.ui.rememberAdaptiveHorizontalPadding
-import com.neekhar.pccontrol.core.ui.PcSectionLabel
-import com.neekhar.pccontrol.core.ui.PcTone
 import com.neekhar.pccontrol.feature.home.ACTIVE_TRANSFER_STATUSES
 import com.neekhar.pccontrol.feature.home.PcFormatters
 import com.neekhar.pccontrol.feature.home.TransferJob
@@ -149,8 +149,12 @@ fun DownloadsScreenContent(
     var pendingDeleteTorrent by remember { mutableStateOf<TorrentItem?>(null) }
 
     val total = state.data?.total
-    val visibleDriveJobs = state.visibleDriveJobs
-    val activeDriveCount = state.activeDriveJobs.size
+    // Recent completions age out even when the server keeps returning the same list.
+    val visibleDriveJobs = remember(state.driveJobs, System.currentTimeMillis() / 60_000L) {
+        state.visibleDriveJobs
+    }
+    val activeDriveCount = remember(state.driveJobs) { state.activeDriveJobs.size }
+    val driveSpeed = remember(state.driveJobs) { state.activeDriveSpeedBps }
 
     val headerAlert = if (!state.error.isNullOrBlank()) "Offline" else null
     val listState = rememberLazyListState()
@@ -323,10 +327,10 @@ fun DownloadsScreenContent(
                             } else {
                                 "Drive transfers (${visibleDriveJobs.size})"
                             },
-                            trailing = if (state.activeDriveSpeedBps > 0.0) {
+                            trailing = if (driveSpeed > 0.0) {
                                 {
                                     Text(
-                                        text = PcFormatters.formatRate(state.activeDriveSpeedBps),
+                                        text = PcFormatters.formatRate(driveSpeed),
                                         color = colors.textFaint,
                                         style = TabularNumStyle.copy(fontSize = 12.sp),
                                     )

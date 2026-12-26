@@ -37,7 +37,7 @@ import {
   tvPrimaryTitle,
   tvSecondarySubtitle,
 } from '../lib/format';
-import type { ProjectorState } from '../hooks/useProjector';
+import { usePlaybackPosition, type ProjectorState } from '../hooks/useProjector';
 import { AuthImage } from '../components/AuthImage';
 import { SubtitleSyncPanel } from '../components/SubtitleSyncPanel';
 import type { DetailTarget } from '../components/ItemDetailModal';
@@ -67,7 +67,6 @@ export const RemotePage: React.FC<RemotePageProps> = ({
     session,
     devices,
     remoteStatus,
-    displayedPositionMs,
     projectorName,
     isProjectorOn,
     powerBusy,
@@ -75,6 +74,7 @@ export const RemotePage: React.FC<RemotePageProps> = ({
     lastError,
   } = projector;
 
+  const displayedPositionMs = usePlaybackPosition(projector);
   const [inputMode, setInputMode] = useState<'dpad' | 'trackpad'>('dpad');
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const [tvText, setTvText] = useState('');

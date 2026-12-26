@@ -54,35 +54,23 @@ class ServiceDetailViewModel(
     private val cache: LocalCache,
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(loadCachedInitialState())
+    private val _uiState = MutableStateFlow(ServiceDetailUiState(unit))
     val uiState: StateFlow<ServiceDetailUiState> = _uiState.asStateFlow()
 
     private var sseJob: Job? = null
 
-    private fun loadCachedInitialState(): ServiceDetailUiState {
-        val cachedService = cache.get<HealthResponse>("health:report")
-            ?.services
-            ?.units
-            ?.firstOrNull { it.unit == unit }
-        return ServiceDetailUiState(unit = unit, service = cachedService)
-    }
-
-    fun loadAll() {
-        if (unit.isBlank()) return
-        startStream()
-        viewModelScope.launch {
-            _uiState.update { it.copy(logsLoading = true) }
-            try {
-                fetchLogsInternal()
-            } finally {
-                _uiState.update { it.copy(logsLoading = false) }
-            }
-        }
-    }
+    private var logsJob: Job? = null
 
     fun startStream() {
         if (unit.isBlank() || sseJob?.isActive == true) return
         sseJob = viewModelScope.launch {
+            if (_uiState.value.service == null) {
+                launch {
+                    val cached = cache.getAsync<HealthResponse>("health:report")
+                        ?.services?.units?.firstOrNull { it.unit == unit }
+                    _uiState.update { it.copy(service = it.service ?: cached) }
+                }
+            }
             api.sseStatusFlow(
                 url = "/pc/api/stream?topics=services",
                 initialRetryMs = 1_500L,
@@ -109,13 +97,15 @@ class ServiceDetailViewModel(
     }
 
     fun stopStream() {
+        logsJob?.cancel()
+        logsJob = null
         sseJob?.cancel()
         sseJob = null
     }
 
     fun refreshLogs() {
-        if (unit.isBlank()) return
-        viewModelScope.launch {
+        if (unit.isBlank() || logsJob?.isActive == true) return
+        logsJob = viewModelScope.launch {
             _uiState.update { it.copy(logsLoading = true) }
             try {
                 fetchLogsInternal()

@@ -66,6 +66,7 @@ fun TextStyle.tabular(): TextStyle = copy(fontFeatureSettings = "tnum")
 fun pcTypeFor(colors: PcColors): PcType = PcType(
     screenTitle = TextStyle(
         fontFamily = FontFamily.SansSerif,
+        fontFeatureSettings = "tnum",
         fontWeight = FontWeight.SemiBold,
         fontSize = 30.sp,
         lineHeight = 36.sp,
@@ -73,6 +74,7 @@ fun pcTypeFor(colors: PcColors): PcType = PcType(
     ),
     collapsedTitle = TextStyle(
         fontFamily = FontFamily.SansSerif,
+        fontFeatureSettings = "tnum",
         fontWeight = FontWeight.SemiBold,
         fontSize = 18.sp,
         lineHeight = 24.sp,
@@ -80,6 +82,7 @@ fun pcTypeFor(colors: PcColors): PcType = PcType(
     ),
     sectionLabel = TextStyle(
         fontFamily = FontFamily.SansSerif,
+        fontFeatureSettings = "tnum",
         fontWeight = FontWeight.Medium,
         fontSize = 12.5.sp,
         lineHeight = 16.sp,
@@ -87,18 +90,21 @@ fun pcTypeFor(colors: PcColors): PcType = PcType(
     ),
     cardTitle = TextStyle(
         fontFamily = FontFamily.SansSerif,
+        fontFeatureSettings = "tnum",
         fontWeight = FontWeight.Medium,
         fontSize = 15.sp,
         lineHeight = 21.sp,
     ),
     body = TextStyle(
         fontFamily = FontFamily.SansSerif,
+        fontFeatureSettings = "tnum",
         fontWeight = FontWeight.Normal,
         fontSize = 14.5.sp,
         lineHeight = 21.sp,
     ),
     caption = TextStyle(
         fontFamily = FontFamily.SansSerif,
+        fontFeatureSettings = "tnum",
         fontWeight = FontWeight.Normal,
         fontSize = 13.sp,
         lineHeight = 18.sp,
@@ -106,6 +112,7 @@ fun pcTypeFor(colors: PcColors): PcType = PcType(
     ),
     label = TextStyle(
         fontFamily = FontFamily.SansSerif,
+        fontFeatureSettings = "tnum",
         fontWeight = FontWeight.Medium,
         fontSize = 12.sp,
         lineHeight = 16.sp,
@@ -113,13 +120,14 @@ fun pcTypeFor(colors: PcColors): PcType = PcType(
     ),
     chip = TextStyle(
         fontFamily = FontFamily.SansSerif,
+        fontFeatureSettings = "tnum",
         fontWeight = FontWeight.Medium,
         fontSize = 13.sp,
         lineHeight = 18.sp,
-        fontFeatureSettings = "tnum",
     ),
     micro = TextStyle(
         fontFamily = FontFamily.SansSerif,
+        fontFeatureSettings = "tnum",
         fontWeight = FontWeight.Medium,
         fontSize = 11.sp,
         lineHeight = 15.sp,
@@ -127,26 +135,26 @@ fun pcTypeFor(colors: PcColors): PcType = PcType(
     ),
     metricHero = TextStyle(
         fontFamily = FontFamily.SansSerif,
+        fontFeatureSettings = "tnum",
         fontWeight = FontWeight.SemiBold,
         fontSize = 42.sp,
         lineHeight = 46.sp,
         letterSpacing = (-1.0).sp,
-        fontFeatureSettings = "tnum",
     ),
     metricValue = TextStyle(
         fontFamily = FontFamily.SansSerif,
+        fontFeatureSettings = "tnum",
         fontWeight = FontWeight.Medium,
         fontSize = 20.sp,
         lineHeight = 24.sp,
-        fontFeatureSettings = "tnum",
     ),
     metricUnit = TextStyle(
         fontFamily = FontFamily.SansSerif,
+        fontFeatureSettings = "tnum",
         fontWeight = FontWeight.Normal,
         fontSize = 12.sp,
         lineHeight = 16.sp,
         color = colors.textDim,
-        fontFeatureSettings = "tnum",
     ),
 )
 

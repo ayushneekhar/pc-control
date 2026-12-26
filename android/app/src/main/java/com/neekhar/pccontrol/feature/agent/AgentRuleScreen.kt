@@ -36,7 +36,6 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -44,10 +43,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.MonoTextStyle
@@ -82,7 +80,7 @@ fun AgentRuleScreen(
     ruleId: String? = null,
     onBack: () -> Unit = {},
 ) {
-    val state by viewModel.ruleState.collectAsState()
+    val state by viewModel.ruleState.collectAsStateWithLifecycle()
     val colors = LocalPcColors.current
     val type = LocalPcType.current
     var showDeleteConfirm by remember { mutableStateOf(false) }
@@ -624,12 +622,8 @@ fun AgentRuleScreen(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .height(navBottom + 20.dp)
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(Color.Transparent, colors.bg),
-                        ),
-                    ),
+                    .height(navBottom)
+                    .background(colors.bg),
             )
         }
     }

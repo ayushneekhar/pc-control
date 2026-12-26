@@ -112,6 +112,8 @@ class JobsViewModel(
     private var detailJob: Job? = null
     private var debounceJob: Job? = null
     private var pollWatchJob: Job? = null
+    private var resumed = false
+    private var streamLive = false
     private var pendingDetailRefresh = false
 
     private var profilesJob: Job? = null
@@ -159,7 +161,7 @@ class JobsViewModel(
                 )
                 base.copy(filters = JobsFilters.defaultsFor(profile = nextProfile, isLaw = base.isLaw))
             }
-            refresh(userInitiated = false)
+            if (resumed) refresh(userInitiated = false)
         } else {
             _uiState.update {
                 it.copy(
@@ -172,6 +174,7 @@ class JobsViewModel(
     }
 
     fun onResume() {
+        resumed = true
         startStream()
         loadProfiles()
         refresh(userInitiated = false)
@@ -245,6 +248,8 @@ class JobsViewModel(
     }
 
     fun onPause() {
+        resumed = false
+        streamLive = false
         sseJob?.cancel()
         sseJob = null
         pollWatchJob?.cancel()
@@ -568,7 +573,7 @@ class JobsViewModel(
 
     /** Fallback when SSE is unavailable: check poll state every few seconds while it runs. */
     private fun watchPollUntilDone() {
-        if (pollWatchJob?.isActive == true) return
+        if (!resumed || streamLive || pollWatchJob?.isActive == true || _uiState.value.poll?.isRunning != true) return
         val profile = _uiState.value.profileId
         pollWatchJob = viewModelScope.launch {
             var checks = 0
@@ -604,9 +609,18 @@ class JobsViewModel(
     private fun startStream() {
         if (sseJob?.isActive == true) return
         sseJob = viewModelScope.launch {
-            repository.events()
-                .catch { /* SSE reconnects internally; nothing to surface */ }
+            var needsCatchUp = false
+            fun disconnected() {
+                streamLive = false
+                needsCatchUp = true
+                watchPollUntilDone()
+            }
+            repository.events(::disconnected)
+                .catch { disconnected() }
                 .collect { ev ->
+                    streamLive = true
+                    pollWatchJob?.cancel()
+                    pollWatchJob = null
                     val active = _uiState.value.profileId
                     // The snapshot carries every profile's poll state; other events only refresh their own profile.
                     val evPoll = if (ev.type == "snapshot") {
@@ -621,9 +635,13 @@ class JobsViewModel(
                     if (ev.type == "poll_done" || ev.type == "poll_failed" || (prevRunning && evPoll != null && !nowRunning)) {
                         evPoll?.let { if (prevRunning) onPollFinished(it) }
                     }
+                    // onResume has already requested the list and stats for the initial snapshot.
+                    if (ev.type == "snapshot" && !needsCatchUp && !prevRunning) return@collect
+                    needsCatchUp = false
+                    if (ev.type == "poll_started") return@collect
                     val selected = _uiState.value.selectedId
                     val touchesDetail = selected != null && (ev.jobId == null || ev.jobId == selected)
-                    scheduleRefresh(includeDetail = touchesDetail && ev.type != "poll_started")
+                    scheduleRefresh(includeDetail = touchesDetail)
                 }
         }
     }

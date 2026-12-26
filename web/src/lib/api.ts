@@ -117,11 +117,12 @@ export async function apiFetchJson<T>(
   const timeoutMs = options?.timeoutMs ?? 25_000;
   const timer = timeoutMs > 0 ? window.setTimeout(() => controller.abort(), timeoutMs) : 0;
 
+  const abort = () => controller.abort();
   if (options?.signal) {
     if (options.signal.aborted) {
       controller.abort();
     } else {
-      options.signal.addEventListener('abort', () => controller.abort(), { once: true });
+      options.signal.addEventListener('abort', abort, { once: true });
     }
   }
 
@@ -135,6 +136,7 @@ export async function apiFetchJson<T>(
     });
 
     const text = await res.text();
+    if (controller.signal.aborted) throw new ApiError('Request timed out or cancelled', 0);
     let parsed: Record<string, unknown> | null = null;
     if (text) {
       try {
@@ -171,6 +173,7 @@ export async function apiFetchJson<T>(
     }
     throw new ApiError(err instanceof Error ? err.message : 'Network error', 0);
   } finally {
+    options?.signal?.removeEventListener('abort', abort);
     if (timer) window.clearTimeout(timer);
   }
 }
@@ -218,6 +221,7 @@ export function connectSse(
         credentials: 'include',
         cache: 'no-store',
       });
+      if (stopped) return;
       if (!res.ok || !res.body) {
         if (res.status === 401) {
           notifyAuthRequired();
@@ -229,7 +233,6 @@ export function connectSse(
         }
         throw new Error(`SSE HTTP ${res.status}`);
       }
-      retryDelay = 1500;
       handlers.onOpen?.();
 
       const reader = res.body.getReader();
@@ -240,6 +243,7 @@ export function connectSse(
 
       const dispatch = () => {
         if (dataLines.length > 0) {
+          retryDelay = 1500;
           handlers.onEvent(currentEvent || 'message', dataLines.join('\n'));
         }
         currentEvent = 'message';
@@ -248,10 +252,11 @@ export function connectSse(
 
       while (!stopped) {
         const { done, value } = await reader.read();
-        if (done) break;
+        if (stopped) return;
+        if (done) throw new Error('Live updates disconnected');
         buffer += decoder.decode(value, { stream: true });
         let idx = buffer.indexOf('\n');
-        while (idx !== -1) {
+        while (!stopped && idx !== -1) {
           const line = buffer.slice(0, idx).replace(/\r$/, '');
           buffer = buffer.slice(idx + 1);
           if (line === '') {
@@ -268,6 +273,7 @@ export function connectSse(
       }
     } catch (err) {
       if (!stopped) {
+        controller.abort();
         handlers.onError?.(err);
       }
     }
@@ -292,9 +298,10 @@ export function connectSse(
 // ---------------------------------------------------------------- Endpoint Wrappers
 
 export const api = {
-  whoami: (suppressAuthEvent = false) =>
+  whoami: (suppressAuthEvent = false, signal?: AbortSignal) =>
     apiFetchJson<WhoAmIResponse>('/pc/api/whoami', {
       suppressAuthEvent,
+      signal,
       timeoutMs: 8000,
     }),
 
@@ -345,8 +352,8 @@ export const api = {
     }),
 
   // Watch & Library
-  getWatchHome: (refresh = false) =>
-    apiFetchJson<WatchHomeResponse>(`/pc/api/watch/home${refresh ? '?refresh=1' : ''}`),
+  getWatchHome: (refresh = false, signal?: AbortSignal) =>
+    apiFetchJson<WatchHomeResponse>(`/pc/api/watch/home${refresh ? '?refresh=1' : ''}`, { signal }),
 
   getWatchDiscover: (params: {
     category: string;
@@ -355,7 +362,7 @@ export const api = {
     networkId?: number | null;
     page?: number;
     sort?: string | null;
-  }) => {
+  }, signal?: AbortSignal) => {
     const qs = new URLSearchParams();
     qs.set('category', params.category);
     if (params.mediaType) qs.set('mediaType', params.mediaType);
@@ -363,7 +370,7 @@ export const api = {
     if (params.networkId && params.networkId > 0) qs.set('networkId', String(params.networkId));
     if (params.page && params.page > 1) qs.set('page', String(params.page));
     if (params.sort) qs.set('sort', params.sort);
-    return apiFetchJson<WatchDiscoverResponse>(`/pc/api/watch/discover?${qs.toString()}`);
+    return apiFetchJson<WatchDiscoverResponse>(`/pc/api/watch/discover?${qs.toString()}`, { signal });
   },
 
   getSurprise: () => apiFetchJson<WatchSurpriseResponse>('/pc/api/watch/surprise'),
@@ -439,8 +446,9 @@ export const api = {
     maxBitrate?: number | null;
     audioStreamIndex?: number | null;
     mediaSourceId?: string | null;
-  }) =>
+  }, signal?: AbortSignal) =>
     apiFetchJson<WatchPlaybackInfoResponse>('/pc/api/watch/playback-info', {
+      signal,
       method: 'POST',
       body,
       timeoutMs: 20_000,
@@ -586,8 +594,9 @@ export const api = {
       timeoutMs: 20_000,
     }),
 
-  getProjectorPower: (refresh = false) =>
+  getProjectorPower: (refresh = false, signal?: AbortSignal) =>
     apiFetchJson<ProjectorPowerResponse>(`/pc/api/tv/projector/power${refresh ? '?refresh=1' : ''}`, {
+      signal,
       timeoutMs: 8000,
     }),
 
@@ -598,8 +607,8 @@ export const api = {
       timeoutMs: 25_000,
     }),
 
-  getProjectorRemoteStatus: () =>
-    apiFetchJson<ProjectorRemoteStatusResponse>('/pc/api/projector/remote/status', { timeoutMs: 6000 }),
+  getProjectorRemoteStatus: (signal?: AbortSignal) =>
+    apiFetchJson<ProjectorRemoteStatusResponse>('/pc/api/projector/remote/status', { signal, timeoutMs: 6000 }),
 
   startProjectorPairing: () =>
     apiFetchJson<{ ok: boolean; pairingActive?: boolean; message?: string; error?: string }>(
@@ -642,11 +651,12 @@ export const api = {
     ),
 
   // Space (Local HDD + Google Drive)
-  getSpace: (scope: 'watched' | 'all' = 'all') =>
-    apiFetchJson<SpaceResponse>(`/pc/api/space?scope=${scope}`, { timeoutMs: 30_000 }),
+  getSpace: (scope: 'watched' | 'all' = 'all', signal?: AbortSignal) =>
+    apiFetchJson<SpaceResponse>(`/pc/api/space?scope=${scope}`, { signal, timeoutMs: 30_000 }),
 
-  getSpaceDrive: (refresh = false) =>
+  getSpaceDrive: (refresh = false, signal?: AbortSignal) =>
     apiFetchJson<DriveStatusResponse>(`/pc/api/space/drive${refresh ? '?refresh=1' : ''}`, {
+      signal,
       timeoutMs: 20_000,
     }),
 

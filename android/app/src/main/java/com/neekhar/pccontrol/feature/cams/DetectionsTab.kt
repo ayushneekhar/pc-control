@@ -50,23 +50,21 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.runtime.collectAsState
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import coil3.network.NetworkHeaders
 import coil3.network.httpHeaders
@@ -89,12 +87,12 @@ import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcTone
 import com.neekhar.pccontrol.core.ui.pcHorizontalWheelScroll
 import com.neekhar.pccontrol.core.ui.pcHoverHighlight
-import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
 
 private const val REPLAY_WINDOW_MS = (ReplayMath.DAY * 1000.0).toLong()
 
@@ -116,7 +114,7 @@ fun DetectionsTab(
     val type = LocalPcType.current
     val windowInfo = LocalPcWindowInfo.current
     val scope = rememberCoroutineScope()
-    val activeTransport by repository.apiClient.activeTransport.collectAsState()
+    val activeTransport by repository.apiClient.activeTransport.collectAsStateWithLifecycle()
     val gridColumns = AdaptiveLayoutMetrics.detectionsGridColumns(windowInfo.contentWidthDp, windowInfo.isCompact)
 
     var camFilter by remember { mutableStateOf("all") }
@@ -339,19 +337,6 @@ fun DetectionsTab(
                     }
                 }
             }
-
-            // Seamless vertical fade under camera filter chips
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .fillMaxWidth()
-                    .height(14.dp)
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(colors.bg, Color.Transparent),
-                        ),
-                    ),
-            )
         }
     }
 

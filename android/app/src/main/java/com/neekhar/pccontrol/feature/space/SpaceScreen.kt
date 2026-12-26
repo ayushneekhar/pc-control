@@ -80,9 +80,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -96,7 +94,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.Key
@@ -116,7 +113,11 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import coil3.compose.AsyncImage
 import com.neekhar.pccontrol.core.theme.LocalPcColors
 import com.neekhar.pccontrol.core.theme.LocalPcType
@@ -163,21 +164,18 @@ fun SpaceScreen(
     viewModel: SpaceViewModel,
     onBack: (() -> Unit)? = null,
 ) {
-    val state by viewModel.uiState.collectAsState()
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
     val colors = LocalPcColors.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     val view = LocalView.current
 
     var searchOpen by remember { mutableStateOf(false) }
     var focusedItem by remember { mutableStateOf<FocusedSpaceItem?>(null) }
 
-    DisposableEffect(viewModel) {
-        viewModel.startStream()
-        onDispose { viewModel.stopStream() }
-    }
-
     LifecycleResumeEffect(viewModel) {
+        viewModel.startStream()
         viewModel.onScreenResume()
-        onPauseOrDispose {}
+        onPauseOrDispose { viewModel.stopStream() }
     }
 
     BackHandler(enabled = state.hasSelection) {
@@ -220,18 +218,24 @@ fun SpaceScreen(
     val hPad = Modifier.padding(horizontal = sidePad)
     val sectionPad = Modifier.padding(start = sidePad, end = sidePad, bottom = 12.dp)
 
+    val visibleLocal = remember(state.allCandidates, state.tab, state.localStatusChip, state.sort, state.query) {
+        if (state.tab == SpaceTab.OFFLOADED) emptyList() else state.visibleLocal
+    }
+    val visibleDrive = remember(state.allDriveItems, state.tab, state.driveKindFilter, state.sort, state.query) {
+        if (state.tab == SpaceTab.OFFLOADED) state.visibleDrive else emptyList()
+    }
     val filteredHighlightBytes = remember(
         state.tab,
         state.localSelection.totalBytes,
         state.localStatusChip,
         state.query,
-        state.visibleLocal,
+        visibleLocal,
     ) {
         when {
             state.tab == SpaceTab.OFFLOADED -> 0L
             state.localSelection.totalBytes > 0L -> state.localSelection.totalBytes
             state.localStatusChip != LocalStatusChip.ALL || state.query.isNotBlank() ->
-                state.visibleLocal.sumOf { it.sizeBytes }
+                visibleLocal.sumOf { it.sizeBytes }
             else -> 0L
         }
     }
@@ -557,9 +561,9 @@ fun SpaceScreen(
                                 driveKindFilter = state.driveKindFilter,
                                 sort = state.sort,
                                 visibleCount = if (state.tab == SpaceTab.OFFLOADED) {
-                                    state.visibleDrive.size
+                                    visibleDrive.size
                                 } else {
-                                    state.visibleLocal.size
+                                    visibleLocal.size
                                 },
                                 horizontalPadding = sidePad,
                                 onSelectLocalChip = viewModel::selectLocalStatusChip,
@@ -606,7 +610,7 @@ fun SpaceScreen(
                                     }
                                 }
                             }
-                            state.visibleDrive.isEmpty() -> {
+                            visibleDrive.isEmpty() -> {
                                 item(key = "drive_empty") {
                                     Box(
                                         modifier = Modifier
@@ -635,13 +639,20 @@ fun SpaceScreen(
                                 }
                             }
                             else -> {
-                                val items = state.visibleDrive
+                                val items = visibleDrive
                                 val selectedPaths = state.effectiveSelectedDrivePaths
                                 val activeMap = state.activeDriveJobs
                                 itemsIndexed(
                                     items = items,
                                     key = { _, item -> "drive_${item.relPath}" },
                                 ) { index, item ->
+                                    if (state.posterUrlFor(item) == null) {
+                                        LaunchedEffect(viewModel, lifecycle, item.posterCacheKey) {
+                                            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                                                viewModel.resolvePoster(item.kind, item.title, item.year, item.tmdbId)
+                                            }
+                                        }
+                                    }
                                     val rowShape = RoundedCornerShape(
                                         topStart = if (index == 0) 16.dp else 0.dp,
                                         topEnd = if (index == 0) 16.dp else 0.dp,
@@ -700,7 +711,7 @@ fun SpaceScreen(
                                     ) { MediaListSkeleton() }
                                 }
                             }
-                            state.visibleLocal.isEmpty() -> {
+                            visibleLocal.isEmpty() -> {
                                 item(key = "local_empty") {
                                     Box(
                                         modifier = Modifier
@@ -735,13 +746,20 @@ fun SpaceScreen(
                                 }
                             }
                             else -> {
-                                val items = state.visibleLocal
+                                val items = visibleLocal
                                 val selectedIds = state.effectiveSelectedLocalIds
                                 val activeMap = state.activeLocalJobs
                                 itemsIndexed(
                                     items = items,
                                     key = { _, item -> "local_${item.id}" },
                                 ) { index, item ->
+                                    if (state.posterUrlFor(item) == null) {
+                                        LaunchedEffect(viewModel, lifecycle, item.posterCacheKey) {
+                                            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                                                viewModel.resolvePoster(item.kind, item.title, item.year, item.tmdbId)
+                                            }
+                                        }
+                                    }
                                     val rowShape = RoundedCornerShape(
                                         topStart = if (index == 0) 16.dp else 0.dp,
                                         topEnd = if (index == 0) 16.dp else 0.dp,
@@ -790,18 +808,13 @@ fun SpaceScreen(
                 }
             }
 
-            // Subtle bottom gesture-bar fade scrim so scrolled rows glide cleanly under the nav bar
             if (!selectionMode) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .height(navBottom + 20.dp)
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(Color.Transparent, colors.bg),
-                            ),
-                        ),
+                        .height(navBottom)
+                        .background(colors.bg),
                 )
             }
 

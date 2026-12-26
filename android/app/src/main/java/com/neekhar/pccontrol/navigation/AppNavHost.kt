@@ -68,6 +68,7 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -79,7 +80,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -103,8 +103,10 @@ import androidx.compose.ui.unit.sp
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination
 import androidx.navigation.NavDestination.Companion.hasRoute
@@ -139,11 +141,11 @@ import com.neekhar.pccontrol.core.ui.rememberPcWindowInfo
 import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 import com.neekhar.pccontrol.feature.agent.AgentRuleScreen
 import com.neekhar.pccontrol.feature.agent.AgentSettingsScreen
-import com.neekhar.pccontrol.feature.agent.McpServersScreen
-import com.neekhar.pccontrol.feature.agent.McpServersViewModel
 import com.neekhar.pccontrol.feature.agent.AgentSettingsViewModel
 import com.neekhar.pccontrol.feature.agent.AgentViewScreen
 import com.neekhar.pccontrol.feature.agent.AgentViewViewModel
+import com.neekhar.pccontrol.feature.agent.McpServersScreen
+import com.neekhar.pccontrol.feature.agent.McpServersViewModel
 import com.neekhar.pccontrol.feature.agent.UsageAccountDetailScreen
 import com.neekhar.pccontrol.feature.agent.UsageWindowKey
 import com.neekhar.pccontrol.feature.auth.AuthCheckingScreen
@@ -156,9 +158,9 @@ import com.neekhar.pccontrol.feature.chat.MAX_ATTACHMENT_BYTES
 import com.neekhar.pccontrol.feature.chat.PickedLocalFile
 import com.neekhar.pccontrol.feature.downloads.DownloadsScreen
 import com.neekhar.pccontrol.feature.expenses.ExpensesScreen
+import com.neekhar.pccontrol.feature.home.HomeScreen
 import com.neekhar.pccontrol.feature.jobs.JobsScreen
 import com.neekhar.pccontrol.feature.jobs.JobsViewModel
-import com.neekhar.pccontrol.feature.home.HomeScreen
 import com.neekhar.pccontrol.feature.root.RootApprovalsScreen
 import com.neekhar.pccontrol.feature.root.RootScreen
 import com.neekhar.pccontrol.feature.root.RootViewModel
@@ -171,11 +173,11 @@ import com.neekhar.pccontrol.feature.system.ServiceDetailScreen
 import com.neekhar.pccontrol.feature.system.ServicesScreen
 import com.neekhar.pccontrol.feature.system.SystemScreen
 import com.neekhar.pccontrol.feature.system.VitalsScreen
+import kotlin.reflect.KClass
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
-import kotlin.reflect.KClass
 
 /**
  * Material 3 Expressive bottom navigation / rail destinations.
@@ -239,6 +241,24 @@ private inline fun <reified VM : ViewModel> simpleViewModelFactory(
     override fun <T : ViewModel> create(modelClass: Class<T>): T = creator() as T
 }
 
+// Retained bridges must follow the current window after a configuration change.
+private class ActivityBinding : ViewModel() {
+    var provider: (() -> FragmentActivity?)? = null
+    fun current(): FragmentActivity? = provider?.invoke()
+}
+
+// Resolve against the shell owner, even when the first access is inside a destination.
+@Composable
+private inline fun <reified VM : ViewModel> rememberLazyViewModel(
+    key: String,
+    factory: ViewModelProvider.Factory,
+): Lazy<VM> {
+    val owner = checkNotNull(LocalViewModelStoreOwner.current)
+    return remember(owner, key) {
+        lazy(LazyThreadSafetyMode.NONE) { ViewModelProvider(owner, factory)[key, VM::class.java] }
+    }
+}
+
 /**
  * Reads attachments that [com.neekhar.pccontrol.core.platform.ShareStager] already copied into app
  * cache. Returns the readable files plus the names of any that were skipped.
@@ -295,14 +315,21 @@ fun PcAppShell(
     val currentDestination = backStackEntry?.destination
 
     // Activity-scoped ViewModels shared across tabs, badges, and detail screens
-    val rootSignerBridge = remember(container) {
-        container.createRootSignerBridge(activityProvider)
+    val binding: ActivityBinding = viewModel(factory = simpleViewModelFactory { ActivityBinding() })
+    DisposableEffect(binding, activityProvider) {
+        binding.provider = activityProvider
+        onDispose {
+            if (binding.provider === activityProvider) binding.provider = null
+        }
     }
-    val settingsPlatformBridge = remember(container) {
-        container.createSettingsPlatformBridge(activityProvider)
+    val rootSignerBridge = remember(container, binding) {
+        container.createRootSignerBridge(binding::current)
+    }
+    val settingsPlatformBridge = remember(container, binding) {
+        container.createSettingsPlatformBridge(binding::current)
     }
 
-    val chatViewModel: ChatViewModel = viewModel(
+    val chatViewModel = rememberLazyViewModel<ChatViewModel>(
         key = "pc_chat_vm",
         factory = ChatViewModel.factory(
             repository = container.chatRepository,
@@ -314,7 +341,7 @@ fun PcAppShell(
         key = "pc_root_vm",
         factory = simpleViewModelFactory { RootViewModel(container.apiClient, rootSignerBridge, autoLoad = false) },
     )
-    val settingsViewModel: SettingsViewModel = viewModel(
+    val settingsViewModel = rememberLazyViewModel<SettingsViewModel>(
         key = "pc_settings_vm",
         factory = simpleViewModelFactory {
             SettingsViewModel(
@@ -326,7 +353,7 @@ fun PcAppShell(
             )
         },
     )
-    val agentSettingsViewModel: AgentSettingsViewModel = viewModel(
+    val agentSettingsViewModel = rememberLazyViewModel<AgentSettingsViewModel>(
         key = "pc_agent_settings_vm",
         factory = simpleViewModelFactory {
             AgentSettingsViewModel(
@@ -336,15 +363,15 @@ fun PcAppShell(
             )
         },
     )
-    val mcpServersViewModel: McpServersViewModel = viewModel(
+    val mcpServersViewModel = rememberLazyViewModel<McpServersViewModel>(
         key = "pc_mcp_servers_vm",
         factory = simpleViewModelFactory { McpServersViewModel(container.apiClient) },
     )
-    val agentViewViewModel: AgentViewViewModel = viewModel(
+    val agentViewViewModel = rememberLazyViewModel<AgentViewViewModel>(
         key = "pc_agent_view_vm",
         factory = simpleViewModelFactory { AgentViewViewModel(container.apiClient, autoLoad = false) },
     )
-    val spaceViewModel: SpaceViewModel = viewModel(
+    val spaceViewModel = rememberLazyViewModel<SpaceViewModel>(
         key = "pc_space_vm",
         factory = simpleViewModelFactory { SpaceViewModel(container.spaceRepository, autoLoad = false) },
     )
@@ -362,9 +389,14 @@ fun PcAppShell(
 
     var reducedMotion by remember(context) { mutableStateOf(context.isSystemReducedMotion()) }
 
-    LifecycleStartEffect(rootViewModel, context, authSession.isAdmin, container.authSessionManager) {
+    LifecycleStartEffect(context, container.authSessionManager) {
         reducedMotion = context.isSystemReducedMotion()
-        scope.launch { container.authSessionManager.refreshSession() }
+        // A role change during hydration must not launch a second whoami request.
+        val refresh = scope.launch(Dispatchers.IO) { container.authSessionManager.refreshSession() }
+        onStopOrDispose { refresh.cancel() }
+    }
+
+    LifecycleStartEffect(rootViewModel, authSession.isAdmin) {
         if (authSession.isAdmin) {
             rootViewModel.refreshEnrollmentState()
             rootViewModel.setAppForeground(true)
@@ -446,7 +478,7 @@ fun PcAppShell(
                     onUnlockKeyring = {
                         focusPcControls = true
                         nav.navigateToTopTab(PcRoute.Settings)
-                        settingsViewModel.unlockKeyringWithBiometricsOrPrompt()
+                        settingsViewModel.value.unlockKeyringWithBiometricsOrPrompt()
                     },
                     isMember = authSession.isMember,
                     displayName = authSession.displayName,
@@ -490,7 +522,7 @@ fun PcAppShell(
             },
             chat = { nav ->
                 ChatScreen(
-                    viewModel = chatViewModel,
+                    viewModel = chatViewModel.value,
                     onOpenExternalUrl = onOpenExternalUrl,
                     onOpenAgentSettings = { nav.navigate(PcRoute.AgentSettings) { launchSingleTop = true } },
                     onOpenJob = if (authSession.capabilities.jobs) {
@@ -530,12 +562,13 @@ fun PcAppShell(
                 )
             },
             settings = { nav ->
-                val mcpState by mcpServersViewModel.uiState.collectAsStateWithLifecycle()
-                LaunchedEffect(authSession.isAdmin) {
-                    if (authSession.isAdmin) mcpServersViewModel.load()
+                val mcpState by mcpServersViewModel.value.uiState.collectAsStateWithLifecycle()
+                LifecycleResumeEffect(authSession.isAdmin) {
+                    if (authSession.isAdmin) mcpServersViewModel.value.load()
+                    onPauseOrDispose { mcpServersViewModel.value.onPause() }
                 }
                 SettingsScreen(
-                    viewModel = settingsViewModel,
+                    viewModel = settingsViewModel.value,
                     rootViewModel = rootViewModel,
                     focusPcControls = focusPcControls,
                     onControlsFocused = { focusPcControls = false },
@@ -568,7 +601,7 @@ fun PcAppShell(
             },
             space = { nav ->
                 SpaceScreen(
-                    viewModel = spaceViewModel,
+                    viewModel = spaceViewModel.value,
                     onBack = { nav.popBackStack() },
                 )
             },
@@ -603,7 +636,7 @@ fun PcAppShell(
                     canSwitchProfiles = authSession.capabilities.jobsAllProfiles,
                     onAskInChat = if (authSession.capabilities.chat) {
                         { jobAttachment ->
-                            chatViewModel.attachJob(jobAttachment)
+                            chatViewModel.value.attachJob(jobAttachment)
                             nav.navigateToTopTab(PcRoute.Chat)
                         }
                     } else {
@@ -613,7 +646,7 @@ fun PcAppShell(
             },
             agentSettings = { nav ->
                 AgentSettingsScreen(
-                    viewModel = agentSettingsViewModel,
+                    viewModel = agentSettingsViewModel.value,
                     onBack = { nav.popBackStack() },
                     onOpenAccountDetail = { accountId, initialWindow ->
                         nav.navigate(
@@ -627,13 +660,13 @@ fun PcAppShell(
             },
             mcpServers = { nav ->
                 McpServersScreen(
-                    viewModel = mcpServersViewModel,
+                    viewModel = mcpServersViewModel.value,
                     onBack = { nav.popBackStack() },
                 )
             },
             usageAccountDetail = { nav, route ->
                 UsageAccountDetailScreen(
-                    viewModel = agentSettingsViewModel,
+                    viewModel = agentSettingsViewModel.value,
                     accountId = route.accountId,
                     initialWindow = UsageWindowKey.fromWire(route.initialWindow),
                     onBack = { nav.popBackStack() },
@@ -641,7 +674,7 @@ fun PcAppShell(
             },
             agentView = { nav ->
                 AgentViewScreen(
-                    viewModel = agentViewViewModel,
+                    viewModel = agentViewViewModel.value,
                     onBack = { nav.popBackStack() },
                     onOpenRule = { url, ruleId ->
                         nav.navigate(PcRoute.AgentRule(ruleId = ruleId, url = url))
@@ -650,7 +683,7 @@ fun PcAppShell(
             },
             agentRule = { nav, route ->
                 AgentRuleScreen(
-                    viewModel = agentViewViewModel,
+                    viewModel = agentViewViewModel.value,
                     url = route.url,
                     ruleId = route.ruleId,
                     onBack = { nav.popBackStack() },
@@ -661,7 +694,7 @@ fun PcAppShell(
             },
             connectionSettings = { nav ->
                 ConnectionSettingsScreen(
-                    viewModel = settingsViewModel,
+                    viewModel = settingsViewModel.value,
                     onBack = { nav.popBackStack() },
                 )
             },
@@ -704,14 +737,14 @@ fun PcAppShell(
                     target.route
                 }
                 if (resolvedRoute is PcRoute.Chat) {
-                    chatViewModel.onNotificationTapped()
+                    chatViewModel.value.onNotificationTapped()
                 }
                 navController.navigateToDeepLink(resolvedRoute, visibleTabs)
             }
             is DeepLinkTarget.T3Thread -> {
                 if (authSession.isAdmin) {
                     onOpenExternalUrl(target.originalUrl)
-                    chatViewModel.onNotificationTapped()
+                    chatViewModel.value.onNotificationTapped()
                     navController.navigateToDeepLink(PcRoute.Chat, visibleTabs)
                 } else {
                     navController.navigateToTopTab(PcRoute.Home)
@@ -720,8 +753,8 @@ fun PcAppShell(
             is DeepLinkTarget.BrowserHandoff -> {
                 if (authSession.isAdmin) {
                     PcNotifier.dismissBrowserHandoff(context, target.handoffId)
-                    chatViewModel.onNotificationTapped()
-                    chatViewModel.openBrowserHandoff(target.handoffId)
+                    chatViewModel.value.onNotificationTapped()
+                    chatViewModel.value.openBrowserHandoff(target.handoffId)
                     navController.navigateToDeepLink(PcRoute.Chat, visibleTabs)
                 } else {
                     navController.navigateToTopTab(PcRoute.Home)
@@ -762,9 +795,9 @@ fun PcAppShell(
                 val handedOff = launchWatchApp(context, sharedMediaUrl = mediaUrl)
                 if (!handedOff && authSession.capabilities.chat && !mediaUrl.isNullOrBlank()) {
                     navController.navigateToDeepLink(PcRoute.Chat, visibleTabs)
-                    val existing = chatViewModel.draftState.text.toString().trim()
+                    val existing = chatViewModel.value.draftState.text.toString().trim()
                     val nextText = if (existing.isNotEmpty()) "$existing\n$mediaUrl" else mediaUrl
-                    chatViewModel.setDraftText(nextText)
+                    chatViewModel.value.setDraftText(nextText)
                 }
             }
 
@@ -792,23 +825,23 @@ fun PcAppShell(
                     is SharedTarget.Magnet -> t.uri
                     null -> null
                 }
-                val existing = chatViewModel.draftState.text.toString()
+                val existing = chatViewModel.value.draftState.text.toString()
                 val nextDraft = ShareFiles.composeDraft(existing, payload.subject, incoming)
                 if (nextDraft != existing.trim()) {
-                    chatViewModel.setDraftText(nextDraft)
+                    chatViewModel.value.setDraftText(nextDraft)
                 }
                 val notices = mutableListOf<String>()
                 payload.notice?.let { notices += it }
                 if (payload.attachments.isNotEmpty()) {
                     val (files, skipped) = readSharedAttachments(context, payload.attachments)
                     if (files.isNotEmpty()) {
-                        chatViewModel.uploadFiles(files)
+                        chatViewModel.value.uploadFiles(files)
                     }
                     ShareFiles.skippedNotice(emptyList(), skipped, MAX_ATTACHMENT_BYTES / (1024 * 1024))
                         ?.let { notices += it }
                 }
                 if (notices.isNotEmpty()) {
-                    chatViewModel.showError(notices.joinToString(" "))
+                    chatViewModel.value.showError(notices.joinToString(" "))
                 }
             }
         }
@@ -825,7 +858,7 @@ fun PcAppShell(
             showAuthOverlay || authSession.status == AuthStatus.UNAUTHENTICATED -> {
                 if (showPreAuthConnection) {
                     ConnectionSettingsScreen(
-                        viewModel = settingsViewModel,
+                        viewModel = settingsViewModel.value,
                         onBack = { showPreAuthConnection = false },
                     )
                 } else {
@@ -968,31 +1001,6 @@ fun PcAppShell(
                         visibleTabs = visibleTabs,
                         modifier = Modifier.fillMaxSize(),
                     )
-                    // Seamless flipped bottom fade scrim right above the nav bar on scrollable tabs
-                    // (omitted on Chat so the pinned composer stays crisp and unobscured)
-                    androidx.compose.animation.AnimatedVisibility(
-                        visible = showBottomBar && !isOnChat,
-                        enter = fadeIn(
-                            animationSpec = tween(durationMillis = 160, easing = LinearOutSlowInEasing),
-                        ),
-                        exit = fadeOut(
-                            animationSpec = tween(durationMillis = 120, easing = FastOutLinearInEasing),
-                        ),
-                        modifier = Modifier.align(Alignment.BottomCenter),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(24.dp)
-                                .background(
-                                    Brush.verticalGradient(
-                                        0.00f to Color.Transparent,
-                                        0.50f to colors.bg.copy(alpha = 0.5f),
-                                        1.00f to colors.bg,
-                                    ),
-                                ),
-                        )
-                    }
                 }
             }
         }
@@ -1202,9 +1210,8 @@ fun AppNavHost(
 
 /**
  * Material 3 Expressive 5-tab bottom bar matching docs/DESIGN.md:
- * - True black (or light bg) fill paired with a seamless flipped gradient fade above the bar
- *   (no hard top hairline divider)
- * - Active tab: smoothly sliding 64x32dp mint-soft pill (`accentSoft`) with mint icon (`accent`)
+ * - Solid background with a top hairline
+ * - Active tab: smoothly sliding 64x30dp mint-soft pill (`accentSoft`) with mint icon (`accent`)
  *   and crisp text label
  * - Inactive tab: faint icon + label (`textFaint`)
  */
@@ -1229,6 +1236,7 @@ fun PcBottomNavBar(
             .background(colors.bg)
             .navigationBarsPadding(),
     ) {
+        Spacer(Modifier.fillMaxWidth().height(1.dp).background(colors.hairline))
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1236,7 +1244,7 @@ fun PcBottomNavBar(
         ) {
             val tabWidth = maxWidth / count
             val pillWidth = 64.dp.coerceAtMost((tabWidth - 8.dp).coerceAtLeast(36.dp))
-            val pillHeight = 32.dp
+            val pillHeight = 30.dp
             val targetPillOffset = if (selectedIndex >= 0) {
                 tabWidth * selectedIndex + (tabWidth - pillWidth) / 2f
             } else {

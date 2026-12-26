@@ -111,10 +111,10 @@ export const SpacePage: React.FC<SpacePageProps> = ({ space, onOpenDetail }) => 
       <div className="page-header">
         <div>
           <div className="status-line tabular">
-            <span className={`dot ${hdd?.mounted ? (hddLow ? 'dot-warn' : 'dot-ok') : 'dot-bad'}`} />
+            <span className={`dot ${!hdd ? 'dot-faint' : hdd.mounted ? (hddLow ? 'dot-warn' : 'dot-ok') : 'dot-bad'}`} />
             <span>
-              Local HDD {hdd?.mounted ? 'mounted' : 'unmounted'} · GDrive{' '}
-              {drive?.mounted ? 'mounted' : drive?.configured ? 'ready' : 'not configured'}
+              Local HDD {!hdd ? (space.loading ? 'checking' : 'unavailable') : hdd.mounted ? 'mounted' : 'unmounted'} · GDrive{' '}
+              {!drive ? (space.loading ? 'checking' : 'unavailable') : drive.mounted ? 'mounted' : drive.configured ? 'ready' : 'not configured'}
               {activeJobs.length > 0 ? ` · ${activeJobs.length} transfer active` : ''}
             </span>
           </div>
@@ -138,7 +138,7 @@ export const SpacePage: React.FC<SpacePageProps> = ({ space, onOpenDetail }) => 
       <div
         style={{
           display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 300px), 1fr))',
           gap: 14,
           marginBottom: 20,
         }}
@@ -377,11 +377,15 @@ export const SpacePage: React.FC<SpacePageProps> = ({ space, onOpenDetail }) => 
       </div>
 
       {/* Media List */}
-      {space.loading && !space.localSpace ? (
-        <div className="row text-dim" style={{ padding: 28, justifyContent: 'center' }}>
-          <span className="spinner" />
-          <span>Scanning media storage…</span>
-        </div>
+      {!(sourceTab === 'local' ? space.localSpace : space.drive) ? (
+        !space.loading ? (
+          <div className="card card-pad text-dim" role="status">Storage information unavailable. Try refreshing.</div>
+        ) : (
+          <div className="row text-dim" style={{ padding: 28, justifyContent: 'center' }}>
+            <span className="spinner" />
+            <span>Scanning media storage…</span>
+          </div>
+        )
       ) : sourceTab === 'local' ? (
         localItems.length === 0 ? (
           <div className="card card-pad text-dim">No local items match the current filter.</div>

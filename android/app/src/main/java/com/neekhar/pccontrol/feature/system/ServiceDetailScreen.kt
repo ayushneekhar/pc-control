@@ -11,8 +11,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -66,7 +66,6 @@ import com.neekhar.pccontrol.core.theme.LocalPcType
 import com.neekhar.pccontrol.core.theme.MonoTextStyle
 import com.neekhar.pccontrol.core.theme.PcDimens
 import com.neekhar.pccontrol.core.theme.tabular
-import com.neekhar.pccontrol.core.ui.PcStatusDot
 import com.neekhar.pccontrol.core.ui.PcBannerVisibility
 import com.neekhar.pccontrol.core.ui.PcButton
 import com.neekhar.pccontrol.core.ui.PcButtonVariant
@@ -78,6 +77,7 @@ import com.neekhar.pccontrol.core.ui.PcKeyValueRow
 import com.neekhar.pccontrol.core.ui.PcMotion
 import com.neekhar.pccontrol.core.ui.PcPill
 import com.neekhar.pccontrol.core.ui.PcScaffold
+import com.neekhar.pccontrol.core.ui.PcStatusDot
 import com.neekhar.pccontrol.core.ui.PcTone
 import com.neekhar.pccontrol.core.ui.pcHorizontalWheelScroll
 import com.neekhar.pccontrol.core.ui.pcPointerHand
@@ -95,6 +95,8 @@ fun ServiceDetailScreen(
     modifier: Modifier = Modifier,
     embeddedInPane: Boolean = false,
     showLogs: Boolean = false,
+    paneService: ServiceUnit? = null,
+    paneVisible: Boolean = true,
     viewModel: ServiceDetailViewModel = viewModel(
         key = "service_detail_$unit",
         factory = ServiceDetailViewModel.factory(unit, api, cache),
@@ -102,21 +104,27 @@ fun ServiceDetailScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
 
-    LifecycleResumeEffect(viewModel) {
-        viewModel.loadAll()
+    // The list already owns the services stream in a two-pane layout.
+    LifecycleResumeEffect(viewModel, embeddedInPane, paneVisible) {
+        if (paneVisible) {
+            if (!embeddedInPane) viewModel.startStream()
+            viewModel.refreshLogs()
+        }
         onPauseOrDispose { viewModel.stopStream() }
     }
 
-    ServiceDetailScreenContent(
-        state = state,
-        onBack = onBack,
-        onAction = viewModel::runAction,
-        onRefreshLogs = viewModel::refreshLogs,
-        onLogFilterChange = viewModel::setLogFilter,
-        embeddedInPane = embeddedInPane,
-        showLogs = showLogs,
-        modifier = modifier,
-    )
+    androidx.compose.runtime.key(unit) {
+        ServiceDetailScreenContent(
+            state = if (embeddedInPane) state.copy(service = paneService) else state,
+            onBack = onBack,
+            onAction = viewModel::runAction,
+            onRefreshLogs = viewModel::refreshLogs,
+            onLogFilterChange = viewModel::setLogFilter,
+            embeddedInPane = embeddedInPane,
+            showLogs = showLogs,
+            modifier = modifier,
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -461,7 +469,7 @@ fun ServiceDetailScreenContent(
                     if (showLogs && state.logsError != null) {
                         PcErrorBanner(title = "Can't load logs", message = state.logsError, tone = PcTone.Warn)
                     }
-                    val filtered = state.filteredLogs
+                    val filtered = remember(state.logs, state.logFilter) { state.filteredLogs }
                     val totalLines = state.logs?.size ?: 0
 
                     PcCard {

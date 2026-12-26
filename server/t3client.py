@@ -13,6 +13,7 @@ Provides:
 from __future__ import annotations
 
 import base64
+import datetime
 import hashlib
 import http.client
 import io
@@ -39,8 +40,14 @@ except Exception:  # pragma: no cover
 HOME = os.path.expanduser("~")
 
 
-def _discover_t3_origin(default: str = "http://127.0.0.1:3773") -> str:
-    runtime_path = os.path.join(HOME, ".t3", "userdata", "server-runtime.json")
+T3_RUNTIME_FILE = os.path.join(HOME, ".t3", "userdata", "server-runtime.json")
+
+
+def _discover_t3_origin(
+    default: str = "http://127.0.0.1:3773",
+    runtime_file: str | Path | None = None,
+) -> str:
+    runtime_path = os.path.expanduser(str(runtime_file)) if runtime_file is not None else T3_RUNTIME_FILE
     try:
         with open(runtime_path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
@@ -52,10 +59,11 @@ def _discover_t3_origin(default: str = "http://127.0.0.1:3773") -> str:
     return default
 
 
+_INITIAL_AUTO_MCP_URL = f"{_discover_t3_origin()}/mcp"
 T3_MCP_URL = (
     os.environ.get("T3_MCP_URL")
     or os.environ.get("GEMINI_AGENT_T3_URL")
-    or f"{_discover_t3_origin()}/mcp"
+    or _INITIAL_AUTO_MCP_URL
 )
 T3_CREDENTIALS_FILE = os.environ.get(
     "GEMINI_AGENT_T3_CREDENTIALS_FILE",
@@ -124,6 +132,39 @@ def read_t3_oauth_expiry_ms(credentials_file: str | Path = T3_CREDENTIALS_FILE) 
     if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
         return int(val)
     return None
+
+
+def t3_oauth_status(
+    credentials_file: str | Path = T3_CREDENTIALS_FILE,
+    *,
+    warn_hours: float = 72.0,
+    now_s: float | None = None,
+) -> dict[str, Any]:
+    """Return structured T3 MCP OAuth expiry diagnostics (safe, never includes token value)."""
+    exp_ms = read_t3_oauth_expiry_ms(credentials_file)
+    if exp_ms is None:
+        return {
+            "present": False,
+            "expires_at_ms": None,
+            "expires_at_iso": None,
+            "remaining_s": None,
+            "remaining_hours": None,
+            "expired": False,
+            "expiring_soon": False,
+        }
+    cur_s = float(time.time() if now_s is None else now_s)
+    rem_s = (exp_ms / 1000.0) - cur_s
+    rem_h = rem_s / 3600.0
+    exp_dt = datetime.datetime.fromtimestamp(exp_ms / 1000.0, tz=datetime.timezone.utc)
+    return {
+        "present": True,
+        "expires_at_ms": exp_ms,
+        "expires_at_iso": exp_dt.strftime("%Y-%m-%d %H:%M UTC"),
+        "remaining_s": round(rem_s, 1),
+        "remaining_hours": round(rem_h, 2),
+        "expired": rem_s <= 0.0,
+        "expiring_soon": 0.0 < rem_h <= float(warn_hours),
+    }
 
 
 _INSTANCES_CACHE_LOCK = threading.Lock()
@@ -683,29 +724,50 @@ class T3Client:
 
     def __init__(
         self,
-        mcp_url: str = T3_MCP_URL,
+        mcp_url: str | None = None,
         credentials_file: str = T3_CREDENTIALS_FILE,
         timeout: float = 60.0,
         pool_size: int = 8,
         client_name: str = "pc-api-chat",
+        runtime_file: str | Path | None = None,
     ) -> None:
-        self.mcp_url = mcp_url.rstrip("/")
+        self._runtime_file = (
+            os.path.expanduser(str(runtime_file)) if runtime_file is not None else T3_RUNTIME_FILE
+        )
+        env_url = os.environ.get("T3_MCP_URL") or os.environ.get("GEMINI_AGENT_T3_URL")
+        if mcp_url is not None:
+            resolved_url = mcp_url
+            self._auto_discover = False
+        elif runtime_file is not None:
+            resolved_url = f"{_discover_t3_origin(runtime_file=self._runtime_file)}/mcp"
+            self._auto_discover = True
+        elif env_url:
+            resolved_url = env_url
+            self._auto_discover = False
+        elif T3_MCP_URL != _INITIAL_AUTO_MCP_URL:
+            resolved_url = T3_MCP_URL
+            self._auto_discover = False
+        else:
+            resolved_url = f"{_discover_t3_origin(runtime_file=self._runtime_file)}/mcp"
+            self._auto_discover = True
+
         self.credentials_file = credentials_file
         self.timeout = float(timeout)
         self.client_name = client_name
         self._lock = threading.Lock()
         self._token: str = ""
         self._req_id = 1
-        parsed = urllib.parse.urlsplit(self.mcp_url)
-        self._scheme = (parsed.scheme or "http").lower()
-        self._host = parsed.hostname or "127.0.0.1"
-        self._port = parsed.port or (443 if self._scheme == "https" else 80)
-        path = parsed.path or "/"
-        self._rpc_path = f"{path}?{parsed.query}" if parsed.query else path
+        self._last_origin_check_mono = 0.0
         self._conn_pool: queue.LifoQueue[tuple[http.client.HTTPConnection, float]] = queue.LifoQueue(
             maxsize=max(2, int(pool_size))
         )
         self._conn_max_idle_s = 4.0
+        self.mcp_url = ""
+        self._scheme = "http"
+        self._host = "127.0.0.1"
+        self._port = 3773
+        self._rpc_path = "/mcp"
+        self._set_mcp_url_locked(resolved_url)
         self._meta_plain: dict[str, Any] = {
             "io.modelcontextprotocol/protocolVersion": T3_PROTOCOL_VERSION,
             "io.modelcontextprotocol/clientCapabilities": {},
@@ -719,13 +781,66 @@ class T3Client:
             "io.modelcontextprotocol/clientInfo": {"name": self.client_name, "version": "1"},
         }
 
+    def _set_mcp_url_locked(self, url: str) -> None:
+        clean = url.rstrip("/")
+        parsed = urllib.parse.urlsplit(clean)
+        self.mcp_url = clean
+        self._scheme = (parsed.scheme or "http").lower()
+        self._host = parsed.hostname or "127.0.0.1"
+        self._port = parsed.port or (443 if self._scheme == "https" else 80)
+        path = parsed.path or "/"
+        self._rpc_path = f"{path}?{parsed.query}" if parsed.query else path
+        self._drain_pool()
+
+    def _drain_pool(self) -> None:
+        while True:
+            try:
+                conn, _ = self._conn_pool.get_nowait()
+            except queue.Empty:
+                break
+            self._close_conn(conn)
+
+    def close(self) -> None:
+        """Close all idle pooled HTTP connections cleanly."""
+        self._drain_pool()
+
+    def __enter__(self) -> "T3Client":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+    def _maybe_refresh_origin(self, *, force: bool = False) -> bool:
+        """Re-read `~/.t3/userdata/server-runtime.json` if T3 Code restarted on a new port."""
+        if not self._auto_discover:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            if not force and (now - self._last_origin_check_mono) < 0.5:
+                return False
+            self._last_origin_check_mono = now
+            cur_url = self.mcp_url
+        origin = _discover_t3_origin(default="", runtime_file=self._runtime_file)
+        if not origin:
+            return False
+        new_url = f"{origin}/mcp"
+        if new_url == cur_url:
+            return False
+        with self._lock:
+            if new_url == self.mcp_url:
+                return False
+            self._set_mcp_url_locked(new_url)
+            return True
+
     def _meta(self, *, events: bool = False) -> dict[str, Any]:
         return self._meta_events if events else self._meta_plain
 
     def _new_conn(self) -> http.client.HTTPConnection:
-        if self._scheme == "https":
-            return http.client.HTTPSConnection(self._host, self._port, timeout=self.timeout)
-        return http.client.HTTPConnection(self._host, self._port, timeout=self.timeout)
+        with self._lock:
+            scheme, host, port = self._scheme, self._host, self._port
+        if scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=self.timeout)
+        return http.client.HTTPConnection(host, port, timeout=self.timeout)
 
     def _acquire_conn(self, *, force_fresh: bool = False) -> tuple[http.client.HTTPConnection, bool]:
         if not force_fresh:
@@ -797,13 +912,18 @@ class T3Client:
         encoded_body = json.dumps(body, separators=(",", ":")).encode("utf-8")
 
         raw_bytes = b""
-        for attempt in range(2):
+        retried_reused = False
+        origin_refreshed = False
+        for attempt in range(3):
             conn, reused = self._acquire_conn(force_fresh=(attempt > 0))
+            with self._lock:
+                rpc_path = self._rpc_path
+                cur_url = self.mcp_url
             try:
                 if conn.sock is None:
                     conn.connect()
                     self._configure_nodelay(conn)
-                conn.request("POST", self._rpc_path, body=encoded_body, headers=headers)
+                conn.request("POST", rpc_path, body=encoded_body, headers=headers)
                 resp = conn.getresponse()
                 raw_bytes = resp.read()
                 status = resp.status
@@ -816,7 +936,7 @@ class T3Client:
                         self._release_conn(conn)
                     else:
                         self._close_conn(conn)
-                    raise urllib.error.HTTPError(self.mcp_url, status, reason, resp.headers, fp)
+                    raise urllib.error.HTTPError(cur_url, status, reason, resp.headers, fp)
                 if keep_alive:
                     self._release_conn(conn)
                 else:
@@ -824,6 +944,11 @@ class T3Client:
                 break
             except urllib.error.HTTPError:
                 raise
+            except TimeoutError as exc:
+                # Must precede OSError (TimeoutError subclasses OSError in Python 3.10+):
+                # never silently retry a timed-out RPC that may have already executed server-side.
+                self._close_conn(conn)
+                raise RuntimeError(f"T3 Code timed out: {exc}") from None
             except (
                 http.client.RemoteDisconnected,
                 http.client.BadStatusLine,
@@ -834,11 +959,12 @@ class T3Client:
                 OSError,
             ) as exc:
                 self._close_conn(conn)
-                if reused and attempt == 0:
+                if reused and not retried_reused:
+                    retried_reused = True
                     continue
-                raise RuntimeError(f"T3 Code unreachable: {exc}") from None
-            except TimeoutError as exc:
-                self._close_conn(conn)
+                if not origin_refreshed and self._maybe_refresh_origin(force=True):
+                    origin_refreshed = True
+                    continue
                 raise RuntimeError(f"T3 Code unreachable: {exc}") from None
 
         stripped = raw_bytes.lstrip()
@@ -1057,10 +1183,13 @@ class T3Client:
             params["cursor"] = cursor
 
         resp: Any = None
-        for attempt in range(2):
+        auth_retried = False
+        origin_refreshed = False
+        for _ in range(3):
             with self._lock:
-                token = self._get_token_locked(force_reload=(attempt > 0))
+                token = self._get_token_locked(force_reload=auth_retried)
                 req_id = self._next_id_locked()
+                cur_url = self.mcp_url
             body = {"jsonrpc": "2.0", "id": req_id, "method": "events/stream", "params": params}
             headers = {
                 "Content-Type": "application/json",
@@ -1071,13 +1200,22 @@ class T3Client:
                 "mcp-name": event_name,
             }
             req = urllib.request.Request(
-                self.mcp_url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST"
+                cur_url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST"
             )
             try:
                 resp = urllib.request.urlopen(req, timeout=float(timeout))
+                try:
+                    fp = getattr(resp, "fp", None)
+                    raw_io = getattr(fp, "raw", None) if fp is not None else None
+                    sock = getattr(raw_io, "_sock", None) if raw_io is not None else None
+                    if sock is not None:
+                        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
                 break
             except urllib.error.HTTPError as exc:
-                if exc.code in (401, 403) and attempt == 0:
+                if exc.code in (401, 403) and not auth_retried:
+                    auth_retried = True
                     try:
                         exc.close()
                     except Exception:
@@ -1089,6 +1227,9 @@ class T3Client:
                     exc.close()
                 raise RuntimeError(f"T3 events HTTP {exc.code} on {event_name}: {err_body}") from None
             except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as exc:
+                if not origin_refreshed and self._maybe_refresh_origin(force=True):
+                    origin_refreshed = True
+                    continue
                 raise RuntimeError(f"T3 events stream unreachable: {exc}") from None
 
         if resp is None:

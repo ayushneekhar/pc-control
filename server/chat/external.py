@@ -9,6 +9,8 @@ import threading
 import time
 from typing import Any
 
+from t3client import t3_oauth_status
+
 from .activity import (
     _extract_epoch_seconds,
     _is_thread_missing_error,
@@ -70,6 +72,7 @@ class ChatExternalMixin:
                     on_external_event=self._on_watched_thread_event,
                     on_thread_settled=self._on_t3_thread_settled,
                     on_needs_input=self._on_t3_needs_input,
+                    on_reconnect=self._on_watcher_reconnected,
                     get_default_client=self._default_t3_client,
                     reconnect_base_s=reconnect_base_s,
                     reconnect_max_s=reconnect_max_s,
@@ -83,63 +86,135 @@ class ChatExternalMixin:
         self._start_external_tailer()
         self._start_pending_input_poller()
         if watcher.list_external_watches():
-            threading.Thread(
-                target=self._reconcile_persisted_external_watches,
-                args=(watcher,),
-                name="pcapi-t3-watch-reconcile",
-                daemon=True,
-            ).start()
+            self._schedule_reconcile_external_watches(watcher, wait_ready=True)
         return watcher
 
-    def _reconcile_persisted_external_watches(self, watcher: T3RunEventWatcher) -> None:
-        """Re-check persisted t3-watch entries after pc-api restarts so no settled thread is ever missed."""
-        # Wait briefly so SSE streams attach first (zero TOCTOU).
-        time.sleep(0.6)
-        watches = watcher.list_external_watches()
-        for tid in list(watches.keys()):
-            if self._stop:
+    def _on_watcher_reconnected(self, _event_name: str) -> None:
+        """Re-reconcile watched threads and drain spooled wakes after any T3 Code restart or SSE drop."""
+        watcher = self._event_watcher
+        if watcher is None or self._stop:
+            return
+        self._maybe_drain_pending_wakes_nonempty()
+        if watcher.list_external_watches():
+            self._schedule_reconcile_external_watches(watcher, wait_ready=False)
+
+    def _schedule_reconcile_external_watches(
+        self,
+        watcher: T3RunEventWatcher,
+        *,
+        wait_ready: bool = True,
+    ) -> None:
+        with self._reconcile_lock:
+            if self._reconcile_running:
+                self._reconcile_needed = True
                 return
+            self._reconcile_running = True
+            self._reconcile_needed = False
+
+        def _runner() -> None:
+            cur_wait_ready = wait_ready
             try:
+                while not self._stop:
+                    self._reconcile_persisted_external_watches(watcher, wait_ready=cur_wait_ready)
+                    cur_wait_ready = False
+                    with self._reconcile_lock:
+                        if self._reconcile_needed and not self._stop:
+                            self._reconcile_needed = False
+                            continue
+                        self._reconcile_running = False
+                        return
+            finally:
+                with self._reconcile_lock:
+                    self._reconcile_running = False
+
+        threading.Thread(
+            target=_runner,
+            name="pcapi-t3-watch-reconcile",
+            daemon=True,
+        ).start()
+
+    def _reconcile_persisted_external_watches(
+        self,
+        watcher: T3RunEventWatcher,
+        *,
+        wait_ready: bool = True,
+        max_retries: int = 3,
+    ) -> None:
+        """Re-check watched threads after pc-api/T3 restarts or SSE drops so no settlement is missed."""
+        watches = (
+            watcher.list_external_watches_internal()
+            if hasattr(watcher, "list_external_watches_internal")
+            else watcher.list_external_watches()
+        )
+        if not watches or self._stop:
+            return
+        # Wait until SSE streams cover these threads before reading (zero TOCTOU, fast when already open).
+        if wait_ready and hasattr(watcher, "wait_streams_ready"):
+            watcher.wait_streams_ready(list(watches.keys()), timeout=2.0)
+
+        pending_tids = list(watches.keys())
+        retry_delays = (0.5, 1.5, 3.0)
+        for attempt in range(max(1, int(max_retries))):
+            if self._stop or not pending_tids:
+                return
+            transient_failures: list[str] = []
+            for tid in pending_tids:
+                if self._stop:
+                    return
+                cur_meta = watcher.get_external_watch(tid)
+                if cur_meta is None:
+                    continue
+                expected_wid = cur_meta.get("_watch_id")
                 try:
-                    client, _, _ = self._resolve_t3_context(thread_id=tid)
-                    if not hasattr(client, "call_tool"):
+                    try:
+                        client, _, _ = self._resolve_t3_context(thread_id=tid)
+                        if not hasattr(client, "call_tool"):
+                            continue
+                        res = client.call_tool("t3_thread_read", {"threadId": tid, "limit": 1})
+                    except Exception as exc:
+                        if _is_thread_missing_error(exc):
+                            watcher.consume_external_watch(tid, expected_watch_id=expected_wid)
+                        else:
+                            transient_failures.append(tid)
                         continue
-                    res = client.call_tool("t3_thread_read", {"threadId": tid, "limit": 1})
+                    res = res if isinstance(res, dict) else {}
+                    thread_obj = res.get("thread") if isinstance(res.get("thread"), dict) else {}
+                    status = str(thread_obj.get("status") or res.get("status") or "").strip().lower()
+                    pending_count = int(thread_obj.get("pendingRequestCount") or 0)
+                    if pending_count > 0:
+                        claimed = watcher.consume_external_watch(tid, expected_watch_id=expected_wid)
+                        if claimed is not None:
+                            self._on_watched_thread_event(
+                                tid,
+                                "thread.needs_input",
+                                {"threadId": tid, "status": status or "waiting", "pendingRequestCount": pending_count},
+                                claimed,
+                                _already_consumed=True,
+                            )
+                        continue
+                    if not _is_watched_t3_thread_active(res) and status:
+                        claimed = watcher.consume_external_watch(tid, expected_watch_id=expected_wid)
+                        if claimed is not None:
+                            self._on_watched_thread_event(
+                                tid,
+                                "thread.run_settled",
+                                {"threadId": tid, "status": status},
+                                claimed,
+                                _already_consumed=True,
+                            )
                 except Exception as exc:
-                    if _is_thread_missing_error(exc):
-                        watcher.unregister_external_watch(tid)
-                    continue
-                res = res if isinstance(res, dict) else {}
-                thread_obj = res.get("thread") if isinstance(res.get("thread"), dict) else {}
-                status = str(thread_obj.get("status") or res.get("status") or "").strip().lower()
-                pending_count = int(thread_obj.get("pendingRequestCount") or 0)
-                if pending_count > 0:
-                    claimed = watcher.consume_external_watch(tid)
-                    if claimed is not None:
-                        self._on_watched_thread_event(
-                            tid,
-                            "thread.needs_input",
-                            {"threadId": tid, "status": status or "waiting", "pendingRequestCount": pending_count},
-                            claimed,
-                            _already_consumed=True,
-                        )
-                    continue
-                if not _is_watched_t3_thread_active(res) and status:
-                    claimed = watcher.consume_external_watch(tid)
-                    if claimed is not None:
-                        self._on_watched_thread_event(
-                            tid,
-                            "thread.run_settled",
-                            {"threadId": tid, "status": status},
-                            claimed,
-                            _already_consumed=True,
-                        )
-            except Exception as exc:
-                print(
-                    f"chat watch reconcile error ({tid}): {type(exc).__name__}: {exc}",
-                    file=sys.stderr,
-                    flush=True,
-                )
+                    print(
+                        f"chat watch reconcile error ({tid}): {type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            pending_tids = transient_failures
+            if not pending_tids or attempt + 1 >= max(1, int(max_retries)):
+                break
+            delay = retry_delays[min(attempt, len(retry_delays) - 1)]
+            deadline = time.monotonic() + delay
+            while not self._stop and time.monotonic() < deadline:
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
 
     def _start_external_tailer(self) -> None:
         with self._lock:
@@ -1172,56 +1247,63 @@ class ChatExternalMixin:
         summary = f"{event_name} thread={thread_id}" + (f" status={status}" if status else "")
         if note:
             summary = f"{summary}\n{note}"
+        final_status = status or ("needs_input" if event_name == "thread.needs_input" else "settled")
+        watch_id_for_dedup = str(meta.get("_watch_id") or expected_wid or "").strip()
         payload: dict[str, Any] = {
             "label": label,
             "thread_id": thread_id,
             "event": event_name,
-            "status": status or ("needs_input" if event_name == "thread.needs_input" else "settled"),
+            "status": final_status,
             "note": summary,
         }
+        if watch_id_for_dedup:
+            payload["wake_id"] = f"watch:{thread_id}:{watch_id_for_dedup}:{event_name}:{final_status.lower()}"
         if meta.get("channel") in VALID_CHANNELS:
             payload["channel"] = meta["channel"]
         if meta.get("engine") in VALID_ENGINES:
             payload["engine"] = meta["engine"]
         self.handle_wake(payload)
 
-    def handle_watch_thread(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        """POST /pc/api/chat/watch-thread — zero-TOCTOU watch on an external T3 thread."""
-        if not isinstance(body, dict):
-            return 400, {"error": "body must be a JSON object"}
-        raw_tid = body.get("thread_id") if body.get("thread_id") is not None else body.get("threadId")
+    def _parse_watch_spec(
+        self,
+        spec: dict[str, Any],
+        *,
+        defaults: dict[str, Any] | None = None,
+    ) -> tuple[str | None, dict[str, Any] | None, tuple[int, dict[str, Any]] | None]:
+        d = defaults or {}
+        raw_tid = spec.get("thread_id") if spec.get("thread_id") is not None else spec.get("threadId")
         if not isinstance(raw_tid, str) or not raw_tid.strip() or len(raw_tid.strip()) > 200:
-            return 400, {"error": "thread_id is required"}
+            return None, None, (400, {"error": "thread_id is required"})
         tid = raw_tid.strip()
         if any(ch.isspace() for ch in tid):
-            return 400, {"error": "invalid thread_id"}
+            return None, None, (400, {"error": "invalid thread_id"})
 
-        label = str(body.get("label") or f"t3-watch-{tid[:24]}").strip()
-        note = str(body.get("note") or "").strip()
-        raw_notify_int = (
-            body.get("notify_interrupted")
-            if "notify_interrupted" in body
-            else body.get("notifyInterrupted", False)
-        )
+        label = str(spec.get("label") or d.get("label") or f"t3-watch-{tid[:24]}").strip()
+        note = str(spec.get("note") if spec.get("note") is not None else d.get("note", "")).strip()
+        if "notify_interrupted" in spec:
+            raw_notify_int = spec["notify_interrupted"]
+        elif "notifyInterrupted" in spec:
+            raw_notify_int = spec["notifyInterrupted"]
+        elif "notify_interrupted" in d:
+            raw_notify_int = d["notify_interrupted"]
+        else:
+            raw_notify_int = d.get("notifyInterrupted", False)
         notify_interrupted = bool(raw_notify_int)
-        raw_channel = body.get("channel")
+
+        raw_channel = spec.get("channel") if "channel" in spec else d.get("channel")
         channel: str | None = None
         if raw_channel is not None:
             if not isinstance(raw_channel, str) or raw_channel.strip().lower() not in VALID_CHANNELS:
-                return 400, {"error": "channel must be 'app'"}
+                return None, None, (400, {"error": "channel must be 'app'"})
             channel = raw_channel.strip().lower()
-        raw_engine = body.get("engine")
+
+        raw_engine = spec.get("engine") if "engine" in spec else d.get("engine")
         engine: str | None = None
         if raw_engine is not None:
             if not isinstance(raw_engine, str) or raw_engine.strip().lower() not in VALID_ENGINES:
-                return 400, {"error": "engine must be 'claude' or 'gemini'"}
+                return None, None, (400, {"error": f"engine must be one of {VALID_ENGINES}"})
             engine = raw_engine.strip().lower()
 
-        client, _, _ = self._resolve_t3_context(thread_id=tid)
-        if not hasattr(client, "call_tool"):
-            return 503, {"error": "T3 client unavailable"}
-
-        watcher = self.start_event_watcher()
         watch_id = secrets.token_hex(8)
         meta: dict[str, Any] = {
             "label": label,
@@ -1234,18 +1316,25 @@ class ChatExternalMixin:
             meta["channel"] = channel
         if engine:
             meta["engine"] = engine
+        return tid, meta, None
 
-        # 1. Register on SSE streams BEFORE reading initial thread status (zero TOCTOU).
-        watcher.register_external_watch(tid, meta, ready_timeout=5.0)
-
-        # 2. Validate thread exists & inspect initial status.
+    def _inspect_registered_watch(
+        self,
+        watcher: T3RunEventWatcher,
+        client: Any,
+        tid: str,
+        meta: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        watch_id = str(meta.get("_watch_id") or "")
+        label = str(meta.get("label") or "")
+        notify_interrupted = bool(meta.get("notify_interrupted", False))
         try:
             res = client.call_tool("t3_thread_read", {"threadId": tid, "limit": 1})
         except Exception as exc:
             watcher.consume_external_watch(tid, expected_watch_id=watch_id)
             if _is_thread_missing_error(exc):
-                return 404, {"error": "T3 thread not found", "thread_id": tid}
-            return 502, {"error": _clip(str(exc) or "Failed to read T3 thread", 240)}
+                return 404, {"ok": False, "error": "T3 thread not found", "thread_id": tid}
+            return 502, {"ok": False, "error": _clip(str(exc) or "Failed to read T3 thread", 240), "thread_id": tid}
 
         res = res if isinstance(res, dict) else {}
         thread_obj = res.get("thread") if isinstance(res.get("thread"), dict) else {}
@@ -1308,15 +1397,153 @@ class ChatExternalMixin:
             "notify_interrupted": notify_interrupted,
         }
 
+    def handle_watch_thread(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """POST /pc/api/chat/watch-thread — zero-TOCTOU watch on one or more external T3 threads."""
+        if not isinstance(body, dict):
+            return 400, {"error": "body must be a JSON object"}
+
+        # Batch registration mode: single SSE stream refresh + single delivery-store disk write!
+        raw_batch = body.get("threads")
+        if raw_batch is not None:
+            if not isinstance(raw_batch, list) or not raw_batch:
+                return 400, {"error": "threads must be a non-empty list"}
+            if len(raw_batch) > 50:
+                return 400, {"error": "at most 50 threads per batch request"}
+            to_register: dict[str, dict[str, Any]] = {}
+            ordered_tids: list[str] = []
+            for entry in raw_batch:
+                spec = {"thread_id": entry} if isinstance(entry, str) else entry
+                if not isinstance(spec, dict):
+                    return 400, {"error": "each threads entry must be a thread_id string or object"}
+                tid, meta, err = self._parse_watch_spec(spec, defaults=body)
+                if err is not None:
+                    return err
+                assert tid is not None and meta is not None
+                if tid not in to_register:
+                    ordered_tids.append(tid)
+                to_register[tid] = meta
+
+            client, _, _ = self._resolve_t3_context(thread_id=ordered_tids[0])
+            if not hasattr(client, "call_tool"):
+                return 503, {"error": "T3 client unavailable"}
+
+            watcher = self.start_event_watcher()
+            watcher.register_external_watches(to_register, ready_timeout=5.0)
+            results: list[dict[str, Any]] = []
+            watching_count = 0
+            settled_count = 0
+            error_count = 0
+            for tid in ordered_tids:
+                code, res_body = self._inspect_registered_watch(watcher, client, tid, to_register[tid])
+                row = dict(res_body)
+                row["http_status"] = code
+                if code >= 400:
+                    error_count += 1
+                elif row.get("watching"):
+                    watching_count += 1
+                else:
+                    settled_count += 1
+                results.append(row)
+            return 200, {
+                "ok": error_count == 0,
+                "results": results,
+                "watching_count": watching_count,
+                "settled_count": settled_count,
+                "error_count": error_count,
+            }
+
+        tid, meta, err = self._parse_watch_spec(body)
+        if err is not None:
+            return err
+        assert tid is not None and meta is not None
+
+        client, _, _ = self._resolve_t3_context(thread_id=tid)
+        if not hasattr(client, "call_tool"):
+            return 503, {"error": "T3 client unavailable"}
+
+        watcher = self.start_event_watcher()
+        # 1. Register on SSE streams BEFORE reading initial thread status (zero TOCTOU).
+        watcher.register_external_watch(tid, meta, ready_timeout=5.0)
+        # 2. Validate thread exists & inspect initial status.
+        code, res_body = self._inspect_registered_watch(watcher, client, tid, meta)
+        if code == 404:
+            return 404, {"error": "T3 thread not found", "thread_id": tid}
+        if code >= 400:
+            return code, {"error": res_body.get("error") or "Failed to read T3 thread"}
+        return code, res_body
+
     def handle_unwatch_thread(
         self,
         body: dict[str, Any] | None = None,
         *,
         qs: dict[str, list[str]] | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        """DELETE /pc/api/chat/watch-thread — cancel a watched thread and purge any queued wake."""
+        """DELETE /pc/api/chat/watch-thread — cancel watched thread(s) and purge queued wakes."""
         body_dict = body if isinstance(body, dict) else {}
         qs_dict = qs if isinstance(qs, dict) else {}
+
+        raw_batch = body_dict.get("thread_ids") if body_dict.get("thread_ids") is not None else body_dict.get("threadIds")
+        if raw_batch is not None:
+            if not isinstance(raw_batch, list) or not raw_batch:
+                return 400, {"error": "thread_ids must be a non-empty list"}
+            tids: list[str] = []
+            seen: set[str] = set()
+            for item in raw_batch:
+                if not isinstance(item, str) or not item.strip() or len(item.strip()) > 200 or any(ch.isspace() for ch in item.strip()):
+                    return 400, {"error": "invalid thread_id in thread_ids"}
+                t = item.strip()
+                if t not in seen:
+                    seen.add(t)
+                    tids.append(t)
+            tid_set = set(tids)
+            removed_watcher = set(
+                self._event_watcher.unregister_external_watches(tids)
+                if self._event_watcher is not None
+                else []
+            )
+            removed_store = set(self.delivery_store.pop_external_watches(tids).keys())
+            unwatched_set = removed_watcher | removed_store
+
+            purged_by_tid: dict[str, int] = {t: 0 for t in tids}
+            total_purged = 0
+            still_running = False
+            with self._lock:
+                if self._queue:
+                    kept: collections.deque[dict[str, Any]] = collections.deque()
+                    for j in self._queue:
+                        wt = j.get("wake_thread_id")
+                        wtids = j.get("wake_thread_ids")
+                        matched_tid = wt if wt in tid_set else (
+                            next((t for t in wtids if t in tid_set), None)
+                            if isinstance(wtids, list)
+                            else None
+                        )
+                        if j.get("origin") == "wake" and matched_tid is not None:
+                            purged_by_tid[matched_tid] += 1
+                            total_purged += 1
+                        else:
+                            kept.append(j)
+                    if total_purged:
+                        self._queue = kept
+                        self._in_flight = max(0, self._in_flight - total_purged)
+                still_running = self._in_flight > 0 or bool(self._queue) or self.store.has_pending()
+            if total_purged and not still_running:
+                self._emit("state", {"running": False, "engine": self._current_engine(), "ts": int(self.clock())})
+            return 200, {
+                "ok": True,
+                "results": [
+                    {
+                        "ok": True,
+                        "thread_id": t,
+                        "unwatched": t in unwatched_set,
+                        "purged_wakes": purged_by_tid[t],
+                    }
+                    for t in tids
+                ],
+                "unwatched_count": len(unwatched_set),
+                "purged_wakes": total_purged,
+            }
+
         raw_tid = body_dict.get("thread_id") if body_dict.get("thread_id") is not None else body_dict.get("threadId")
         if raw_tid is None:
             q_vals = qs_dict.get("thread_id") or qs_dict.get("threadId") or []
@@ -1341,7 +1568,9 @@ class ChatExternalMixin:
             if self._queue:
                 kept: collections.deque[dict[str, Any]] = collections.deque()
                 for j in self._queue:
-                    if j.get("origin") == "wake" and j.get("wake_thread_id") == tid:
+                    wtids = j.get("wake_thread_ids")
+                    matches_tid = j.get("wake_thread_id") == tid or (isinstance(wtids, list) and tid in wtids)
+                    if j.get("origin") == "wake" and matches_tid:
                         purged_wakes += 1
                     else:
                         kept.append(j)
@@ -1368,5 +1597,27 @@ class ChatExternalMixin:
         }
 
     def handle_list_watched_threads(self) -> tuple[int, dict[str, Any]]:
-        watches = self._event_watcher.list_external_watches() if self._event_watcher is not None else {}
-        return 200, {"ok": True, "watches": watches, "ts": int(self.clock())}
+        if self._event_watcher is not None:
+            watches = self._event_watcher.list_external_watches()
+            watcher_diag = self._event_watcher.diagnostics()
+        else:
+            raw_store = self.delivery_store.get_external_watches()
+            watches = {
+                k: {mk: mv for mk, mv in v.items() if not mk.startswith("_")}
+                for k, v in raw_store.items()
+            }
+            watcher_diag = {"started": False, "watched_external_count": len(watches)}
+        with self._lock:
+            queued_wakes = sum(1 for j in self._queue if j.get("origin") == "wake")
+            dedup_cache_size = len(self._seen_wake_ids)
+        return 200, {
+            "ok": True,
+            "watches": watches,
+            "diagnostics": {
+                **watcher_diag,
+                "queued_wakes": queued_wakes,
+                "dedup_cache_size": dedup_cache_size,
+                "t3_oauth": t3_oauth_status(),
+            },
+            "ts": int(self.clock()),
+        }

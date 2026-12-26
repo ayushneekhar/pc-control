@@ -486,3 +486,330 @@ def test_t3_watch_cli_cancel_flag():
             srv.shutdown()
             srv.server_close()
             pcapi.ALLOWED_LOGINS, pcapi.LOCAL_TOKEN_FILE, pcapi.CHAT = saved
+
+
+def test_burst_coalescing_on_idle_worker_and_zero_delay_for_user_message():
+    """Rapid multi-thread wakes on an idle worker coalesce into 1 turn; user messages break wait immediately."""
+    with tempfile.TemporaryDirectory() as tmp:
+        adapter = GateableFakeAdapter()
+        mgr = chat_mod.ChatManager(
+            store=chat_mod.ChatHistoryStore(os.path.join(tmp, "h.jsonl")),
+            engine_fn=lambda: "gemini",
+            gemini_adapter=adapter,
+            claude_adapter=adapter,
+            last_channel_file=os.path.join(tmp, "ch.json"),
+            wake_coalesce_window_s=0.18,
+            wake_coalesce_max_s=0.50,
+        )
+        try:
+            # 1. Three watched-thread wakes arrive 30ms apart on an IDLE worker -> 1 coalesced turn!
+            for idx in range(1, 4):
+                code, _ = mgr.handle_wake(
+                    {
+                        "label": f"burst-{idx}",
+                        "thread_id": f"mcp:burst-{idx}",
+                        "event": "thread.run_settled",
+                        "status": "completed",
+                    }
+                )
+                assert code == 202
+                time.sleep(0.03)
+            assert mgr.wait_idle(timeout=3.0)
+            assert len(adapter.prompts) == 1
+            assert adapter.prompts[0].count("<wake ") == 3
+            for idx in range(1, 4):
+                assert f'thread_id="mcp:burst-{idx}"' in adapter.prompts[0]
+
+            # 2. A watched-thread wake cancelled during the coalesce debounce window fires 0 turns!
+            code, _ = mgr.handle_wake(
+                {
+                    "label": "cancelled-in-window",
+                    "thread_id": "mcp:cancel-win",
+                    "event": "thread.run_settled",
+                    "status": "completed",
+                }
+            )
+            assert code == 202
+            time.sleep(0.03)
+            c_del, d_res = mgr.handle_unwatch_thread({"thread_id": "mcp:cancel-win"})
+            assert c_del == 200 and d_res["purged_wakes"] == 1
+            time.sleep(0.25)
+            assert len(adapter.prompts) == 1
+
+            # 3. A user message arriving during the coalesce window interrupts wait immediately!
+            t0 = time.monotonic()
+            mgr._wake_coalesce_window_s = 1.5
+            mgr._wake_coalesce_max_s = 2.0
+            code, _ = mgr.handle_wake(
+                {
+                    "label": "slow-win",
+                    "thread_id": "mcp:slow-win",
+                    "event": "thread.run_settled",
+                    "status": "completed",
+                }
+            )
+            assert code == 202
+            time.sleep(0.03)
+            code, _ = mgr.handle_send({"text": "urgent user msg", "origin": "app"})
+            assert code == 202
+            assert mgr.wait_idle(timeout=1.0)
+            elapsed = time.monotonic() - t0
+            assert elapsed < 0.8
+            assert len(adapter.prompts) == 3
+        finally:
+            mgr.stop()
+
+
+def test_wake_idempotency_and_queue_deduplication():
+    """Duplicate wake_id or duplicate queued (thread_id, event, status) wakes are deduplicated."""
+    with tempfile.TemporaryDirectory() as tmp:
+        adapter = GateableFakeAdapter()
+        adapter.release_first = threading.Event()
+        mgr = chat_mod.ChatManager(
+            store=chat_mod.ChatHistoryStore(os.path.join(tmp, "h.jsonl")),
+            engine_fn=lambda: "gemini",
+            gemini_adapter=adapter,
+            claude_adapter=adapter,
+            last_channel_file=os.path.join(tmp, "ch.json"),
+        )
+        try:
+            mgr.handle_send({"text": "blocker", "origin": "app"})
+            assert adapter.started_first.wait(timeout=3.0)
+
+            # Duplicate wake_id -> second returns 200 deduped=True
+            c1, b1 = mgr.handle_wake({"label": "job-1", "wake_id": "wid-abc", "note": "hi"})
+            c2, b2 = mgr.handle_wake({"label": "job-1", "wake_id": "wid-abc", "note": "hi"})
+            assert c1 == 202 and not b1.get("deduped")
+            assert c2 == 200 and b2.get("deduped") is True
+
+            # Duplicate queued thread wake without wake_id -> second deduped
+            c3, _ = mgr.handle_wake(
+                {"label": "t-dup", "thread_id": "mcp:dup-1", "event": "thread.run_settled", "status": "completed"}
+            )
+            c4, b4 = mgr.handle_wake(
+                {"label": "t-dup", "thread_id": "mcp:dup-1", "event": "thread.run_settled", "status": "completed"}
+            )
+            assert c3 == 202
+            assert c4 == 200 and b4.get("deduped") is True
+
+            adapter.release_first.set()
+            assert mgr.wait_idle(timeout=3.0)
+            assert len(adapter.prompts) == 2
+            assert adapter.prompts[1].count('label="job-1"') == 1
+            assert adapter.prompts[1].count('thread_id="mcp:dup-1"') == 1
+        finally:
+            adapter.release_first.set()
+            mgr.stop()
+
+
+def test_watcher_reconnect_after_t3_restart_reconciles_missed_settlement():
+    """When SSE drops (e.g. T3 restart / 503) and a watched thread settles during outage, reconnect reconciles it."""
+    class FlakyRestartClient:
+        def __init__(self) -> None:
+            self.thread_states: dict[str, dict] = {
+                "mcp:missed-during-t3-restart": {"status": "running", "activeRunId": "r1", "pendingRequestCount": 0}
+            }
+            self.fail_reads_remaining = 0
+            self._lock = threading.Lock()
+            self._cond = threading.Condition(self._lock)
+            self._drop_once = threading.Event()
+            self._stream_opens = 0
+
+        def call_tool(self, name: str, arguments: dict | None = None) -> dict:
+            args = arguments or {}
+            if name == "t3_thread_read":
+                with self._lock:
+                    if self.fail_reads_remaining > 0:
+                        self.fail_reads_remaining -= 1
+                        raise RuntimeError('T3 HTTP 503 on t3_thread_read: {"status":"starting"}')
+                    st = dict(self.thread_states[str(args.get("threadId") or "")])
+                return {"thread": st, "items": []}
+            return {}
+
+        def stream_events(self, event_name, arguments, *, cursor=None, stop_event=None, timeout=90.0, on_open=None):
+            if on_open is not None:
+                on_open(self)
+            with self._lock:
+                if event_name == "thread.run_settled":
+                    self._stream_opens += 1
+                    open_num = self._stream_opens
+                else:
+                    open_num = 0
+            yield "notifications/events/active", {}
+            while stop_event is None or not stop_event.is_set():
+                if event_name == "thread.run_settled" and open_num == 2 and self._drop_once.is_set():
+                    self._drop_once.clear()
+                    # Thread settles while SSE is down!
+                    with self._lock:
+                        self.thread_states["mcp:missed-during-t3-restart"] = {
+                            "status": "completed",
+                            "activeRunId": None,
+                            "pendingRequestCount": 0,
+                        }
+                        self.fail_reads_remaining = 1
+                    raise RuntimeError("T3 events stream unreachable: connection refused")
+                time.sleep(0.02)
+
+        def close(self) -> None:
+            pass
+
+    with tempfile.TemporaryDirectory() as tmp:
+        client = FlakyRestartClient()
+        adapter = GateableFakeAdapter(client)
+        mgr = chat_mod.ChatManager(
+            store=chat_mod.ChatHistoryStore(os.path.join(tmp, "h.jsonl")),
+            engine_fn=lambda: "gemini",
+            gemini_adapter=adapter,
+            claude_adapter=adapter,
+            last_channel_file=os.path.join(tmp, "ch.json"),
+            wake_coalesce_window_s=0.05,
+            watch_t3_events=False,
+        )
+        try:
+            mgr.start_event_watcher(reconnect_base_s=0.05, reconnect_max_s=0.2)
+            code, res = mgr.handle_watch_thread({"thread_id": "mcp:missed-during-t3-restart", "label": "t3-restart"})
+            assert code == 200 and res["watching"] is True
+
+            # Trigger simulated T3 restart drop on the settled stream -> reconnect must reconcile & retry 503!
+            client._drop_once.set()
+            deadline = time.monotonic() + 5.0
+            while not adapter.prompts and time.monotonic() < deadline:
+                time.sleep(0.03)
+            assert mgr.wait_idle(timeout=3.0)
+            assert len(adapter.prompts) == 1
+            assert 'thread_id="mcp:missed-during-t3-restart"' in adapter.prompts[0]
+            assert "mcp:missed-during-t3-restart" not in mgr._event_watcher.list_external_watches()
+            assert mgr._event_watcher.diagnostics()["reconnect_count"] >= 1
+        finally:
+            mgr.stop()
+
+
+def test_batch_watch_unwatch_and_diagnostics_and_store_bounds():
+    """Batch watch/unwatch uses single refresh; delivery store guards watch_id and bounds historical threads."""
+    with tempfile.TemporaryDirectory() as tmp:
+        ds = chat_mod.T3DeliveryStateStore(os.path.join(tmp, "delivery.json"), max_threads=10)
+        # 1. Watch-ID guarded pop never deletes a newer re-registered watch.
+        ds.set_external_watch("mcp:race", {"label": "v1", "_watch_id": "wid-1"})
+        ds.set_external_watch("mcp:race", {"label": "v2", "_watch_id": "wid-2"})
+        assert ds.pop_external_watch("mcp:race", expected_watch_id="wid-1") is None
+        assert ds.get_external_watches()["mcp:race"]["label"] == "v2"
+        assert ds.pop_external_watch("mcp:race", expected_watch_id="wid-2") is not None
+
+        # 2. Historical thread LRU eviction bounds delivery.json growth while protecting watched threads.
+        ds.set_external_watch("mcp:t0", {"label": "protected"})
+        for i in range(25):
+            ds.record_consumed(f"mcp:t{i}", run_ids=[f"r-{i}"], message_ids=[f"m-{i}"])
+        assert len(ds._threads) <= 11
+        assert "mcp:t0" in ds._threads
+        assert "mcp:t24" in ds._threads
+
+        # 3. Batch watch/unwatch + diagnostics
+        client = FakeStreamClient()
+        for tid in ("mcp:b1", "mcp:b2", "mcp:b3"):
+            client.thread_states[tid] = {"status": "running", "activeRunId": "r1", "pendingRequestCount": 0}
+        adapter = GateableFakeAdapter(client)
+        mgr = chat_mod.ChatManager(
+            store=chat_mod.ChatHistoryStore(os.path.join(tmp, "h.jsonl")),
+            engine_fn=lambda: "gemini",
+            gemini_adapter=adapter,
+            claude_adapter=adapter,
+            last_channel_file=os.path.join(tmp, "ch.json"),
+            watch_t3_events=True,
+        )
+        try:
+            gen_before = mgr._event_watcher.diagnostics()["watch_generation"]
+            code, bres = mgr.handle_watch_thread(
+                {"threads": [{"thread_id": "mcp:b1", "label": "B1"}, {"thread_id": "mcp:b2", "label": "B2"}, {"thread_id": "mcp:b3", "label": "B3"}]}
+            )
+            assert code == 200
+            assert bres["ok"] is True and bres["watching_count"] == 3 and bres["error_count"] == 0
+            # All 3 threads registered in a single generation bump (1 SSE refresh)!
+            assert mgr._event_watcher.diagnostics()["watch_generation"] == gen_before + 1
+
+            lcode, lres = mgr.handle_list_watched_threads()
+            assert lcode == 200
+            assert set(lres["watches"].keys()) == {"mcp:b1", "mcp:b2", "mcp:b3"}
+            assert lres["diagnostics"]["watched_external_count"] == 3
+            assert "t3_oauth" in lres["diagnostics"]
+
+            dcode, dres = mgr.handle_unwatch_thread({"thread_ids": ["mcp:b1", "mcp:b2", "mcp:b3"]})
+            assert dcode == 200 and dres["unwatched_count"] == 3
+            assert mgr._event_watcher.list_external_watches() == {}
+        finally:
+            mgr.stop()
+
+
+def test_t3client_dynamic_port_rediscovery_and_no_timeout_retry():
+    """T3Client auto-rediscovers a new server-runtime.json port on disconnect and never retries TimeoutError."""
+    import http.server
+    import t3client as t3client_mod
+
+    call_counts = {"s2": 0, "slow": 0}
+
+    class OkHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def log_message(self, fmt, *args): pass
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n).decode("utf-8"))
+            call_counts["s2"] += 1
+            out = json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": {"structuredContent": {"server": "s2"}}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+    class SlowSecondCallHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def log_message(self, fmt, *args): pass
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n).decode("utf-8"))
+            call_counts["slow"] += 1
+            if call_counts["slow"] >= 2:
+                time.sleep(0.35)
+            out = json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": {"structuredContent": {"n": call_counts["slow"]}}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            try:
+                self.wfile.write(out)
+            except OSError:
+                pass
+
+    srv2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), OkHandler)
+    srv_slow = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowSecondCallHandler)
+    threading.Thread(target=srv2.serve_forever, daemon=True).start()
+    threading.Thread(target=srv_slow.serve_forever, daemon=True).start()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            creds = Path(tmp) / "creds.json"
+            creds.write_text(json.dumps({"mcpOAuth": {"t3|x": {"accessToken": "tok-1", "expiresAt": 1798540788613}}}), encoding="utf-8")
+            rt = Path(tmp) / "server-runtime.json"
+            # Start pointing at an unused closed port, then switch runtime file to srv2.
+            rt.write_text(json.dumps({"origin": "http://127.0.0.1:1"}), encoding="utf-8")
+            with t3client_mod.T3Client(credentials_file=str(creds), runtime_file=str(rt), timeout=2.0) as client:
+                assert client.mcp_url == "http://127.0.0.1:1/mcp"
+                rt.write_text(json.dumps({"origin": f"http://127.0.0.1:{srv2.server_address[1]}"}), encoding="utf-8")
+                res = client.call_tool("t3_ping", {})
+                assert res == {"server": "s2"}
+                assert client.mcp_url == f"http://127.0.0.1:{srv2.server_address[1]}/mcp"
+                assert call_counts["s2"] == 1
+
+            # TimeoutError on a reused keep-alive connection must NOT silently retry!
+            with t3client_mod.T3Client(
+                mcp_url=f"http://127.0.0.1:{srv_slow.server_address[1]}/mcp",
+                credentials_file=str(creds),
+                timeout=0.15,
+            ) as slow_client:
+                assert slow_client.call_tool("t3_fast", {}) == {"n": 1}
+                with pytest.raises(RuntimeError, match="timed out"):
+                    slow_client.call_tool("t3_slow_write", {})
+                assert call_counts["slow"] == 2  # NOT 3!
+    finally:
+        srv2.shutdown()
+        srv2.server_close()
+        srv_slow.shutdown()
+        srv_slow.server_close()

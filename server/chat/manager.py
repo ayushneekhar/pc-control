@@ -67,6 +67,8 @@ class ChatManager(
         t3_busy_cache_ttl: float = 2.0,
         external_activity_poll_interval: float = DEFAULT_EXTERNAL_ACTIVITY_POLL_INTERVAL_S,
         external_idle_probe_interval: float = DEFAULT_EXTERNAL_IDLE_PROBE_INTERVAL_S,
+        wake_coalesce_window_s: float = 0.20,
+        wake_coalesce_max_s: float = 0.60,
         native_client_factory: Callable[[], Any] | None = None,
         jobs_fn: Callable[[], Any] | None = None,
         browser_handoffs_fn: Callable[[], list[dict[str, Any]]] | None = None,
@@ -139,6 +141,13 @@ class ChatManager(
         self._ext_tail_wake = threading.Event()
         self._ext_tail_thread: threading.Thread | None = None
         self._event_watcher: T3RunEventWatcher | None = None
+        self._wake_coalesce_window_s = max(0.0, float(wake_coalesce_window_s))
+        self._wake_coalesce_max_s = max(self._wake_coalesce_window_s, float(wake_coalesce_max_s))
+        self._seen_wake_ids: collections.OrderedDict[str, float] = collections.OrderedDict()
+        self._seen_wake_ids_max = 512
+        self._reconcile_lock = threading.Lock()
+        self._reconcile_running = False
+        self._reconcile_needed = False
         # Pending T3 input cards (questions / secret requests) for the active thread + child agents.
         self.native_client_factory: Callable[[], Any] = native_client_factory or get_shared_native_client
         self._pending_lock = threading.Lock()

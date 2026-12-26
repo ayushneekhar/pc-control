@@ -434,26 +434,44 @@ def format_wake_block(event: dict[str, Any], *, channel: str = "app") -> tuple[s
 
 
 def _coalesce_wake_jobs(jobs: list[dict[str, Any]]) -> dict[str, Any]:
-    """Merge multiple queued wake jobs for the same engine into a single multi-`<wake>` turn."""
+    """Merge multiple queued wake jobs for the same engine into a single multi-`<wake>` turn (deduped)."""
     if len(jobs) == 1:
         return jobs[0]
     first = dict(jobs[0])
     blocks: list[str] = []
     labels: list[str] = []
     thread_ids: list[str] = []
+    seen_dedup_keys: set[tuple[str, str, str]] = set()
+    seen_blocks: set[str] = set()
     all_thread_watches = True
+    kept_jobs = 0
     for j in jobs:
+        tid = str(j.get("wake_thread_id") or "").strip()
+        ev = str(j.get("wake_event") or "").strip().lower()
+        st = str(j.get("wake_status") or "").strip().lower()
         blk = str(j.get("wake_block") or j.get("text") or "").strip()
+        if tid:
+            dkey = (tid, ev, st)
+            if dkey in seen_dedup_keys:
+                continue
+            seen_dedup_keys.add(dkey)
+        elif blk and blk in seen_blocks:
+            continue
         if blk:
+            seen_blocks.add(blk)
             blocks.append(blk)
+        kept_jobs += 1
         lbl = str(j.get("wake_label") or "").strip()
         if lbl and lbl not in labels:
             labels.append(lbl)
-        tid = str(j.get("wake_thread_id") or "").strip()
         if tid and tid not in thread_ids:
             thread_ids.append(tid)
         if not j.get("wake_is_thread_watch"):
             all_thread_watches = False
+    if kept_jobs <= 1 and len(blocks) <= 1:
+        if thread_ids:
+            first["wake_thread_ids"] = thread_ids
+        return first
     if all_thread_watches:
         instruction = (
             "Multiple watched T3 Code threads settled (or need input): inspect their results via "
@@ -470,7 +488,7 @@ def _coalesce_wake_jobs(jobs: list[dict[str, Any]]) -> dict[str, Any]:
         combined = combined[:MAX_TEXT_LEN]
     first["text"] = combined
     first["wake_label"] = ", ".join(labels)[:120] if labels else (first.get("wake_label") or "wake")
-    first["wake_count"] = len(jobs)
+    first["wake_count"] = kept_jobs
     if thread_ids:
         first["wake_thread_ids"] = thread_ids
     return first

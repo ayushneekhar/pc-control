@@ -91,18 +91,20 @@ class T3DeliveryStateStore:
         *,
         max_message_ids: int = _DELIVERED_MSG_ID_LIMIT,
         max_run_ids: int = _DELIVERED_RUN_ID_LIMIT,
+        max_threads: int = 32,
         cursor_save_interval_s: float = 2.0,
     ) -> None:
         self.path = os.path.abspath(os.path.expanduser(path or CHAT_DELIVERY_STATE_FILE))
         self.max_message_ids = max(16, int(max_message_ids))
         self.max_run_ids = max(16, int(max_run_ids))
+        self.max_threads = max(8, int(max_threads))
         self._cursor_save_interval_s = max(0.0, float(cursor_save_interval_s))
         self._lock = threading.RLock()
         self._io_lock = threading.Lock()
         self._save_version = 0
         self._written_version = 0
         self._pending_save: tuple[int, dict[str, Any]] | None = None
-        self._threads: dict[str, dict[str, Any]] = {}
+        self._threads: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
         self._external_watches: dict[str, dict[str, Any]] = {}
         self._stream_cursor: str | None = None
         self._stream_thread_ids: list[str] = []
@@ -121,11 +123,37 @@ class T3DeliveryStateStore:
             "submitted_runs": {},
         }
 
+    def _prune_threads_locked(self) -> None:
+        """Evict oldest inactive historical threads so chat-t3-delivery.json stays bounded."""
+        if len(self._threads) <= self.max_threads:
+            return
+        protected = set(self._external_watches.keys()) | set(self._stream_thread_ids)
+        # Pass 1: evict oldest non-protected threads with no pending submitted_runs.
+        for tid in list(self._threads.keys()):
+            if len(self._threads) <= self.max_threads:
+                return
+            if tid in protected:
+                continue
+            entry = self._threads.get(tid)
+            if entry and not entry.get("submitted_runs"):
+                self._threads.pop(tid, None)
+        # Pass 2: if still well above limit, evict oldest non-protected threads even with stale submitted_runs.
+        hard_cap = self.max_threads * 2
+        if len(self._threads) > hard_cap:
+            for tid in list(self._threads.keys()):
+                if len(self._threads) <= hard_cap:
+                    return
+                if tid not in protected:
+                    self._threads.pop(tid, None)
+
     def _entry_locked(self, thread_id: str) -> dict[str, Any]:
         entry = self._threads.get(thread_id)
         if entry is None:
             entry = self._empty_entry()
             self._threads[thread_id] = entry
+            self._prune_threads_locked()
+        else:
+            self._threads.move_to_end(thread_id)
         return entry
 
     def _load(self) -> None:
@@ -190,6 +218,7 @@ class T3DeliveryStateStore:
                     oldest = next(iter(entry["submitted_runs"]))
                     entry["submitted_runs"].pop(oldest, None)
             self._threads[tid.strip()] = entry
+        self._prune_threads_locked()
 
     def _queue_save_locked(self) -> None:
         self._save_version += 1
@@ -271,12 +300,36 @@ class T3DeliveryStateStore:
             self._queue_save_locked()
         self._save_locked()
 
-    def pop_external_watch(self, thread_id: str) -> dict[str, Any] | None:
+    def set_external_watches(self, watches: dict[str, dict[str, Any]]) -> None:
+        """Persist multiple external watches in a single atomic disk write."""
+        cleaned = {
+            tid.strip(): dict(meta)
+            for tid, meta in watches.items()
+            if isinstance(tid, str) and tid.strip() and isinstance(meta, dict)
+        }
+        if not cleaned:
+            return
+        with self._lock:
+            self._external_watches.update(cleaned)
+            self._queue_save_locked()
+        self._save_locked()
+
+    def pop_external_watch(
+        self,
+        thread_id: str,
+        *,
+        expected_watch_id: str | None = None,
+    ) -> dict[str, Any] | None:
         tid = (thread_id or "").strip()
         if not tid:
             return None
         need_save = False
         with self._lock:
+            cur = self._external_watches.get(tid)
+            if cur is None:
+                return None
+            if expected_watch_id and cur.get("_watch_id") and cur.get("_watch_id") != expected_watch_id:
+                return None
             meta = self._external_watches.pop(tid, None)
             if meta is not None:
                 self._queue_save_locked()
@@ -284,6 +337,23 @@ class T3DeliveryStateStore:
         if need_save:
             self._save_locked()
         return dict(meta) if meta is not None else None
+
+    def pop_external_watches(self, thread_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
+        """Remove multiple external watches in a single atomic disk write."""
+        cleaned = [t.strip() for t in thread_ids if isinstance(t, str) and t.strip()]
+        if not cleaned:
+            return {}
+        removed: dict[str, dict[str, Any]] = {}
+        with self._lock:
+            for tid in cleaned:
+                meta = self._external_watches.pop(tid, None)
+                if meta is not None:
+                    removed[tid] = dict(meta)
+            if removed:
+                self._queue_save_locked()
+        if removed:
+            self._save_locked()
+        return removed
 
     def has_message(self, thread_id: str, message_id: str) -> bool:
         if not thread_id or not message_id:

@@ -29,8 +29,14 @@ from typing import Any
 HOME = os.path.expanduser("~")
 
 
-def _discover_t3_base_url(default: str = "http://127.0.0.1:3773") -> str:
-    runtime_path = os.path.join(HOME, ".t3", "userdata", "server-runtime.json")
+T3_RUNTIME_FILE = os.path.join(HOME, ".t3", "userdata", "server-runtime.json")
+
+
+def _discover_t3_base_url(
+    default: str = "http://127.0.0.1:3773",
+    runtime_file: str | None = None,
+) -> str:
+    runtime_path = os.path.expanduser(runtime_file) if runtime_file is not None else T3_RUNTIME_FILE
     try:
         with open(runtime_path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
@@ -42,7 +48,8 @@ def _discover_t3_base_url(default: str = "http://127.0.0.1:3773") -> str:
     return default
 
 
-T3_BASE_URL = (os.environ.get("PCAPI_T3_BASE_URL") or _discover_t3_base_url()).rstrip("/")
+_INITIAL_AUTO_BASE_URL = _discover_t3_base_url()
+T3_BASE_URL = (os.environ.get("PCAPI_T3_BASE_URL") or _INITIAL_AUTO_BASE_URL).rstrip("/")
 T3_CLI_PATH = os.environ.get("T3CODE_CLI_PATH") or os.path.join(HOME, ".t3", "bin", "t3")
 T3_RPC_SESSION_FILE = os.environ.get(
     "PCAPI_T3_RPC_SESSION_FILE",
@@ -217,12 +224,29 @@ class T3NativeClient:
     def __init__(
         self,
         *,
-        base_url: str = T3_BASE_URL,
+        base_url: str | None = None,
         session_file: str = T3_RPC_SESSION_FILE,
         cli_path: str = T3_CLI_PATH,
         timeout: float = 10.0,
+        runtime_file: str | None = None,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
+        self._runtime_file = os.path.expanduser(runtime_file) if runtime_file is not None else T3_RUNTIME_FILE
+        env_base = os.environ.get("PCAPI_T3_BASE_URL")
+        if base_url is not None:
+            self.base_url = base_url.rstrip("/")
+            self._auto_discover = False
+        elif runtime_file is not None:
+            self.base_url = _discover_t3_base_url(runtime_file=self._runtime_file).rstrip("/")
+            self._auto_discover = True
+        elif env_base:
+            self.base_url = env_base.rstrip("/")
+            self._auto_discover = False
+        elif T3_BASE_URL != _INITIAL_AUTO_BASE_URL:
+            self.base_url = T3_BASE_URL.rstrip("/")
+            self._auto_discover = False
+        else:
+            self.base_url = _discover_t3_base_url(runtime_file=self._runtime_file).rstrip("/")
+            self._auto_discover = True
         self.session_file = session_file
         self.cli_path = cli_path
         self.timeout = timeout
@@ -231,6 +255,18 @@ class T3NativeClient:
         self._expires_at: float | None = None
         self._last_issue_attempt = 0.0
         self._rpc_seq = 0
+
+    def _maybe_refresh_base_url(self) -> bool:
+        if not self._auto_discover:
+            return False
+        new_base = _discover_t3_base_url(default="", runtime_file=self._runtime_file).rstrip("/")
+        if not new_base:
+            return False
+        with self._lock:
+            if new_base == self.base_url:
+                return False
+            self.base_url = new_base
+            return True
 
     # ---------------------------------------------------------------- session token
 
@@ -315,28 +351,32 @@ class T3NativeClient:
     def get_thread_projection(self, thread_id: str) -> dict[str, Any]:
         """GET /api/orchestration/threads/:id/bounded → `projection` (runs, turnItems, runtimeRequests …)."""
         quoted = urllib.parse.quote(thread_id, safe="")
-        url = f"{self.base_url}/api/orchestration/threads/{quoted}/bounded"
 
         def _do(token: str) -> dict[str, Any]:
-            req = urllib.request.Request(
-                url,
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "x-t3-orchestration-protocol": ORCHESTRATION_PROTOCOL,
-                    "Accept": "application/json",
-                },
-            )
-            try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    data = json.loads(resp.read())
-            except urllib.error.HTTPError as exc:
-                if exc.code in (401, 403):
-                    raise T3RpcAuthError(f"T3 API auth rejected ({exc.code})", status=exc.code) from None
-                raise T3RpcError(f"T3 API error {exc.code}", status=exc.code) from None
-            except (OSError, ValueError) as exc:
-                raise T3RpcError(f"T3 API unreachable: {type(exc).__name__}") from None
-            proj = data.get("projection") if isinstance(data, dict) else None
-            return proj if isinstance(proj, dict) else {}
+            for attempt in range(2):
+                url = f"{self.base_url}/api/orchestration/threads/{quoted}/bounded"
+                req = urllib.request.Request(
+                    url,
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "x-t3-orchestration-protocol": ORCHESTRATION_PROTOCOL,
+                        "Accept": "application/json",
+                    },
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                        data = json.loads(resp.read())
+                    proj = data.get("projection") if isinstance(data, dict) else None
+                    return proj if isinstance(proj, dict) else {}
+                except urllib.error.HTTPError as exc:
+                    if exc.code in (401, 403):
+                        raise T3RpcAuthError(f"T3 API auth rejected ({exc.code})", status=exc.code) from None
+                    raise T3RpcError(f"T3 API error {exc.code}", status=exc.code) from None
+                except (OSError, ValueError) as exc:
+                    if attempt == 0 and isinstance(exc, OSError) and self._maybe_refresh_base_url():
+                        continue
+                    raise T3RpcError(f"T3 API unreachable: {type(exc).__name__}") from None
+            return {}
 
         return self._with_auth_retry(_do)
 
@@ -348,13 +388,22 @@ class T3NativeClient:
         Raises `T3RpcError` with the typed failure `reason` (never the payload) on failure.
         """
         wait_s = float(timeout if timeout is not None else self.timeout)
-        url = f"{self.base_url.replace('http://', 'ws://', 1).replace('https://', 'wss://', 1)}/ws?orchestrationProtocol={ORCHESTRATION_PROTOCOL}"
 
         def _do(token: str) -> Any:
             with self._lock:
                 self._rpc_seq += 1
                 req_id = str(self._rpc_seq)
-            ws = _MiniWebSocket.connect(url, {"Authorization": f"Bearer {token}"}, timeout=wait_s)
+            ws: _MiniWebSocket | None = None
+            for attempt in range(2):
+                url = f"{self.base_url.replace('http://', 'ws://', 1).replace('https://', 'wss://', 1)}/ws?orchestrationProtocol={ORCHESTRATION_PROTOCOL}"
+                try:
+                    ws = _MiniWebSocket.connect(url, {"Authorization": f"Bearer {token}"}, timeout=wait_s)
+                    break
+                except OSError as exc:
+                    if attempt == 0 and self._maybe_refresh_base_url():
+                        continue
+                    raise T3RpcError(f"T3 RPC {tag} transport error: {type(exc).__name__}") from None
+            assert ws is not None
             try:
                 ws.send_text(
                     json.dumps(

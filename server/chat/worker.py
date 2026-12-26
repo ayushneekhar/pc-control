@@ -36,6 +36,39 @@ class ChatWorkerMixin:
                     self._cond.wait()
                 if self._stop:
                     return
+                # Brief burst-coalescing debounce when idle and a watched-thread wake arrives,
+                # so simultaneous multi-thread completions merge into a single LLM turn.
+                # Immediately interrupted with 0ms extra delay if any user message arrives.
+                if (
+                    self._wake_coalesce_window_s > 0.0
+                    and self._queue[0].get("origin") == "wake"
+                    and self._queue[0].get("wake_is_thread_watch")
+                    and not any(j.get("origin") != "wake" for j in self._queue)
+                ):
+                    start_mono = float(self._queue[0].get("wake_enqueued_mono") or time.monotonic())
+                    max_deadline = start_mono + self._wake_coalesce_max_s
+                    while not self._stop and self._queue:
+                        if any(j.get("origin") != "wake" for j in self._queue):
+                            break
+                        if not (
+                            self._queue[0].get("origin") == "wake"
+                            and self._queue[0].get("wake_is_thread_watch")
+                        ):
+                            break
+                        last_wake_mono = max(
+                            float(j.get("wake_enqueued_mono") or start_mono)
+                            for j in self._queue
+                            if j.get("origin") == "wake"
+                        )
+                        target = min(max_deadline, last_wake_mono + self._wake_coalesce_window_s)
+                        rem = target - time.monotonic()
+                        if rem <= 0.0:
+                            break
+                        self._cond.wait(timeout=rem)
+                    if self._stop:
+                        return
+                    if not self._queue:
+                        continue
                 job = self._queue.popleft()
                 if job.get("origin") == "wake" and self._queue:
                     coalesced = [job]

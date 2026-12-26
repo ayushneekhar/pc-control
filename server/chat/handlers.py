@@ -1170,6 +1170,14 @@ class ChatHandlersMixin:
 
         raw_tid = body.get("thread_id") if body.get("thread_id") is not None else body.get("threadId")
         wake_thread_id = raw_tid.strip() if isinstance(raw_tid, str) and raw_tid.strip() else None
+        raw_wid = body.get("wake_id") if body.get("wake_id") is not None else body.get("idempotency_key")
+        wake_id = (
+            raw_wid.strip()[:128]
+            if isinstance(raw_wid, str) and raw_wid.strip()
+            else None
+        )
+        wake_event = str(body.get("event") or "").strip().lower()
+        wake_status = str(body.get("status") or "").strip().lower()
 
         if isinstance(raw_text, str) and raw_text.strip() and not label:
             prompt = raw_text.strip()
@@ -1194,7 +1202,44 @@ class ChatHandlersMixin:
                 "prompt": prompt,
             }
 
+        now_ts = float(self.clock())
         with self._lock:
+            if wake_id and wake_id in self._seen_wake_ids:
+                running_now = self._in_flight > 0 or bool(self._queue) or self.store.has_pending()
+                return 200, {
+                    "ok": True,
+                    "deduped": True,
+                    "engine": engine,
+                    "channel": channel,
+                    "label": label,
+                    "running": running_now,
+                }
+            if wake_thread_id:
+                for qj in self._queue:
+                    if (
+                        qj.get("origin") == "wake"
+                        and qj.get("engine") == engine
+                        and qj.get("wake_thread_id") == wake_thread_id
+                        and qj.get("wake_event") == wake_event
+                        and qj.get("wake_status") == wake_status
+                    ):
+                        if wake_id:
+                            self._seen_wake_ids[wake_id] = now_ts
+                            while len(self._seen_wake_ids) > self._seen_wake_ids_max:
+                                self._seen_wake_ids.popitem(last=False)
+                        running_now = self._in_flight > 0 or bool(self._queue) or self.store.has_pending()
+                        return 200, {
+                            "ok": True,
+                            "deduped": True,
+                            "engine": engine,
+                            "channel": channel,
+                            "label": label,
+                            "running": running_now,
+                        }
+            if wake_id:
+                self._seen_wake_ids[wake_id] = now_ts
+                while len(self._seen_wake_ids) > self._seen_wake_ids_max:
+                    self._seen_wake_ids.popitem(last=False)
             self._in_flight += 1
             self._queue.append(
                 {
@@ -1207,18 +1252,22 @@ class ChatHandlersMixin:
                     "channel": channel,
                     "wake_label": label,
                     "wake_thread_id": wake_thread_id,
+                    "wake_event": wake_event,
+                    "wake_status": wake_status,
+                    "wake_id": wake_id,
                     "wake_block": wake_block,
                     "wake_is_thread_watch": wake_is_thread_watch,
+                    "wake_enqueued_mono": time.monotonic(),
                 }
             )
-            self._cond.notify()
+            self._cond.notify_all()
 
         self._emit(
             "state",
             {
                 "running": True,
                 "engine": engine,
-                "ts": int(self.clock()),
+                "ts": int(now_ts),
             },
         )
         return 202, {
@@ -1229,8 +1278,25 @@ class ChatHandlersMixin:
             "running": True,
         }
 
+    def _maybe_drain_pending_wakes_nonempty(self) -> int:
+        """Fast 1-stat opportunistic drain of wake-pending.jsonl when non-empty."""
+        if self._stop:
+            return 0
+        path_str = self.wake_pending_file if self.wake_pending_file is not None else WAKE_PENDING_FILE
+        if not path_str:
+            return 0
+        try:
+            st = os.stat(os.path.abspath(os.path.expanduser(path_str)))
+            if st.st_size <= 0:
+                return 0
+        except OSError:
+            return 0
+        return self.drain_pending_wakes(path_str)
+
     def drain_pending_wakes(self, pending_file: str | None = None) -> int:
-        """Drain any wake events spooled while pc-api was restarting."""
+        """Drain any wake events spooled while pc-api was restarting or transiently unreachable."""
+        if self._stop:
+            return 0
         path_str = pending_file if pending_file is not None else (
             self.wake_pending_file if self.wake_pending_file is not None else WAKE_PENDING_FILE
         )

@@ -7,7 +7,8 @@ import secrets
 import socket
 import sys
 import threading
-from typing import Any, Callable
+import time
+from typing import Any, Callable, Iterable
 
 from .activity import _callback_accepts_kwarg
 from .delivery import T3DeliveryStateStore, T3RunCoordinator
@@ -25,6 +26,7 @@ class T3RunEventWatcher:
         on_external_event: Callable[[str, str, dict[str, Any], dict[str, Any]], None] | None = None,
         on_thread_settled: Callable[[str, str, str, str], None] | None = None,
         on_needs_input: Callable[[str, str, dict[str, Any]], None] | None = None,
+        on_reconnect: Callable[[str], None] | None = None,
         get_default_client: Callable[[], Any] | None = None,
         reconnect_base_s: float = 1.0,
         reconnect_max_s: float = 15.0,
@@ -37,6 +39,7 @@ class T3RunEventWatcher:
         self.on_external_event = on_external_event
         self.on_thread_settled = on_thread_settled
         self.on_needs_input = on_needs_input
+        self.on_reconnect = on_reconnect
         self.get_default_client = get_default_client
         self.reconnect_base_s = max(0.05, float(reconnect_base_s))
         self.reconnect_max_s = max(self.reconnect_base_s, float(reconnect_max_s))
@@ -52,11 +55,16 @@ class T3RunEventWatcher:
         )
         self._external_keys: tuple[str, ...] = ()
         self._watch_generation = 0
+        self._open_generation = -1
         self._external_ready_waiters: list[tuple[set[str], threading.Event]] = []
         self._open_settled_tids: set[str] = set()
         self._open_needs_input_tids: set[str] = set()
         self._delivery_queue: queue.Queue[tuple[Any, ...] | None] = queue.Queue()
         self._pending_deliveries = 0
+        self._reconnect_count = 0
+        self._event_count = 0
+        self._last_event_at: float | None = None
+        self._last_reconnect_at: float | None = None
         self._supervisor_thread: threading.Thread | None = None
         self._delivery_thread: threading.Thread | None = None
         self._started = False
@@ -140,8 +148,25 @@ class T3RunEventWatcher:
         with self._lock:
             self._active_resps.discard(resp)
 
-    def _mark_stream_open(self, event_name: str, tids: list[str]) -> None:
+    def _mark_stream_open(
+        self,
+        event_name: str,
+        tids: list[str],
+        *,
+        gen: int | None = None,
+        local_stop: threading.Event | None = None,
+    ) -> None:
+        if local_stop is not None and local_stop.is_set():
+            return
         with self._lock:
+            if self._stop_event.is_set() or (local_stop is not None and local_stop.is_set()):
+                return
+            if gen is not None and gen != self._watch_generation:
+                return
+            if gen is not None and gen != self._open_generation:
+                self._open_generation = gen
+                self._open_settled_tids.clear()
+                self._open_needs_input_tids.clear()
             if event_name == "thread.run_settled":
                 self._open_settled_tids.update(tids)
             elif event_name == "thread.needs_input":
@@ -154,6 +179,82 @@ class T3RunEventWatcher:
                     remaining.append((req_tids, evt))
             self._external_ready_waiters = remaining
 
+    def wait_streams_ready(self, thread_ids: Iterable[str], *, timeout: float = 5.0) -> bool:
+        """Wait until both `thread.run_settled` and `thread.needs_input` streams cover `thread_ids`."""
+        req = {t.strip() for t in thread_ids if isinstance(t, str) and t.strip()}
+        if not req:
+            return True
+        ready_evt = threading.Event()
+        with self._lock:
+            if (
+                not self._refresh_event.is_set()
+                and req.issubset(self._open_settled_tids)
+                and req.issubset(self._open_needs_input_tids)
+            ):
+                return True
+            self._external_ready_waiters.append((req, ready_evt))
+        try:
+            return ready_evt.wait(timeout=max(0.05, float(timeout)))
+        finally:
+            if not ready_evt.is_set():
+                with self._lock:
+                    self._external_ready_waiters = [
+                        (req_tids, ev)
+                        for req_tids, ev in self._external_ready_waiters
+                        if ev is not ready_evt
+                    ]
+
+    def register_external_watches(
+        self,
+        watches: dict[str, dict[str, Any]],
+        *,
+        ready_timeout: float = 5.0,
+    ) -> bool:
+        """Register one or more external T3 threads with a single SSE refresh and single disk save."""
+        cleaned: dict[str, dict[str, Any]] = {}
+        for raw_tid, meta in watches.items():
+            tid = (raw_tid or "").strip()
+            if not tid or not isinstance(meta, dict):
+                continue
+            stored_meta = dict(meta)
+            if not stored_meta.get("_watch_id"):
+                stored_meta["_watch_id"] = secrets.token_hex(8)
+            cleaned[tid] = stored_meta
+        if not cleaned:
+            return False
+
+        req_set = set(cleaned.keys())
+        ready_evt = threading.Event()
+        with self._lock:
+            already_open = (
+                not self._refresh_event.is_set()
+                and req_set.issubset(self._external_watches.keys())
+                and req_set.issubset(self._open_settled_tids)
+                and req_set.issubset(self._open_needs_input_tids)
+            )
+            self._external_watches.update(cleaned)
+            if already_open:
+                ready_evt.set()
+            else:
+                self._external_ready_waiters.append((req_set, ready_evt))
+                self._watch_generation += 1
+                self._refresh_event.set()
+        if hasattr(self.delivery_store, "set_external_watches"):
+            self.delivery_store.set_external_watches(cleaned)
+        elif hasattr(self.delivery_store, "set_external_watch"):
+            for tid, stored_meta in cleaned.items():
+                self.delivery_store.set_external_watch(tid, stored_meta)
+        try:
+            return ready_evt.wait(timeout=max(0.1, float(ready_timeout)))
+        finally:
+            if not ready_evt.is_set():
+                with self._lock:
+                    self._external_ready_waiters = [
+                        (req_tids, ev)
+                        for req_tids, ev in self._external_ready_waiters
+                        if ev is not ready_evt
+                    ]
+
     def register_external_watch(
         self,
         thread_id: str,
@@ -165,35 +266,7 @@ class T3RunEventWatcher:
         tid = (thread_id or "").strip()
         if not tid:
             return False
-        stored_meta = dict(meta)
-        if not stored_meta.get("_watch_id"):
-            stored_meta["_watch_id"] = secrets.token_hex(8)
-        ready_evt = threading.Event()
-        with self._lock:
-            already_open = (
-                tid in self._external_watches
-                and tid in self._open_settled_tids
-                and tid in self._open_needs_input_tids
-            )
-            self._external_watches[tid] = stored_meta
-            if already_open:
-                ready_evt.set()
-            else:
-                self._external_ready_waiters.append(({tid}, ready_evt))
-                self._watch_generation += 1
-                self._refresh_event.set()
-        if hasattr(self.delivery_store, "set_external_watch"):
-            self.delivery_store.set_external_watch(tid, stored_meta)
-        try:
-            return ready_evt.wait(timeout=max(0.1, float(ready_timeout)))
-        finally:
-            if not ready_evt.is_set():
-                with self._lock:
-                    self._external_ready_waiters = [
-                        (req_tids, ev)
-                        for req_tids, ev in self._external_ready_waiters
-                        if ev is not ready_evt
-                    ]
+        return self.register_external_watches({tid: meta}, ready_timeout=ready_timeout)
 
     def get_external_watch(self, thread_id: str) -> dict[str, Any] | None:
         """Peek at a watched external thread without removing it."""
@@ -214,28 +287,79 @@ class T3RunEventWatcher:
         tid = (thread_id or "").strip()
         if not tid:
             return None
+        popped_wid: str | None = expected_watch_id
         with self._lock:
             cur = self._external_watches.get(tid)
             if cur is None:
                 return None
             if expected_watch_id and cur.get("_watch_id") and cur.get("_watch_id") != expected_watch_id:
                 return None
+            popped_wid = str(cur.get("_watch_id") or "") or expected_watch_id
             meta = self._external_watches.pop(tid, None)
             if meta is not None:
                 self._watch_generation += 1
                 self._refresh_event.set()
-        if hasattr(self.delivery_store, "pop_external_watch"):
-            self.delivery_store.pop_external_watch(tid)
+        if meta is not None and hasattr(self.delivery_store, "pop_external_watch"):
+            if _callback_accepts_kwarg(self.delivery_store.pop_external_watch, "expected_watch_id"):
+                self.delivery_store.pop_external_watch(tid, expected_watch_id=popped_wid)
+            else:
+                self.delivery_store.pop_external_watch(tid)
         return meta
 
     def unregister_external_watch(self, thread_id: str) -> bool:
         return self.consume_external_watch(thread_id) is not None
+
+    def unregister_external_watches(self, thread_ids: Iterable[str]) -> list[str]:
+        """Cancel multiple external watches with a single SSE refresh and single disk save."""
+        cleaned = [t.strip() for t in thread_ids if isinstance(t, str) and t.strip()]
+        if not cleaned:
+            return []
+        removed: list[str] = []
+        with self._lock:
+            for tid in cleaned:
+                if self._external_watches.pop(tid, None) is not None:
+                    removed.append(tid)
+            if removed:
+                self._watch_generation += 1
+                self._refresh_event.set()
+        if removed:
+            if hasattr(self.delivery_store, "pop_external_watches"):
+                self.delivery_store.pop_external_watches(removed)
+            elif hasattr(self.delivery_store, "pop_external_watch"):
+                for tid in removed:
+                    self.delivery_store.pop_external_watch(tid)
+        return removed
 
     def list_external_watches(self) -> dict[str, dict[str, Any]]:
         with self._lock:
             return {
                 k: {mk: mv for mk, mv in v.items() if not mk.startswith("_")}
                 for k, v in self._external_watches.items()
+            }
+
+    def list_external_watches_internal(self) -> dict[str, dict[str, Any]]:
+        """Snapshot external watches including internal `_watch_id` for atomic reconciliation."""
+        with self._lock:
+            return {k: dict(v) for k, v in self._external_watches.items()}
+
+    def diagnostics(self) -> dict[str, Any]:
+        """Structured live health and latency diagnostics for `--list` / `--status`."""
+        with self._lock:
+            return {
+                "started": self._started,
+                "supervisor_alive": bool(self._supervisor_thread and self._supervisor_thread.is_alive()),
+                "delivery_alive": bool(self._delivery_thread and self._delivery_thread.is_alive()),
+                "watch_generation": self._watch_generation,
+                "watched_chat_threads": len(self._watched_keys),
+                "watched_external_count": len(self._external_watches),
+                "open_settled_count": len(self._open_settled_tids),
+                "open_needs_input_count": len(self._open_needs_input_tids),
+                "active_streams": len(self._active_resps),
+                "pending_deliveries": self._pending_deliveries,
+                "reconnect_count": self._reconnect_count,
+                "event_count": self._event_count,
+                "last_event_at": self._last_event_at,
+                "last_reconnect_at": self._last_reconnect_at,
             }
 
     def enqueue_delivery(self, engine: str, adapter: Any, thread_id: str, run_id: str) -> None:
@@ -336,11 +460,14 @@ class T3RunEventWatcher:
         thread_ids: list[str],
         chat_thread_map: dict[str, tuple[str, Any]],
         local_stop: threading.Event,
+        *,
+        gen: int | None = None,
     ) -> None:
         sorted_tids = sorted(set(thread_ids))
         use_cursor = event_name == "thread.run_settled" and bool(chat_thread_map)
         accepts_on_open = _callback_accepts_kwarg(client.stream_events, "on_open")
         backoff = self.reconnect_base_s
+        had_disconnect = False
         while not self._stop_event.is_set() and not local_stop.is_set():
             try:
                 cursor = self.delivery_store.get_stream_cursor(sorted_tids) if use_cursor else None
@@ -354,13 +481,14 @@ class T3RunEventWatcher:
                 resp: Any,
                 _resps: list[Any] = current_resp,
                 _local_stop: threading.Event = local_stop,
+                _gen: int | None = gen,
             ) -> None:
                 if self._stop_event.is_set() or _local_stop.is_set():
                     self._force_close_resp(resp)
                     return
                 _resps.append(resp)
                 self._register_resp(resp)
-                self._mark_stream_open(event_name, sorted_tids)
+                self._mark_stream_open(event_name, sorted_tids, gen=_gen, local_stop=_local_stop)
 
             try:
                 stream_kwargs: dict[str, Any] = {
@@ -386,10 +514,28 @@ class T3RunEventWatcher:
                     if method == "notifications/events/active":
                         saw_active = True
                         backoff = self.reconnect_base_s
-                        self._mark_stream_open(event_name, sorted_tids)
+                        self._mark_stream_open(event_name, sorted_tids, gen=gen, local_stop=local_stop)
+                        if had_disconnect:
+                            had_disconnect = False
+                            with self._lock:
+                                self._reconnect_count += 1
+                                self._last_reconnect_at = time.time()
+                                has_ext = bool(self._external_watches)
+                            if (
+                                has_ext
+                                and event_name == "thread.run_settled"
+                                and self.on_reconnect is not None
+                            ):
+                                try:
+                                    self.on_reconnect(event_name)
+                                except Exception:
+                                    pass
                     elif method == "notifications/events/event":
                         saw_active = True
                         backoff = self.reconnect_base_s
+                        with self._lock:
+                            self._event_count += 1
+                            self._last_event_at = time.time()
                         data = (
                             params.get("data")
                             if isinstance(params, dict) and isinstance(params.get("data"), dict)
@@ -416,9 +562,27 @@ class T3RunEventWatcher:
                     elif method == "notifications/events/terminated":
                         saw_terminated = True
                         break
+            except TimeoutError:
+                if self._stop_event.is_set() or local_stop.is_set():
+                    return
+                had_disconnect = True
+                if saw_active:
+                    # Normal idle SSE read timeout: rotate stream immediately without error backoff.
+                    backoff = self.reconnect_base_s
+                    local_stop.wait(0.05)
+                    continue
+                print(
+                    f"chat t3 events stream ({event_name}) timed out before active; reconnecting",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                local_stop.wait(backoff)
+                backoff = min(backoff * 2.0, self.reconnect_max_s)
+                continue
             except Exception as exc:
                 if self._stop_event.is_set() or local_stop.is_set():
                     return
+                had_disconnect = True
                 if use_cursor and cursor and not saw_active:
                     try:
                         self.delivery_store.set_stream_cursor(sorted_tids, None)
@@ -438,6 +602,7 @@ class T3RunEventWatcher:
 
             if self._stop_event.is_set() or local_stop.is_set():
                 return
+            had_disconnect = True
             if saw_terminated:
                 backoff = self.reconnect_base_s
                 continue
@@ -522,10 +687,11 @@ class T3RunEventWatcher:
                     wname: str,
                     _stop: threading.Event = local_stop,
                     _workers: list[threading.Thread] = workers,
+                    _gen: int = gen,
                 ) -> None:
-                    def _run(_ev: threading.Event = _stop) -> None:
+                    def _run(_ev: threading.Event = _stop, _g: int = _gen) -> None:
                         try:
-                            self._stream_group(c, ev_name, tids, smap, _ev)
+                            self._stream_group(c, ev_name, tids, smap, _ev, gen=_g)
                         finally:
                             if not _ev.is_set() and not self._stop_event.is_set():
                                 self._refresh_event.set()
@@ -555,8 +721,10 @@ class T3RunEventWatcher:
 
                 local_stop.set()
                 self._close_active_responses()
+                join_deadline = time.monotonic() + 2.0
                 for wt in workers:
-                    wt.join(timeout=2.0)
+                    rem = max(0.0, join_deadline - time.monotonic())
+                    wt.join(timeout=rem)
             except Exception as exc:
                 print(
                     f"chat t3 events supervisor error: {type(exc).__name__}: {exc}",

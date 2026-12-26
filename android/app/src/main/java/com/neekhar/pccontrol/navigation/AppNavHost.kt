@@ -175,6 +175,7 @@ import com.neekhar.pccontrol.feature.system.SystemScreen
 import com.neekhar.pccontrol.feature.system.VitalsScreen
 import kotlin.reflect.KClass
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -637,7 +638,7 @@ fun PcAppShell(
                     onAskInChat = if (authSession.capabilities.chat) {
                         { jobAttachment ->
                             chatViewModel.value.attachJob(jobAttachment)
-                            nav.navigateToTopTab(PcRoute.Chat)
+                            nav.navigateToChat()
                         }
                     } else {
                         null
@@ -725,6 +726,8 @@ fun PcAppShell(
     LaunchedEffect(pendingDeepLink, authSession.isAuthenticated, authSession.isMember) {
         if (!authSession.isAuthenticated) return@LaunchedEffect
         val target = pendingDeepLink ?: return@LaunchedEffect
+        // On a cold start the link can arrive before NavHost has set the graph.
+        navController.currentBackStackEntryFlow.first()
         when (target) {
             is DeepLinkTarget.Invite -> {
                 // Already handled by pre-auth invite LaunchedEffect above
@@ -1084,13 +1087,36 @@ private fun coerceMemberRoute(route: PcRoute, jobProfile: String): PcRoute = whe
     else -> PcRoute.Home
 }
 
+/**
+ * Lands on Chat itself, never on whatever was last stacked above it.
+ *
+ * [navigateToTopTab] can't be used from a screen opened over Chat: with Home > Chat > Expenses,
+ * `popUpTo(saveState)` saves [Chat, Expenses] under Chat and `restoreState` puts Expenses
+ * straight back on top, so the tap appears to do nothing.
+ */
+private fun NavHostController.navigateToChat() {
+    if (currentDestination?.hasRoute(PcRoute.Chat::class) == true) return
+    // Reuse a live Chat entry so its scroll position survives.
+    if (popBackStack<PcRoute.Chat>(inclusive = false)) return
+    // Drop any saved [Chat, ...] stack, or the Chat tab would bring the old sub-screen back later.
+    clearBackStack<PcRoute.Chat>()
+    navigate(PcRoute.Chat) {
+        popUpTo(graph.findStartDestination().id) {
+            saveState = true
+        }
+        launchSingleTop = true
+    }
+}
+
 private fun NavHostController.navigateToDeepLink(
     route: PcRoute,
     visibleTabs: List<PcBottomTab> = PcBottomTab.ADMIN_TABS,
 ) {
     val isTopTab = visibleTabs.any { it.routeClass == route::class }
 
-    if (isTopTab) {
+    if (route is PcRoute.Chat) {
+        navigateToChat()
+    } else if (isTopTab) {
         navigateToTopTab(route)
     } else {
         navigate(route) {

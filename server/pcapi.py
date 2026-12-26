@@ -4305,6 +4305,11 @@ class UsageAlertWatcher:
     """Watches local agent activity mtimes and runs ai-usage at most once per min_interval (30 min)
     when activity is seen. When nothing is running there are zero network calls."""
 
+    # A reset time must move forward by more than this to count as a new window.
+    RESET_ADVANCE_S = 600.0
+    # Remaining quota must climb this far above the threshold before an alert re-arms.
+    REARM_MARGIN_PCT = 5
+
     def __init__(self, notify, usage_mgr, settings_mgr, state_file=None, watch_paths=None,
                  min_interval=1800.0, poll_interval=60.0, clock=time.monotonic):
         self.notify = notify
@@ -4342,6 +4347,28 @@ class UsageAlertWatcher:
         except OSError:
             pass
 
+    @classmethod
+    def _same_window(cls, stored, token):
+        """True when `token` belongs to the reset window already alerted on as `stored`.
+
+        Providers recompute reset times per request (Codex `reset_at` flips by a second between
+        calls) and fallback sources format them differently, so compare instants, not strings.
+        An unknown reset time never counts as a new window; recovery re-arms those.
+        """
+        if stored is None:
+            return False
+        old, new = _parse_iso_utc(stored), _parse_iso_utc(token)
+        if old is None or new is None:
+            return True
+        return (new - old).total_seconds() <= cls.RESET_ADVANCE_S
+
+    @classmethod
+    def _supersedes(cls, stored, token):
+        """True when `token` should replace `stored`: new window, or first known reset time."""
+        if not cls._same_window(stored, token):
+            return True
+        return _parse_iso_utc(stored) is None and _parse_iso_utc(token) is not None
+
     def activity_signature(self):
         paths = self.watch_paths if self.watch_paths is not None else _default_activity_paths()
         return _stat_tree_sig(paths)
@@ -4376,83 +4403,49 @@ class UsageAlertWatcher:
                     continue
                 name = str(acc.get("email") or acc.get("label") or aid)
 
-                fh = acc.get("five_hour")
-                if isinstance(fh, dict):
-                    rem = fh.get("remaining_pct")
-                    if isinstance(rem, (int, float)) and not isinstance(rem, bool):
-                        token = str(fh.get("resets_at") or fh.get("status") or "window")
-                        k_zero = f"{aid}:five_hour_zero"
-                        k_low = f"{aid}:five_hour_low"
-                        if rem <= 0:
-                            if dedupe.get(k_zero) != token:
-                                dedupe[k_zero] = token
-                                dedupe[k_low] = token
+                for win_key, low_pct, alerts in (
+                    ("five_hour", five_pct, {
+                        "zero": ("5h limit reached", "5-hour quota is at 0% remaining."),
+                        "low": ("5h quota low", "{pct}% remaining on 5-hour limit."),
+                    }),
+                    ("weekly", week_pct, {
+                        "low": ("weekly quota low", "{pct}% remaining on weekly limit."),
+                    }),
+                    ("monthly", week_pct, {
+                        "zero": ("monthly credits exhausted", "Monthly credit limit is at 0% remaining."),
+                        "low": ("monthly credits low", "{pct}% remaining on monthly credit limit."),
+                    }),
+                ):
+                    win = acc.get(win_key)
+                    if not isinstance(win, dict):
+                        continue
+                    rem = win.get("remaining_pct")
+                    if not isinstance(rem, (int, float)) or isinstance(rem, bool):
+                        continue
+                    token = str(win.get("resets_at") or "window")
+                    prefix = f"{aid}:{win_key}_"
+                    if rem <= low_pct:
+                        kind = "zero" if rem <= 0 and "zero" in alerts else "low"
+                        fire = not self._same_window(dedupe.get(prefix + kind), token)
+                        # A "limit reached" alert also covers the milder "low" one for this window.
+                        for k in {kind, "low"}:
+                            if self._supersedes(dedupe.get(prefix + k), token):
+                                dedupe[prefix + k] = token
                                 changed = True
-                                title = f"{name}: 5h limit reached"
-                                body = "5-hour quota is at 0% remaining."
-                                to_send.append((aid, "five_hour_zero", title, body))
-                        elif rem <= five_pct:
-                            if dedupe.get(k_low) != token:
-                                dedupe[k_low] = token
-                                changed = True
-                                title = f"{name}: 5h quota low"
-                                body = f"{round(rem)}% remaining on 5-hour limit."
-                                to_send.append((aid, "five_hour_low", title, body))
-                        else:
-                            if k_low in dedupe:
-                                del dedupe[k_low]
-                                changed = True
-                            if k_zero in dedupe:
-                                del dedupe[k_zero]
-                                changed = True
-
-                wk = acc.get("weekly")
-                if isinstance(wk, dict):
-                    rem = wk.get("remaining_pct")
-                    if isinstance(rem, (int, float)) and not isinstance(rem, bool):
-                        token = str(wk.get("resets_at") or wk.get("status") or "window")
-                        k_wk = f"{aid}:weekly_low"
-                        if rem <= week_pct:
-                            if dedupe.get(k_wk) != token:
-                                dedupe[k_wk] = token
-                                changed = True
-                                title = f"{name}: weekly quota low"
-                                body = f"{round(rem)}% remaining on weekly limit."
-                                to_send.append((aid, "weekly_low", title, body))
-                        else:
-                            if k_wk in dedupe:
-                                del dedupe[k_wk]
-                                changed = True
-
-                mo = acc.get("monthly")
-                if isinstance(mo, dict):
-                    rem = mo.get("remaining_pct")
-                    if isinstance(rem, (int, float)) and not isinstance(rem, bool):
-                        token = str(mo.get("resets_at") or mo.get("status") or "month")
-                        k_mo_zero = f"{aid}:monthly_zero"
-                        k_mo_low = f"{aid}:monthly_low"
-                        if rem <= 0:
-                            if dedupe.get(k_mo_zero) != token:
-                                dedupe[k_mo_zero] = token
-                                dedupe[k_mo_low] = token
-                                changed = True
-                                title = f"{name}: monthly credits exhausted"
-                                body = "Monthly credit limit is at 0% remaining."
-                                to_send.append((aid, "monthly_zero", title, body))
-                        elif rem <= week_pct:
-                            if dedupe.get(k_mo_low) != token:
-                                dedupe[k_mo_low] = token
-                                changed = True
-                                title = f"{name}: monthly credits low"
-                                body = f"{round(rem)}% remaining on monthly credit limit."
-                                to_send.append((aid, "monthly_low", title, body))
-                        else:
-                            if k_mo_low in dedupe:
-                                del dedupe[k_mo_low]
-                                changed = True
-                            if k_mo_zero in dedupe:
-                                del dedupe[k_mo_zero]
-                                changed = True
+                        if fire:
+                            suffix, body = alerts[kind]
+                            to_send.append((aid, f"{win_key}_{kind}", f"{name}: {suffix}", body.format(pct=round(rem))))
+                    elif rem >= min(100, low_pct + self.REARM_MARGIN_PCT):
+                        for k in alerts:
+                            stored = dedupe.get(prefix + k)
+                            # Same known window: a stale fallback reading can look like a recovery, so
+                            # stay quiet until the reset time itself moves on.
+                            if stored is None or (
+                                _parse_iso_utc(stored) and _parse_iso_utc(token) and self._same_window(stored, token)
+                            ):
+                                continue
+                            del dedupe[prefix + k]
+                            changed = True
 
             if changed:
                 self._save_state(dict(dedupe))

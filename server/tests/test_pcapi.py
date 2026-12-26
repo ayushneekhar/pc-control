@@ -2315,6 +2315,53 @@ class UsageAlertTests(unittest.TestCase):
             [],
         )
 
+    def test_reset_time_jitter_does_not_refire(self):
+        # Codex recomputes reset_at per request, so it flips by a second between polls.
+        w = pcapi.UsageAlertWatcher(self.notify, None, self.settings, state_file=self.state_path)
+        for i in range(20):
+            reset = ("2026-12-26T14:29:47Z", "2026-12-26T14:29:48Z", "2026-12-26T14:29:48.000Z",
+                     "2026-12-26T14:29:47+00:00")[i % 4]
+            if i == 10:  # restart mid-window
+                w = pcapi.UsageAlertWatcher(self.notify, None, self.settings, state_file=self.state_path)
+            w.evaluate([self._acc(fh=3, wk=4, fh_reset=reset, wk_reset=reset)])
+        self.assertEqual([t for _, t, _ in self.sent],
+                         ["me@example.com: 5h quota low", "me@example.com: weekly quota low"])
+
+        for reset in ("2026-12-26T14:29:48Z", "2026-12-26T14:29:47Z", "2026-12-26T14:29:48Z"):
+            w.evaluate([self._acc(fh=0, fh_reset=reset)])
+            w.evaluate([self._acc(fh=1, fh_reset=reset)])
+        self.assertEqual(len(self.sent), 3)
+        self.assertEqual(self.sent[-1][1], "me@example.com: 5h limit reached")
+
+        # The next real window alerts once again.
+        for reset in ("2026-12-26T19:29:48Z", "2026-12-26T19:29:47Z"):
+            w.evaluate([self._acc(fh=3, fh_reset=reset)])
+        self.assertEqual(len(self.sent), 4)
+
+    def test_stale_reading_in_same_window_does_not_rearm(self):
+        w = pcapi.UsageAlertWatcher(self.notify, None, self.settings, state_file=self.state_path)
+        cur, old = "2026-12-26T14:29:48Z", "2026-12-26T09:29:48Z"
+        for fh, reset in ((3, cur), (40, cur), (3, cur), (3, old), (60, old), (3, cur)):
+            w.evaluate([self._acc(fh=fh, fh_reset=reset)])
+        self.assertEqual(len(self.sent), 1)
+
+    def test_unknown_reset_time_uses_hysteresis(self):
+        w = pcapi.UsageAlertWatcher(self.notify, None, self.settings, state_file=self.state_path)
+
+        def poll(fh, status):
+            acc = self._acc(fh=fh, fh_reset=None)
+            acc["five_hour"]["status"] = status
+            return [r[1] for r in w.evaluate([acc])]
+
+        self.assertEqual(poll(20, "Resets in 2h 5m"), ["five_hour_low"])
+        # A ticking countdown and hovering around the threshold stay quiet.
+        self.assertEqual(poll(20, "Resets in 2h 4m"), [])
+        self.assertEqual(poll(21, "Resets in 2h 3m"), [])
+        self.assertEqual(poll(19, "Resets in 2h 2m"), [])
+        # A real recovery re-arms.
+        self.assertEqual(poll(100, "Quota available"), [])
+        self.assertEqual(poll(18, "Resets in 4h"), ["five_hour_low"])
+
     def test_configurable_thresholds_and_disable(self):
         code, s = self.settings.update({"usage_alerts": {"enabled": True, "five_hour_pct": 30, "weekly_pct": 15}})
         self.assertEqual(code, 200)

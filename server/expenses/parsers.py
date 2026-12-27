@@ -343,7 +343,7 @@ def parse_instamart_email(html: str, email_ts: int, message_id: str = "") -> Par
 
 BLINKIT_CARD_RE = re.compile(
     r"^(?P<status>Arrived in \d+ minutes?|Delivered[^₹]*|Order delivered[^₹]*)\s*₹(?P<amt>[\d,]+(?:\.\d+)?)\s*•\s*"
-    r"(?P<when>\d{1,2} [A-Z][a-z]{2}, \d{1,2}:\d{2} [ap]m)$",
+    r"(?P<when>(?:Today|Yesterday|\d{1,2} [A-Z][a-z]{2}), \d{1,2}:\d{2} [ap]m)$",
     re.I,
 )
 
@@ -370,19 +370,27 @@ def parse_blinkit_order_cards(labels: list[str]) -> list[dict]:
 
 
 def blinkit_card_epoch(when: str, now: dt.datetime | None = None) -> int:
-    """'11 Dec, 6:20 pm' -> epoch, choosing the most recent year that is not in the future."""
+    """Resolve a relative or yearless Blinkit timestamp against the collection date in IST."""
     now = now or dt.datetime.now(IST)
+    day, _, clock = when.partition(", ")
+    if day.lower() in ("today", "yesterday"):
+        try:
+            time = dt.datetime.strptime(clock, "%I:%M %p").time()
+        except ValueError:
+            return 0
+        date = now.date() - dt.timedelta(days=1 if day.lower() == "yesterday" else 0)
+        return _epoch(dt.datetime.combine(date, time))
     for year in (now.year, now.year - 1):
         try:
             d = dt.datetime.strptime(f"{when} {year}", "%d %b, %I:%M %p %Y").replace(tzinfo=IST)
         except ValueError:
-            return 0
+            continue  # 29 Feb may be valid only in the previous year
         if d <= now + dt.timedelta(hours=1):
             return int(d.timestamp())
     return 0
 
 
-def parse_blinkit_order(url: str, text: str) -> ParsedOrder:
+def parse_blinkit_order(url: str, text: str, now: dt.datetime | None = None) -> ParsedOrder:
     lines = text_lines(text)
     if blinkit_login_wall(url, text):
         raise AuthExpired("Blinkit session expired (login wall)")
@@ -400,7 +408,7 @@ def parse_blinkit_order(url: str, text: str) -> ParsedOrder:
     while k < items_end:
         name = lines[k]
         if k + 1 < items_end:
-            qm = re.match(r"^(?P<unit>.*?)\s*x\s*(?P<qty>\d+)$", lines[k + 1])
+            qm = re.match(r"^(?P<unit>.*?)\s*[x×]\s*(?P<qty>\d+)$", lines[k + 1], re.I)
             amts = []
             j = k + 2
             while j < items_end and _is_amount(lines[j]):
@@ -414,30 +422,29 @@ def parse_blinkit_order(url: str, text: str) -> ParsedOrder:
                 k = j
                 continue
         k += 1
-    rest = lines[b0 + 1:]
-    groups = _bill_groups(rest)
+    bill_end = next((i for i in range(b0, len(lines)) if lines[i].lower() == "order details"), len(lines))
+    groups = _bill_groups(lines[b0 + 1:bill_end])
+    # Undiscounted bills go directly from MRP to charges. On discounted bills the
+    # product discount is already reflected in the item prices and Item total.
+    subtotal_label = "item total" if any(label.lower() == "item total" for label, _ in groups) else "mrp"
     total = None
     item_total = None
     fees: list[tuple[str, int]] = []
-    after_items = False
     refund = 0
     for label, values in groups:
         low = label.lower()
-        if low == "order details":
-            break
         val = _group_value(values)
         if val is None:
             continue
         neg = any(v.strip().startswith("-") for v in values)
         val = -abs(val) if neg else abs(val)
-        if low == "item total":
+        if low == subtotal_label:
             item_total = val
-            after_items = True
         elif low == "bill total":
             total = val
         elif "refund" in low:
             refund += abs(val)
-        elif after_items and total is None:
+        elif item_total is not None and total is None:
             fees.append((label, val))
     if total is None:
         raise ParseError("Blinkit: 'Bill total' not found")
@@ -456,8 +463,8 @@ def parse_blinkit_order(url: str, text: str) -> ParsedOrder:
             oid = lines[i + 1].strip()
         elif ln == "Payment" and i + 1 < len(lines):
             payment = lines[i + 1]
-        elif ln.lower().startswith("placed on "):
-            placed = ln[len("placed on "):]
+        elif ln.lower().startswith("placed "):
+            placed = re.sub(r"^placed (?:on )?", "", ln, flags=re.I)
     if not oid:
         raise ParseError("Blinkit: order id not found")
     occurred = 0
@@ -465,7 +472,7 @@ def parse_blinkit_order(url: str, text: str) -> ParsedOrder:
         try:
             occurred = _epoch(dt.datetime.strptime(placed.strip(), "%a, %d %b'%y, %I:%M %p"))
         except ValueError:
-            occurred = 0
+            occurred = blinkit_card_epoch(placed, now)
     from .categorizer import card_from_payment_label
     order = ParsedOrder(source="blinkit", merchant="Blinkit", order_id=oid, occurred_at=occurred,
                         total_paise=total, items=items, fees=fees, refund_paise=refund,

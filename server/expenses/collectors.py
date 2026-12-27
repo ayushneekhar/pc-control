@@ -53,6 +53,12 @@ JS_BLINKIT_CARDS = (
     "JSON.stringify([...document.querySelectorAll('[role=button]')]"
     ".map(e=>(e.innerText||'').replace(/\\n/g,'').trim()).filter(t=>t.length>0&&t.length<140))"
 )
+# Recent deliveries open a tracking screen. Only the inner button navigates to
+# the bill, even though its wrapper also has role=button and the same text.
+JS_BLINKIT_OPEN_SUMMARY = (
+    "[...document.querySelectorAll('button')]"
+    ".find(e=>(e.innerText||'').trim()==='View order summary')?.click()"
+)
 
 
 @dataclass
@@ -293,29 +299,40 @@ class BlinkitCollector:
             return res
         st = ctx.db.get_state(self.name)
         seen = list(st.get("seen_cards") or [])
-        floor = ctx.now() - ctx.lookback_days * 86400
+        now = dt.datetime.fromtimestamp(ctx.now(), P.IST)
+        floor = now.timestamp() - ctx.lookback_days * 86400
         try:
             with self.helium.session() as tab:
                 labels = self._list_cards(tab)
-                cards = [c for c in P.parse_blinkit_order_cards(labels)
-                         if c["label"] not in seen and P.blinkit_card_epoch(c["when"]) >= floor]
-                for card in cards[:MAX_BROWSER_ORDERS_PER_RUN]:
+                opened = 0
+                for card in P.parse_blinkit_order_cards(labels):
+                    timestamp = P.blinkit_card_epoch(card["when"], now)
+                    # Today -> Yesterday -> calendar date. Keep the live label for clicking
+                    # and recognize existing collector state saved under the original label.
+                    key = f"{card['label'].partition('•')[0]}•{timestamp}"
+                    if timestamp < floor or key in seen or card["label"] in seen:
+                        continue
+                    if opened >= MAX_BROWSER_ORDERS_PER_RUN:
+                        break
+                    opened += 1
                     try:
                         snap = self.helium.eval_json([
                             {"op": "goto", "url": BLINKIT_ORDERS_URL, "wait_until": "load"},
                             {"op": "wait", "text": "Arrived", "timeout_ms": 15000},
                             {"op": "click", "target": {"role": "button", "name": card["label"]}},
+                            {"op": "wait", "text": "Order summary", "timeout_ms": 12000},
+                            {"op": "eval", "js": JS_BLINKIT_OPEN_SUMMARY},
                             {"op": "wait", "text": "Bill details", "timeout_ms": 12000},
                             # Long orders render the bill/order footer lazily: scroll to load it.
                             {"op": "scroll", "direction": "down", "pages": 6},
                             {"op": "wait", "text": "Bill total", "timeout_ms": 8000},
                             {"op": "eval", "js": JS_SNAPSHOT},
                         ], tab_id=tab)
-                        order = P.parse_blinkit_order(snap.get("url", ""), snap.get("text", ""))
+                        order = P.parse_blinkit_order(snap.get("url", ""), snap.get("text", ""), now=now)
                         if not order.occurred_at:
-                            order.occurred_at = P.blinkit_card_epoch(card["when"])
+                            order.occurred_at = timestamp
                         res.orders.append(order)
-                        seen = _remember(seen, card["label"])
+                        seen = _remember(seen, key)
                     except P.ParseError as e:
                         res.fail(e)
                     except P.CollectorError as e:

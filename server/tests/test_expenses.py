@@ -369,6 +369,37 @@ def test_blinkit_order_multi():
     assert o.fees == [("5% off on all other items", -2420)]
 
 
+def test_blinkit_mrp_only_bill_with_surge():
+    d = fixture_json("blinkit_order_surge.json")
+    o = P.parse_blinkit_order(d["url"], d["text"])
+    assert [i.amount_paise for i in o.items] == [24000, 5000]
+    assert o.fees == [("Handling charge", 1300), ("Convenience charge", 1800), ("Surge charge", 3000)]
+    assert o.total_paise == 35100
+    with pytest.raises(P.ParseError, match="Item total"):
+        P.parse_blinkit_order(d["url"], d["text"].replace("₹290", "₹291"))
+    with pytest.raises(P.ParseError, match="does not reconcile"):
+        P.parse_blinkit_order(d["url"], d["text"].replace("Surge charge\n+₹30\n", ""))
+
+
+@pytest.mark.parametrize("separator", ["x", "×"])
+def test_blinkit_line_total_already_includes_quantity(separator):
+    d = fixture_json("blinkit_order_today.json")
+    text = d["text"].replace("330 ml x 1\n₹50", f"330 ml {separator} 2\n₹100")
+    text = text.replace("₹290", "₹340").replace("₹321", "₹371")
+    o = P.parse_blinkit_order(d["url"], text)
+    assert (o.items[0].quantity, o.items[0].amount_paise) == (2, 10000)
+    assert o.items_subtotal == 34000 and o.total_paise == 37100
+
+
+def test_blinkit_product_discount_already_in_item_total():
+    d = fixture_json("blinkit_order_discount.json")
+    for price in ("₹529", "₹540\n₹529", "₹529\n₹540"):
+        o = P.parse_blinkit_order(d["url"], d["text"].replace("₹529", price, 1))
+        assert o.items_subtotal == 52900 and o.total_paise == 54200
+        assert o.items[0].mrp_paise == (54000 if "\n" in price else None)
+        assert o.fees == [("Handling charge", 1300)]
+
+
 def test_blinkit_order_with_refund_and_free_sample():
     d = fixture_json("blinkit_order_refund.json")
     o = P.parse_blinkit_order(d["url"], d["text"])
@@ -396,6 +427,21 @@ def test_blinkit_order_cards_and_year_inference():
     now = dt.datetime(2027, 1, 2, 10, 0, tzinfo=P.IST)
     ts = P.blinkit_card_epoch("11 Dec, 6:20 pm", now=now)
     assert dt.datetime.fromtimestamp(ts, P.IST).year == 2026
+
+
+@pytest.mark.parametrize("day, date", [("Today", "2027-01-01"), ("Yesterday", "2026-12-31")])
+def test_blinkit_relative_dates(day, date):
+    now = dt.datetime(2027, 1, 1, 6, 0, tzinfo=P.IST)
+    label = f"Arrived in 8 minutes₹321•{day}, 12:34 am"
+    card, = P.parse_blinkit_order_cards([label, label])
+    assert card == {"label": label, "amount_paise": 32100, "when": f"{day}, 12:34 am"}
+    ts = P.blinkit_card_epoch(card["when"], now)
+    assert dt.datetime.fromtimestamp(ts, P.IST).isoformat() == f"{date}T00:34:00+05:30"
+    d = fixture_json("blinkit_order_today.json")
+    o = P.parse_blinkit_order(d["url"], d["text"].replace("today", day.lower()), now=now)
+    assert o.occurred_at == ts - 60
+    assert o.fees == [("Handling charge", 1300), ("Convenience charge", 1800)]
+    assert o.total_paise == 32100
 
 
 # ---------------------------------------------------------------- parsers: Zepto
@@ -893,6 +939,39 @@ def test_blinkit_collector_login_wall_and_orders(db):
     assert res.error is None and [o.order_id for o in res.orders] == ["ORD91893647594"]  # Oct order outside window
     res = col.collect(C.CollectContext(db=db, lookback_days=3, now=lambda: now))
     assert res.orders == []  # card remembered
+
+
+def test_blinkit_collector_relative_card_changes_label(db):
+    now = dt.datetime(2026, 12, 27, 6, tzinfo=P.IST)
+    label = "Arrived in 8 minutes₹321•Today, 12:34 am"
+    seen = "Arrived in 16 minutes₹542•25 Dec, 12:55 pm"
+    surge = "Arrived in 27 minutes₹351•25 Dec, 2:38 am"
+    db.set_state("blinkit", {"seen_cards": [seen]})
+    opened = []
+
+    def respond(steps):
+        if steps[-1].get("js") == C.JS_BLINKIT_CARDS:
+            return [label, label, seen, surge]
+        target = next(s["target"]["name"] for s in steps if s["op"] == "click")
+        opened.append(target)
+        if target == surge:
+            return fixture_json("blinkit_order_surge.json")
+        assert target == label
+        # The newest card opens a delivery screen before the bill.
+        assert any("View order summary" in s.get("js", "") for s in steps)
+        return fixture_json("blinkit_order_today.json")
+
+    col = C.BlinkitCollector(FakeHelium(respond))
+    ctx = C.CollectContext(db=db, now=lambda: now.timestamp())
+    res = col.collect(ctx)
+    assert res.error is None and [o.total_paise for o in res.orders] == [32100, 35100]
+    assert res.orders[0].occurred_at == int(now.replace(hour=0, minute=33).timestamp())
+    for day in ("Yesterday", "27 Dec"):
+        now += dt.timedelta(days=1)
+        label = f"Arrived in 8 minutes₹321•{day}, 12:34 am"
+        res = col.collect(ctx)
+        assert res.error is None and res.orders == []
+    assert len(opened) == 2
 
 
 def test_zepto_collector_uses_captured_json(db):

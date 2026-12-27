@@ -282,7 +282,7 @@ class ExpenseService:
             res = C.CollectResult(error=P.CollectorError(f"{type(e).__name__}: {e}"))
         for alert in res.alerts:
             r = self.ingest_alert(alert)
-            if r.get("status") == "pending":
+            if r.get("created") and r.get("status") == "pending":
                 summary["new"].append(r["id"])
             elif r.get("status") == "merged":
                 summary["merged"] += 1

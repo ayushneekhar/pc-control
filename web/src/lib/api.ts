@@ -101,7 +101,7 @@ export function authHeaders(extra?: Record<string, string>): Record<string, stri
 export async function apiFetchJson<T>(
   path: string,
   options?: {
-    method?: 'GET' | 'POST' | 'DELETE';
+    method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
     body?: unknown;
     signal?: AbortSignal;
     suppressAuthEvent?: boolean;

@@ -250,7 +250,7 @@ input[type="range"] {
   }
 
   .bottom-nav-pill {
-    width: 64px;
+    width: min(64px, calc(100% - 8px));
     height: 30px;
     border-radius: var(--radius-pill);
     display: flex;

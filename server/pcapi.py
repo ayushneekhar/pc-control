@@ -110,6 +110,7 @@ import http_pool as http_pool_mod  # noqa: E402
 import jobs as jobs_mod  # noqa: E402
 import link_preview as link_preview_mod  # noqa: E402
 import mcp_servers as mcp_servers_mod  # noqa: E402
+import places as places_mod  # noqa: E402
 import media_lifecycle as media_lifecycle_mod  # noqa: E402
 import presence as presence_mod  # noqa: E402
 import projector as projector_mod  # noqa: E402
@@ -138,6 +139,7 @@ JOBS = None
 AUTH_USERS = None
 SMS = None
 EXPENSES = None
+PLACES = None
 EVENT_BUS = event_bus_mod.TopicEventBus()
 DOWNLOADS_PUBLISHER = None
 SYNCPLAY_PUBLISHER = None
@@ -179,6 +181,13 @@ def _jobs_service():
         # One isolated JobsService per profile (ayush = SWE default, amrita = law), routed by ?profile=.
         JOBS = jobs_mod.JobsRegistry(publish=lambda topic, payload: EVENT_BUS.publish(topic, topic, payload))
     return JOBS
+
+
+def _places_service():
+    global PLACES
+    if PLACES is None:
+        PLACES = places_mod.PlacesService()
+    return PLACES
 
 
 def _sms_store():
@@ -12188,6 +12197,9 @@ class H(BaseHTTPRequestHandler):
         # The shell is static; every /pc/api/jobs/* call it makes stays behind normal API auth.
         if method in ("GET", "HEAD") and raw_path in _jobs_service().spa_paths():
             return self.send_watch_web("/pc/watch/jobs", query=u.query, head_only=(method == "HEAD"))
+        # Shared Places Logbook: same SPA shell at /places, /pc/places and per-place deep links (/places/12).
+        if method in ("GET", "HEAD") and not has_traversal and places_mod.is_spa_path(raw_path):
+            return self.send_watch_web("/pc/watch/places", query=u.query, head_only=(method == "HEAD"))
         # Login and 1-tap invite redemption SPA shells (/login, /pc/login, /invite/<code>, /pc/invite/<code>).
         if method in ("GET", "HEAD") and not has_traversal and (
             path in ("/login", "/pc/login", "/invite", "/pc/invite")
@@ -12866,6 +12878,17 @@ class H(BaseHTTPRequestHandler):
                     extra=extra_hdrs,
                     cache_control="public, max-age=86400",
                 )
+            thumb_place_id = places_mod.match_thumbnail_path(path)
+            if thumb_place_id is not None:
+                code, res = _places_service().thumbnail_file(thumb_place_id)
+                if code != 200:
+                    return self.send_json(code, res)
+                data, ctype = res
+                return self.send_bytes(data, ctype, extra=[("X-Content-Type-Options", "nosniff")],
+                                       cache_control="private, max-age=604800")
+            places_res = _places_service().route(method, path, None, qs)
+            if places_res is not None:
+                return self.send_json(*places_res)
             pdf_job_id = jobs_mod.JobsService.match_pdf_path(path)
             if pdf_job_id is not None:
                 return self.send_job_pdf(pdf_job_id, (qs.get("resume_id") or [None])[0], qs)
@@ -13103,6 +13126,9 @@ class H(BaseHTTPRequestHandler):
                     return self.send_json(201, {"ok": True, "schedule": sched})
                 except scheduler_mod.ScheduleError as e:
                     return self.send_json(e.status, {"error": e.message})
+            places_res = _places_service().route("POST", path, b, qs)
+            if places_res is not None:
+                return self.send_json(*places_res)
             r4 = route_round4_post(path, b, qs)
             if r4 is not None:
                 return self.send_json(*r4)
@@ -13115,6 +13141,9 @@ class H(BaseHTTPRequestHandler):
                 jp_ok, jp_err = auth_users_mod.check_jobs_profile_access(principal, qs=qs, body=b, path=path)
                 if not jp_ok:
                     return self.send_json(403, {"error": jp_err or "forbidden"})
+            places_res = _places_service().route(method, path, b, qs)
+            if places_res is not None:
+                return self.send_json(*places_res)
             if method == "PATCH":
                 m = re.fullmatch(r"/api/schedules/([A-Za-z0-9_-]{1,64})", path)
                 if m:
@@ -13124,6 +13153,9 @@ class H(BaseHTTPRequestHandler):
                     except scheduler_mod.ScheduleError as e:
                         return self.send_json(e.status, {"error": e.message})
         if method == "DELETE":
+            places_res = _places_service().route("DELETE", path, None, qs)
+            if places_res is not None:
+                return self.send_json(*places_res)
             if path == "/api/chat/watch-thread":
                 try:
                     b = self.body(64 * 1024)

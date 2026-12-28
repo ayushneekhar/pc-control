@@ -5,6 +5,7 @@ import {
   HardDrive,
   KeyRound,
   LogOut,
+  MapPin,
   Play,
   Tv,
   X,
@@ -26,6 +27,7 @@ import { MiniPlayerBar } from './components/MiniPlayerBar';
 import type { DetailTarget } from './components/ItemDetailModal';
 import type { WebPlaybackStopSnapshot, WebPlayerTarget } from './components/WebVideoPlayer';
 import { isJobsPath, jobsUrlForProfile, profileFromLocation } from './lib/jobsRoute';
+import { isPlacesPath, placesBasePath } from './lib/placesRoute';
 import type { WhoAmIResponse } from './types/api';
 
 const WatchPage = lazy(() => import('./pages/WatchPage').then((m) => ({ default: m.WatchPage })));
@@ -34,6 +36,7 @@ const DiscoverPage = lazy(() => import('./pages/DiscoverPage').then((m) => ({ de
 const SpacePage = lazy(() => import('./pages/SpacePage').then((m) => ({ default: m.SpacePage })));
 const ItemDetailModal = lazy(() => import('./components/ItemDetailModal').then((m) => ({ default: m.ItemDetailModal })));
 const JobsPage = lazy(() => import('./pages/JobsPage'));
+const PlacesPage = lazy(() => import('./pages/PlacesPage'));
 
 const WebVideoPlayer = lazy(() =>
   import('./components/WebVideoPlayer').then((m) => ({ default: m.WebVideoPlayer })),
@@ -62,7 +65,7 @@ class LoadBoundary extends React.Component<React.PropsWithChildren<{ onDismiss?:
   }
 }
 
-type AppTab = 'watch' | 'remote' | 'discover' | 'space' | 'jobs';
+type AppTab = 'watch' | 'remote' | 'discover' | 'space' | 'jobs' | 'places';
 
 const BASE_PATH = '/pc/watch';
 
@@ -83,6 +86,8 @@ function isLoginPath(pathname: string): boolean {
 }
 
 function tabFromPath(pathname: string): AppTab {
+  // /places, /pc/places, /pc/watch/places, plus /places/{id} detail deep links.
+  if (isPlacesPath(pathname)) return 'places';
   const clean = pathname.replace(/\/+$/, '');
   if (clean.endsWith('/remote')) return 'remote';
   if (clean.endsWith('/discover')) return 'discover';
@@ -94,6 +99,7 @@ function tabFromPath(pathname: string): AppTab {
 
 // Last jobs URL (path + ?query) seen before leaving the Jobs tab, so coming back keeps the profile.
 let lastJobsUrl: string | null = null;
+let lastPlacesBase: string | null = null;
 
 function pathForTab(tab: AppTab): string {
   if (tab === 'jobs') {
@@ -104,6 +110,12 @@ function pathForTab(tab: AppTab): string {
     if (lastJobsUrl) return lastJobsUrl;
     return `${BASE_PATH}/jobs`;
   }
+  if (tab === 'places') {
+    // Keep the short /places (Cloudflare root) or /pc/places (tailnet) base the user arrived on.
+    const { pathname } = window.location;
+    if (isPlacesPath(pathname)) return placesBasePath(pathname);
+    return lastPlacesBase || `${BASE_PATH}/places`;
+  }
   return tab === 'watch' ? `${BASE_PATH}/` : `${BASE_PATH}/${tab}`;
 }
 
@@ -113,6 +125,7 @@ const NAV_ITEMS: { id: AppTab; label: string; icon: LucideIcon }[] = [
   { id: 'discover', label: 'Discover', icon: Compass },
   { id: 'space', label: 'Space', icon: HardDrive },
   { id: 'jobs', label: 'Jobs', icon: Briefcase },
+  { id: 'places', label: 'Places', icon: MapPin },
 ];
 
 export const App: React.FC = () => {
@@ -196,9 +209,10 @@ export const App: React.FC = () => {
     if (next !== 'jobs' && isJobsPath(pathname)) {
       lastJobsUrl = jobsUrlForProfile(pathname, search, profileFromLocation(pathname, search));
     }
+    if (next !== 'places' && isPlacesPath(pathname)) lastPlacesBase = placesBasePath(pathname);
     setTab(next);
     const targetPath = pathForTab(next);
-    const current = next === 'jobs' ? `${pathname}${search}` : pathname;
+    const current = next === 'jobs' ? `${pathname}${search}` : next === 'places' && isPlacesPath(pathname) ? placesBasePath(pathname) : pathname;
     if (current !== targetPath) {
       window.history.pushState({ tab: next }, '', targetPath);
     }
@@ -343,7 +357,7 @@ function Dashboard({ tab, whoami, isAdmin, canSpace, navigateTab, handleSignOut,
             <span className={`dot ${projector.isProjectorOn ? 'dot-ok' : 'dot-faint'}`} />
             <span className="truncate">{projector.projectorName}</span>
           </div>
-          <div className="sidebar-brand-title">{tab === 'jobs' ? 'Jobs' : 'Watch'}</div>
+          <div className="sidebar-brand-title">{tab === 'jobs' ? 'Jobs' : tab === 'places' ? 'Places' : 'Watch'}</div>
         </div>
 
         <nav className="sidebar-nav">
@@ -457,6 +471,7 @@ function Dashboard({ tab, whoami, isAdmin, canSpace, navigateTab, handleSignOut,
               />
             )}
             {tab === 'jobs' && <JobsPage onNotify={notify} whoami={whoami} />}
+            {tab === 'places' && <PlacesPage onNotify={notify} whoami={whoami} isAdmin={isAdmin} />}
           </Suspense>
         </LoadBoundary>
       </main>

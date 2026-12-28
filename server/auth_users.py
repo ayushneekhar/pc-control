@@ -11,7 +11,7 @@ Security invariants:
 - Single-use invite codes — only SHA-256 hashes are persisted on disk.
 - Sliding-window rate limiter on login and invite lookup/redemption (default: 10 failures / 15 min -> 429).
 - Strict default-deny allowlist RBAC for non-admin (`member`) principals.
-- Request-scoped `CURRENT_PRINCIPAL` ContextVar so downstream services (`watch.py`, `jobs.py`)
+- Request-scoped `CURRENT_PRINCIPAL` ContextVar so downstream services (`watch.py`, `jobs.py`, `places.py`)
   automatically scope Jellyfin users and job profiles per request without changing every call site.
 """
 
@@ -119,6 +119,7 @@ def capabilities_for_role(role: str) -> dict[str, bool]:
         "admin": is_admin,
         "jobs": True,
         "jobsAllProfiles": is_admin,
+        "places": True,
         "watch": True,
         "seerr": True,
         "downloadsRead": True,
@@ -1144,6 +1145,11 @@ def is_member_allowed_request(method: str, stripped_path: str) -> bool:
 
     # 2. Jobs (profile-scoped separately)
     if (p == "/api/jobs" or p.startswith("/api/jobs/")) and m in ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"):
+        return True
+
+    # 2b. Shared Places Logbook (both people read and write; per-person rating / attribution
+    #     rules are enforced in places.py)
+    if (p == "/api/places" or p.startswith("/api/places/")) and m in ("GET", "HEAD", "POST", "PATCH", "DELETE"):
         return True
 
     # 3. Watch, Seerr, Jellyfin

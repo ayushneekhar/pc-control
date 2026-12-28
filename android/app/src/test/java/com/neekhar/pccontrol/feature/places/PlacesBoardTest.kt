@@ -116,9 +116,15 @@ class PlacesBoardTest {
     fun fittingCentersTheBoundsWithPaddingAndClampsScale() {
         val rects = listOf(BoardRect(-100f, -50f, 200f, 100f), BoardRect(900f, 600f, 340f, 214f))
         val cam = fitCamera(rects, 1200f, 800f, 56f)
-        assertEquals(56f, -100f * cam.zoom + cam.x, .001f)
-        assertEquals(1144f, 1240f * cam.zoom + cam.x, .001f)
-        assertEquals(400f, 382f * cam.zoom + cam.y, .001f)
+        // Height limits the zoom here. The horizontal margins must be equal and at least 56.
+        assertEquals(56f, -50f * cam.zoom + cam.y, .001f)
+        assertEquals(744f, 814f * cam.zoom + cam.y, .001f)
+        assertEquals(600f, 570f * cam.zoom + cam.x, .001f)
+        assertTrue(-100f * cam.zoom + cam.x >= 56f)
+        val narrow = fitCamera(rects, 1200f, 1000f, 56f)
+        assertEquals(56f, -100f * narrow.zoom + narrow.x, .001f)
+        assertEquals(1144f, 1240f * narrow.zoom + narrow.x, .001f)
+        assertEquals(500f, 382f * narrow.zoom + narrow.y, .001f)
         assertEquals(.4f, fitCamera(rects, 320f, 400f).zoom)
         assertEquals(1f, fitCamera(rects.take(1), 1200f, 800f).zoom)
         assertEquals(BoardCamera(500f, 300f), fitCamera(emptyList(), 1000f, 600f))

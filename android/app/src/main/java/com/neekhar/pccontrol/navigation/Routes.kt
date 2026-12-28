@@ -52,6 +52,9 @@ sealed interface PcRoute {
     @Serializable
     data object Expenses : PcRoute
 
+    @Serializable
+    data object Places : PcRoute
+
     /** Jobs board. [initialProfile] is a known Jobs profile id (`ayush` / `amrita`); [initialJobId] jumps straight to a job detail. */
     @Serializable
     data class Jobs(
@@ -245,6 +248,7 @@ object DeepLinkParser {
             "space" -> PcRoute.Space
             "downloads" -> PcRoute.Downloads
             "expenses", "expense" -> PcRoute.Expenses
+            "places" -> PcRoute.Places
             "jobs" -> {
                 val seg1 = segments.getOrNull(1)
                 val seg2 = segments.getOrNull(2)

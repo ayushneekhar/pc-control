@@ -37,6 +37,24 @@ object ShareIntentParser {
   private val LETTERBOXD_FILM_RE = Regex("/film/[^/]+", RegexOption.IGNORE_CASE)
   private val BOXD_IT_RE = Regex("^/[A-Za-z0-9]+")
 
+  private val GOOGLE_HOST = Regex("""(?:www\.|maps\.)?google\.(?:com|co\.[a-z]{2}|com\.[a-z]{2}|[a-z]{2})""")
+
+  /** Match the resolver's supported share hosts without consuming unrelated browser shares. */
+  fun isPlaceUrl(url: String): Boolean {
+    val uri = runCatching { URI(url) }.getOrNull() ?: return false
+    if (uri.scheme?.lowercase() !in setOf("https", "http") || uri.userInfo != null) return false
+    val host = uri.host?.lowercase() ?: return false
+    val path = uri.path.orEmpty()
+    val mapsPath = path == "/maps" || path.startsWith("/maps/")
+    return when (host) {
+      "maps.app.goo.gl" -> true
+      "goo.gl" -> mapsPath
+      "instagram.com", "www.instagram.com", "m.instagram.com", "instagr.am", "www.instagr.am" ->
+        path.substringAfter('/').substringBefore('/') in setOf("reel", "reels", "p", "tv", "share")
+      else -> GOOGLE_HOST.matches(host) && (host.startsWith("maps.") || mapsPath)
+    }
+  }
+
   /** Extracts the first YouTube URL inside shared text (e.g. `"Title https://youtu.be/..."`), or null. */
   fun extractYouTubeUrl(text: String): String? =
     YOUTUBE_RE.find(text)?.value?.replace(TRAILING_PUNCT_RE, "")

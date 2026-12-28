@@ -79,7 +79,7 @@
             </intent-filter>
 
             <!-- Share sheet -> PC Control: any content type (text, links, images, video, audio, zip, pdf, files).
-                 Text with YouTube / magnet / IMDb links is routed to its feature; everything else goes to Chat. -->
+                 Text with Maps / Instagram / YouTube / magnet / IMDb links is routed to its feature; everything else goes to Chat. -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -92,6 +92,18 @@
                 <data android:mimeType="*/*" />
             </intent-filter>
         </activity>
+
+        <activity-alias
+            android:name=".SaveToPlaces"
+            android:exported="true"
+            android:label="@string/save_to_places"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity-alias>
 
         <!-- FCM default notification icon & accent color -->
         <meta-data

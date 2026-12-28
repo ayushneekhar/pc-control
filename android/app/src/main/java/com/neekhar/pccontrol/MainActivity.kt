@@ -203,7 +203,8 @@ class MainActivity : FragmentActivity() {
                 }
                 lastShareFingerprint = fingerprint
                 val payload = ShareIntentParser.parseIntent(intent, context = this, consume = true) ?: return
-                stageShare(payload)
+                val placesAlias = intent.component?.className == SAVE_TO_PLACES_ALIAS
+                stageShare(if (placesAlias) payload.copy(saveToPlaces = true) else payload)
             }
         }
     }
@@ -228,6 +229,7 @@ class MainActivity : FragmentActivity() {
     }
 
     private companion object {
+        const val SAVE_TO_PLACES_ALIAS = "com.neekhar.pccontrol.SaveToPlaces"
         const val STATE_LAST_SHARE_FP = "pcc.lastShareFingerprint"
     }
 

@@ -10,6 +10,31 @@ import org.junit.Test
 class ShareIntentParserTest {
 
   @Test
+  fun placeSharesKeepTheCaptionAndRespectExplicitDestinationAndAttachments() {
+    fun share(text: String) = requireNotNull(ShareIntentParser.parseRawShare(
+      ShareIntentParser.ACTION_SEND, "text/plain", text, null, emptyList(),
+    ))
+    listOf(
+      "https://maps.app.goo.gl/xyZ?g_st=ac", "https://goo.gl/maps/abc",
+      "https://www.google.co.in/maps/place/Foo", "https://maps.google.com/?q=Foo",
+      "https://www.instagram.com/reel/Ab_1/?igsh=abc", "https://instagram.com/share/reel/xyz",
+    ).forEach { url ->
+      val text = "Coffee near home\n$url."
+      val payload = share(text)
+      assertEquals(text, payload.text)
+      assertEquals(ShareDestination.PLACES, payload.suggestedDestination)
+    }
+    assertEquals(ShareDestination.CHAT, share("https://google.com/mapsomething").suggestedDestination)
+    assertEquals(ShareDestination.CHAT, share("https://instagram.com.example.org/reel/a").suggestedDestination)
+    assertEquals(ShareDestination.CHAT, share("https://www.google.com/search?q=maps").suggestedDestination)
+    val explicit = share("Corner cafe").copy(saveToPlaces = true)
+    assertEquals(ShareDestination.PLACES, explicit.suggestedDestination)
+    val file = SharedAttachment("content://media/1", "image/jpeg")
+    assertEquals(ShareDestination.CHAT, explicit.copy(attachments = listOf(file)).suggestedDestination)
+  }
+
+
+  @Test
   fun classifyKnownMediaText_detectsMagnetLinksAndDisplayName() {
     val uri = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu+24.04+ISO"
     val res = ShareIntentParser.classifyKnownMediaText(uri)

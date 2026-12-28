@@ -366,6 +366,20 @@ class PcApiClient(
         )
     }
 
+    suspend inline fun <reified Req, reified Res> patchJson(
+        pathOrUrl: String,
+        body: Req,
+        headers: Map<String, String> = emptyMap(),
+        timeoutMs: Long = DEFAULT_POST_TIMEOUT_MS,
+    ): ApiResult<Res> = executeJson(
+        method = "PATCH",
+        pathOrUrl = pathOrUrl,
+        requestBody = json.encodeToString(body).toRequestBody(JSON_MEDIA_TYPE),
+        headers = headers,
+        timeoutMs = timeoutMs,
+        useChatTarget = false,
+    )
+
     suspend inline fun <reified Res> deleteJson(
         pathOrUrl: String,
         headers: Map<String, String> = emptyMap(),

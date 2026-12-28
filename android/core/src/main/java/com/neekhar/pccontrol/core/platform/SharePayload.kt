@@ -7,6 +7,8 @@ enum class MediaLinkSource {
 }
 
 enum class ShareDestination {
+  PLACES,
+
   /** YouTube URL to play on laptop speakers / media player. */
   YOUTUBE,
 
@@ -40,7 +42,7 @@ data class SharedAttachment(
 
 /**
  * Normalized representation of an incoming Android `ACTION_SEND` or `ACTION_SEND_MULTIPLE` intent,
- * ready to be routed to Chat, Seerr, Downloads, or YouTube playback.
+ * ready to be routed to Places, Chat, Seerr, Downloads, or YouTube playback.
  */
 data class SharePayload(
   val text: String? = null,
@@ -50,6 +52,7 @@ data class SharePayload(
   val mimeType: String? = null,
   /** User-facing note about shared files that were skipped while staging (too large / unreadable). */
   val notice: String? = null,
+  val saveToPlaces: Boolean = false,
 ) {
   val isEmpty: Boolean
     get() = text.isNullOrBlank() && target == null && attachments.isEmpty() && notice.isNullOrBlank()
@@ -63,6 +66,8 @@ data class SharePayload(
   val suggestedDestination: ShareDestination
     get() = when {
       attachments.isNotEmpty() -> ShareDestination.CHAT
+      saveToPlaces && !text.isNullOrBlank() -> ShareDestination.PLACES
+      target is SharedTarget.WebUrl && ShareIntentParser.isPlaceUrl(target.url) -> ShareDestination.PLACES
       target is SharedTarget.YouTube -> ShareDestination.YOUTUBE
       target is SharedTarget.Magnet -> ShareDestination.MAGNET
       target is SharedTarget.Media -> ShareDestination.MEDIA_REQUEST

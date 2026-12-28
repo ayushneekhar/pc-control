@@ -31,6 +31,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.ShoppingCart
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Storage
@@ -129,6 +130,7 @@ fun HomeScreen(
     onOpenSettings: () -> Unit,
     onUnlockKeyring: () -> Unit = onOpenSettings,
     onOpenJobs: () -> Unit = {},
+    onOpenPlaces: () -> Unit = {},
     onOpenExpenses: () -> Unit = {},
     isMember: Boolean = false,
     displayName: String = "",
@@ -168,6 +170,7 @@ fun HomeScreen(
         onOpenSpace = onOpenSpace,
         onOpenDownloads = onOpenDownloads,
         onOpenJobs = onOpenJobs,
+        onOpenPlaces = onOpenPlaces,
         onOpenExpenses = onOpenExpenses,
         onOpenAgentView = onOpenAgentView,
         onOpenSettings = onOpenSettings,
@@ -196,6 +199,7 @@ fun HomeScreenContent(
     onUnlockKeyring: () -> Unit,
     modifier: Modifier = Modifier,
     onOpenJobs: () -> Unit = {},
+    onOpenPlaces: () -> Unit = {},
     onOpenExpenses: () -> Unit = {},
     okHttpClient: OkHttpClient? = null,
     isResumed: Boolean = false,
@@ -473,6 +477,7 @@ fun HomeScreenContent(
                                             onOpenSpace = onOpenSpace,
                                             onOpenDownloads = onOpenDownloads,
                                             onOpenJobs = onOpenJobs,
+                                            onOpenPlaces = onOpenPlaces,
                                             onOpenExpenses = onOpenExpenses,
                                             onOpenAgentView = onOpenAgentView,
                                             onOpenCams = onOpenCams,
@@ -490,6 +495,7 @@ fun HomeScreenContent(
                                     onOpenSpace = onOpenSpace,
                                     onOpenDownloads = onOpenDownloads,
                                     onOpenJobs = onOpenJobs,
+                                    onOpenPlaces = onOpenPlaces,
                                     onOpenExpenses = onOpenExpenses,
                                     onOpenAgentView = onOpenAgentView,
                                     onOpenCams = onOpenCams,
@@ -509,6 +515,7 @@ fun HomeScreenContent(
                             onOpenSpace = onOpenSpace,
                             onOpenDownloads = onOpenDownloads,
                             onOpenJobs = onOpenJobs,
+                            onOpenPlaces = onOpenPlaces,
                             onOpenExpenses = onOpenExpenses,
                             onOpenAgentView = onOpenAgentView,
                             onOpenCams = onOpenCams,
@@ -1040,7 +1047,7 @@ private data class HomeRoute(
 )
 
 private val defaultShortcuts = listOf("downloads", "space", "jobs", "services")
-private val defaultMemberShortcuts = listOf("jobs", "downloads", "settings")
+private val defaultMemberShortcuts = listOf("jobs", "places", "downloads", "settings")
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -1051,6 +1058,7 @@ private fun HomeRoutes(
     onOpenSpace: () -> Unit,
     onOpenDownloads: () -> Unit,
     onOpenJobs: () -> Unit,
+    onOpenPlaces: () -> Unit = {},
     onOpenExpenses: () -> Unit = {},
     onOpenAgentView: () -> Unit,
     onOpenCams: (String?) -> Unit,
@@ -1069,6 +1077,7 @@ private fun HomeRoutes(
     val transfers = remember(state.downloads, state.driveJobs) { state.transfersSummary }
     val routes = buildList<HomeRoute> {
         val downloadStatus = transfers.subtitle ?: if (isMember) "Download status" else "qBittorrent & Drive transfers"
+        add(HomeRoute("places", "Places", Icons.Rounded.LocationOn, "Shared logbook with ratings & dishes", onOpenPlaces))
         add(HomeRoute("downloads", "Downloads", Icons.Rounded.Download, downloadStatus, onOpenDownloads))
         if (!isMember) {
             val diskStatus = state.hddFreeBytes?.let { "${PcFormatters.formatBytes(it, digits = 1)} free" }
@@ -1095,8 +1104,8 @@ private fun HomeRoutes(
         add(HomeRoute("settings", "Settings", Icons.Rounded.Settings, null, onOpenSettings))
         state.routes.sortedBy { it.name.lowercase() }.forEach { route ->
             val name = route.name.lowercase().replace(" ", "")
-            if (name in setOf("catcams", "agentview", "capturerules", "seerr", "jellyseerr", "downloads", "space", "spacemanager", "jobs") ||
-                route.path.trimEnd('/') in setOf("/cams", "/agentview", "/jobs", "/pc/jobs")
+            if (name in setOf("catcams", "agentview", "capturerules", "seerr", "jellyseerr", "downloads", "space", "spacemanager", "jobs", "places") ||
+                route.path.trimEnd('/') in setOf("/cams", "/agentview", "/jobs", "/pc/jobs", "/places", "/pc/places", "/pc/watch/places")
             ) return@forEach
             val key = route.id.ifBlank { route.url.ifBlank { route.name } }
             add(

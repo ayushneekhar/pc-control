@@ -161,6 +161,9 @@ import com.neekhar.pccontrol.feature.expenses.ExpensesScreen
 import com.neekhar.pccontrol.feature.home.HomeScreen
 import com.neekhar.pccontrol.feature.jobs.JobsScreen
 import com.neekhar.pccontrol.feature.jobs.JobsViewModel
+import com.neekhar.pccontrol.feature.places.PlacesRepository
+import com.neekhar.pccontrol.feature.places.PlacesScreen
+import com.neekhar.pccontrol.feature.places.PlacesViewModel
 import com.neekhar.pccontrol.feature.root.RootApprovalsScreen
 import com.neekhar.pccontrol.feature.root.RootScreen
 import com.neekhar.pccontrol.feature.root.RootViewModel
@@ -221,6 +224,7 @@ class PcScreenRegistry(
     val cams: @Composable (NavHostController, PcRoute.Cams) -> Unit,
     val space: @Composable (NavHostController) -> Unit,
     val downloads: @Composable (NavHostController) -> Unit,
+    val places: @Composable (NavHostController) -> Unit,
     val expenses: @Composable (NavHostController) -> Unit,
     val jobs: @Composable (NavHostController, PcRoute.Jobs) -> Unit,
     val agentSettings: @Composable (NavHostController) -> Unit,
@@ -384,6 +388,12 @@ fun PcAppShell(
     )
 
     val authSession by container.authSessionManager.session.collectAsStateWithLifecycle()
+    val placesViewModel = rememberLazyViewModel<PlacesViewModel>(
+        key = "pc_places_${authSession.userId}",
+        factory = simpleViewModelFactory {
+            PlacesViewModel(PlacesRepository(container.apiClient), authSession.userId.equals("amrita", ignoreCase = true))
+        },
+    )
     var pendingInviteInput by remember { mutableStateOf<String?>(null) }
     var showAuthOverlay by remember { mutableStateOf(false) }
     var showPreAuthConnection by remember { mutableStateOf(false) }
@@ -447,6 +457,7 @@ fun PcAppShell(
         agentViewViewModel,
         spaceViewModel,
         jobsViewModel,
+        placesViewModel,
         onOpenExternalUrl,
         authSession,
     ) {
@@ -474,6 +485,7 @@ fun PcAppShell(
                         }
                     },
                     onOpenAgentView = { nav.navigate(PcRoute.AgentView) { launchSingleTop = true } },
+                    onOpenPlaces = { nav.navigate(PcRoute.Places) { launchSingleTop = true } },
                     onOpenExpenses = { nav.navigate(PcRoute.Expenses) { launchSingleTop = true } },
                     onOpenSettings = { nav.navigateToTopTab(PcRoute.Settings) },
                     onUnlockKeyring = {
@@ -614,6 +626,9 @@ fun PcAppShell(
                     canWrite = authSession.capabilities.downloadsWrite,
                     canSpace = authSession.capabilities.space,
                 )
+            },
+            places = { nav ->
+                PlacesScreen(placesViewModel.value, onBack = { nav.popBackStack() })
             },
             expenses = { nav ->
                 ExpensesScreen(
@@ -780,6 +795,14 @@ fun PcAppShell(
             return@LaunchedEffect
         }
         when (payload.suggestedDestination) {
+            ShareDestination.PLACES -> {
+                navController.currentBackStackEntryFlow.first()
+                val text = payload.text.orEmpty()
+                val subject = payload.subject?.takeUnless { text.contains(it, ignoreCase = true) }
+                placesViewModel.value.add(listOfNotNull(subject, text).joinToString("\n"))
+                navController.navigate(PcRoute.Places) { launchSingleTop = true }
+                onShareConsumed()
+            }
             ShareDestination.YOUTUBE -> {
                 if (authSession.isAdmin) {
                     val ytUrl = (payload.target as? SharedTarget.YouTube)?.url
@@ -1078,6 +1101,7 @@ private fun launchWatchApp(context: Context, sharedMediaUrl: String? = null): Bo
 private fun coerceMemberRoute(route: PcRoute, jobProfile: String): PcRoute = when (route) {
     is PcRoute.Home,
     is PcRoute.Downloads,
+    is PcRoute.Places,
     is PcRoute.Settings,
     -> route
     is PcRoute.Jobs -> PcRoute.Jobs(
@@ -1222,6 +1246,7 @@ fun AppNavHost(
         composable<PcRoute.Cams> { entry -> screens.cams(navController, entry.toRoute()) }
         composable<PcRoute.Space> { screens.space(navController) }
         composable<PcRoute.Downloads> { screens.downloads(navController) }
+        composable<PcRoute.Places> { screens.places(navController) }
         composable<PcRoute.Expenses> { screens.expenses(navController) }
         composable<PcRoute.Jobs> { entry -> screens.jobs(navController, entry.toRoute()) }
         composable<PcRoute.AgentSettings> { screens.agentSettings(navController) }

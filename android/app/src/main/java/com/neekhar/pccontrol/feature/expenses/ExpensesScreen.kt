@@ -276,9 +276,12 @@ private fun ExpenseHeader(expense: PendingExpense) {
         }
         Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(rupees(expense.totalPaise), style = type.metricValue.tabular(), color = colors.text)
-            if (expense.creditsPaise > 0) {
+            if (expense.refundPaise > 0) {
+                Text("Refund ${rupees(-expense.refundPaise)}", style = type.caption.tabular(), color = colors.textDim)
+            }
+            if (expense.cashbackPaise > 0) {
                 Text(
-                    "Cashback ${rupees(expense.creditsPaise)}",
+                    "Cashback ${rupees(expense.cashbackPaise)}",
                     style = type.caption.tabular(),
                     color = colors.accent,
                 )
@@ -426,13 +429,13 @@ private fun ItemizedSplitCard(
                 Box(Modifier.fillMaxWidth().height(1.dp).background(colors.hairline))
             }
         }
-        if (expense.fees.isNotEmpty() || expense.creditsPaise > 0) {
+        if (expense.fees.isNotEmpty() || expense.refundPaise > 0 || expense.cashbackPaise > 0) {
             Spacer(Modifier.height(8.dp))
             expense.fees.forEach { fee -> FeeRow(fee.label, fee.amountPaise) }
-            if (expense.cashbackPaise > 0) FeeRow("Cashback", -expense.cashbackPaise)
+            if (expense.cashbackPaise > 0) FeeRow("Cashback (not deducted)", expense.cashbackPaise)
             if (expense.refundPaise > 0) FeeRow("Refund", -expense.refundPaise)
             Text(
-                "Fees, discounts and cashback are shared pro rata by item price.",
+                "Fees, discounts and refunds are shared in proportion to item prices.",
                 style = type.micro,
                 color = colors.textFaint,
                 modifier = Modifier.padding(top = 2.dp),

@@ -1,6 +1,6 @@
 """Deterministic pro-rata split engine (integer paise, exact reconciliation).
 
-Every fee, tax, discount and cashback is spread over the items in proportion to each item's
+Every fee, tax, discount and refund is spread over the items in proportion to each item's
 subtotal: an item's effective cost is ``item_amount * target_total / items_subtotal``. Inside an
 item the cost is split equally between the members assigned to it. Member shares are rounded with
 the largest-remainder method (ties go to the earlier member in ``MEMBERS``), so the shares always
@@ -73,7 +73,7 @@ def _largest_remainder(nums: list[int], den: int, total: int) -> list[int]:
 
 def compute_split(items: Sequence[tuple[int, Sequence[str]]], target_total: int,
                   order: Sequence[str] = MEMBERS) -> dict:
-    """items: [(amount_paise, members)], target_total: paise to distribute (paid - cashback).
+    """items: [(amount_paise, members)], target_total: paise to distribute (paid - refunds).
 
     Returns {"shares": {member: paise}, "item_costs": [paise per item]} where both sum to
     target_total exactly. Members with nothing assigned get 0.
@@ -106,9 +106,9 @@ def compute_split(items: Sequence[tuple[int, Sequence[str]]], target_total: int,
 
 
 def split_expense(items: Sequence[tuple[int, Sequence[str]]], paid_total: int, cashback: int = 0,
-                  order: Sequence[str] = MEMBERS) -> dict:
-    """Convenience wrapper: net = paid_total - cashback. Adds totals for UI / payload builders."""
-    net = int(paid_total) - int(cashback or 0)
+                  order: Sequence[str] = MEMBERS, *, refund: int = 0) -> dict:
+    """Only refunds reduce the paid amount. Wallet or statement cashback is informational."""
+    net = int(paid_total) - int(refund or 0)
     res = compute_split(items, net, order)
     res["net_total"] = net
     res["paid_total"] = int(paid_total)

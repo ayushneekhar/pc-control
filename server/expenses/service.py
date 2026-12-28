@@ -557,9 +557,9 @@ class ExpenseService:
     def expense_payload(self, row, tree: list[dict] | None = None) -> dict:
         items = self._items(row["id"]) if row["kind"] == "itemized" else []
         fees = json.loads(row["fees_json"] or "[]")
-        credits = int(row["cashback_paise"] or 0) + int(row["refund_paise"] or 0)
         split_items = [(i["amount_paise"], i["members"]) for i in items] or [(row["total_paise"], [S.SELF])]
-        preview = S.split_expense(split_items, row["total_paise"], credits)
+        preview = S.split_expense(split_items, row["total_paise"], cashback=row["cashback_paise"],
+                                  refund=row["refund_paise"])
         guess = self.suggest_category(row, tree, [i["name"] for i in items])
         return {
             "id": row["id"], "kind": row["kind"], "source": row["source"],
@@ -567,7 +567,7 @@ class ExpenseService:
             "merchant": row["merchant"], "order_ref": row["order_ref"], "title": row["title"],
             "occurred_at": row["occurred_at"], "total_paise": row["total_paise"],
             "cashback_paise": row["cashback_paise"], "refund_paise": row["refund_paise"],
-            "net_paise": row["total_paise"] - credits, "items_subtotal_paise": sum(i["amount_paise"] for i in items),
+            "net_paise": preview["net_total"], "items_subtotal_paise": sum(i["amount_paise"] for i in items),
             "fees": fees, "card_last4": row["card_last4"], "payment_label": row["payment_label"],
             "merchant_raw": row["merchant_raw"], "category": guess.category if guess else None,
             "subcategory": guess.subcategory if guess else None,
@@ -669,8 +669,8 @@ class ExpenseService:
                 split_items = [(row["total_paise"], members)]
         except (TypeError, ValueError) as e:
             return 400, {"error": str(e)}
-        credits = int(row["cashback_paise"] or 0) + int(row["refund_paise"] or 0)
-        res = S.split_expense(split_items, row["total_paise"], credits)
+        res = S.split_expense(split_items, row["total_paise"], cashback=row["cashback_paise"],
+                              refund=row["refund_paise"])
         shares = res["shares"]
         others_owe = any(v > 0 for k, v in shares.items() if k != S.SELF)
         post = bool(body.get("post_to_splitwise")) and others_owe
@@ -752,7 +752,7 @@ def build_details(row, items: list[dict], res: dict) -> str:
     for fee in json.loads(row["fees_json"] or "[]"):
         lines.append(f"{fee['label']} {fmt_display(fee['amount_paise'])}")
     if row["cashback_paise"]:
-        lines.append(f"Cashback -{fmt_display(row['cashback_paise'])}")
+        lines.append(f"Cashback {fmt_display(row['cashback_paise'])} (not deducted)")
     if row["refund_paise"]:
         lines.append(f"Refund -{fmt_display(row['refund_paise'])}")
     lines.append(f"Paid {fmt_display(res['paid_total'])} · Net {fmt_display(res['net_total'])}")

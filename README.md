@@ -106,8 +106,8 @@ Deterministic pipeline, no LLM anywhere: collectors -> pure parsers -> `~/.local
 - A push for a single expense carries `expense_id`, which gives the notification a **Log** button: it confirms as
   self-only (no Splitwise) with the remembered or guessed category. Cashew has no server API, and Android does not let
   a background receiver open another app, so the notification then turns into "Tap to add to Cashew" (App Link).
-- Fees, discounts, cashback and refunds are spread pro rata by item subtotal; shares use largest-remainder rounding and
-  always sum to the exact paise. `ExpenseSplitMath.kt` ports the same algorithm for the live summary bar.
+- Fees, discounts and refunds are spread pro rata by item subtotal. Cashback is informational. Largest-remainder
+  rounding keeps shares equal to the amount paid less refunds. `ExpenseSplitMath.kt` ports the same algorithm for the live summary bar.
 - Collector health (`ok` / `auth_expired` / `parse_error` / `needs_config` / `error`) is in `GET /pc/api/expenses/pending`;
   a transition to an error status sends one push in the Expenses category.
 - Splitwise: by default calls `/api/v3.0/get_group` + `create_expense` inside the logged-in

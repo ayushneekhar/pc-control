@@ -2,7 +2,7 @@ package com.neekhar.pccontrol.feature.expenses
 
 /**
  * 1:1 port of `server/expenses/split.py` so the live summary bar shows exactly the paise the server
- * will post to Splitwise and Cashew. Every fee, discount and cashback is spread over items in
+ * will post to Splitwise and Cashew. Every fee, discount and refund is spread over items in
  * proportion to their subtotal; shares are rounded with the largest-remainder method (ties go to the
  * earlier member), so they always sum to the exact net total.
  */
@@ -72,15 +72,14 @@ object ExpenseSplitMath {
         return order.mapIndexed { i, m -> m to sign * shares[i] }.toMap()
     }
 
-    /** Shares of `paid - credits` for an expense with the given assignments. */
+    /** Shares of `paid - refunds` for an expense with the given assignments. */
     fun sharesFor(expense: PendingExpense, assignments: Map<Long, List<String>>, simpleMembers: List<String>): Map<String, Long> {
-        val net = expense.totalPaise - expense.creditsPaise
         val items = if (expense.isItemized) {
             expense.items.map { it.amountPaise to (assignments[it.id] ?: it.members.ifEmpty { MEMBERS }) }
         } else {
             listOf(expense.totalPaise to simpleMembers.ifEmpty { listOf(SELF) })
         }
-        return runCatching { computeShares(items, net) }.getOrElse { MEMBERS.associateWith { 0L } }
+        return runCatching { computeShares(items, expense.splitTotalPaise) }.getOrElse { MEMBERS.associateWith { 0L } }
     }
 
     /** 12345 -> "₹123.45", 94500 -> "₹945", 12345678 -> "₹1,23,456.78" (matches server fmt_display). */

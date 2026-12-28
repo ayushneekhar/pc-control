@@ -220,8 +220,10 @@ def test_split_fees_discounts_cashback_pro_rata():
     # shared item bears 75% of 393 = 294.75 -> 98.25 each; my item 98.25
     assert r["shares"] == {"ayush": 9825 + 9825, "shivam": 9825, "vansh": 9825}
     assert r["item_costs"] == [29475, 9825]
-    # cashback 100 reduces everyone proportionally
-    r = S.split_expense(items, 39300, cashback=10000)
+    reward = S.split_expense(items, 39300, cashback=10000)
+    assert reward["cashback"] == 10000 and reward["net_total"] == 39300
+    assert reward["shares"] == r["shares"] and reward["item_costs"] == r["item_costs"]
+    r = S.split_expense(items, 39300, cashback=10000, refund=10000)
     assert r["net_total"] == 29300
     assert sum(r["shares"].values()) == 29300
     assert r["shares"]["shivam"] == r["shares"]["vansh"] == 7325
@@ -231,9 +233,9 @@ def test_split_custom_subset_and_amazon_example():
     # Amazon Now 407-8449263: 945 paid, 100 cashback; deodorant mine, rest shared
     items = [(11000, ALL), (10300, ALL), (17500, ["ayush"]), (16500, ALL), (39200, ["ayush", "shivam"])]
     r = S.split_expense(items, 94500, cashback=10000)
-    assert sum(r["shares"].values()) == 84500
+    assert sum(r["shares"].values()) == 94500
     assert r["shares"]["vansh"] < r["shares"]["shivam"] < r["shares"]["ayush"]
-    assert sum(r["item_costs"]) == 84500
+    assert sum(r["item_costs"]) == 94500
 
 
 def test_split_zero_subtotal_and_validation():
@@ -258,9 +260,10 @@ def test_split_random_bills_always_reconcile():
         items = [(rnd.randint(0, 50000), rnd.choice(subsets)) for _ in range(rnd.randint(1, 12))]
         paid = rnd.randint(1, 600000)
         cb = rnd.randint(0, paid)
-        r = S.split_expense(items, paid, cb)
-        assert sum(r["shares"].values()) == paid - cb
-        assert sum(r["item_costs"]) == paid - cb
+        refund = rnd.randint(0, paid)
+        r = S.split_expense(items, paid, cb, refund=refund)
+        assert sum(r["shares"].values()) == paid - refund
+        assert sum(r["item_costs"]) == paid - refund
         assert all(v >= 0 for v in r["shares"].values())
 
 
@@ -683,9 +686,9 @@ def test_ingest_order_categorizes_and_defaults(svc):
     e = svc.pending()["expenses"][0]
     assert (e["kind"], e["category"], e["title"], e["wallet"], e["wallet_reason"]) == (
         "itemized", "Groceries", "Groceries", "CC: 7001 Amazon", "card")
-    assert e["net_paise"] == 84500 and len(e["items"]) == 5
+    assert e["net_paise"] == 94500 and len(e["items"]) == 5
     assert all(i["members"] == ALL and i["rule"] == "shared_3" and not i["learned"] for i in e["items"])
-    assert sum(e["split_preview"].values()) == 84500
+    assert sum(e["split_preview"].values()) == 94500
 
 
 def test_alert_then_order_merges(svc):
@@ -721,14 +724,14 @@ def test_confirm_posts_splitwise_learns_and_returns_cashew_links(svc):
             "wallet": "CC: 7001 Amazon", "post_to_splitwise": True}
     code, res = svc.confirm(oid, body)
     assert code == 200, res
-    assert sum(res["shares"].values()) == res["net_paise"] == 84500
+    assert sum(res["shares"].values()) == res["net_paise"] == 94500
     assert res["splitwise"] == {"posted": True, "expense_id": "555"}
     create = [c for c in svc.sw_calls if c[1].endswith("/create_expense")]
     assert len(create) == 1
     payload = json.loads(create[0][2])
-    assert payload["cost"] == "845.00" and payload["group_id"] == 98264033
+    assert payload["cost"] == "945.00" and payload["group_id"] == 98264033
     owed = sum(to_paise(payload[f"users__{i}__owed_share"]) for i in range(3))
-    assert owed == 84500 and payload["users__0__paid_share"] == "845.00"
+    assert owed == 94500 and payload["users__0__paid_share"] == "945.00"
     assert "Nivea Cool Kick Deodorant For Men" in payload["details"] and "(me)" in payload["details"]
     q = urllib.parse.parse_qs(urllib.parse.urlsplit(res["cashew_url"]).query)
     assert q["amount"] == [fmt_rupees(-res["ayush_share_paise"])] and q["account"] == ["CC: 7001 Amazon"]
@@ -740,6 +743,20 @@ def test_confirm_posts_splitwise_learns_and_returns_cashew_links(svc):
     # learned: next order with the same deodorant defaults to "self"
     assert svc.db.item_rule(CAT.item_key("Nivea Cool Kick Deodorant For Men"))["rule"] == "self"
     assert svc._default_members("Nivea Cool Kick Deodorant For Men 50 ml")[0] == ["ayush"]
+
+
+def test_only_refund_reduces_preview_and_splitwise_cost(svc):
+    order = amazon_order()
+    order.refund_paise = 1234
+    eid = svc.ingest_order(order)["id"]
+    e, = svc.pending()["expenses"]
+    assert (e["cashback_paise"], e["refund_paise"]) == (10000, 1234)
+    assert sum(e["split_preview"].values()) == e["net_paise"] == 93266
+    code, res = svc.confirm(eid, {"post_to_splitwise": True})
+    assert code == 200 and res["shares"] == e["split_preview"]
+    payload, = [json.loads(c[2]) for c in svc.sw_calls if c[1].endswith("/create_expense")]
+    assert payload["cost"] == payload["users__0__paid_share"] == "932.66"
+    assert "Refund -₹12.34" in payload["details"] and "Cashback ₹100 (not deducted)" in payload["details"]
 
 
 def test_confirm_simple_self_skips_splitwise(svc):
@@ -852,7 +869,7 @@ def test_build_details_lists_items_fees_and_shares(svc):
     text = build_details(row, items, res)
     assert text.splitlines()[0] == "Amazon Now · 407-8449263-0321142"
     assert "Nandu's Boneless Chicken Breast ×2 ₹392 (÷3)" in text
-    assert "Cashback -₹100" in text and "Paid ₹945 · Net ₹845" in text
+    assert "Cashback ₹100 (not deducted)" in text and "Paid ₹945 · Net ₹945" in text
 
 
 # ---------------------------------------------------------------- collectors with fake I/O
@@ -1168,7 +1185,7 @@ def test_quick_log_itemized_is_all_self_and_keeps_item_memory(svc):
     eid = svc.ingest_order(amazon_order())["id"]
     code, res = svc.confirm(eid, {"members": ["ayush"], "post_to_splitwise": False})
     assert code == 200 and res["category"] == "Groceries"
-    assert res["ayush_share_paise"] == res["net_paise"] == 84500 and not res["splitwise"]["posted"]
+    assert res["ayush_share_paise"] == res["net_paise"] == 94500 and not res["splitwise"]["posted"]
     assert svc.db.query("SELECT * FROM item_split_rules") == []
     assert not [c for c in svc.sw_calls if "create_expense" in c[1]]
 

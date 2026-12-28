@@ -27,14 +27,14 @@ class ExpenseSplitMathTest {
     }
 
     @Test
-    fun feesAndCashbackProRata() {
+    fun feesAndRefundsProRata() {
         val items = listOf(30000L to all, 10000L to listOf("ayush"))
         assertEquals(mapOf("ayush" to 19650L, "shivam" to 9825L, "vansh" to 9825L),
             ExpenseSplitMath.computeShares(items, 39300L))
-        val withCashback = ExpenseSplitMath.computeShares(items, 29300L)
-        assertEquals(29300L, withCashback.values.sum())
-        assertEquals(7325L, withCashback["shivam"])
-        assertEquals(7325L, withCashback["vansh"])
+        val withRefund = ExpenseSplitMath.computeShares(items, 29300L)
+        assertEquals(29300L, withRefund.values.sum())
+        assertEquals(7325L, withRefund["shivam"])
+        assertEquals(7325L, withRefund["vansh"])
     }
 
     @Test
@@ -73,13 +73,16 @@ class ExpenseSplitMathTest {
     }
 
     @Test
-    fun sharesForExpenseUsesNetOfCashback() {
+    fun sharesForExpenseKeepsCashbackAndDeductsOnlyRefunds() {
         val e = PendingExpense(
             id = 1, kind = "itemized", totalPaise = 94500, cashbackPaise = 10000,
             items = listOf(ExpenseItem(id = 10, amountPaise = 50000, members = all), ExpenseItem(id = 11, amountPaise = 44500, members = all)),
         )
         val shares = ExpenseSplitMath.sharesFor(e, mapOf(11L to listOf("ayush")), emptyList())
-        assertEquals(84500L, shares.values.sum())
+        assertEquals(94500L, shares.values.sum())
+        assertEquals(ExpenseSplitMath.computeShares(listOf(50000L to all, 44500L to listOf("ayush")), 94500L), shares)
+        val refunded = e.copy(refundPaise = 1234)
+        assertEquals(93266L, ExpenseSplitMath.sharesFor(refunded, emptyMap(), emptyList()).values.sum())
         val simple = PendingExpense(id = 2, kind = "simple", totalPaise = 8000)
         assertEquals(8000L, ExpenseSplitMath.sharesFor(simple, emptyMap(), listOf("ayush"))["ayush"])
     }

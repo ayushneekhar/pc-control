@@ -49,7 +49,7 @@ data class PendingExpense(
     val items: List<ExpenseItem> = emptyList(),
 ) {
     val isItemized: Boolean get() = kind == "itemized" && items.isNotEmpty()
-    val creditsPaise: Long get() = cashbackPaise + refundPaise
+    val splitTotalPaise: Long get() = totalPaise - refundPaise
     val categoryGuessed: Boolean get() = categorySource == "keyword" || categorySource == "fallback"
 }
 

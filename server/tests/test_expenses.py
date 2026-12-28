@@ -1306,6 +1306,25 @@ def test_http_expenses_routes(exp_server):
     assert req("POST", "/pc/api/expenses/abc/ignore", {})[0] == 404
 
 
+def test_pending_api_hides_sms_and_email_until_itemized_receipt(exp_server):
+    req, service = exp_server["req"], exp_server["service"]
+    pushes = []
+    service.notifier = lambda *args, extra=None: pushes.append(extra)
+    service.now = lambda: SMS_T0
+    service.collectors["sms_bank_alerts"].result = C.CollectResult(alerts=[_sms(5)])
+    service.collectors["gmail_bank_alerts"].result = C.CollectResult(alerts=[icici_alert()])
+    service.sync(["sms_bank_alerts"], allow_browser=False)
+    service.sync(["gmail_bank_alerts"], allow_browser=False)
+    assert req("GET", "/pc/api/expenses/pending")[1]["expenses"] == [] and not pushes
+    service.now = lambda: SMS_T0 + 660
+    service.collectors["amazon_now"].result = C.CollectResult(orders=[amazon_order()])
+    service.sync(["amazon_now"])
+    order, = req("GET", "/pc/api/expenses/pending")[1]["expenses"]
+    assert order["kind"] == "itemized" and order["status"] == "pending"
+    assert len(pushes) == 1 and pushes[0]["expense_id"] == str(order["id"])
+    assert len(service.db.query("SELECT 1 FROM pending_expenses WHERE status='merged'")) == 2
+
+
 def test_http_expenses_require_admin(exp_server):
     req = exp_server["req"]
     assert req("GET", "/pc/api/expenses/pending", headers={})[0] == 403
@@ -1505,6 +1524,142 @@ def _sms(i, minutes=0):
     return P.parse_bank_sms(s, b, (SMS_T0 + minutes * 60) * 1000, 100 + i * 10 + minutes)
 
 
+@pytest.mark.parametrize("merchant,source", [
+    ("Amazon Pay In G", "amazon_now"), ("AMAZON PAY IN GROCERY", "amazon_now"),
+    ("Amazon Now", "amazon_now"), ("BLINK COMMERCE PVT LTD", "blinkit"),
+    ("UPI_BLINKIT", "blinkit"), ("RSPBLINKMERCEPVT", "blinkit"),
+    ("Zepto", "zepto"), ("Kiranakart", "zepto"), ("Swiggy Instamart", "swiggy_instamart"),
+])
+def test_grocery_alert_held_then_receipt_only_push(svc, merchant, source):
+    alert = _sms(5)
+    alert.merchant_raw = merchant
+    alert.amount_paise = 51100
+    svc.collectors["sms_bank_alerts"] = FakeCollector("sms", C.CollectResult(alerts=[alert]))
+    assert svc.sync(["sms_bank_alerts"], allow_browser=False)["new"] == []
+    assert svc._trigger_pending == {source}
+    raw = svc.db.one("SELECT id FROM pending_expenses")["id"]
+    svc._notify_new([raw])
+    assert svc.pending()["expenses"] == [] and svc.notes == []
+    svc.clock["t"] += 11 * 60
+    order = P.ParsedOrder(source, merchant, "bill", alert.occurred_at - 60, 51100,
+                          [P.ParsedItem("Rice", 51100)], cashback_paise=5000)
+    svc.collectors[source] = FakeCollector(source, C.CollectResult(orders=[order]))
+    summary = svc.sync([source])
+    e, = svc.pending()["expenses"]
+    assert summary["new"] == [e["id"]] and summary["merged"] == 1
+    assert (e["kind"], e["net_paise"], e["wallet"]) == ("itemized", 51100, "CC: 7001 Amazon")
+    assert len(svc.notes) == 1 and "₹511 ready to split" in svc.notes[0][0]
+    assert svc.extras[0]["expense_id"] == str(e["id"])
+    assert svc.confirm(raw, {})[0] == svc.ignore(raw)[0] == 409
+    svc.clock["t"] += 3600
+    svc.sync(["sms_bank_alerts", source])
+    assert len(svc.notes) == 1 and not svc.db.query("SELECT * FROM deferred_alerts")
+
+
+def test_fallback_survives_restart_and_late_order_replaces_it_silently(svc):
+    svc.collectors["sms_bank_alerts"] = FakeCollector("sms", C.CollectResult(alerts=[_sms(5)]))
+    svc.sync(["sms_bank_alerts"])
+    svc.clock["t"] += 30 * 60 - 1
+    restarted = ExpenseService(svc.db, now=svc.now, notifier=svc.notifier, splitwise=svc.splitwise, config=svc.cfg)
+    restarted.collectors = {k: FakeCollector(k) for k in svc.collectors}
+    restarted._last_fast = restarted._last_browser = svc.now()
+    restarted.poll_once()
+    assert not svc.notes and not restarted.pending()["expenses"]
+    svc.clock["t"] += 1
+    restarted.poll_once()
+    raw, = restarted.pending()["expenses"]
+    assert restarted.collectors["amazon_now"].calls == 1
+    assert raw["kind"] == "simple" and svc.extras[0]["expense_id"] == str(raw["id"])
+    restarted.poll_once()
+    restarted.sync(["amazon_now"])
+    assert len(svc.notes) == 1
+    restarted.collectors["amazon_now"].result = C.CollectResult(orders=[amazon_order()])
+    restarted.sync(["amazon_now"])
+    order, = restarted.pending()["expenses"]
+    assert order["kind"] == "itemized" and len(svc.notes) == 1
+    assert restarted.confirm(raw["id"], {})[0] == 409
+
+
+@pytest.mark.parametrize("handled", ["confirmed", "ignored"])
+def test_handled_alert_absorbs_only_one_late_receipt(svc, handled):
+    raw = svc.ingest_alert(icici_alert())["id"]
+    svc.clock["t"] += 1800
+    svc.collectors["amazon_now"] = FakeCollector("amazon_now")
+    svc.sync(["amazon_now"])
+    if handled == "confirmed":
+        assert svc.confirm(raw, {"category": "Groceries"})[0] == 200
+    else:
+        assert svc.ignore(raw)[0] == 200
+    before = dict(svc.db.one("SELECT * FROM pending_expenses WHERE id=?", (raw,)))
+    svc.collectors["amazon_now"].result = C.CollectResult(orders=[amazon_order()])
+    svc.sync(["amazon_now"])
+    svc.sync(["amazon_now"])
+    assert dict(svc.db.one("SELECT * FROM pending_expenses WHERE id=?", (raw,))) == before
+    receipt = svc.db.one("SELECT * FROM pending_expenses WHERE kind='itemized'")
+    assert receipt["status"] == "merged" and receipt["merged_into"] == raw
+    assert len(svc._items(receipt["id"])) == 5
+    assert not svc.pending()["expenses"] and len(svc.notes) == 1
+    other = amazon_order()
+    other.order_id = "second-receipt"
+    assert svc.ingest_order(other)["status"] == "pending"
+
+
+def test_grocery_fallback_after_collector_error_and_mixed_batch(svc):
+    ordinary = _sms(8)
+    svc.collectors["sms_bank_alerts"] = FakeCollector("sms", C.CollectResult(alerts=[_sms(7), ordinary]))
+    svc.sync(["sms_bank_alerts"])
+    e, = svc.pending()["expenses"]
+    assert e["total_paise"] == 9000 and svc.extras[0]["expense_id"] == str(e["id"])
+    svc.collectors["blinkit"] = FakeCollector("blinkit", C.CollectResult(error=P.CollectorError("offline")))
+    svc.clock["t"] += 1800
+    svc.sync(["blinkit"])
+    svc.sync(["blinkit"])
+    assert len(svc.pending()["expenses"]) == 2
+    assert len(svc.notes) == 2 and svc.extras[-1]["amount"] == "₹414.85"
+
+
+@pytest.mark.parametrize("merchant", ["AMAZON PAY IN GIFT CARDS", "SWIGGY", "OTHER SHOP"])
+def test_non_grocery_alert_immediate(svc, merchant):
+    alert = _sms(5)
+    alert.merchant_raw = merchant
+    svc.collectors["sms_bank_alerts"] = FakeCollector("sms", C.CollectResult(alerts=[alert]))
+    svc.sync(["sms_bank_alerts"])
+    assert len(svc.pending()["expenses"]) == len(svc.notes) == 1
+    assert not svc._trigger_pending
+
+
+@pytest.mark.parametrize("delta,seconds,card,merchant,match", [
+    (100, 6 * 3600, "7001", "Amazon Now", True),
+    (-101, 0, "7001", "Amazon Now", False),
+    (0, -6 * 3600 - 1, "7001", "Amazon Now", False),
+    (0, 0, "4167", "Amazon Now", False),
+    (0, 0, "7001", "Blinkit", False),
+])
+@pytest.mark.parametrize("order_first", [True, False])
+def test_grocery_match_limits_both_directions(svc, delta, seconds, card, merchant, match, order_first):
+    order = amazon_order()
+    alert = icici_alert(ts=order.occurred_at + seconds)
+    alert.amount_paise += delta
+    alert.card_last4, alert.merchant_raw = card, merchant
+    if order_first:
+        svc.ingest_order(order)
+        assert (svc.ingest_alert(alert)["status"] == "merged") == match
+    else:
+        svc.ingest_alert(alert)
+        assert (svc.ingest_order(order)["merged_alert"] is not None) == match
+
+
+def test_repeated_amount_matches_exact_charge_and_does_not_reuse_paired_order(svc):
+    order = amazon_order()
+    rounded = icici_alert(ts=order.occurred_at)
+    rounded.amount_paise += 50
+    svc.ingest_alert(rounded)
+    exact = svc.ingest_alert(icici_alert("exact", order.occurred_at + 60))
+    assert svc.ingest_order(order)["merged_alert"] == exact["id"]
+    assert svc.ingest_alert(icici_alert("later", order.occurred_at + 3600))["status"] == "pending"
+    assert svc.ingest_alert(icici_alert("repeat", order.occurred_at + 90))["status"] == "merged"
+
+
 def test_sms_and_gmail_alerts_for_same_charge_dedupe_both_ways(svc):
     gmail = icici_alert(mid="g1", ts=SMS_T0)
     first = svc.ingest_alert(gmail)
@@ -1515,6 +1670,8 @@ def test_sms_and_gmail_alerts_for_same_charge_dedupe_both_ways(svc):
                                                SMS_T0 + 600, "g2"))
     assert hsbc_sms["status"] == "pending" and hsbc_mail["status"] == "merged"
     assert hsbc_mail["merged_into"] == hsbc_sms["id"]
+    assert [e["id"] for e in svc.pending()["expenses"]] == [hsbc_sms["id"]]
+    svc.clock["t"] += 1800
     assert len(svc.pending()["expenses"]) == 2
 
 

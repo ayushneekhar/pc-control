@@ -34,12 +34,21 @@ FAST_SOURCES = ("sms_bank_alerts", "gmail_bank_alerts", "swiggy_instamart", "ama
 ALERT_SOURCES = ("sms_bank_alerts", "gmail_bank_alerts")
 BROWSER_SOURCES = ("blinkit", "zepto")
 ALL_SOURCES = FAST_SOURCES + BROWSER_SOURCES
+GROCERY_GRACE_SECONDS = 30 * 60
 MERGE_AMOUNT_TOLERANCE = 100       # paise
 MERGE_WINDOW_SECONDS = 6 * 3600
 DUPLICATE_WINDOW_SECONDS = 15 * 60  # SMS <-> email alerts for the same charge
 ERROR_STATUSES = ("auth_expired", "parse_error", "needs_config", "error")
 TRANSIENT_NOTIFY_AFTER = 3
 SPLITWISE_CHECK_SECONDS = 12 * 3600
+
+
+def _matches_merchant(source: str, merchant: str, amount_delta: int, time_delta: int) -> bool:
+    if P.grocery_source_for_merchant(merchant) == source:
+        return True
+    # Plain Swiggy can also be a restaurant. Never defer it, and require a close, exact match.
+    return (source == "swiggy_instamart" and "swiggy" in merchant.lower()
+            and amount_delta == 0 and abs(time_delta) <= DUPLICATE_WINDOW_SECONDS)
 
 
 def load_config(path: str | None = None) -> dict:
@@ -113,6 +122,8 @@ class ExpenseService:
             "zepto": C.ZeptoCollector(helium),
         }
         self._sync_lock = threading.Lock()
+        # A delayed receipt must not supersede a bank alert mid-confirmation (including Splitwise I/O).
+        self._action_lock = threading.Lock()
         self._sms_kick_lock = threading.Lock()
         self._sms_kick_queued = False
         self._state_lock = threading.Lock()
@@ -265,6 +276,15 @@ class ExpenseService:
             ordered = sorted(srcs, key=lambda s: 0 if s in ALERT_SOURCES else 1)
             for src in ordered:
                 summary["sources"][src] = self._run_collector(src, ctx, summary)
+            # After a final merchant poll, release unmatched alerts even on a collector error.
+            # Delete the durable hold once so subsequent polls/restarts cannot repeat the push.
+            with self.db.tx() as c:
+                due = c.execute("SELECT expense_id,source FROM deferred_alerts WHERE release_at<=?",
+                                (int(self.now()),)).fetchall()
+                for row in due:
+                    if row["source"] in srcs:
+                        c.execute("DELETE FROM deferred_alerts WHERE expense_id=?", (row["expense_id"],))
+                        summary["new"].append(row["expense_id"])
         finally:
             with self._state_lock:
                 self._sync_state.update(running=False, finished_at=int(self.now()), last_summary={
@@ -282,17 +302,25 @@ class ExpenseService:
             res = C.CollectResult(error=P.CollectorError(f"{type(e).__name__}: {e}"))
         for alert in res.alerts:
             r = self.ingest_alert(alert)
-            if r.get("created") and r.get("status") == "pending":
-                summary["new"].append(r["id"])
-            elif r.get("status") == "merged":
+            if not r["created"]:
+                continue
+            if r["status"] == "merged":
                 summary["merged"] += 1
-            grocery = P.grocery_source_for_merchant(alert.merchant_raw)
-            # Unmatched grocery charge (no order captured yet) -> poll that merchant now.
-            if grocery and r.get("created") and r.get("status") == "pending" and grocery in ALL_SOURCES:
-                self._trigger(grocery)
+            elif r["deferred_source"]:
+                self._trigger(r["deferred_source"])
+            else:
+                summary["new"].append(r["id"])
         for order in res.orders:
             r = self.ingest_order(order)
-            if r.get("created"):
+            if not r["created"]:
+                continue
+            if r["merged_alert"] is not None:
+                summary["merged"] += 1
+            if r["merged_alert"] in summary["new"]:
+                summary["new"].remove(r["merged_alert"])
+            elif r["already_notified"]:
+                continue
+            if r["status"] == "pending":
                 summary["new"].append(r["id"])
         if res.error is not None:
             self._set_health(src, res.error.status, str(res.error))
@@ -316,7 +344,7 @@ class ExpenseService:
             return
         rows = self.db.query(
             f"SELECT * FROM pending_expenses WHERE id IN ({','.join('?' * len(ids))}) AND status='pending' "
-            "ORDER BY occurred_at", tuple(ids))
+            "AND id NOT IN (SELECT expense_id FROM deferred_alerts) ORDER BY occurred_at", tuple(ids))
         if not rows:
             return
         if len(rows) == 1:
@@ -367,7 +395,10 @@ class ExpenseService:
             # its session is known to be logged out (manual Sync retries those).
             self.sync(["sms_bank_alerts", "gmail_bank_alerts", "swiggy_instamart"], allow_browser=False)
             self.sync(["amazon_now"], allow_browser=self._health_ok("amazon_now"))
-        due = sorted(self._trigger_pending)
+        # An immediate Blinkit/Zepto poll can precede delivery by several minutes.
+        # Retry at the deadline instead of waiting for the six-hour browser poll.
+        due = sorted(self._trigger_pending | {r["source"] for r in self.db.query(
+            "SELECT DISTINCT source FROM deferred_alerts WHERE release_at<=?", (int(self.now()),))})
         if due:
             self._trigger_pending.clear()
             self.sync(due, allow_browser=True)
@@ -412,6 +443,10 @@ class ExpenseService:
         return list(S.MEMBERS), S.RULE_SHARED, False
 
     def ingest_order(self, order: P.ParsedOrder) -> dict:
+        with self._action_lock:
+            return self._ingest_order(order)
+
+    def _ingest_order(self, order: P.ParsedOrder) -> dict:
         key = f"{order.source}:{order.order_id}"
         existing = self.db.one("SELECT id,status FROM pending_expenses WHERE dedupe_key=?", (key,))
         if existing:
@@ -419,7 +454,7 @@ class ExpenseService:
         cat = self._categorize([order.merchant], order.card_last4, order.payment_label)
         alert = self._find_merge_alert(order)
         wallet, reason = cat.wallet, cat.wallet_reason
-        card = order.card_last4
+        card = order.card_last4 or (alert["card_last4"] if alert is not None else None)
         if alert is not None and reason not in ("card", "payment_label"):
             w = wallet_for_card(alert["card_last4"], self.db.wallet_names())
             if w:
@@ -445,25 +480,45 @@ class ExpenseService:
                     "mrp_paise,members_json) VALUES (?,?,?,?,?,?,?,?,?)",
                     (eid, pos, it.name[:300], item_key(it.name), it.quantity, it.unit_label[:60], it.amount_paise,
                      it.mrp_paise, json.dumps(ms)))
+            status = "pending"
+            already_notified = False
             if alert is not None:
-                c.execute("UPDATE pending_expenses SET status='merged',merged_into=?,updated_at=? WHERE id=?",
-                          (eid, now, alert["id"]))
-        return {"id": eid, "status": "pending", "created": True, "merged_alert": alert["id"] if alert is not None else None}
+                held = c.execute("DELETE FROM deferred_alerts WHERE expense_id=?", (alert["id"],)).rowcount
+                already_notified = not held
+                if alert["status"] == "pending":
+                    c.execute("UPDATE pending_expenses SET status='merged',merged_into=?,updated_at=? WHERE id=?",
+                              (eid, now, alert["id"]))
+                else:
+                    # Keep the receipt for dedupe without reopening a confirmed or ignored charge.
+                    status = "merged"
+                    c.execute("UPDATE pending_expenses SET status='merged',merged_into=? WHERE id=?",
+                              (alert["id"], eid))
+        return {"id": eid, "status": status, "created": True, "already_notified": already_notified,
+                "merged_alert": alert["id"] if alert is not None else None}
+
+    def _merge_candidates(self, amount: int, timestamp: int):
+        # Prefer exact amounts over rounded matches, then the closest transaction time.
+        return self.db.query(
+            "SELECT * FROM pending_expenses WHERE status IN ('pending','confirmed','ignored') "
+            "AND total_paise BETWEEN ? AND ? AND occurred_at BETWEEN ? AND ? "
+            "ORDER BY ABS(total_paise-?), ABS(occurred_at-?), id DESC",
+            (amount - MERGE_AMOUNT_TOLERANCE, amount + MERGE_AMOUNT_TOLERANCE,
+             timestamp - MERGE_WINDOW_SECONDS, timestamp + MERGE_WINDOW_SECONDS, amount, timestamp))
 
     def _find_merge_alert(self, order: P.ParsedOrder):
-        lo, hi = order.total_paise - MERGE_AMOUNT_TOLERANCE, order.total_paise + MERGE_AMOUNT_TOLERANCE
-        t = order.occurred_at or int(self.now())
-        rows = self.db.query(
-            "SELECT * FROM pending_expenses WHERE kind='simple' AND status='pending' AND total_paise BETWEEN ? AND ? "
-            "AND occurred_at BETWEEN ? AND ? ORDER BY ABS(occurred_at-?)",
-            (lo, hi, t - MERGE_WINDOW_SECONDS, t + MERGE_WINDOW_SECONDS, t))
+        rows = self._merge_candidates(order.total_paise, order.occurred_at or int(self.now()))
         for r in rows:
+            if r["kind"] != "simple":
+                continue
             if order.card_last4 and r["card_last4"] and r["card_last4"] != order.card_last4:
                 continue
-            src = P.grocery_source_for_merchant(r["merchant_raw"] or "")
-            swiggy = order.source == "swiggy_instamart" and "swiggy" in str(r["merchant_raw"] or "").lower()
-            if src == order.source or swiggy:
-                return r
+            if not _matches_merchant(order.source, r["merchant_raw"] or "", order.total_paise - r["total_paise"],
+                                     order.occurred_at - r["occurred_at"]):
+                continue
+            if r["status"] != "pending" and self.db.one(
+                    "SELECT 1 FROM pending_expenses WHERE kind='itemized' AND merged_into=?", (r["id"],)):
+                continue  # a handled charge can absorb only one receipt
+            return r
         return None
 
     def ingest_alert(self, alert: P.ParsedAlert) -> dict:
@@ -481,22 +536,27 @@ class ExpenseService:
             alert_wallet, wallet_reason = cat.wallet, cat.wallet_reason
         # 1) Same charge already captured as an itemized grocery order?
         grocery = P.grocery_source_for_merchant(alert.merchant_raw)
-        cands = self.db.query(
-            "SELECT * FROM pending_expenses WHERE status IN ('pending','confirmed') AND total_paise BETWEEN ? AND ? "
-            "AND occurred_at BETWEEN ? AND ? ORDER BY ABS(occurred_at-?)",
-            (alert.amount_paise - MERGE_AMOUNT_TOLERANCE, alert.amount_paise + MERGE_AMOUNT_TOLERANCE,
-             alert.occurred_at - MERGE_WINDOW_SECONDS, alert.occurred_at + MERGE_WINDOW_SECONDS, alert.occurred_at))
+        cands = self._merge_candidates(alert.amount_paise, alert.occurred_at)
         for r in cands:
-            swiggy = r["source"] == "swiggy_instamart" and "swiggy" in alert.merchant_raw.lower()
-            if r["kind"] == "itemized" and (grocery == r["source"] or swiggy) and \
-                    (not r["card_last4"] or r["card_last4"] == alert.card_last4):
+            if (r["kind"] == "itemized"
+                    and _matches_merchant(r["source"], alert.merchant_raw, r["total_paise"] - alert.amount_paise,
+                                          r["occurred_at"] - alert.occurred_at)
+                    and (not r["card_last4"] or not alert.card_last4 or r["card_last4"] == alert.card_last4)):
+                # A new charge hours later can have exactly the same price. Once paired,
+                # only accept repeats of the original bank alert within its dedupe window.
+                prior = self.db.one("SELECT occurred_at,total_paise,card_last4 FROM pending_expenses "
+                                    "WHERE kind='simple' AND merged_into=? ORDER BY id LIMIT 1", (r["id"],))
+                if prior and (abs(prior["occurred_at"] - alert.occurred_at) > DUPLICATE_WINDOW_SECONDS
+                              or prior["total_paise"] != alert.amount_paise
+                              or prior["card_last4"] != alert.card_last4):
+                    continue
                 merged_into = r["id"]
                 if r["status"] == "pending" and r["wallet_reason"] not in ("card", "payment_label"):
                     w = wallet_for_card(alert.card_last4, self.db.wallet_names())
                     if w:
                         with self.db.tx() as c:
                             c.execute("UPDATE pending_expenses SET wallet=?,wallet_reason='bank_alert',card_last4=?,"
-                                      "updated_at=? WHERE id=?", (w, alert.card_last4, now, r["id"]))
+                                      "updated_at=? WHERE id=? AND status='pending'", (w, alert.card_last4, now, r["id"]))
                 break
             # 2) Duplicate alert for the same charge: exact amount + same card/wallet within 15 min.
             #    Across channels (SMS vs email) merchant strings differ ("AMAZON PAY IN G" vs
@@ -504,7 +564,8 @@ class ExpenseService:
             if r["kind"] == "simple" and r["total_paise"] == alert.amount_paise and \
                     r["card_last4"] == alert.card_last4 and (alert.card_last4 or r["wallet"] == alert_wallet) and \
                     abs(r["occurred_at"] - alert.occurred_at) <= DUPLICATE_WINDOW_SECONDS and \
-                    (r["source"] != alert.source or
+                    grocery == P.grocery_source_for_merchant(r["merchant_raw"]) and \
+                    (grocery or r["source"] != alert.source or
                      normalize_merchant(r["merchant_raw"]) == normalize_merchant(alert.merchant_raw)):
                 merged_into = r["id"]
                 break
@@ -518,8 +579,11 @@ class ExpenseService:
                  alert.amount_paise, alert.card_last4, alert.merchant_raw, cat.category, cat.subcategory, alert_wallet,
                  wallet_reason, "merged" if merged_into else "pending", merged_into,
                  json.dumps({"bank": alert.bank, "merchant_raw": alert.merchant_raw}), now, now))
+            if grocery and not merged_into:
+                c.execute("INSERT INTO deferred_alerts(expense_id,source,release_at) VALUES (?,?,?)",
+                          (cur.lastrowid, grocery, now + GROCERY_GRACE_SECONDS))
         return {"id": cur.lastrowid, "status": "merged" if merged_into else "pending", "created": True,
-                "merged_into": merged_into}
+                "merged_into": merged_into, "deferred_source": grocery if not merged_into else None}
 
     def suggest_category(self, row, tree: list[dict] | None = None, item_names: Sequence[str] | None = None
                          ) -> Optional[Guess]:
@@ -577,7 +641,10 @@ class ExpenseService:
         }
 
     def pending(self) -> dict:
-        rows = self.db.query("SELECT * FROM pending_expenses WHERE status='pending' ORDER BY occurred_at DESC LIMIT 200")
+        rows = self.db.query(
+            "SELECT * FROM pending_expenses WHERE status='pending' "
+            "AND id NOT IN (SELECT expense_id FROM deferred_alerts WHERE release_at>?) "
+            "ORDER BY occurred_at DESC LIMIT 200", (int(self.now()),))
         tree = self.db.categories_tree()
         return {"expenses": [self.expense_payload(r, tree) for r in rows], "health": self.health(),
                 "sync": self.sync_state(), "ts": int(self.now())}
@@ -599,16 +666,27 @@ class ExpenseService:
 
     # ------------------------------------------------------------ actions
     def ignore(self, eid: int) -> tuple[int, dict]:
+        with self._action_lock:
+            return self._ignore(eid)
+
+    def _ignore(self, eid: int) -> tuple[int, dict]:
         row = self.db.one("SELECT id,status FROM pending_expenses WHERE id=?", (int(eid),))
         if not row:
             return 404, {"error": "expense not found"}
         if row["status"] == "confirmed":
             return 409, {"error": "already confirmed"}
+        if row["status"] == "merged":
+            return 409, {"error": "expense is merged"}
         with self.db.tx() as c:
+            c.execute("DELETE FROM deferred_alerts WHERE expense_id=?", (eid,))
             c.execute("UPDATE pending_expenses SET status='ignored',updated_at=? WHERE id=?", (int(self.now()), eid))
         return 200, {"ok": True, "id": int(eid), "status": "ignored"}
 
     def confirm(self, eid: int, body: dict) -> tuple[int, dict]:
+        with self._action_lock:
+            return self._confirm(eid, body)
+
+    def _confirm(self, eid: int, body: dict) -> tuple[int, dict]:
         row = self.db.one("SELECT * FROM pending_expenses WHERE id=?", (int(eid),))
         if not row:
             return 404, {"error": "expense not found"}
@@ -713,6 +791,7 @@ class ExpenseService:
             links = cashew.build_links(mine, title, category, subcategory, wallet, details, row["occurred_at"])
         now = int(self.now())
         with self.db.tx() as c:
+            c.execute("DELETE FROM deferred_alerts WHERE expense_id=?", (eid,))
             for it in items:
                 c.execute("UPDATE expense_items SET members_json=? WHERE id=?", (json.dumps(it["members"]), it["id"]))
             c.execute(

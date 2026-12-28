@@ -97,6 +97,9 @@ Deterministic pipeline, no LLM anywhere: collectors -> pure parsers -> `~/.local
 | Zepto | helium-pilot: captured `/api/v2/order/` + `ORDER_DETAILS` JSON | 6 h + on a Zepto card alert |
 
 - Helium collectors run in their own tab, then close it and put the browser to sleep (unless another client is using it).
+- Amazon Now, Blinkit, Zepto and Instamart bank alerts wait up to 30 minutes for an itemized receipt. After a
+  final poll, an unmatched charge gets one fallback notification. A late receipt replaces a pending charge silently
+  and leaves confirmed or ignored charges closed.
 - Card alerts merge into the matching grocery order (amount +-Rs 1, 6 h window) and set the wallet from the card's last 4.
   SMS and email alerts for the same charge collapse into one (exact amount, same card / wallet, +-15 min).
 - Categories: learned rules > built-in grocery rules > Cashew history > Cashew associated titles (seeded once from

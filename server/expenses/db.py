@@ -54,6 +54,10 @@ CREATE TABLE IF NOT EXISTS pending_expenses (
   raw_json TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, confirmed_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_pending_status ON pending_expenses(status, occurred_at);
+CREATE TABLE IF NOT EXISTS deferred_alerts (
+  expense_id INTEGER PRIMARY KEY REFERENCES pending_expenses(id) ON DELETE CASCADE,
+  source TEXT NOT NULL, release_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS expense_items (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   expense_id INTEGER NOT NULL REFERENCES pending_expenses(id) ON DELETE CASCADE,

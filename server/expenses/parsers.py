@@ -588,10 +588,10 @@ def parse_bank_alert(subject: str, sender: str, body_text: str, email_ts: int, m
 
 
 GROCERY_ALERT_HINTS: tuple[tuple[str, str], ...] = (
-    ("amazon pay in g", "amazon_now"),  # ICICI SMS truncates "AMAZON PAY IN GROCERY" to "AMAZON PAY IN G"
     ("amazon now", "amazon_now"),
     ("blinkit", "blinkit"),
     ("blink commerce", "blinkit"),
+    ("blinkcommerce", "blinkit"),
     ("blinkmerce", "blinkit"),
     ("grofers", "blinkit"),
     ("zepto", "zepto"),
@@ -601,7 +601,10 @@ GROCERY_ALERT_HINTS: tuple[tuple[str, str], ...] = (
 
 
 def grocery_source_for_merchant(merchant_raw: str) -> Optional[str]:
-    low = str(merchant_raw or "").lower()
+    low = re.sub(r"[^a-z0-9]+", " ", str(merchant_raw or "").lower()).strip()
+    # ICICI truncates GROCERY to G. Avoid unrelated Amazon Pay merchants such as gift cards.
+    if re.search(r"\bamazon pay in (?:g|grocer\w*)\b", low):
+        return "amazon_now"
     for hint, src in GROCERY_ALERT_HINTS:
         if hint in low:
             return src

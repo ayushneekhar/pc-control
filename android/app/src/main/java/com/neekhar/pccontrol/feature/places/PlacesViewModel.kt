@@ -57,6 +57,7 @@ data class PlaceEditor(
 data class PlacesState(
     val filters: PlacesFilters = PlacesFilters(),
     val places: List<Place> = emptyList(),
+    val moves: Map<Long, PlacePatch> = emptyMap(),
     val orderAgain: Boolean = false,
     val dishes: List<OrderAgainItem> = emptyList(),
     val shuffleOrder: List<String> = emptyList(),
@@ -70,6 +71,11 @@ data class PlacesState(
     val busy: Boolean = false,
     val error: String? = null,
 ) {
+    // Keep queued drops visible across in-flight writes. Removing a failed move reveals the last saved spot.
+    fun positionedPlaces() = if (moves.isEmpty()) places else places.map { place ->
+        moves[place.id]?.let { place.copy(boardX = it.boardX, boardY = it.boardY) } ?: place
+    }
+
     fun replace(place: Place): PlacesState = copy(
         places = places.map { if (it.id == place.id) place else it },
         selected = if (selected?.id == place.id) place else selected,
@@ -101,7 +107,7 @@ class PlacesViewModel(
             filters = state.filters.copy(
                 status = tab.status, sort = if (tab == BoardTab.Visited) "visited" else "recent",
             ),
-            places = emptyList(), error = null, shuffleOrder = emptyList(),
+            error = null, shuffleOrder = emptyList(),
         )
         refresh()
     }
@@ -115,24 +121,21 @@ class PlacesViewModel(
     }
 
     fun filter(filters: PlacesFilters) {
-        val search = filters.query != state.filters.query
+        val resort = filters.sort != state.filters.sort
         state = state.copy(filters = filters, error = null)
-        if (!state.orderAgain) reload(search)
+        if (resort && !state.orderAgain) refresh()
     }
-
-    fun refresh() = reload(false)
 
     fun retry() {
         state = state.copy(error = null)
         refresh()
     }
 
-    private fun reload(debounce: Boolean) {
+    fun refresh() {
         listJob?.cancel()
         if (state.busy) return // Every write schedules a fresh query with the latest filters.
         state = state.copy(loading = true, loadError = null)
         listJob = viewModelScope.launch {
-            if (debounce) delay(250)
             if (state.orderAgain) {
                 val result = repository.orderAgain()
                 if (!isActive) return@launch
@@ -142,7 +145,7 @@ class PlacesViewModel(
                 }
                 return@launch
             }
-            val result = repository.list(state.filters)
+            val result = repository.list(PlacesFilters(status = null, sort = state.filters.sort))
             if (!isActive) return@launch
             state = when (result) {
                 is ApiResult.Success -> state.copy(
@@ -243,12 +246,25 @@ class PlacesViewModel(
                     if (id == null) {
                         state = state.copy(
                             filters = PlacesFilters(status = result.place.status),
-                            places = listOf(result.place), orderAgain = false,
+                            places = state.places + result.place, orderAgain = false,
                         )
                     }
                 }
             },
         )
+    }
+
+    fun move(id: Long, position: PlacePatch) {
+        state = state.copy(moves = state.moves + (id to position))
+        if (!state.busy) saveNextMove()
+    }
+
+    private fun saveNextMove() {
+        val (id, position) = state.moves.entries.first()
+        mutate(call = { repository.patch(id, position) }, finished = {
+            // A second drag on the same card may already have superseded this one.
+            if (state.moves[id] == position) state = state.copy(moves = state.moves - id)
+        }) { response -> state = state.replace(response.place) }
     }
 
     fun rate(place: Place, stars: Int) {
@@ -324,6 +340,7 @@ class PlacesViewModel(
     private fun <T> mutate(
         optimistic: Place? = null,
         call: suspend () -> ApiResult<T>,
+        finished: () -> Unit = {},
         success: (T) -> Unit,
     ) {
         if (state.busy) return
@@ -337,8 +354,9 @@ class PlacesViewModel(
                 is ApiResult.Error -> state = (previous?.let(state::replace) ?: state).copy(error = result.message)
                 is ApiResult.Success -> success(result.data)
             }
+            finished()
             state = state.copy(busy = false)
-            refresh()
+            if (state.moves.isEmpty()) refresh() else saveNextMove()
         }
     }
 }

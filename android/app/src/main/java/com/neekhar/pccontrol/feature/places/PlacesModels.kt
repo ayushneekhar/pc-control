@@ -57,6 +57,8 @@ data class Place(
     @SerialName("updated_at") val updatedAt: Long,
     val items: List<PlaceItem> = emptyList(),
     val pinned: Boolean = false,
+    @SerialName("board_x") val boardX: Float? = null,
+    @SerialName("board_y") val boardY: Float? = null,
     val photos: List<PlacePhoto> = emptyList(),
     @SerialName("best_dish") val bestDish: String? = null,
     @SerialName("cover_url") val coverUrl: String? = null,
@@ -126,6 +128,18 @@ data class PlaceResponse(
 
 @Serializable
 data class DeletePlaceResponse(val ok: Boolean, val deleted: Long)
+
+// Both fields are required, including for a reset. Ordinary edits never include them.
+@Serializable
+data class PlacePatch(
+    @SerialName("board_x") val boardX: Float?,
+    @SerialName("board_y") val boardY: Float?,
+) {
+    init {
+        require((boardX == null && boardY == null) ||
+            (boardX != null && boardY != null && boardX in -BOARD_LIMIT..BOARD_LIMIT && boardY in -BOARD_LIMIT..BOARD_LIMIT))
+    }
+}
 
 // Shared by create and partial updates. Null fields are omitted by PcApiClient.
 // Empty strings clear optional text fields without updating unrelated fields.

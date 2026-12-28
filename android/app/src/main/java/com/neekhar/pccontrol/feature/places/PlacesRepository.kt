@@ -8,6 +8,8 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.buildJsonObject
 
@@ -15,6 +17,9 @@ import kotlinx.serialization.json.buildJsonObject
 // absent so the authenticated principal always owns the change.
 internal val ratingJson = Json { encodeDefaults = false }
 internal val clearVerdictBody = buildJsonObject { put("verdict", JsonNull) }
+
+// Encode first with explicit nulls, then pass the JSON tree through PcApiClient's sparse encoder.
+internal fun PlacePatch.body() = Json.encodeToJsonElement(this).jsonObject
 
 class PlacesRepository(private val api: PcApiClient) {
     suspend fun list(filters: PlacesFilters) =
@@ -27,6 +32,9 @@ class PlacesRepository(private val api: PcApiClient) {
 
     suspend fun patch(id: Long, body: PlaceRequest) =
         api.patchJson<PlaceRequest, PlaceResponse>("$PLACES_PATH/$id", body, timeoutMs = 25_000L)
+
+    suspend fun patch(id: Long, position: PlacePatch) =
+        api.patchJson<JsonObject, PlaceResponse>("$PLACES_PATH/$id", position.body(), timeoutMs = 25_000L)
 
     suspend fun delete(id: Long) = api.deleteJson<DeletePlaceResponse>("$PLACES_PATH/$id")
 

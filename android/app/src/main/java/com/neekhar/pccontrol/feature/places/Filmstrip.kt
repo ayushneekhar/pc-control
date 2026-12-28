@@ -46,10 +46,10 @@ internal fun Filmstrip(place: Place, vm: PlacesViewModel, busy: Boolean, pick: (
     val index = pager.currentPage.coerceIn(photos.indices)
     val photo = photos[index]
     LaunchedEffect(index) { strip.scrollToItem(index) }
-    Column(Modifier.background(Color.White).padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(Modifier.background(CardPaper).padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         HorizontalPager(pager, key = { photos[it].id }, modifier = Modifier.fillMaxWidth().height(244.dp)) { page ->
             val frame = photos[page]
-            Picture(vm, frame.url, Modifier.fillMaxSize().background(Ink).clickable { open(frame.id) },
+            Picture(vm, frame.url, Modifier.fillMaxSize().background(Espresso).clickable { open(frame.id) },
                 frame.caption ?: "Open photo ${page + 1}", ContentScale.Fit)
         }
         LazyRow(state = strip, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -86,7 +86,7 @@ private fun PhotoControls(place: Place, photo: PlacePhoto, vm: PlacesViewModel, 
     }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (photo.isCover) {
-            Text("★ Cover", Modifier.background(Mustard).padding(8.dp), style = Small)
+            Text("★ Cover", color = Espresso, modifier = Modifier.background(Mustard).padding(8.dp), style = Small)
         } else {
             PaperButton("☆ Set cover", { vm.patchPhoto(photo, makeCover) }, enabled = !busy)
         }
@@ -114,13 +114,13 @@ internal fun Lightbox(photos: List<PlacePhoto>, index: Int, vm: PlacesViewModel,
             }
             Column(Modifier.fillMaxSize().safeDrawingPadding().padding(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("${current + 1} / ${photos.size}", style = Typewriter, color = CardPaper)
+                    Text("${current + 1} / ${photos.size}", style = Typewriter, color = Color.White)
                     Spacer(Modifier.weight(1f))
-                    IconButton(onClick = dismiss) { Icon(Icons.Rounded.Close, "Close photo", tint = CardPaper) }
+                    IconButton(onClick = dismiss) { Icon(Icons.Rounded.Close, "Close photo", tint = Color.White) }
                 }
                 Spacer(Modifier.weight(1f))
                 Text(listOfNotNull(photo.uploadedByName, photo.itemName, photo.caption).joinToString(" · "),
-                    Modifier.background(Color.Black.copy(alpha = .65f)).padding(8.dp), color = CardPaper, style = Hand)
+                    Modifier.background(Color.Black.copy(alpha = .65f)).padding(8.dp), color = Color.White, style = Hand)
             }
         }
     }

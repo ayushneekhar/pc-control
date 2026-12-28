@@ -143,6 +143,9 @@ internal fun DetailSheet(place: Place, state: PlacesState, vm: PlacesViewModel, 
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             PaperButton(if (place.status == PlaceStatus.Visited) "Want to go" else "We went!",
                 { vm.toggle(place) }, fill = Forest, color = CardPaper, enabled = !state.busy)
+            if (place.boardX != null && place.boardY != null) {
+                PaperButton("Reset board position", { vm.move(place.id, PlacePatch(null, null)) }, enabled = !state.busy)
+            }
             PaperButton("Edit details & links", { vm.edit(place) }, enabled = !state.busy)
         }
         Receipt(place, vm, state.busy) { lightbox = it }

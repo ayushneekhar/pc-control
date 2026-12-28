@@ -50,3 +50,15 @@ internal fun List<OrderAgainItem>.shuffleKeys(): List<String> {
     if (size > 1 && keys.first() == first().key) keys.add(keys.removeAt(0))
     return keys
 }
+
+// Apply the same facets as list_places locally so hidden cards still reserve their board slots.
+internal fun Place.matches(filters: PlacesFilters): Boolean {
+    if (filters.addedBy != null && addedBy != filters.addedBy) return false
+    if (filters.category != null && category != filters.category) return false
+    if (filters.area != null && !area.equals(filters.area, ignoreCase = true)) return false
+    val query = filters.query.trim().take(120)
+    if (query.isEmpty()) return true
+    val fields = listOf(name, area.orEmpty(), city, notes.orEmpty(), categoryLabel) +
+        items.map { it.name } + photos.map { it.caption.orEmpty() }
+    return fields.joinToString(" ").contains(query, ignoreCase = true)
+}

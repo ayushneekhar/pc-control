@@ -42,62 +42,94 @@ import coil3.network.httpHeaders
 import coil3.request.ImageRequest
 import kotlin.random.Random
 
-internal val Paper = Color(0xFFF5EEDC)
-internal val Kraft = Color(0xFFE8DAC3)
-internal val CardPaper = Color(0xFFFFFDF7)
-internal val Ink = Color(0xFF2A2420)
-internal val Sepia = Color(0xFF6E5E52)
-internal val Tomato = Color(0xFFD84B35)
-internal val Forest = Color(0xFF3F6A4A)
-internal val Clay = Color(0xFFC45B3E)
-internal val Mustard = Color(0xFFD99B26)
-internal val Rule = Ink.copy(alpha = .2f)
-internal fun inkFor(person: String) = if (person == "amrita") Clay else Forest
+@Immutable
+internal data class PaperPalette(
+    val paper: Color, val card: Color, val kraft: Color, val ink: Color, val sepia: Color,
+    val forest: Color, val clay: Color, val tomato: Color, val mustard: Color, val dot: Color,
+) {
+    val rule get() = ink.copy(alpha = .18f)
+    fun inkFor(person: String) = if (person == "amrita") clay else forest
+}
+
+private val lightPaper = PaperPalette(
+    Color(0xFFF5EEDC), Color(0xFFFFFDF7), Color(0xFFE8DAC3), Color(0xFF2A2420), Color(0xFF6E5E52),
+    Color(0xFF3F6A4A), Color(0xFFC45B3E), Color(0xFFD84B35), Color(0xFFD99B26), Color(0x576E5E52),
+)
+private val darkPaper = PaperPalette(
+    Color(0xFF1A1715), Color(0xFF25201D), Color(0xFF322B26), Color(0xFFF2EAE0), Color(0xFFA89B8F),
+    Color(0xFF6FA67B), Color(0xFFE07B5F), Color(0xFFE2634F), Color(0xFFE2AD3B), Color(0x33D6BEA0),
+)
+
+internal fun paperPalette(dark: Boolean) = if (dark) darkPaper else lightPaper
+private val LocalPaper = staticCompositionLocalOf { lightPaper }
+internal val Paper @Composable get() = LocalPaper.current.paper
+internal val Kraft @Composable get() = LocalPaper.current.kraft
+internal val CardPaper @Composable get() = LocalPaper.current.card
+internal val Ink @Composable get() = LocalPaper.current.ink
+internal val Sepia @Composable get() = LocalPaper.current.sepia
+internal val Tomato @Composable get() = LocalPaper.current.tomato
+internal val Forest @Composable get() = LocalPaper.current.forest
+internal val Clay @Composable get() = LocalPaper.current.clay
+internal val Mustard @Composable get() = LocalPaper.current.mustard
+internal val Rule @Composable get() = LocalPaper.current.rule
+internal val Dot @Composable get() = LocalPaper.current.dot
+internal val Espresso get() = lightPaper.ink
+@Composable
+internal fun inkFor(person: String) = LocalPaper.current.inkFor(person)
 
 internal val Heading = TextStyle(fontFamily = FontFamily.Serif, fontWeight = FontWeight.Bold, fontSize = 21.sp, lineHeight = 25.sp)
 internal val Hand = TextStyle(fontFamily = FontFamily.Serif, fontStyle = FontStyle.Italic, fontSize = 16.sp, lineHeight = 20.sp)
 internal val Typewriter = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 16.sp)
 internal val Small = TextStyle(fontFamily = FontFamily.SansSerif, fontSize = 13.sp, lineHeight = 17.sp)
 
-private val PaperColors = lightColorScheme(
-    primary = Forest, onPrimary = CardPaper, secondary = Clay, error = Tomato,
-    background = Paper, onBackground = Ink, surface = CardPaper, onSurface = Ink,
-    surfaceContainer = Paper, surfaceContainerHigh = CardPaper, surfaceVariant = Kraft,
-    onSurfaceVariant = Sepia, outline = Sepia, outlineVariant = Rule,
-)
-
 @Composable
-internal fun PaperTheme(content: @Composable () -> Unit) {
+internal fun PaperTheme(dark: Boolean, content: @Composable () -> Unit) {
+    val palette = paperPalette(dark)
+    val colors = remember(dark) {
+        val base = if (dark) darkColorScheme() else lightColorScheme()
+        with(palette) {
+            base.copy(
+                primary = forest, onPrimary = card, secondary = clay, error = tomato,
+                background = paper, onBackground = ink, surface = card, onSurface = ink,
+                surfaceContainer = paper, surfaceContainerHigh = card, surfaceVariant = kraft,
+                onSurfaceVariant = sepia, outline = sepia, outlineVariant = rule,
+            )
+        }
+    }
     val window = LocalActivity.current?.window
-    DisposableEffect(window) {
+    DisposableEffect(window, dark) {
         val bars = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
         val oldStatus = bars?.isAppearanceLightStatusBars
         val oldNav = bars?.isAppearanceLightNavigationBars
-        bars?.isAppearanceLightStatusBars = true
-        bars?.isAppearanceLightNavigationBars = true
+        bars?.isAppearanceLightStatusBars = !dark
+        bars?.isAppearanceLightNavigationBars = !dark
         onDispose {
             if (oldStatus != null) bars?.isAppearanceLightStatusBars = oldStatus
             if (oldNav != null) bars?.isAppearanceLightNavigationBars = oldNav
         }
     }
-    MaterialTheme(colorScheme = PaperColors, typography = Typography()) {
-        CompositionLocalProvider(LocalContentColor provides Ink, content = content)
+    MaterialTheme(colorScheme = colors, typography = Typography()) {
+        CompositionLocalProvider(LocalPaper provides palette, LocalContentColor provides palette.ink, content = content)
     }
 }
 
-internal fun Modifier.paperGrain() = background(Paper).drawWithCache {
+@Composable
+internal fun Modifier.paperGrain() = grain(Paper, Sepia)
+
+private fun Modifier.grain(paper: Color, sepia: Color) = background(paper).drawWithCache {
     val random = Random(42)
     val specks = List((size.width * size.height / 450).toInt()) {
         Offset(random.nextFloat() * size.width, random.nextFloat() * size.height)
     }
     onDrawBehind {
-        drawPoints(specks, androidx.compose.ui.graphics.PointMode.Points, Sepia.copy(alpha = .12f), .55.dp.toPx())
+        drawPoints(specks, androidx.compose.ui.graphics.PointMode.Points, sepia.copy(alpha = .12f), .55.dp.toPx())
     }
 }
 
-internal fun Modifier.dashedFrame() = drawWithCache {
+@Composable
+internal fun Modifier.dashedFrame(color: Color = Sepia) = drawWithCache {
     val stroke = Stroke(1.dp.toPx(), pathEffect = PathEffect.dashPathEffect(floatArrayOf(5.dp.toPx(), 4.dp.toPx())))
-    onDrawBehind { drawRect(Sepia.copy(alpha = .55f), style = stroke) }
+    onDrawBehind { drawRect(color.copy(alpha = .55f), style = stroke) }
 }
 
 @Composable

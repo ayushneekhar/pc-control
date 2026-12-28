@@ -917,27 +917,27 @@ class HttpPlacesTests(unittest.TestCase):
     def test_link_previews_and_public_og_images(self):
         with open(os.path.join(self.web_dist, "index.html"), "w", encoding="utf-8") as f:
             f.write("<!doctype html><html><head><title>Watch · PC Control</title></head><body></body></html>")
-        with open(os.path.join(self.web_dist, "og-places.png"), "wb") as f:
-            f.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+        with open(os.path.join(self.web_dist, "og-places.jpg"), "wb") as f:
+            f.write(b"\xff\xd8\xff\xe0" + b"\x00" * 32)
         fwd = {"X-Forwarded-Proto": "https", "X-Forwarded-Host": "places.neekhar.dev"}
         code, body, _ = self.req("GET", "/places", headers=fwd)
         self.assertEqual(code, 200)
         page = body.decode("utf-8")
-        self.assertIn('<meta property="og:image" content="https://places.neekhar.dev/pc/watch/og-places.png" />', page)
+        self.assertIn('<meta property="og:image" content="https://places.neekhar.dev/pc/watch/og-places.jpg" />', page)
         self.assertIn("<title>Table for Two · Ayush &amp; Amrita</title>", page)
         self.assertIn('<meta name="twitter:card" content="summary_large_image" />', page)
         self.assertIn('<meta property="og:image:width" content="1200" />', page)
         self.assertEqual(page.count("<title>"), 1)
         # Same shell on other routes gets its own card; a junk Host never lands in the markup.
         code, body, _ = self.req("GET", "/pc/watch/", headers={"Host": "pc.example:8443"})
-        self.assertIn("og-watch.png", body.decode("utf-8"))
+        self.assertIn("og-watch.jpg", body.decode("utf-8"))
         code, body, _ = self.req("GET", "/pc/watch/jobs", headers={"X-Forwarded-Host": "a\"><script>"})
-        self.assertIn('content="/pc/watch/og-jobs.png"', body.decode("utf-8"))
+        self.assertIn('content="/pc/watch/og-jobs.jpg"', body.decode("utf-8"))
         self.assertNotIn("<script>", body.decode("utf-8"))
         # The image itself is public (no auth headers at all): crawlers must be able to fetch it.
-        code, body, hdrs = self.req("GET", "/pc/watch/og-places.png")
-        self.assertEqual((code, hdrs.get("Content-Type")), (200, "image/png"))
-        self.assertTrue(body.startswith(b"\x89PNG"))
+        code, body, hdrs = self.req("GET", "/pc/watch/og-places.jpg")
+        self.assertEqual((code, hdrs.get("Content-Type")), (200, "image/jpeg"))
+        self.assertTrue(body.startswith(b"\xff\xd8\xff"))
 
     def test_shared_logbook_for_both_users(self):
         code, res, _ = self.req("POST", "/pc/api/places", {"name": "Toit", "category": "bar"}, self.ayush)

@@ -11721,9 +11721,9 @@ PLACES_HOSTS = frozenset({"places.neekhar.dev"})
 
 # Link previews (WhatsApp / iMessage / Slack) for the SPA shell: (title, description, image under /pc/watch/).
 LINK_PREVIEWS = {
-    "places": ("Table for Two · Ayush & Amrita", "Our shared archive of places, plates & plans.", "og-places.png"),
-    "jobs": ("Jobs · Career Tracker", "Curated roles & tailored resumes.", "og-jobs.png"),
-    "watch": ("Watch · Personal Cinema", "Personal cinema & library.", "og-watch.png"),
+    "places": ("Table for Two · Ayush & Amrita", "Our shared archive of places, plates & plans.", "og-places.jpg"),
+    "jobs": ("Jobs · Career Tracker", "Curated roles & tailored resumes.", "og-jobs.jpg"),
+    "watch": ("Watch · Personal Cinema", "Personal cinema & library.", "og-watch.jpg"),
 }
 _PUBLIC_HOST_RE = re.compile(r"[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?")
 

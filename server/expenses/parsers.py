@@ -395,14 +395,14 @@ def parse_blinkit_order(url: str, text: str, now: dt.datetime | None = None) -> 
     if blinkit_login_wall(url, text):
         raise AuthExpired("Blinkit session expired (login wall)")
     try:
-        s0 = lines.index("Order summary")
-        b0 = lines.index("Bill details", s0)
+        b0 = lines.index("Bill details")
     except ValueError:
-        raise ParseError("Blinkit: 'Order summary' / 'Bill details' not found") from None
-    k = s0 + 1
-    while k < b0 and not re.match(r"^\d+ items? in this order$", lines[k], re.I):
-        k += 1
-    k += 1
+        raise ParseError("Blinkit: 'Bill details' not found") from None
+    # A scrolled receipt can start at the first product, without either heading.
+    # Only accept that layout if the printed subtotal verifies the item list.
+    heading = next((i for i, line in enumerate(lines[:b0])
+                    if re.fullmatch(r"\d+ items? in this order", line, re.I)), None)
+    k = heading + 1 if heading is not None else 0
     items_end = next((i for i in range(k, b0) if lines[i] == "Refund status"), b0)
     items = []
     while k < items_end:
@@ -449,10 +449,12 @@ def parse_blinkit_order(url: str, text: str, now: dt.datetime | None = None) -> 
     if total is None:
         raise ParseError("Blinkit: 'Bill total' not found")
     # Post-delivery refunds are listed in a "Refund status" block, one "Refund of ₹X ..." line each.
-    for ln in lines[s0:b0]:
+    for ln in lines[:b0]:
         rm = re.match(r"^Refund of ₹\s*([\d,]+(?:\.\d+)?)\b", ln)
         if rm:
             refund += to_paise(rm.group(1))
+    if heading is None and item_total is None:
+        raise ParseError("Blinkit: incomplete receipt without item count or subtotal")
     if item_total is not None and item_total != sum(i.amount_paise for i in items):
         raise ParseError(f"Blinkit: Item total {item_total} != parsed items {sum(i.amount_paise for i in items)}")
     oid = None

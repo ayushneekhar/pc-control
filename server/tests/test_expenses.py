@@ -362,6 +362,20 @@ def test_blinkit_order_single_with_discount_and_handling():
     assert dt.datetime.fromtimestamp(o.occurred_at, P.IST).strftime("%Y-%m-%d %H:%M") == "2026-12-11 18:19"
 
 
+def test_blinkit_scrolled_receipt_without_summary_or_count():
+    d = fixture_json("blinkit_order_scrolled.json")
+    now = dt.datetime(2026, 12, 28, 21, tzinfo=P.IST)
+    o = P.parse_blinkit_order(d["url"], d["text"], now)
+    assert (o.order_id, o.total_paise, o.card_last4) == ("ORD00000000438", 43800, "1234")
+    assert o.occurred_at == int(now.replace(hour=17, minute=31).timestamp())
+    assert o.fees == [("Handling charge", 1300)]
+    assert [(i.unit_label, i.quantity, i.amount_paise) for i in o.items] == [("5 kg", 1, 42500)]
+    with pytest.raises(P.ParseError, match="Item total"):
+        P.parse_blinkit_order(d["url"], d["text"].replace("₹425", "₹424", 1))
+    with pytest.raises(P.ParseError, match="incomplete receipt"):
+        P.parse_blinkit_order(d["url"], d["text"].replace("MRP\n₹499\n", "").replace("Item total\n₹425\n", ""))
+
+
 def test_blinkit_order_multi():
     d = fixture_json("blinkit_order_multi.json")
     o = P.parse_blinkit_order(d["url"], d["text"])
@@ -959,6 +973,8 @@ def test_blinkit_collector_relative_card_changes_label(db):
         assert target == label
         # The newest card opens a delivery screen before the bill.
         assert any("View order summary" in s.get("js", "") for s in steps)
+        assert steps[-1]["js"] == C.JS_BLINKIT_RECEIPT
+        assert not any(s["op"] == "scroll" for s in steps)
         return fixture_json("blinkit_order_today.json")
 
     col = C.BlinkitCollector(FakeHelium(respond))

@@ -60,6 +60,27 @@ JS_BLINKIT_OPEN_SUMMARY = (
     ".find(e=>(e.innerText||'').trim()==='View order summary')?.click()"
 )
 
+# Blinkit virtualizes the receipt: scrolling to Order placed evicts the heading
+# and sometimes entire items. Keep each indexed row once, in receipt order.
+JS_BLINKIT_RECEIPT = r"""
+(async () => {
+    const rows = new Map();
+    window.scrollTo(0, 0);
+    for (let page = 0; page < 40; page++) {
+        await new Promise(resolve => setTimeout(resolve, 150));
+        for (const el of document.querySelectorAll('[data-index]')) {
+            rows.set(Number(el.dataset.index), el.innerText);
+        }
+        if (document.body.innerText.includes('Order placed') ||
+            window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 1) break;
+        window.scrollBy(0, Math.floor(window.innerHeight * 0.8));
+    }
+    const receipt = [...rows.keys()].sort((a, b) => a - b).map(i => rows.get(i)).join('\n');
+    return JSON.stringify({url: location.href,
+        text: receipt.includes('Bill details') ? receipt : document.body.innerText});
+})()
+"""
+
 
 @dataclass
 class CollectContext:
@@ -322,11 +343,8 @@ class BlinkitCollector:
                             {"op": "click", "target": {"role": "button", "name": card["label"]}},
                             {"op": "wait", "text": "Order summary", "timeout_ms": 12000},
                             {"op": "eval", "js": JS_BLINKIT_OPEN_SUMMARY},
-                            {"op": "wait", "text": "Bill details", "timeout_ms": 12000},
-                            # Long orders render the bill/order footer lazily: scroll to load it.
-                            {"op": "scroll", "direction": "down", "pages": 6},
-                            {"op": "wait", "text": "Bill total", "timeout_ms": 8000},
-                            {"op": "eval", "js": JS_SNAPSHOT},
+                            {"op": "wait", "text": "in this order", "timeout_ms": 12000},
+                            {"op": "eval", "js": JS_BLINKIT_RECEIPT},
                         ], tab_id=tab)
                         order = P.parse_blinkit_order(snap.get("url", ""), snap.get("text", ""), now=now)
                         if not order.occurred_at:

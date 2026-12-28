@@ -16,15 +16,23 @@ the response still carries the cleaned link and whatever could be parsed from th
 
 Instagram CDN thumbnail URLs expire within days, so a place's `thumbnail_url` is downloaded once
 (same SSRF guards, images only, 3 MB cap) and served from `GET /pc/api/places/<id>/thumbnail`.
+
+Photos the two of us upload (`/pc/api/places/<id>/photos*`) live in `places_photos/` next to the DB
+(`PCAPI_PLACES_PHOTOS_DIR` overrides; dir 0700, files 0600). Every upload is decoded with Pillow, auto-oriented,
+stripped of EXIF / XMP (after `DateTimeOriginal` is read into `taken_at`), and re-encoded as a <=1920 px WebP plus
+a 600 px WebP thumbnail, so nothing the client sent is ever served back verbatim. A place's cover photo (the first
+upload unless another is starred) wins over the scraped Instagram / Maps thumbnail.
 """
 
 from __future__ import annotations
 
 import hashlib
+import io
 import ipaddress
 import json
 import os
 import re
+import secrets
 import socket
 import sqlite3
 import ssl
@@ -70,12 +78,27 @@ MAX_NOTES = 4000
 MAX_ITEM_NAME = 120
 MAX_ITEM_NOTE = 500
 MAX_ITEMS_PER_PLACE = 200
+MAX_CAPTION = 300
+MAX_PHOTOS_PER_PLACE = 200
+MAX_PHOTOS_PER_UPLOAD = 10
+MAX_PHOTO_BYTES = 15 * 1024 * 1024
+# Whole multipart body: ten full-size files plus form overhead.
+MAX_UPLOAD_BODY = MAX_PHOTOS_PER_UPLOAD * MAX_PHOTO_BYTES + 1024 * 1024
+MAX_PHOTO_PIXELS = 80_000_000
+PHOTO_FULL_PX = 1920
+PHOTO_THUMB_PX = 600
 
 DEFAULT_DB_PATH = os.path.join(os.path.expanduser("~"), ".local", "state", "pc-control", "places.db")
 
 
 def default_db_path() -> str:
     return (os.environ.get("PCAPI_PLACES_DB") or "").strip() or DEFAULT_DB_PATH
+
+
+def default_photos_dir(db_path: str) -> str:
+    """`PCAPI_PLACES_PHOTOS_DIR`, else `places_photos/` beside the DB (`~/.local/state/pc-control/places_photos`)."""
+    env = (os.environ.get("PCAPI_PLACES_PHOTOS_DIR") or "").strip()
+    return env or os.path.join(os.path.dirname(os.path.abspath(db_path)), "places_photos")
 
 
 class PlacesError(Exception):
@@ -122,20 +145,49 @@ CREATE TABLE IF NOT EXISTS place_items (
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_place_items_place ON place_items(place_id, position, id);
+CREATE TABLE IF NOT EXISTS place_photos (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  place_id INTEGER NOT NULL REFERENCES places(id) ON DELETE CASCADE,
+  uploaded_by TEXT NOT NULL CHECK (uploaded_by IN ('ayush','amrita')),
+  caption TEXT,
+  item_id INTEGER REFERENCES place_items(id) ON DELETE SET NULL,
+  is_cover INTEGER NOT NULL DEFAULT 0,
+  position INTEGER NOT NULL DEFAULT 0,
+  width INTEGER,
+  height INTEGER,
+  filename TEXT NOT NULL,
+  thumb_filename TEXT NOT NULL,
+  taken_at INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_place_photos_place ON place_photos(place_id, position, id);
+CREATE INDEX IF NOT EXISTS idx_place_photos_item ON place_photos(item_id);
 """
+
+# Idempotent column additions for logbooks created before the column existed: (table, column, DDL).
+MIGRATIONS: tuple[tuple[str, str, str], ...] = (
+    ("places", "pinned", "ALTER TABLE places ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0"),
+)
 
 PLACE_COLUMNS = (
     "name", "status", "category", "area", "city", "maps_url", "instagram_url", "thumbnail_url",
-    "thumb_file", "notes", "lat", "lng", "rating_ayush", "rating_amrita", "added_by", "visited_at",
+    "thumb_file", "notes", "lat", "lng", "rating_ayush", "rating_amrita", "added_by", "visited_at", "pinned",
 )
 ITEM_COLUMNS = ("name", "verdict", "note")
+PHOTO_COLUMNS = ("caption", "item_id", "position")
 
 
 class PlacesStore:
     """Thread-safe SQLite store. Callers pass already-validated column values."""
 
-    def __init__(self, db_path: str | None = None, clock: Callable[[], float] = time.time) -> None:
+    def __init__(
+        self,
+        db_path: str | None = None,
+        clock: Callable[[], float] = time.time,
+        photos_dir: str | None = None,
+    ) -> None:
         self.path = db_path or default_db_path()
+        self.photos_dir = photos_dir or default_photos_dir(self.path)
         self._clock = clock
         parent = os.path.dirname(os.path.abspath(self.path))
         os.makedirs(parent, mode=0o700, exist_ok=True)
@@ -147,11 +199,18 @@ class PlacesStore:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(SCHEMA)
+        self._migrate()
         self._conn.commit()
         try:
             os.chmod(self.path, 0o600)
         except OSError:
             pass
+
+    def _migrate(self) -> None:
+        for table, column, ddl in MIGRATIONS:
+            cols = {str(r["name"]) for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if column not in cols:
+                self._conn.execute(ddl)
 
     @property
     def thumbs_dir(self) -> str:
@@ -189,12 +248,28 @@ class PlacesStore:
             out.setdefault(int(r["place_id"]), []).append(dict(r))
         return out
 
+    def _photos_for(self, conn: sqlite3.Connection, ids: list[int]) -> dict[int, list[dict[str, Any]]]:
+        out: dict[int, list[dict[str, Any]]] = {i: [] for i in ids}
+        if not ids:
+            return out
+        marks = ",".join("?" * len(ids))
+        rows = conn.execute(
+            f"SELECT * FROM place_photos WHERE place_id IN ({marks}) ORDER BY place_id, position, id",
+            ids,
+        ).fetchall()
+        for r in rows:
+            out.setdefault(int(r["place_id"]), []).append(dict(r))
+        return out
+
     def list_all(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = [dict(r) for r in self._conn.execute("SELECT * FROM places").fetchall()]
-            items = self._items_for(self._conn, [int(r["id"]) for r in rows])
+            ids = [int(r["id"]) for r in rows]
+            items = self._items_for(self._conn, ids)
+            photos = self._photos_for(self._conn, ids)
         for r in rows:
             r["items"] = items.get(int(r["id"]), [])
+            r["photos"] = photos.get(int(r["id"]), [])
         return rows
 
     def get(self, place_id: int) -> dict[str, Any] | None:
@@ -204,6 +279,7 @@ class PlacesStore:
                 return None
             out = dict(row)
             out["items"] = self._items_for(self._conn, [place_id]).get(place_id, [])
+            out["photos"] = self._photos_for(self._conn, [place_id]).get(place_id, [])
         return out
 
     def create(self, fields: dict[str, Any], items: list[dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -241,8 +317,10 @@ class PlacesStore:
             row = c.execute("SELECT * FROM places WHERE id=?", (place_id,)).fetchone()
             if row is None:
                 return None
+            out = dict(row)
+            out["photos"] = self._photos_for(c, [place_id]).get(place_id, [])
             c.execute("DELETE FROM places WHERE id=?", (place_id,))
-        return dict(row)
+        return out
 
     # ------------------------------------------------------------ items
 
@@ -288,6 +366,110 @@ class PlacesStore:
             if cur.rowcount:
                 c.execute("UPDATE places SET updated_at=? WHERE id=?", (self._now(), place_id))
             return bool(cur.rowcount)
+
+    # ------------------------------------------------------------ photos
+
+    def item_belongs(self, place_id: int, item_id: int) -> bool:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT 1 FROM place_items WHERE id=? AND place_id=?", (item_id, place_id)
+            ).fetchone() is not None
+
+    def get_photo(self, place_id: int, photo_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM place_photos WHERE id=? AND place_id=?", (photo_id, place_id)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def add_photos(self, place_id: int, photos: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+        """Insert already-written photo files. The first photo on a place without a cover becomes the cover."""
+        now = self._now()
+        with self.tx() as c:
+            if c.execute("SELECT 1 FROM places WHERE id=?", (place_id,)).fetchone() is None:
+                return None
+            n, max_pos, covers = c.execute(
+                "SELECT COUNT(*), COALESCE(MAX(position), -1), COALESCE(SUM(is_cover), 0) "
+                "FROM place_photos WHERE place_id=?", (place_id,)
+            ).fetchone()
+            if int(n) + len(photos) > MAX_PHOTOS_PER_PLACE:
+                raise PlacesError(409, f"A place can hold at most {MAX_PHOTOS_PER_PLACE} photos")
+            need_cover = int(covers) == 0
+            ids = []
+            for i, ph in enumerate(photos):
+                cur = c.execute(
+                    "INSERT INTO place_photos (place_id, uploaded_by, caption, item_id, is_cover, position, width, "
+                    "height, filename, thumb_filename, taken_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (place_id, ph["uploaded_by"], ph.get("caption"), ph.get("item_id"),
+                     1 if (need_cover and i == 0) else 0, int(max_pos) + 1 + i, ph.get("width"), ph.get("height"),
+                     ph["filename"], ph["thumb_filename"], ph.get("taken_at"), now),
+                )
+                ids.append(int(cur.lastrowid))
+            c.execute("UPDATE places SET updated_at=? WHERE id=?", (now, place_id))
+            marks = ",".join("?" * len(ids))
+            rows = c.execute(f"SELECT * FROM place_photos WHERE id IN ({marks}) ORDER BY position, id", ids).fetchall()
+        return [dict(r) for r in rows]
+
+    def _promote_cover(self, c: sqlite3.Connection, place_id: int, exclude: int | None = None) -> None:
+        nxt = c.execute(
+            "SELECT id FROM place_photos WHERE place_id=? AND id IS NOT ? ORDER BY position, id LIMIT 1",
+            (place_id, exclude),
+        ).fetchone()
+        if nxt is not None:
+            c.execute("UPDATE place_photos SET is_cover=(id=?) WHERE place_id=?", (int(nxt["id"]), place_id))
+
+    def update_photo(self, place_id: int, photo_id: int, fields: dict[str, Any]) -> dict[str, Any] | None:
+        cols = [k for k in PHOTO_COLUMNS if k in fields]
+        with self.tx() as c:
+            row = c.execute("SELECT * FROM place_photos WHERE id=? AND place_id=?", (photo_id, place_id)).fetchone()
+            if row is None:
+                return None
+            if cols:
+                c.execute(
+                    f"UPDATE place_photos SET {', '.join(f'{k}=?' for k in cols)} WHERE id=?",
+                    [fields[k] for k in cols] + [photo_id],
+                )
+            if "is_cover" in fields:
+                if fields["is_cover"]:
+                    c.execute("UPDATE place_photos SET is_cover=(id=?) WHERE place_id=?", (photo_id, place_id))
+                elif int(row["is_cover"]):
+                    # Un-starring the cover hands it to the next photo; a lone photo stays the cover.
+                    self._promote_cover(c, place_id, exclude=photo_id)
+            c.execute("UPDATE places SET updated_at=? WHERE id=?", (self._now(), place_id))
+            out = c.execute("SELECT * FROM place_photos WHERE id=?", (photo_id,)).fetchone()
+        return dict(out)
+
+    def delete_photo(self, place_id: int, photo_id: int) -> dict[str, Any] | None:
+        with self.tx() as c:
+            row = c.execute("SELECT * FROM place_photos WHERE id=? AND place_id=?", (photo_id, place_id)).fetchone()
+            if row is None:
+                return None
+            c.execute("DELETE FROM place_photos WHERE id=?", (photo_id,))
+            if int(row["is_cover"]):
+                self._promote_cover(c, place_id)
+            c.execute("UPDATE places SET updated_at=? WHERE id=?", (self._now(), place_id))
+        return dict(row)
+
+    def loved_items(self) -> list[dict[str, Any]]:
+        """Every `loved` item with its place and the best photo: one tagged with the dish, else the cover."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT i.*, p.name AS place_name, p.area AS place_area, p.city AS place_city,
+                       p.category AS place_category, p.status AS place_status, p.visited_at AS place_visited_at,
+                       p.maps_url AS place_maps_url, p.instagram_url AS place_instagram_url,
+                       p.thumb_file AS place_thumb_file, p.thumbnail_url AS place_thumbnail_url,
+                       p.rating_ayush AS place_rating_ayush, p.rating_amrita AS place_rating_amrita,
+                       (SELECT ph.id FROM place_photos ph WHERE ph.item_id = i.id
+                          ORDER BY ph.is_cover DESC, ph.position, ph.id LIMIT 1) AS dish_photo_id,
+                       (SELECT ph.id FROM place_photos ph WHERE ph.place_id = p.id AND ph.is_cover = 1
+                          ORDER BY ph.position, ph.id LIMIT 1) AS cover_photo_id
+                FROM place_items i JOIN places p ON p.id = i.place_id
+                WHERE i.verdict = 'loved'
+                ORDER BY COALESCE(p.visited_at, '') DESC, p.id DESC, i.position, i.id
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
 
 
 # ---------------------------------------------------------------- field validation
@@ -396,6 +578,16 @@ def _clean_category(raw: Any) -> str:
     return v
 
 
+def _clean_bool(raw: Any, field: str) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if raw in (0, 1):
+        return bool(raw)
+    if isinstance(raw, str) and raw.strip().lower() in ("true", "false", "1", "0", "yes", "no"):
+        return raw.strip().lower() in ("true", "1", "yes")
+    raise PlacesError(400, f"{field} must be true or false")
+
+
 def _int_id(raw: str) -> int:
     try:
         v = int(raw)
@@ -454,16 +646,53 @@ def present_item(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def photo_urls(place_id: int, photo_id: int) -> tuple[str, str]:
+    base = f"/pc/api/places/{int(place_id)}/photos/{int(photo_id)}"
+    return base, base + "?thumb=1"
+
+
+def _cached_thumb_url(place_id: int, thumb_file: Any) -> str | None:
+    if not thumb_file:
+        return None
+    ver = os.path.splitext(str(thumb_file))[0].rsplit("-", 1)[-1][:12]
+    return f"/pc/api/places/{int(place_id)}/thumbnail?v={ver}"
+
+
+def present_photo(row: dict[str, Any], item_names: dict[int, str] | None = None) -> dict[str, Any]:
+    who = str(row.get("uploaded_by") or "ayush")
+    url, thumb_url = photo_urls(int(row["place_id"]), int(row["id"]))
+    item_id = row.get("item_id")
+    return {
+        "id": int(row["id"]),
+        "place_id": int(row["place_id"]),
+        "url": url,
+        "thumb_url": thumb_url,
+        "uploaded_by": who,
+        "uploaded_by_name": PEOPLE.get(who, who.title()),
+        "caption": row.get("caption"),
+        "item_id": int(item_id) if item_id is not None else None,
+        "item_name": (item_names or {}).get(int(item_id)) if item_id is not None else None,
+        "is_cover": bool(row.get("is_cover")),
+        "position": int(row.get("position") or 0),
+        "width": row.get("width"),
+        "height": row.get("height"),
+        "taken_at": row.get("taken_at"),
+        "created_at": int(row.get("created_at") or 0),
+    }
+
+
 def present_place(row: dict[str, Any]) -> dict[str, Any]:
     who = str(row.get("added_by") or "ayush")
     pid = int(row["id"])
-    thumb_file = row.get("thumb_file")
-    thumb = None
-    if thumb_file:
-        ver = os.path.splitext(str(thumb_file))[0].rsplit("-", 1)[-1][:12]
-        thumb = f"/pc/api/places/{pid}/thumbnail?v={ver}"
+    thumb = _cached_thumb_url(pid, row.get("thumb_file"))
     ra, rb = row.get("rating_ayush"), row.get("rating_amrita")
     cat = row.get("category") or DEFAULT_CATEGORY
+    items = [present_item(i) for i in row.get("items") or []]
+    names = {i["id"]: i["name"] for i in items}
+    photos = [present_photo(ph, names) for ph in row.get("photos") or []]
+    cover = next((ph for ph in photos if ph["is_cover"]), photos[0] if photos else None)
+    remote_cover = thumb or row.get("thumbnail_url")
+    best = next((i["name"] for i in items if i["verdict"] == "loved"), None)
     return {
         "id": pid,
         "name": row["name"],
@@ -487,7 +716,56 @@ def present_place(row: dict[str, Any]) -> dict[str, Any]:
         "visited_at": row.get("visited_at"),
         "created_at": int(row.get("created_at") or 0),
         "updated_at": int(row.get("updated_at") or 0),
-        "items": [present_item(i) for i in row.get("items") or []],
+        "pinned": bool(row.get("pinned")),
+        "items": items,
+        "photos": photos,
+        "photo_count": len(photos),
+        "cover_photo_id": cover["id"] if cover else None,
+        # Our own cover photo always wins over the scraped Instagram / Maps thumbnail.
+        "cover_url": cover["url"] if cover else remote_cover,
+        "cover_thumb_url": cover["thumb_url"] if cover else remote_cover,
+        "cover_source": "photo" if cover else ("thumbnail" if remote_cover else None),
+        "best_dish": best,
+    }
+
+
+def present_loved(row: dict[str, Any]) -> dict[str, Any]:
+    """One `Order Again` card: a loved dish plus where / when we had it and the best picture of it."""
+    pid = int(row["place_id"])
+    item = present_item(row)
+    photo_id = row.get("dish_photo_id") or row.get("cover_photo_id")
+    if photo_id:
+        photo_url, photo_thumb = photo_urls(pid, int(photo_id))
+        source = "dish" if row.get("dish_photo_id") else "cover"
+    else:
+        photo_url = photo_thumb = _cached_thumb_url(pid, row.get("place_thumb_file")) or row.get("place_thumbnail_url")
+        source = "thumbnail" if photo_url else None
+    cat = row.get("place_category") or DEFAULT_CATEGORY
+    return {
+        "key": f"{pid}:{item['id']}",
+        "item_id": item["id"],
+        "name": item["name"],
+        "note": item["note"],
+        "loved_by": item["added_by"],
+        "loved_by_name": item["added_by_name"],
+        "item": item,
+        "place_id": pid,
+        "place_name": row.get("place_name"),
+        "area": row.get("place_area"),
+        "city": row.get("place_city") or DEFAULT_CITY,
+        "category": cat,
+        "category_label": CATEGORY_LABELS.get(cat, cat.title()),
+        "status": row.get("place_status"),
+        "visited_at": row.get("place_visited_at"),
+        "maps_url": row.get("place_maps_url"),
+        "instagram_url": row.get("place_instagram_url"),
+        "rating_ayush": row.get("place_rating_ayush"),
+        "rating_amrita": row.get("place_rating_amrita"),
+        "rating_avg": _rating_avg(row.get("place_rating_ayush"), row.get("place_rating_amrita")),
+        "photo_id": int(photo_id) if photo_id else None,
+        "photo_url": photo_url,
+        "photo_thumb_url": photo_thumb,
+        "photo_source": source,
     }
 
 
@@ -495,6 +773,200 @@ def _sort_score(p: dict[str, Any]) -> float:
     ra, rb = p.get("rating_ayush"), p.get("rating_amrita")
     vals = [v for v in (ra, rb) if v is not None]
     return sum(vals) / len(vals) if vals else -1.0
+
+
+# ---------------------------------------------------------------- photo uploads
+
+try:  # Pillow is a system package on the PC; without it uploads answer 503 instead of storing raw bytes.
+    from PIL import Image, ImageOps  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    Image = None  # type: ignore[assignment]
+    ImageOps = None  # type: ignore[assignment]
+
+_HEIF_READY: bool | None = None
+HEIF_BRANDS = frozenset({b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs", b"mif1", b"msf1"})
+_EXIF_IFD = 0x8769
+_TAG_DATETIME_ORIGINAL = 36867
+_TAG_OFFSET_ORIGINAL = 36881
+_TAG_DATETIME = 306
+
+
+def _heif_ready() -> bool:
+    global _HEIF_READY
+    if _HEIF_READY is None:
+        try:
+            import pillow_heif  # type: ignore[import-not-found]
+
+            pillow_heif.register_heif_opener()
+            _HEIF_READY = True
+        except Exception:
+            _HEIF_READY = False
+    return _HEIF_READY
+
+
+def sniff_image(data: bytes) -> str | None:
+    """Magic-byte check: 'jpeg' | 'png' | 'webp' | 'heic' | None."""
+    if data[:3] == b"\xff\xd8\xff":
+        return "jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    if data[4:8] == b"ftyp" and data[8:12] in HEIF_BRANDS:
+        return "heic"
+    return None
+
+
+def _exif_taken_at(exif: Any) -> int | None:
+    """`DateTimeOriginal` (+ `OffsetTimeOriginal` when present) → epoch seconds."""
+    try:
+        sub = exif.get_ifd(_EXIF_IFD) or {}
+    except Exception:
+        sub = {}
+    raw = sub.get(_TAG_DATETIME_ORIGINAL) or exif.get(_TAG_DATETIME)
+    if isinstance(raw, bytes):
+        raw = raw.decode("ascii", "ignore")
+    if not isinstance(raw, str):
+        return None
+    m = re.match(r"^\s*(\d{4})[:-](\d{2})[:-](\d{2})[ T](\d{2}):(\d{2}):(\d{2})", raw)
+    if not m:
+        return None
+    y, mo, d, hh, mi, ss = (int(g) for g in m.groups())
+    if not (1990 <= y <= 2200 and 1 <= mo <= 12 and 1 <= d <= 31 and hh < 24 and mi < 60 and ss < 61):
+        return None
+    off = sub.get(_TAG_OFFSET_ORIGINAL)
+    if isinstance(off, bytes):
+        off = off.decode("ascii", "ignore")
+    try:
+        import calendar
+
+        mo_off = re.match(r"^([+-])(\d{2}):(\d{2})$", off.strip()) if isinstance(off, str) else None
+        if mo_off:
+            sign = 1 if mo_off.group(1) == "+" else -1
+            delta = sign * (int(mo_off.group(2)) * 3600 + int(mo_off.group(3)) * 60)
+            return int(calendar.timegm((y, mo, d, hh, mi, ss, 0, 0, 0))) - delta
+        return int(time.mktime((y, mo, d, hh, mi, ss, 0, 0, -1)))
+    except (OverflowError, ValueError):
+        return None
+
+
+def _encode_webp(img: Any, max_px: int, quality: int, icc: bytes | None) -> bytes:
+    out = img.copy()
+    if max(out.size) > max_px:
+        out.thumbnail((max_px, max_px), Image.Resampling.LANCZOS)
+    out.info = {}  # never carry EXIF / XMP / comments into the stored file
+    buf = io.BytesIO()
+    params: dict[str, Any] = {"format": "WEBP", "quality": quality, "method": 4}
+    if icc:
+        params["icc_profile"] = icc
+    out.save(buf, **params)
+    return buf.getvalue()
+
+
+def process_photo(data: bytes) -> dict[str, Any]:
+    """Validate + normalise one upload → {full, thumb, width, height, taken_at}. Raises PlacesError."""
+    if Image is None:
+        raise PlacesError(503, "photo uploads need Pillow on the server")
+    if not data:
+        raise PlacesError(400, "photo is empty")
+    if len(data) > MAX_PHOTO_BYTES:
+        raise PlacesError(413, f"each photo must be at most {MAX_PHOTO_BYTES // (1024 * 1024)} MB")
+    kind = sniff_image(data)
+    if kind is None:
+        raise PlacesError(415, "photos must be JPEG, PNG, WebP or HEIC")
+    if kind == "heic" and not _heif_ready():
+        raise PlacesError(415, "HEIC photos aren't supported on this server yet; share it as JPEG")
+    allowed = {"jpeg": {"JPEG", "MPO"}, "png": {"PNG"}, "webp": {"WEBP"}, "heic": {"HEIF", "HEIC"}}[kind]
+    try:
+        img = Image.open(io.BytesIO(data))
+        if img.format not in allowed:
+            raise PlacesError(415, "photo contents don't match its type")
+        w0, h0 = img.size
+        if w0 <= 0 or h0 <= 0 or w0 * h0 > MAX_PHOTO_PIXELS:
+            raise PlacesError(400, "photo dimensions are too large")
+        exif = img.getexif()
+        taken_at = _exif_taken_at(exif)
+        icc = img.info.get("icc_profile")
+        if img.format == "JPEG":
+            img.draft("RGB", (PHOTO_FULL_PX, PHOTO_FULL_PX))  # DCT-scaled decode: far less work for big phone shots
+        img.seek(0)
+        img.load()
+        img = ImageOps.exif_transpose(img)
+        has_alpha = img.mode in ("RGBA", "LA", "PA") or (img.mode == "P" and "transparency" in img.info)
+        img = img.convert("RGBA" if has_alpha else "RGB")
+        full = _encode_webp(img, PHOTO_FULL_PX, 82, icc)
+        thumb = _encode_webp(img, PHOTO_THUMB_PX, 76, icc)
+        with Image.open(io.BytesIO(full)) as check:
+            width, height = check.size
+    except PlacesError:
+        raise
+    except Exception as e:  # truncated / corrupt / decompression bomb
+        raise PlacesError(400, f"couldn't read that photo ({type(e).__name__})") from None
+    return {"full": full, "thumb": thumb, "width": width, "height": height, "taken_at": taken_at}
+
+
+class UploadPart:
+    __slots__ = ("name", "filename", "content_type", "data")
+
+    def __init__(self, name: str, filename: str | None, content_type: str, data: bytes) -> None:
+        self.name = name
+        self.filename = filename
+        self.content_type = content_type
+        self.data = data
+
+    def text(self) -> str:
+        return self.data.decode("utf-8", "replace")
+
+
+_BOUNDARY_RE = re.compile(r'boundary=(?:"([^"]{1,200})"|([^\s;,]{1,200}))', re.IGNORECASE)
+_DISP_PARAM_RE = re.compile(r';\s*([a-zA-Z*]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;\s]*))')
+MAX_MULTIPART_PARTS = 40
+
+
+def parse_multipart(content_type: str, body: bytes) -> list[UploadPart]:
+    """Minimal RFC 7578 `multipart/form-data` parser (the stdlib `cgi` module is gone in 3.13+)."""
+    ctype = (content_type or "").split(";", 1)[0].strip().lower()
+    if ctype != "multipart/form-data":
+        raise PlacesError(415, "send photos as multipart/form-data")
+    m = _BOUNDARY_RE.search(content_type or "")
+    if not m:
+        raise PlacesError(400, "multipart boundary is missing")
+    # A delimiter is CRLF + "--" + boundary; prefixing CRLF lets the very first one match too.
+    delim = b"\r\n--" + (m.group(1) or m.group(2)).encode("latin-1")
+    chunks = (b"\r\n" + body).split(delim)
+    if len(chunks) < 3 or not chunks[-1].startswith(b"--"):
+        raise PlacesError(400, "malformed multipart body")
+    if len(chunks) - 2 > MAX_MULTIPART_PARTS:
+        raise PlacesError(400, "too many form fields")
+    parts: list[UploadPart] = []
+    for chunk in chunks[1:-1]:
+        line_end = chunk.find(b"\r\n")  # rest of the delimiter line (optional transport padding)
+        if line_end < 0 or chunk[:line_end].strip(b" \t"):
+            raise PlacesError(400, "malformed multipart body")
+        head, sep, data = chunk[line_end + 2:].partition(b"\r\n\r\n")
+        if not sep:
+            raise PlacesError(400, "malformed multipart part")
+        headers: dict[str, str] = {}
+        for line in head.decode("utf-8", "replace").split("\r\n"):
+            k, _, v = line.partition(":")
+            headers[k.strip().lower()] = v.strip()
+        disp = headers.get("content-disposition", "")
+        if not disp.lower().startswith("form-data"):
+            continue
+        params = {}
+        for pm in _DISP_PARAM_RE.finditer(disp):
+            params[pm.group(1).lower()] = pm.group(2) if pm.group(2) is not None else pm.group(3)
+        name = params.get("name") or ""
+        filename = params.get("filename")
+        if params.get("filename*"):
+            raw = params["filename*"]
+            filename = urllib.parse.unquote(raw.split("''", 1)[-1])
+        parts.append(UploadPart(name, filename, headers.get("content-type", ""), data))
+    return parts
+
+
+def _safe_photo_name(name: str) -> bool:
+    return bool(re.fullmatch(r"\d{1,19}-[0-9a-f]{16}(?:-t)?\.webp", name or ""))
 
 
 # ---------------------------------------------------------------- SSRF-safe fetching
@@ -943,6 +1415,8 @@ _RATE_RE = re.compile(r"/api/places/(\d{1,19})/rate")
 _ITEMS_RE = re.compile(r"/api/places/(\d{1,19})/items")
 _ITEM_RE = re.compile(r"/api/places/(\d{1,19})/items/(\d{1,19})")
 _THUMB_RE = re.compile(r"/api/places/(\d{1,19})/thumbnail")
+_PHOTOS_RE = re.compile(r"/api/places/(\d{1,19})/photos")
+_PHOTO_RE = re.compile(r"/api/places/(\d{1,19})/photos/(\d{1,19})")
 _SPA_RE = re.compile(r"/(?:pc/)?places(?:/\d{1,19})?/?")
 
 
@@ -953,6 +1427,17 @@ def is_spa_path(raw_path: str) -> bool:
 
 def match_thumbnail_path(path: str) -> int | None:
     m = _THUMB_RE.fullmatch(path or "")
+    return int(m.group(1)) if m else None
+
+
+def match_photo_path(path: str) -> tuple[int, int] | None:
+    """`/api/places/<id>/photos/<photo_id>` → (place_id, photo_id)."""
+    m = _PHOTO_RE.fullmatch(path or "")
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def match_photos_upload_path(path: str) -> int | None:
+    m = _PHOTOS_RE.fullmatch(path or "")
     return int(m.group(1)) if m else None
 
 
@@ -1035,6 +1520,28 @@ class PlacesService:
                 if m == "POST":
                     return self.resolve_url(b)
                 return 405, {"error": "method not allowed"}
+            if path == "/api/places/order-again":
+                if m in ("GET", "HEAD"):
+                    return self.order_again()
+                return 405, {"error": "method not allowed"}
+            mt = _PHOTO_RE.fullmatch(path)
+            if mt:
+                pid, phid = _int_id(mt.group(1)), _int_id(mt.group(2))
+                if m == "PATCH":
+                    return self.update_photo(pid, phid, b)
+                if m == "DELETE":
+                    return self.delete_photo(pid, phid)
+                if m in ("GET", "HEAD"):
+                    return 406, {"error": "photo bytes are served by the HTTP layer"}
+                return 405, {"error": "method not allowed"}
+            mt = _PHOTOS_RE.fullmatch(path)
+            if mt:
+                if m == "POST":
+                    # JSON never carries photos; the HTTP layer hands multipart bodies to upload_photos().
+                    return 415, {"error": "send photos as multipart/form-data"}
+                if m in ("GET", "HEAD"):
+                    return self.list_photos(_int_id(mt.group(1)))
+                return 405, {"error": "method not allowed"}
             mt = _ITEM_RE.fullmatch(path)
             if mt:
                 pid, iid = _int_id(mt.group(1)), _int_id(mt.group(2))
@@ -1111,6 +1618,7 @@ class PlacesService:
                 hay = " ".join(
                     [p["name"], p.get("area") or "", p.get("city") or "", p.get("notes") or "",
                      p["category_label"]] + [i["name"] for i in p["items"]]
+                    + [ph["caption"] or "" for ph in p["photos"]]
                 ).lower()
                 if query not in hay:
                     return False
@@ -1125,6 +1633,7 @@ class PlacesService:
             places.sort(key=lambda p: (p.get("visited_at") or "", p["updated_at"], p["id"]), reverse=True)
         else:
             places.sort(key=lambda p: (p["created_at"], p["id"]), reverse=True)
+        places.sort(key=lambda p: not p["pinned"])  # stable: pinned places float to the top of any sort
 
         by_status = [p for p in everything if match(p, skip="status")]
         by_person = [p for p in everything if match(p, skip="added_by")]
@@ -1152,6 +1661,8 @@ class PlacesService:
                 "ayush": sum(1 for p in by_person if p["added_by"] == "ayush"),
                 "amrita": sum(1 for p in by_person if p["added_by"] == "amrita"),
                 "total": len(everything),
+                "pinned": sum(1 for p in everything if p["pinned"]),
+                "photos": sum(p["photo_count"] for p in everything),
             },
         }
         return 200, {"places": places, "meta": meta}
@@ -1190,6 +1701,8 @@ class PlacesService:
             f["lat"] = _clean_coord(b.get("lat"), "lat", 90)
         if "lng" in b:
             f["lng"] = _clean_coord(b.get("lng"), "lng", 180)
+        if "pinned" in b:
+            f["pinned"] = 1 if _clean_bool(b.get("pinned"), "pinned") else 0
         if "added_by" in b or creating:
             who = self._person(b.get("added_by"), actor, is_admin, "added_by")
             if current is not None and who != current.get("added_by") and not is_admin:
@@ -1279,6 +1792,8 @@ class PlacesService:
         if row is None:
             raise PlacesError(404, "place not found")
         self._remove_thumb(row.get("thumb_file"))
+        for ph in row.get("photos") or []:
+            self._remove_photo_files(ph)
         return 200, {"ok": True, "deleted": place_id}
 
     def rate(self, place_id: int, b: dict[str, Any]):
@@ -1316,6 +1831,172 @@ class PlacesService:
             raise PlacesError(404, "item not found")
         place = self.store.get(place_id)
         return 200, {"ok": True, "deleted": item_id, "place": present_place(place) if place else None}
+
+    # ------------------------------------------------------------ photos
+
+    def _photo_path(self, name: str | None) -> str | None:
+        if not name or not _safe_photo_name(str(name)):
+            return None
+        root = os.path.realpath(self.store.photos_dir)
+        path = os.path.realpath(os.path.join(root, str(name)))
+        if os.path.dirname(path) != root:
+            return None
+        return path
+
+    def _remove_photo_files(self, row: dict[str, Any]) -> None:
+        for key in ("filename", "thumb_filename"):
+            path = self._photo_path(row.get(key))
+            if path:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
+    def _write_private(self, name: str, data: bytes) -> None:
+        root = self.store.photos_dir
+        os.makedirs(root, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(root, 0o700)
+        except OSError:
+            pass
+        path = os.path.join(root, name)
+        tmp = path + ".tmp"
+        try:
+            fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def _clean_item_ref(self, place_id: int, raw: Any) -> int | None:
+        if raw is None or raw == "" or raw == "null":
+            return None
+        if isinstance(raw, bool):
+            raise PlacesError(400, "item_id must be an item id or null")
+        try:
+            iid = int(str(raw).strip())
+        except (TypeError, ValueError):
+            raise PlacesError(400, "item_id must be an item id or null") from None
+        if iid <= 0 or not self.store.item_belongs(place_id, iid):
+            raise PlacesError(400, "item_id must be a dish logged at this place")
+        return iid
+
+    def list_photos(self, place_id: int):
+        row = self.store.get(place_id)
+        if row is None:
+            raise PlacesError(404, "place not found")
+        return 200, {"photos": present_place(row)["photos"]}
+
+    def upload_photos(self, place_id: int, parts: list[UploadPart]):
+        """POST /api/places/<id>/photos (multipart): 1..10 `file` parts, optional `caption` / `item_id`."""
+        actor, _ = self._actor()
+        if self.store.get(place_id) is None:
+            raise PlacesError(404, "place not found")
+        files = [pt for pt in parts if pt.filename is not None or pt.name in ("file", "files", "file[]", "photo", "photos")]
+        files = [pt for pt in files if pt.data or pt.filename]
+        fields = {pt.name: pt.text() for pt in parts if pt not in files}
+        if not files:
+            raise PlacesError(400, "attach at least one photo as a `file` part")
+        if len(files) > MAX_PHOTOS_PER_UPLOAD:
+            raise PlacesError(400, f"at most {MAX_PHOTOS_PER_UPLOAD} photos per upload")
+        caption = _clean_str(fields.get("caption"), "caption", MAX_CAPTION, multiline=True)
+        item_id = self._clean_item_ref(place_id, fields.get("item_id"))
+        processed = []
+        for i, pt in enumerate(files):
+            try:
+                processed.append(process_photo(pt.data))
+            except PlacesError as e:
+                label = pt.filename or f"photo {i + 1}"
+                raise PlacesError(e.status, f"{label}: {e.message}") from None
+        written: list[dict[str, Any]] = []
+        try:
+            for ph in processed:
+                stem = f"{place_id}-{secrets.token_hex(8)}"
+                full_name, thumb_name = f"{stem}.webp", f"{stem}-t.webp"
+                self._write_private(full_name, ph["full"])
+                written.append({"filename": full_name})
+                self._write_private(thumb_name, ph["thumb"])
+                written[-1]["thumb_filename"] = thumb_name
+                written[-1].update({
+                    "uploaded_by": actor, "caption": caption, "item_id": item_id,
+                    "width": ph["width"], "height": ph["height"], "taken_at": ph["taken_at"],
+                })
+            rows = self.store.add_photos(place_id, written)
+        except BaseException as e:
+            for w in written:
+                self._remove_photo_files(w)
+            if isinstance(e, OSError):
+                raise PlacesError(500, "couldn't store the photo") from None
+            raise
+        if rows is None:
+            for w in written:
+                self._remove_photo_files(w)
+            raise PlacesError(404, "place not found")
+        place = present_place(self.store.get(place_id) or {"id": place_id, "name": "", "status": "want_to_go"})
+        by_id = {ph["id"]: ph for ph in place["photos"]}
+        photos = [by_id.get(int(r["id"])) or present_photo(r) for r in rows]
+        return 201, {"ok": True, "photos": photos, "place": place}
+
+    def update_photo(self, place_id: int, photo_id: int, b: dict[str, Any]):
+        self._actor()
+        f: dict[str, Any] = {}
+        if "caption" in b:
+            f["caption"] = _clean_str(b.get("caption"), "caption", MAX_CAPTION, multiline=True)
+        if "item_id" in b:
+            f["item_id"] = self._clean_item_ref(place_id, b.get("item_id"))
+        if "is_cover" in b:
+            f["is_cover"] = _clean_bool(b.get("is_cover"), "is_cover")
+        if "position" in b:
+            pos = b.get("position")
+            if isinstance(pos, bool) or not isinstance(pos, (int, float)) or not float(pos).is_integer() or not 0 <= int(pos) <= 100_000:
+                raise PlacesError(400, "position must be a whole number 0-100000")
+            f["position"] = int(pos)
+        row = self.store.update_photo(place_id, photo_id, f)
+        if row is None:
+            raise PlacesError(404, "photo not found")
+        place = present_place(self.store.get(place_id) or {})
+        photo = next((ph for ph in place["photos"] if ph["id"] == photo_id), present_photo(row))
+        return 200, {"ok": True, "photo": photo, "place": place}
+
+    def delete_photo(self, place_id: int, photo_id: int):
+        self._actor()
+        row = self.store.delete_photo(place_id, photo_id)
+        if row is None:
+            raise PlacesError(404, "photo not found")
+        self._remove_photo_files(row)
+        place = self.store.get(place_id)
+        return 200, {"ok": True, "deleted": photo_id, "place": present_place(place) if place else None}
+
+    def photo_file(self, place_id: int, photo_id: int, thumb: bool = False) -> tuple[int, Any]:
+        """(200, (bytes, "image/webp", etag)) or (status, {error})."""
+        try:
+            self._actor()
+        except PlacesError as e:
+            return e.status, {"error": e.message}
+        row = self.store.get_photo(place_id, photo_id)
+        if row is None:
+            return 404, {"error": "photo not found"}
+        name = row.get("thumb_filename" if thumb else "filename")
+        path = self._photo_path(name)
+        if not path or not os.path.isfile(path):
+            return 404, {"error": "photo file is missing"}
+        try:
+            with open(path, "rb") as fh:
+                data = fh.read(MAX_PHOTO_BYTES + 1)
+        except OSError:
+            return 404, {"error": "photo file is missing"}
+        etag = '"' + os.path.splitext(str(name))[0].split("-", 1)[-1] + '"'  # files are immutable per name
+        return 200, (data[:MAX_PHOTO_BYTES], "image/webp", etag)
+
+    def order_again(self):
+        self._actor()
+        items = [present_loved(r) for r in self.store.loved_items()]
+        return 200, {"items": items, "count": len(items)}
 
     # ------------------------------------------------------------ thumbnails
 
@@ -1642,4 +2323,6 @@ __all__ = [
     "PEOPLE", "STATUSES", "CATEGORIES", "VERDICTS", "SORTS", "PlacesStore", "PlacesService", "PlacesError",
     "SafeFetcher", "FetchResult", "extract_url", "classify_url", "parse_maps_url", "clean_instagram_url",
     "guess_area_city", "guess_category", "is_spa_path", "match_thumbnail_path", "default_db_path",
+    "default_photos_dir", "match_photo_path", "match_photos_upload_path", "parse_multipart", "process_photo",
+    "MAX_UPLOAD_BODY",
 ]

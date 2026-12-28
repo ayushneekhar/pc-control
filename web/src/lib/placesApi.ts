@@ -1,14 +1,69 @@
-import { apiFetchJson } from './api';
+import { ApiError, apiFetchJson, authHeaders } from './api';
+import { MAX_PHOTO_BYTES, planUploadBatches } from './placesBoard';
 import type {
   ItemVerdict,
+  OrderAgainResponse,
+  PhotoPatch,
   Place,
   PlaceInput,
   PlaceItem,
+  PlacePhoto,
   PlacesListResponse,
   ResolveUrlResponse,
 } from '../types/places';
 
 type PlaceRes = { ok: boolean; place: Place };
+type PhotoRes = { ok: boolean; photo: PlacePhoto; place: Place };
+type UploadRes = { ok: boolean; photos: PlacePhoto[]; place: Place };
+
+/** One multipart request with upload progress (fetch can't report upload progress). */
+function postPhotos(
+  placeId: number,
+  files: File[],
+  fields: { caption?: string; item_id?: number | null },
+  onProgress: (loaded: number) => void,
+  signal?: AbortSignal,
+): Promise<UploadRes> {
+  return new Promise((resolve, reject) => {
+    const form = new FormData();
+    for (const f of files) form.append('file', f, f.name || 'photo.jpg');
+    if (fields.caption) form.append('caption', fields.caption);
+    if (fields.item_id != null) form.append('item_id', String(fields.item_id));
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `/pc/api/places/${placeId}/photos`);
+    xhr.withCredentials = true;
+    xhr.timeout = 180_000;
+    for (const [k, v] of Object.entries(authHeaders())) xhr.setRequestHeader(k, v);
+    xhr.upload.onprogress = (e) => onProgress(e.loaded);
+    const fail = (msg: string, status = 0) => reject(new ApiError(msg, status));
+    xhr.onload = () => {
+      let body: Record<string, unknown> | null = null;
+      try {
+        body = xhr.responseText ? (JSON.parse(xhr.responseText) as Record<string, unknown>) : null;
+      } catch {
+        body = null;
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && body) {
+        resolve(body as unknown as UploadRes);
+        return;
+      }
+      const err = body && typeof body.error === 'string' ? body.error : '';
+      if (xhr.status === 413) fail(err || 'That upload is too big. Try fewer photos at once.', 413);
+      else fail(err || `Upload failed (HTTP ${xhr.status})`, xhr.status);
+    };
+    xhr.onerror = () => fail('Network error while uploading');
+    xhr.ontimeout = () => fail('Upload timed out');
+    xhr.onabort = () => fail('Upload cancelled');
+    if (signal) {
+      if (signal.aborted) {
+        fail('Upload cancelled');
+        return;
+      }
+      signal.addEventListener('abort', () => xhr.abort(), { once: true });
+    }
+    xhr.send(form);
+  });
+}
 type ItemRes = { ok: boolean; item: PlaceItem; place: Place };
 
 export const placesApi = {
@@ -38,6 +93,56 @@ export const placesApi = {
 
   removeItem: (id: number, itemId: number) =>
     apiFetchJson<{ ok: boolean; place: Place }>(`/pc/api/places/${id}/items/${itemId}`, { method: 'DELETE' }),
+
+  setPinned: (id: number, pinned: boolean) =>
+    apiFetchJson<PlaceRes>(`/pc/api/places/${id}`, { method: 'PATCH', body: { pinned } }),
+
+  /**
+   * Uploads in requests of <= 10 files / 40 MB (Cloudflare caps bodies at 100 MB). Files over 15 MB are skipped
+   * and reported in `skipped`. Resolves with the place after the last batch.
+   */
+  uploadPhotos: async (
+    placeId: number,
+    files: File[],
+    opts: {
+      caption?: string;
+      item_id?: number | null;
+      onProgress?: (fraction: number) => void;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<{ place: Place | null; photos: PlacePhoto[]; skipped: string[] }> => {
+    const ok = files.filter((f) => f.size > 0 && f.size <= MAX_PHOTO_BYTES);
+    const skipped = files.filter((f) => !ok.includes(f)).map((f) => f.name || 'photo');
+    const total = ok.reduce((n, f) => n + f.size, 0) || 1;
+    let done = 0;
+    let place: Place | null = null;
+    const photos: PlacePhoto[] = [];
+    for (const batch of planUploadBatches(ok)) {
+      const size = batch.reduce((n, f) => n + f.size, 0);
+      const res = await postPhotos(
+        placeId,
+        batch,
+        { caption: opts.caption, item_id: opts.item_id },
+        (loaded) => opts.onProgress?.(Math.min(0.99, (done + Math.min(loaded, size)) / total)),
+        opts.signal,
+      );
+      done += size;
+      place = res.place;
+      photos.push(...res.photos);
+      opts.onProgress?.(Math.min(1, done / total));
+    }
+    return { place, photos, skipped };
+  },
+
+  updatePhoto: (placeId: number, photoId: number, body: PhotoPatch) =>
+    apiFetchJson<PhotoRes>(`/pc/api/places/${placeId}/photos/${photoId}`, { method: 'PATCH', body }),
+
+  removePhoto: (placeId: number, photoId: number) =>
+    apiFetchJson<{ ok: boolean; deleted: number; place: Place }>(`/pc/api/places/${placeId}/photos/${photoId}`, {
+      method: 'DELETE',
+    }),
+
+  orderAgain: (signal?: AbortSignal) => apiFetchJson<OrderAgainResponse>('/pc/api/places/order-again', { signal }),
 
   resolveUrl: (text: string, signal?: AbortSignal) =>
     apiFetchJson<ResolveUrlResponse>('/pc/api/places/resolve-url', {

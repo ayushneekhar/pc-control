@@ -1,721 +1,2291 @@
-/* Shared Places Logbook. Tokens from theme.css; amber (--warn) is reserved for stars here. */
+/* "Table for Two": a warm paper scrapbook. Everything is scoped under .places-board-root so the rest of
+   PC Control keeps its dark ops theme. The only rule outside the root lets the board fill the main area. */
 
-.places-page {
-  --ayush: #A9C7A1;
-  --ayush-soft: rgba(169, 199, 161, 0.13);
-  --amrita: #E7A4AC;
-  --amrita-soft: rgba(231, 164, 172, 0.13);
-  --star: var(--warn);
-  max-width: 1180px;
+.main-area.main-area-places {
+  padding: 0;
+  max-width: none;
+  overflow-x: clip;
 }
 
-.places-page .truncate,
-.places-drawer .truncate {
+.places-board-root {
+  --paper: #F5EEDC;
+  --kraft: #E8DAC3;
+  --kraft-deep: #D8C4A2;
+  --ink: #2A2420;
+  --sepia: #6E5E52;
+  --tomato: #D84B35;
+  --ayush: #3F6A4A;
+  --amrita: #C45B3E;
+  --mustard: #D99B26;
+  --card: #FFFBF2;
+  --white: #FFFEFA;
+  --line: rgba(42, 36, 32, 0.16);
+  --line-strong: rgba(42, 36, 32, 0.3);
+  --shadow-card: 0 1px 1px rgba(42, 36, 32, 0.08), 0 14px 26px -14px rgba(42, 36, 32, 0.42);
+
+  --tft-serif: 'Fraunces', 'Iowan Old Style', Georgia, 'Times New Roman', serif;
+  --tft-sans: 'DM Sans', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --tft-mono: 'Courier Prime', 'Courier New', Courier, ui-monospace, monospace;
+  --tft-hand-ayush: 'Caveat', 'Segoe Print', 'Bradley Hand', 'Comic Sans MS', cursive;
+  --tft-hand-amrita: 'Gochi Hand', 'Chalkboard SE', 'Comic Sans MS', 'Segoe Print', cursive;
+  --grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 .40 0 0 0 0 .31 0 0 0 0 .22 0 0 0 .16 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  --stamp-grunge: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='g'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.75' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 -2 2.05'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23g)'/%3E%3C/svg%3E");
+
+  position: relative;
+  min-height: 100vh;
+  color: var(--ink);
+  font-family: var(--tft-sans);
+  font-size: 15px;
+  line-height: 1.45;
+  font-variant-numeric: normal;
+  color-scheme: light;
+  background-color: var(--paper);
+  /* Static tiled grain (rasterised once by the browser) plus a warm vignette; no live filters. */
+  background-image:
+    var(--grain),
+    radial-gradient(1200px 600px at 12% -10%, rgba(255, 255, 255, 0.55), transparent 60%),
+    radial-gradient(900px 700px at 110% 110%, rgba(216, 196, 162, 0.45), transparent 60%);
+}
+
+.places-board-root *,
+.places-board-root *::before,
+.places-board-root *::after {
+  box-sizing: border-box;
+}
+
+.places-board-root :focus-visible {
+  outline: 2px solid var(--mustard);
+  outline-offset: 2px;
+}
+
+.places-board-root button:disabled {
+  opacity: 0.5;
+}
+
+.places-board-root .truncate {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
 }
 
-/* ---------------------------------------------------------------- attribution */
+.places-board-root .tft-grow { flex: 1; }
 
-.person-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 22px;
-  padding: 0 9px 0 8px;
-  border-radius: var(--radius-pill);
-  font-size: 11.5px;
-  font-weight: 500;
-  white-space: nowrap;
-  flex-shrink: 0;
+.places-board-root .tft-defs {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
 }
 
-.person-badge-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: currentColor;
-  flex-shrink: 0;
+.places-board-root .tft-board {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 30px clamp(16px, 3.2vw, 44px) 96px;
 }
 
-.person-ayush { background: var(--ayush-soft); color: var(--ayush); }
-.person-amrita { background: var(--amrita-soft); color: var(--amrita); }
-.person-text-ayush { color: var(--ayush); }
-.person-text-amrita { color: var(--amrita); }
+/* ---------------------------------------------------------------- ink */
 
-.person-chip { display: inline-flex; align-items: center; gap: 7px; }
-.person-chip-ayush .person-badge-dot { background: var(--ayush); }
-.person-chip-amrita .person-badge-dot { background: var(--amrita); }
-.person-chip-ayush.active { background: var(--ayush-soft); border-color: var(--ayush); color: var(--ayush); }
-.person-chip-amrita.active { background: var(--amrita-soft); border-color: var(--amrita); color: var(--amrita); }
-
-.chip-count {
-  margin-left: 6px;
-  font-size: 11.5px;
-  color: var(--text-faint);
-  font-variant-numeric: tabular-nums;
+.places-board-root .tft-ink-ayush {
+  font-family: var(--tft-hand-ayush);
+  color: var(--ayush);
+  font-size: 1.22em;
+  line-height: 1.1;
+  font-weight: 600;
 }
 
-.chip.active .chip-count { color: inherit; opacity: 0.75; }
-
-.chip-sm {
-  height: 30px;
-  padding: 0 11px;
-  font-size: 12.5px;
+.places-board-root .tft-ink-amrita {
+  font-family: var(--tft-hand-amrita);
+  color: var(--amrita);
+  font-size: 1.04em;
+  line-height: 1.15;
 }
 
-/* ---------------------------------------------------------------- stars */
+.places-board-root .tft-color-ayush { color: var(--ayush); }
+.places-board-root .tft-color-amrita { color: var(--amrita); }
+.places-board-root .tft-bg-ayush { background: var(--ayush); }
+.places-board-root .tft-bg-amrita { background: var(--amrita); }
 
-.star-row {
-  display: inline-flex;
-  align-items: center;
-  gap: 0;
-  flex-shrink: 0;
-}
+/* ---------------------------------------------------------------- masthead */
 
-.star-row-static { gap: 2px; }
-
-.star-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 30px;
-  height: 32px;
-  margin: 0 -2px;
-  border-radius: 8px;
-  touch-action: manipulation;
-}
-
-.star-btn:first-child { margin-left: -6px; }
-.star-btn:hover { background: transparent; }
-.star { color: #3A3A3A; transition: color 0.1s ease, transform 0.1s ease; }
-.star.on { color: var(--star); }
-.star-btn:active .star { transform: scale(0.86); }
-
-/* ---------------------------------------------------------------- quick add */
-
-.places-quick {
-  padding: 6px;
+.places-board-root .tft-masthead {
   margin-bottom: 22px;
 }
 
-.places-quick-bar {
+.places-board-root .tft-masthead-names {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 23px;
+  transform: rotate(-1.5deg);
+  transform-origin: left bottom;
+  margin: 0 0 -4px 4px;
+}
+
+.places-board-root .tft-amp {
+  font-family: var(--tft-serif);
+  font-style: italic;
+  color: var(--sepia);
+  font-size: 20px;
+}
+
+.places-board-root .tft-title {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  margin: 0;
+  font-family: var(--tft-serif);
+  font-weight: 800;
+  font-size: clamp(40px, 6.4vw, 72px);
+  line-height: 0.98;
+  letter-spacing: -0.025em;
+  font-variation-settings: 'opsz' 144, 'SOFT' 50;
+  color: var(--ink);
+}
+
+.places-board-root .tft-cups {
+  flex-shrink: 0;
+  margin-bottom: 4px;
+}
+
+.places-board-root .tft-masthead-sub {
+  margin: 8px 0 0 2px;
+  font-family: var(--tft-mono);
+  font-size: 13px;
+  letter-spacing: 0.06em;
+  color: var(--sepia);
+  text-transform: lowercase;
+}
+
+/* ---------------------------------------------------------------- capture */
+
+.places-board-root .tft-capture {
+  margin-bottom: 26px;
+}
+
+.places-board-root .tft-capture-bar {
   display: flex;
   align-items: center;
-  gap: 8px;
-  min-height: 48px;
-  padding: 0 4px 0 12px;
+  gap: 10px;
+  min-height: 56px;
+  padding: 8px 10px 8px 18px;
+  border-radius: 14px;
+  background-color: var(--kraft);
+  background-image: var(--grain), linear-gradient(180deg, rgba(255, 255, 255, 0.35), rgba(255, 255, 255, 0));
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.6),
+    inset 0 0 0 1px rgba(110, 94, 82, 0.18),
+    0 2px 0 rgba(42, 36, 32, 0.07),
+    0 12px 22px -16px rgba(42, 36, 32, 0.5);
+  position: relative;
 }
 
-.places-quick-icon { color: var(--text-faint); flex-shrink: 0; }
+/* Stitched seam along the strip. */
+.places-board-root .tft-capture-bar::after {
+  content: '';
+  position: absolute;
+  inset: 5px;
+  border: 1.5px dashed rgba(110, 94, 82, 0.28);
+  border-radius: 10px;
+  pointer-events: none;
+}
 
-.places-quick-input {
+.places-board-root .tft-capture-bar:focus-within {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.6),
+    inset 0 0 0 1.5px rgba(42, 36, 32, 0.45),
+    0 12px 22px -14px rgba(42, 36, 32, 0.55);
+}
+
+.places-board-root .tft-capture-icon { color: var(--sepia); flex-shrink: 0; }
+
+.places-board-root .tft-capture-input {
   flex: 1;
   min-width: 0;
-  height: 44px;
-  background: transparent;
   border: none;
-  color: var(--text);
-  font-size: 15px;
+  background: transparent;
+  font: 500 16px/1.3 var(--tft-sans);
+  color: var(--ink);
+  padding: 8px 0;
+  position: relative;
+  z-index: 1;
 }
 
-.places-quick-input:focus { outline: none; }
-.places-quick-input::placeholder { color: var(--text-faint); }
-.places-quick:focus-within { box-shadow: inset 0 0 0 1px var(--hairline); }
+.places-board-root .tft-capture-input:focus { outline: none; }
+.places-board-root .tft-capture-input::placeholder { color: rgba(110, 94, 82, 0.85); }
+.places-board-root .tft-capture-bar > button { position: relative; z-index: 1; }
 
-.places-quick-spinner { margin-right: 10px; }
+.places-board-root .tft-capture-hint {
+  margin: 6px 0 0 18px;
+  font-size: 15px;
+  opacity: 0.85;
+}
 
-.places-quick-clear {
+.places-board-root .tft-capture-ticket {
+  margin-top: 18px;
+  max-width: 760px;
+}
+
+/* ---------------------------------------------------------------- controls */
+
+.places-board-root .tft-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 15px;
+  border-radius: 999px;
+  border: none;
+  font: 600 14px/1 var(--tft-sans);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.15s, color 0.15s, transform 0.15s;
+}
+
+.places-board-root .tft-btn-ink {
+  background: var(--ink);
+  color: var(--paper);
+}
+
+.places-board-root .tft-btn-ink:hover:not(:disabled) { background: #43382F; }
+
+.places-board-root .tft-btn-quiet {
+  background: rgba(255, 253, 247, 0.55);
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1.5px var(--line);
+}
+
+.places-board-root .tft-btn-quiet:hover:not(:disabled) { box-shadow: inset 0 0 0 1.5px var(--line-strong); }
+.places-board-root .tft-btn-quiet.is-on { background: var(--ink); color: var(--paper); box-shadow: none; }
+.places-board-root .tft-btn-danger { color: var(--tomato); }
+.places-board-root .tft-btn-danger.is-armed { background: var(--tomato); color: #fff; box-shadow: none; }
+
+.places-board-root .tft-btn-stamp {
+  height: 44px;
+  padding: 0 20px;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--tomato);
+  box-shadow: inset 0 0 0 2.5px currentColor;
+  font: 700 15px/1 var(--tft-mono);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  transform: rotate(-2deg);
+}
+
+.places-board-root .tft-btn-stamp:hover:not(:disabled) { background: var(--tomato); color: var(--white); }
+.places-board-root .tft-btn-stamp:active:not(:disabled) { transform: rotate(-2deg) scale(0.96); }
+
+.places-board-root .tft-icon-btn {
+  display: inline-grid;
+  place-items: center;
   width: 36px;
   height: 36px;
+  border-radius: 50%;
+  border: none;
   background: transparent;
-  border-color: transparent;
-  color: var(--text-faint);
-}
-
-.places-quick-error {
-  margin: 4px 12px 10px;
-  font-size: 13px;
-  color: var(--bad);
-}
-
-.places-draft {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  padding: 10px 10px 8px;
-  border-top: 1px solid var(--hairline);
-}
-
-.places-draft-preview {
-  display: flex;
-  gap: 12px;
-  align-items: flex-start;
-}
-
-.places-draft-thumb {
-  width: 64px;
-  height: 84px;
-  border-radius: 10px;
-  object-fit: cover;
-  background: var(--surface-raised);
+  color: var(--sepia);
   flex-shrink: 0;
-}
-
-.places-draft-source {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--text-dim);
-}
-
-.places-draft-caption {
-  margin: 4px 0 0;
-  font-size: 13px;
-  color: var(--text-faint);
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  white-space: pre-line;
-}
-
-.places-draft-warning {
-  margin: 4px 0 0;
-  font-size: 12.5px;
-  color: var(--text-faint);
-}
-
-.places-draft-name {
-  height: 48px;
-  font-size: 17px;
-  font-weight: 500;
-}
-
-.places-draft-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 12px;
-}
-
-.places-cat-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.places-draft-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-}
-
-.places-draft-more {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-}
-
-.places-draft-more > :first-child { grid-column: 1 / -1; }
-.places-draft-more > .places-draft-row { grid-column: 1 / -1; }
-
-.places-draft-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-/* ---------------------------------------------------------------- toolbar + filters */
-
-.places-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin-bottom: 10px;
-}
-
-.places-tab-count {
-  margin-left: 7px;
-  font-size: 12px;
-  color: var(--text-faint);
-  font-variant-numeric: tabular-nums;
-}
-
-.places-tabs .segmented-btn.active .places-tab-count { color: var(--text-dim); }
-
-.places-toolbar-right {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: 1;
-  justify-content: flex-end;
-  min-width: 0;
-}
-
-.places-search { flex: 1; max-width: 320px; min-width: 0; }
-.places-search .input { height: 40px; }
-
-.places-sort {
-  width: auto;
-  height: 40px;
-  padding: 0 10px;
-  font-size: 13px;
-  color: var(--text-dim);
-}
-
-.places-filters { margin-bottom: 18px; align-items: center; }
-
-.places-filter-sep {
-  width: 1px;
-  height: 18px;
-  background: var(--hairline);
-  flex-shrink: 0;
-  margin: 0 2px;
-}
-
-.places-area-select {
-  appearance: none;
-  -webkit-appearance: none;
-  padding-right: 28px;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23707070' stroke-width='1.5'/%3E%3C/svg%3E");
-  background-position: calc(100% - 11px) 50%;
-  background-repeat: no-repeat;
   cursor: pointer;
 }
 
-/* ---------------------------------------------------------------- grid + cards */
+.places-board-root .tft-icon-btn:hover { background: rgba(42, 36, 32, 0.07); color: var(--ink); }
 
-.places-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-  gap: 14px;
-  align-items: start;
+.places-board-root .tft-spinner {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  animation: tft-spin 0.8s linear infinite;
 }
 
-.place-card {
-  background: var(--surface);
-  border-radius: var(--radius-lg);
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-}
+@keyframes tft-spin { to { transform: rotate(360deg); } }
 
-.place-card-skeleton {
-  height: 220px;
-  background: var(--surface);
-  animation: places-pulse 1.4s ease-in-out infinite;
-}
-
-@keyframes places-pulse {
-  50% { opacity: 0.55; }
-}
-
-.place-card-media {
-  display: block;
+.places-board-root .tft-field {
   width: 100%;
-  background: var(--surface-raised);
-}
-
-.place-card-img {
-  display: block;
-  width: 100%;
-  aspect-ratio: 2 / 1;
-  object-fit: cover;
-}
-
-.place-card.is-visited .place-card-img { filter: saturate(0.85); }
-
-.place-card-body {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 14px 16px 14px;
-  flex: 1;
-}
-
-.place-card-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.place-card-title {
-  text-align: left;
-  font-size: 16px;
-  font-weight: 600;
-  letter-spacing: -0.2px;
-  line-height: 1.3;
-  color: var(--text);
   min-width: 0;
-  overflow-wrap: anywhere;
+  border: none;
+  border-bottom: 1.5px dashed var(--line-strong);
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  padding: 7px 2px;
+  border-radius: 0;
 }
 
-.place-card-title:hover { color: #FFFFFF; text-decoration: underline; text-decoration-color: var(--hairline); text-underline-offset: 3px; }
-
-.place-card-meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 0;
-  font-size: 12.5px;
-  color: var(--text-faint);
-  margin-top: -4px;
+.places-board-root .tft-field:focus {
+  outline: none;
+  border-bottom-style: solid;
+  border-bottom-color: var(--ink);
 }
 
-.place-card-meta span + span::before {
-  content: '·';
-  margin: 0 6px;
-}
+.places-board-root .tft-field::placeholder { color: rgba(110, 94, 82, 0.7); }
+.places-board-root textarea.tft-field { resize: vertical; }
 
-.place-card-ratings {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 4px 12px;
-}
-
-.place-partner {
+.places-board-root .tft-seg {
   display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 12.5px;
-  color: var(--text-dim);
-  font-variant-numeric: tabular-nums;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--kraft);
+  box-shadow: inset 0 1px 2px rgba(42, 36, 32, 0.12);
 }
 
-.place-avg {
-  font-size: 12px;
-  color: var(--text-faint);
-  font-variant-numeric: tabular-nums;
+.places-board-root .tft-seg button {
+  height: 32px;
+  padding: 0 14px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--sepia);
+  font: 600 13.5px/1 var(--tft-sans);
+  cursor: pointer;
 }
 
-.place-card-items {
+.places-board-root .tft-seg button.is-on {
+  background: var(--white);
+  color: var(--ink);
+  box-shadow: 0 1px 2px rgba(42, 36, 32, 0.18);
+}
+
+.places-board-root .tft-chips {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
 }
 
-.item-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  max-width: 100%;
-  height: 24px;
-  padding: 0 9px;
-  border-radius: var(--radius-pill);
-  background: var(--surface-raised);
-  color: var(--text-dim);
-  font-size: 12px;
-  font-weight: 500;
+.places-board-root .tft-chip {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: var(--sepia);
+  box-shadow: inset 0 0 0 1.5px var(--line);
+  font: 500 13px/1 var(--tft-sans);
+  cursor: pointer;
 }
 
-.item-chip.verdict-loved { color: var(--text); }
-.item-chip.verdict-loved svg { color: var(--amrita); }
-.item-chip.verdict-skip { color: var(--text-faint); text-decoration: line-through; text-decoration-color: rgba(255, 255, 255, 0.2); }
-.item-chip-more { color: var(--text-faint); }
+.places-board-root .tft-chip.is-on {
+  background: var(--ink);
+  color: var(--paper);
+  box-shadow: none;
+}
 
-.place-card-notes {
-  margin: 0;
-  font-size: 13px;
-  color: var(--text-faint);
+.places-board-root .tft-label {
+  margin: 0 0 6px;
+  font: 700 11px/1.2 var(--tft-mono);
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--sepia);
+}
+
+.places-board-root .tft-error {
+  margin-top: 8px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: rgba(216, 75, 53, 0.1);
+  color: #9E2F1D;
+  font-size: 14px;
+}
+
+/* ---------------------------------------------------------------- tabs + toolbar */
+
+.places-board-root .tft-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 0 6px;
+  border-bottom: 2px solid var(--kraft-deep);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.places-board-root .tft-tabs::-webkit-scrollbar { display: none; }
+
+.places-board-root .tft-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 44px;
+  padding: 0 18px;
+  margin-bottom: -2px;
+  border: none;
+  border-radius: 12px 12px 0 0;
+  background: var(--kraft);
+  color: var(--sepia);
+  font: 600 15px/1 var(--tft-sans);
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.5), inset 0 -6px 8px -6px rgba(42, 36, 32, 0.18);
+  transform: translateY(4px);
+  transition: transform 0.15s, background-color 0.15s;
+}
+
+.places-board-root .tft-tab:hover { transform: translateY(2px); }
+
+.places-board-root .tft-tab.is-on {
+  background: var(--paper);
+  background-image: var(--grain);
+  color: var(--ink);
+  transform: none;
+  box-shadow: 0 -2px 0 var(--kraft-deep), 2px 0 0 var(--kraft-deep), -2px 0 0 var(--kraft-deep);
+  z-index: 1;
+}
+
+.places-board-root .tft-tab-order_again { color: var(--tomato); }
+.places-board-root .tft-tab-order_again.is-on { color: var(--tomato); }
+
+.places-board-root .tft-tab-count {
+  min-width: 22px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  display: inline-grid;
+  place-items: center;
+  background: rgba(42, 36, 32, 0.08);
+  font: 700 11.5px/1 var(--tft-mono);
+  color: inherit;
+}
+
+.places-board-root .tft-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 12px;
+  padding: 16px 2px 8px;
+}
+
+.places-board-root .tft-pills {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.places-board-root .tft-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 14px;
+  border: none;
+  border-radius: 999px;
+  background: rgba(255, 253, 247, 0.6);
+  color: var(--sepia);
+  box-shadow: inset 0 0 0 1.5px var(--line);
+  font: 600 13.5px/1 var(--tft-sans);
+  cursor: pointer;
+}
+
+.places-board-root .tft-pill .tft-ink { font-size: 19px; }
+.places-board-root .tft-pill .tft-ink-amrita { font-size: 16.5px; }
+.places-board-root .tft-pill.is-on { background: var(--ink); color: var(--paper); box-shadow: none; }
+.places-board-root .tft-pill-ayush.is-on { background: var(--ayush); }
+.places-board-root .tft-pill-amrita.is-on { background: var(--amrita); }
+.places-board-root .tft-pill.is-on .tft-ink { color: var(--white); }
+
+.places-board-root .tft-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 200px;
+  flex: 0 1 300px;
+  padding: 0 4px;
+  border-bottom: 1.5px solid var(--line-strong);
+  color: var(--sepia);
+}
+
+.places-board-root .tft-search input {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+  border: none;
+  background: transparent;
+  font: 500 14.5px var(--tft-sans);
+  color: var(--ink);
+}
+
+.places-board-root .tft-search input:focus { outline: none; }
+.places-board-root .tft-search:focus-within { border-bottom-color: var(--ink); }
+
+.places-board-root .tft-sort {
+  height: 34px;
+  padding: 0 30px 0 12px;
+  border: none;
+  border-radius: 999px;
+  box-shadow: inset 0 0 0 1.5px var(--line);
+  background: rgba(255, 253, 247, 0.6) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%236E5E52' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat right 12px center;
+  appearance: none;
+  font: 600 13.5px var(--tft-sans);
+  color: var(--ink);
+}
+
+/* ---------------------------------------------------------------- board */
+
+.places-board-root .tft-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 290px), 1fr));
+  gap: 40px 30px;
+  padding: 26px 6px 10px;
+  align-items: start;
+}
+
+.places-board-root .tft-group { margin-top: 18px; }
+
+.places-board-root .tft-group-label {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 10px;
+  margin: 18px 0 0 6px;
+  padding: 4px 16px 2px;
+  background: var(--kraft);
+  background-image: var(--grain);
+  box-shadow: 0 2px 5px -2px rgba(42, 36, 32, 0.3);
+  transform: rotate(-1.4deg);
+  font: 700 28px/1.1 var(--tft-hand-ayush);
+  color: var(--ink);
+  clip-path: polygon(0 6%, 3% 0, 97% 4%, 100% 0, 99% 100%, 2% 96%, 0 100%);
+}
+
+.places-board-root .tft-group-label span {
+  font: 700 12px var(--tft-mono);
+  color: var(--sepia);
+}
+
+.places-board-root .tft-card {
+  position: relative;
+  transform: rotate(var(--tilt, 0deg));
+  transition: transform 0.28s cubic-bezier(0.2, 0.8, 0.3, 1.2);
+}
+
+.places-board-root .tft-card:hover,
+.places-board-root .tft-card:focus-within {
+  transform: rotate(0deg) translateY(-3px);
+  z-index: 2;
+}
+
+.places-board-root .tft-empty {
+  max-width: 520px;
+  margin: 50px auto;
+  padding: 26px 28px;
+  text-align: center;
+  background: var(--white);
+  box-shadow: var(--shadow-card);
+  transform: rotate(-0.8deg);
+  color: var(--sepia);
+}
+
+.places-board-root .tft-empty-title {
+  margin: 0 0 6px;
+  font: 600 24px/1.2 var(--tft-serif);
+  color: var(--ink);
+}
+
+.places-board-root .tft-skeleton {
+  height: 240px;
+  border-radius: 6px;
+  background: linear-gradient(100deg, var(--kraft) 30%, #F1E6D2 50%, var(--kraft) 70%) 0 0 / 300% 100%;
+  animation: tft-shimmer 1.4s ease-in-out infinite;
+}
+
+@keyframes tft-shimmer {
+  from { background-position: 100% 0; }
+  to { background-position: -100% 0; }
+}
+
+/* ---------------------------------------------------------------- reservation tickets */
+
+.places-board-root .tft-ticket-wrap {
+  filter: drop-shadow(0 1px 0 rgba(42, 36, 32, 0.1)) drop-shadow(0 10px 12px rgba(42, 36, 32, 0.18));
+}
+
+.places-board-root .tft-ticket {
+  --stub: 96px;
+  --notch: 10px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--stub);
+  min-height: 176px;
+  border-radius: 10px;
+  background-color: var(--card);
+  background-image:
+    var(--grain),
+    linear-gradient(90deg, transparent calc(100% - var(--stub)), rgba(232, 218, 195, 0.55) calc(100% - var(--stub)));
+  /* Punched notches where the perforation meets the edges. */
+  -webkit-mask:
+    radial-gradient(circle at calc(100% - var(--stub)) 0, #0000 var(--notch), #000 calc(var(--notch) + 0.5px)) top / 100% 51% no-repeat,
+    radial-gradient(circle at calc(100% - var(--stub)) 100%, #0000 var(--notch), #000 calc(var(--notch) + 0.5px)) bottom / 100% 51% no-repeat;
+  mask:
+    radial-gradient(circle at calc(100% - var(--stub)) 0, #0000 var(--notch), #000 calc(var(--notch) + 0.5px)) top / 100% 51% no-repeat,
+    radial-gradient(circle at calc(100% - var(--stub)) 100%, #0000 var(--notch), #000 calc(var(--notch) + 0.5px)) bottom / 100% 51% no-repeat;
+}
+
+.places-board-root .tft-ticket-main {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding: 18px 16px 14px 20px;
+  border-left: 5px solid var(--who, var(--ink));
+}
+
+.places-board-root [data-who='ayush'] { --who: var(--ayush); }
+.places-board-root [data-who='amrita'] { --who: var(--amrita); }
+
+.places-board-root .tft-ticket-kicker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font: 700 10.5px/1.2 var(--tft-mono);
+  letter-spacing: 0.16em;
+  color: var(--sepia);
+  min-width: 0;
+}
+
+.places-board-root .tft-ticket-title { margin: 2px 0 0; }
+
+.places-board-root .tft-ticket-name {
+  padding: 0;
+  border: none;
+  background: none;
+  text-align: left;
+  font: 600 23px/1.12 var(--tft-serif);
+  letter-spacing: -0.01em;
+  color: var(--ink);
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.places-board-root .tft-ticket-name:hover { text-decoration: underline; text-decoration-color: var(--who); text-underline-offset: 4px; }
+
+.places-board-root .tft-ticket-where {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 13.5px;
+  color: var(--sepia);
+}
+
+.places-board-root .tft-ticket-note {
+  margin: 2px 0 0;
+  font-size: 16px;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
 
-.place-card-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
+.places-board-root .tft-ticket-note .tft-ink { font-size: 1em; }
+.places-board-root .tft-ticket-note .tft-ink-ayush { font-size: 1.2em; }
+
+.places-board-root .tft-saved-by {
   margin-top: auto;
-  padding-top: 4px;
+  padding-top: 6px;
+  font-size: 18px;
+  transform: rotate(-2deg);
+  transform-origin: left;
+  display: inline-block;
 }
 
-.place-card-actions .btn-subtle { color: var(--text-dim); }
+.places-board-root .tft-saved-by.tft-ink-ayush { font-size: 21px; }
 
-.btn-visit {
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-
-.btn-visit:hover:not(:disabled) { background: rgba(61, 220, 151, 0.24); }
-
-.places-empty { text-align: center; padding: 36px 20px; display: flex; flex-direction: column; align-items: center; gap: 10px; }
-.places-empty h2 { margin: 0; font-size: 16px; font-weight: 500; }
-.places-empty p { margin: 0; font-size: 13.5px; max-width: 380px; }
-
-/* ---------------------------------------------------------------- drawer */
-
-.places-drawer-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 120;
-  background: rgba(0, 0, 0, 0.66);
-  display: flex;
-  justify-content: flex-end;
-  animation: places-fade 0.14s ease-out;
-}
-
-@keyframes places-fade { from { opacity: 0; } }
-@keyframes places-slide-in { from { transform: translateX(24px); opacity: 0.4; } }
-@keyframes places-slide-up { from { transform: translateY(32px); opacity: 0.4; } }
-
-.places-drawer {
-  --ayush: #A9C7A1;
-  --ayush-soft: rgba(169, 199, 161, 0.13);
-  --amrita: #E7A4AC;
-  --amrita-soft: rgba(231, 164, 172, 0.13);
-  --star: var(--warn);
-  width: min(500px, 100vw);
-  height: 100%;
-  background: #0A0A0A;
-  border-left: 1px solid var(--hairline);
+.places-board-root .tft-ticket-stub {
+  position: relative;
   display: flex;
   flex-direction: column;
-  outline: none;
-  animation: places-slide-in 0.18s ease-out;
-}
-
-.places-drawer-head {
-  display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 12px 14px 12px 18px;
-  border-bottom: 1px solid var(--border-subtle);
+  gap: 8px;
+  padding: 16px 8px 12px;
 }
 
-.places-drawer-head .btn-icon { background: transparent; border-color: transparent; }
+/* Perforation: a column of punched dots. */
+.places-board-root .tft-ticket-stub::before {
+  content: '';
+  position: absolute;
+  left: -1.5px;
+  top: 14px;
+  bottom: 14px;
+  width: 3px;
+  background: radial-gradient(circle, rgba(42, 36, 32, 0.32) 1.3px, transparent 1.6px) 0 0 / 3px 9px repeat-y;
+}
 
-.places-drawer-scroll {
-  flex: 1;
-  overflow-y: auto;
-  padding: 16px 18px calc(28px + var(--safe-bottom));
+.places-board-root .tft-stub-no {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  overscroll-behavior: contain;
-}
-
-.places-drawer-hero {
-  display: block;
-  width: 100%;
-  max-height: 260px;
-  aspect-ratio: 16 / 10;
-  object-fit: cover;
-  border-radius: var(--radius-md);
-  background: var(--surface-raised);
-}
-
-.places-drawer-name.input {
-  height: auto;
-  padding: 4px 8px;
-  margin: 0 -8px;
-  width: calc(100% + 16px);
-  font-size: 24px;
-  font-weight: 600;
-  letter-spacing: -0.4px;
-  background: transparent;
-  border-color: transparent;
-}
-
-.places-drawer-name.input:hover { border-color: var(--border-subtle); }
-.places-drawer-name.input:focus { border-color: var(--accent); background: var(--surface); }
-
-.places-drawer-byline {
-  display: flex;
   align-items: center;
-  gap: 10px;
-  margin-top: -4px;
+  font: 700 10px/1.1 var(--tft-mono);
+  letter-spacing: 0.12em;
+  color: var(--sepia);
 }
 
-.places-drawer-row {
+.places-board-root .tft-stub-no b {
+  font-size: 19px;
+  letter-spacing: 0.04em;
+  color: var(--ink);
+}
+
+.places-board-root .tft-stub-photo {
+  width: 70px;
+  height: 70px;
+  padding: 3px;
+  border: none;
+  background: var(--white);
+  box-shadow: 0 2px 5px rgba(42, 36, 32, 0.25);
+  transform: rotate(3deg);
+  cursor: pointer;
+}
+
+.places-board-root .tft-stub-photo img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.places-board-root .tft-went-btn {
+  width: 100%;
+  padding: 7px 2px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--tomato);
+  box-shadow: inset 0 0 0 2px currentColor;
+  font: 700 12.5px/1.05 var(--tft-mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  transform: rotate(-4deg);
+  cursor: pointer;
+  transition: background-color 0.15s, color 0.15s;
+}
+
+.places-board-root .tft-went-btn:hover:not(:disabled) { background: var(--tomato); color: var(--white); }
+
+.places-board-root .tft-stub-links {
+  display: flex;
+  gap: 4px;
+}
+
+.places-board-root .tft-stub-links a {
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  color: var(--sepia);
+}
+
+.places-board-root .tft-stub-links a:hover { background: rgba(42, 36, 32, 0.08); color: var(--ink); }
+
+/* Fasteners: pushpin or washi tape, in the colour of whoever saved it. */
+.places-board-root .tft-fastener {
+  position: absolute;
+  top: -15px;
+  left: calc(50% - 60px);
+  z-index: 3;
+  filter: drop-shadow(0 2px 1px rgba(42, 36, 32, 0.25));
+}
+
+.places-board-root .tft-washi {
+  position: absolute;
+  top: -11px;
+  left: calc(50% - 98px);
+  z-index: 3;
+  width: 92px;
+  height: 24px;
+  transform: rotate(var(--washi-tilt, -4deg));
+  opacity: 0.86;
+  clip-path: polygon(0 12%, 4% 0, 96% 6%, 100% 0, 97% 28%, 100% 50%, 97% 72%, 100% 100%, 4% 94%, 0 100%, 3% 70%, 0 48%, 3% 28%);
+  box-shadow: 0 1px 2px rgba(42, 36, 32, 0.15);
+}
+
+.places-board-root .tft-washi-ayush {
+  background: repeating-linear-gradient(135deg, rgba(63, 106, 74, 0.78) 0 7px, rgba(98, 140, 105, 0.72) 7px 14px);
+}
+
+.places-board-root .tft-washi-amrita {
+  background:
+    radial-gradient(circle, rgba(255, 240, 225, 0.7) 1.6px, transparent 2px) 0 0 / 9px 9px,
+    rgba(196, 91, 62, 0.8);
+}
+
+.places-board-root .tft-pinned-flag {
+  position: absolute;
+  top: 10px;
+  right: -6px;
+  z-index: 3;
+  padding: 3px 10px 3px 8px;
+  background: var(--mustard);
+  color: var(--ink);
+  font: 700 10px/1.2 var(--tft-mono);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  clip-path: polygon(0 0, 100% 0, 92% 50%, 100% 100%, 0 100%);
+  box-shadow: 0 1px 2px rgba(42, 36, 32, 0.2);
+}
+
+/* Shimmering stub while a link is read. */
+.places-board-root .tft-pending .tft-ticket-main { border-left-color: var(--kraft-deep); }
+
+.places-board-root .tft-shimmer {
+  border-radius: 4px;
+  background: linear-gradient(100deg, rgba(216, 196, 162, 0.45) 30%, rgba(255, 249, 236, 0.95) 50%, rgba(216, 196, 162, 0.45) 70%) 0 0 / 300% 100%;
+  animation: tft-shimmer 1.2s ease-in-out infinite;
+}
+
+.places-board-root .tft-shimmer-title { height: 24px; width: 72%; margin-top: 4px; }
+.places-board-root .tft-shimmer-line { height: 12px; width: 46%; }
+.places-board-root .tft-shimmer-block { width: 64px; height: 64px; border-radius: 6px; margin: auto 0; }
+
+.places-board-root .tft-pending-host {
+  margin-top: auto;
+  font: 700 11px var(--tft-mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--sepia);
+}
+
+/* Draft ticket in the capture area. */
+.places-board-root .tft-draft .tft-ticket { --stub: 124px; min-height: 0; }
+.places-board-root .tft-draft .tft-ticket-main { gap: 10px; padding: 18px 18px 16px 22px; }
+
+.places-board-root .tft-draft-name {
+  font: 600 24px/1.2 var(--tft-serif);
+  padding: 4px 2px 6px;
+}
+
+.places-board-root .tft-draft-caption {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--sepia);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.places-board-root .tft-draft-warning {
+  margin: 0;
+  font-size: 13px;
+  color: #9E2F1D;
+}
+
+.places-board-root .tft-draft-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 10px 14px;
 }
 
-.places-date {
-  display: inline-flex;
+.places-board-root .tft-draft-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 8px 16px;
+}
+
+.places-board-root .tft-field-hand { font-size: 20px; padding-top: 3px; padding-bottom: 3px; }
+.places-board-root .tft-field.tft-ink-ayush { font-family: var(--tft-hand-ayush); font-weight: 600; color: var(--ayush); font-size: 22px; }
+.places-board-root .tft-field.tft-ink-amrita { font-family: var(--tft-hand-amrita); color: var(--amrita); font-size: 18.5px; }
+
+.places-board-root .tft-draft-actions {
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  color: var(--text-faint);
+  padding-top: 4px;
 }
 
-.places-date .input {
-  height: 40px;
-  width: auto;
-  padding: 0 10px;
-  color-scheme: dark;
+.places-board-root .tft-draft-thumb {
+  width: 100px;
+  height: 100px;
+  object-fit: cover;
+  padding: 4px;
+  background: var(--white);
+  box-shadow: 0 2px 6px rgba(42, 36, 32, 0.25);
+  transform: rotate(3deg);
 }
 
-.places-section-label {
-  margin: 12px 0 -2px;
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--text-dim);
+/* ---------------------------------------------------------------- stamps */
+
+.places-board-root .tft-stamp {
+  display: inline-block;
+  padding: 4px 10px 3px;
+  border: 2.5px solid currentColor;
+  border-radius: 6px;
+  color: var(--tomato);
+  font: 700 12px/1.1 var(--tft-mono);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  -webkit-mask: var(--stamp-grunge) 0 0 / 120px 120px;
+  mask: var(--stamp-grunge) 0 0 / 120px 120px;
+  pointer-events: none;
 }
 
-.places-ratings {
-  padding: 6px 14px;
+.places-board-root .tft-stamp-went {
+  position: absolute;
+  top: 40%;
+  left: 50%;
+  z-index: 4;
+  font-size: 19px;
+  padding: 6px 14px 5px;
+  border-width: 3.5px;
+  background: rgba(255, 251, 242, 0.55);
+  transform: translate(-50%, -50%) rotate(-9deg);
+  animation: tft-thump 0.42s cubic-bezier(0.2, 0.9, 0.3, 1.25) both;
 }
 
-.places-rating-row {
+@keyframes tft-thump {
+  0% { opacity: 0; transform: translate(-50%, -50%) rotate(-16deg) scale(2.1); }
+  65% { opacity: 1; transform: translate(-50%, -50%) rotate(-8deg) scale(0.93); }
+  100% { opacity: 1; transform: translate(-50%, -50%) rotate(-9deg) scale(1); }
+}
+
+.places-board-root .tft-ticket-wrap.is-stamped .tft-ticket { opacity: 0.86; }
+
+/* ---------------------------------------------------------------- polaroids */
+
+.places-board-root .tft-polaroid-wrap { padding-top: 4px; }
+
+.places-board-root .tft-polaroid {
+  position: relative;
+  padding: 12px 12px 14px;
+  background: var(--white);
+  border-radius: 2px;
+  box-shadow: 0 1px 1px rgba(42, 36, 32, 0.1), 0 16px 26px -14px rgba(42, 36, 32, 0.48);
+}
+
+.places-board-root .tft-polaroid-wrap.is-drop .tft-polaroid { box-shadow: 0 0 0 3px var(--mustard), var(--shadow-card); }
+
+.places-board-root .tft-tape {
+  position: absolute;
+  top: -8px;
+  z-index: 3;
+  width: 86px;
+  height: 25px;
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.3), rgba(255, 255, 255, 0) 60%),
+    repeating-linear-gradient(90deg, rgba(110, 94, 82, 0.06) 0 2px, transparent 2px 5px),
+    rgba(214, 196, 158, 0.78);
+  box-shadow: 0 1px 3px rgba(42, 36, 32, 0.2);
+  clip-path: polygon(0 10%, 5% 0, 95% 8%, 100% 0, 97% 30%, 100% 52%, 97% 76%, 100% 100%, 5% 92%, 0 100%, 3% 66%, 0 40%);
+}
+
+.places-board-root .tft-tape-l { left: -22px; transform: rotate(var(--tape-l, -32deg)); }
+.places-board-root .tft-tape-r { right: -22px; transform: rotate(var(--tape-r, 36deg)); }
+
+.places-board-root .tft-polaroid-frame {
+  position: relative;
+  aspect-ratio: 1 / 0.92;
+  background: #E9E1D1;
+  box-shadow: inset 0 0 0 1px rgba(42, 36, 32, 0.1);
+}
+
+.places-board-root .tft-polaroid-photo,
+.places-board-root .tft-polaroid-empty {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: none;
+  cursor: pointer;
+}
+
+.places-board-root .tft-polaroid-photo { background: #2F2925; overflow: hidden; }
+
+.places-board-root .tft-polaroid-photo img,
+.places-board-root .tft-developing-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.places-board-root .tft-polaroid-photo::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  box-shadow: inset 0 0 22px rgba(42, 36, 32, 0.28);
+  pointer-events: none;
+}
+
+.places-board-root .tft-developing-img { filter: sepia(0.7) blur(1px) brightness(1.08); opacity: 0.8; }
+
+.places-board-root .tft-polaroid-empty,
+.places-board-root .tft-polaroid-blank {
   display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  color: var(--sepia);
+  background: repeating-linear-gradient(-45deg, rgba(216, 196, 162, 0.28) 0 10px, rgba(216, 196, 162, 0.12) 10px 20px);
+}
+
+.places-board-root .tft-polaroid-blank {
+  position: absolute;
+  inset: 0;
+  font-size: 12px;
+}
+
+.places-board-root .tft-polaroid-empty {
+  outline: 2px dashed rgba(110, 94, 82, 0.35);
+  outline-offset: -12px;
+}
+
+.places-board-root .tft-polaroid-empty span { font: 700 25px/1 var(--tft-hand-ayush); color: var(--ink); }
+.places-board-root .tft-polaroid-empty small { font-size: 12px; }
+.places-board-root .tft-polaroid-empty:hover { color: var(--ink); background-color: rgba(217, 155, 38, 0.08); }
+
+.places-board-root .tft-developing {
+  position: absolute;
+  inset: auto 0 0 0;
+  padding: 7px 10px;
+  background: linear-gradient(90deg, rgba(217, 155, 38, 0.92) calc(var(--p, 0) * 100%), rgba(42, 36, 32, 0.72) 0);
+  color: var(--white);
+  font: 700 11px var(--tft-mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.places-board-root .tft-photo-count {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(42, 36, 32, 0.66);
+  color: var(--white);
+  font: 700 10.5px var(--tft-mono);
+  letter-spacing: 0.06em;
+}
+
+.places-board-root .tft-stamp-date {
+  position: absolute;
+  right: 10px;
+  bottom: -13px;
+  z-index: 2;
+  background: rgba(255, 254, 250, 0.9);
+  transform: rotate(-7deg);
+}
+
+.places-board-root .tft-pin-btn {
+  position: absolute;
+  top: 18px;
+  right: 18px;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(255, 254, 250, 0.9);
+  color: var(--sepia);
+  box-shadow: 0 1px 3px rgba(42, 36, 32, 0.25);
+  cursor: pointer;
+  transition: transform 0.2s, background-color 0.2s;
+}
+
+.places-board-root .tft-pin-btn.is-on {
+  background: var(--tomato);
+  color: var(--white);
+  transform: rotate(24deg);
+}
+
+.places-board-root .tft-polaroid-caption {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 20px 4px 0;
+}
+
+.places-board-root .tft-polaroid-name {
+  padding: 0;
+  border: none;
+  background: none;
+  text-align: left;
+  font: 600 21px/1.15 var(--tft-serif);
+  letter-spacing: -0.01em;
+  color: var(--ink);
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.places-board-root .tft-polaroid-meta {
+  font: 400 12.5px var(--tft-mono);
+  color: var(--sepia);
+}
+
+.places-board-root .tft-best-dish {
+  margin-top: 2px;
+  font-size: 20px;
+}
+
+.places-board-root .tft-best-dish.tft-ink-ayush { font-size: 23px; }
+
+/* ---------------------------------------------------------------- ratings */
+
+.places-board-root .tft-ratings {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 8px;
+  min-height: 60px;
+}
+
+.places-board-root .tft-rating-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+
+.places-board-root .tft-rating-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.places-board-root .tft-rating-name {
+  min-width: 92px;
+  font-size: 18px;
+}
+
+.places-board-root .tft-rating-name.tft-ink-ayush { font-size: 21px; }
+.places-board-root .tft-ratings.is-compact .tft-rating-name { min-width: 64px; font-size: 16px; }
+.places-board-root .tft-ratings.is-compact .tft-rating-name.tft-ink-ayush { font-size: 19px; }
+
+.places-board-root .tft-hearts {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+}
+
+.places-board-root .tft-hearts-ayush { color: var(--ayush); }
+.places-board-root .tft-hearts-amrita { color: var(--amrita); }
+.places-board-root .tft-hearts svg:not(.on) { color: rgba(110, 94, 82, 0.38); }
+/* Read-only hearts keep the same rhythm as the 26 px tap targets next to them. */
+.places-board-root .tft-hearts:not(.is-live) { gap: 0; }
+.places-board-root .tft-hearts:not(.is-live) svg { margin: 0 5.5px; }
+
+.places-board-root .tft-heart-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+  transition: transform 0.12s;
+}
+
+.places-board-root .tft-heart-btn:hover { transform: scale(1.18); }
+.places-board-root .tft-heart-btn:active { transform: scale(0.9); }
+
+.places-board-root .tft-seal {
+  position: relative;
+  flex-shrink: 0;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  transform: rotate(-11deg);
+  filter: drop-shadow(0 2px 2px rgba(110, 70, 8, 0.35));
+}
+
+.places-board-root .tft-seal svg { position: absolute; inset: 0; }
+
+.places-board-root .tft-seal-num {
+  position: relative;
+  font: 800 18px/1 var(--tft-serif);
+  color: #5A3906;
+  text-shadow: 0 1px 0 rgba(255, 232, 170, 0.55);
+}
+
+.places-board-root .tft-seal-cap {
+  position: relative;
+  margin-top: 1px;
+  font: 700 6.5px/1 var(--tft-mono);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: #6E4708;
+}
+
+.places-board-root .tft-sticky {
+  position: relative;
+  flex-shrink: 0;
+  max-width: 108px;
+  padding: 10px 9px 8px;
+  background: #F9E8A0;
+  box-shadow: 0 6px 8px -5px rgba(42, 36, 32, 0.35), inset 0 -10px 12px -10px rgba(140, 110, 20, 0.25);
+  transform: rotate(var(--sticky-tilt, -4deg));
+  font-size: 15px;
+  line-height: 1.05;
+  text-align: center;
+}
+
+.places-board-root .tft-sticky::before {
+  content: '';
+  position: absolute;
+  top: -7px;
+  left: 50%;
+  width: 40px;
+  height: 13px;
+  transform: translateX(-50%) rotate(3deg);
+  background: rgba(236, 224, 196, 0.75);
+}
+
+.places-board-root .tft-sticky .tft-ink-ayush { font-size: 18px; }
+
+/* ---------------------------------------------------------------- order again */
+
+.places-board-root .tft-order-again { padding-top: 10px; }
+
+.places-board-root .tft-order-head {
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  min-height: 48px;
-  border-bottom: 1px solid var(--hairline);
+  gap: 14px;
+  padding: 10px 4px 4px;
 }
 
-.places-rating-row:last-of-type { border-bottom: none; }
-.places-rating-name { font-size: 14px; font-weight: 500; }
-.places-rating-row .star-row-static { padding-right: 4px; gap: 6px; }
+.places-board-root .tft-order-title {
+  margin: 0;
+  font: italic 500 clamp(28px, 4vw, 40px)/1.05 var(--tft-serif);
+  letter-spacing: -0.01em;
+}
 
-.places-rating-avg {
+.places-board-root .tft-order-sub {
+  margin: 4px 0 0;
+  font: 400 13px var(--tft-mono);
+  color: var(--sepia);
+}
+
+.places-board-root .tft-order-verdict {
+  margin: 10px 4px 0;
+  font-size: 22px;
+}
+
+.places-board-root .tft-order-verdict b { text-decoration: underline wavy rgba(216, 75, 53, 0.55); text-underline-offset: 5px; }
+
+.places-board-root .tft-menu-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 250px), 1fr));
+  gap: 30px 24px;
+  padding: 24px 6px 10px;
+  align-items: start;
+}
+
+.places-board-root .tft-menu-card {
+  display: flex;
+  flex-direction: column;
+  background-color: var(--white);
+  background-image:
+    linear-gradient(90deg, transparent 26px, rgba(216, 75, 53, 0.35) 26px 27.5px, transparent 27.5px),
+    repeating-linear-gradient(180deg, transparent 0 25px, rgba(63, 106, 74, 0.13) 25px 26px);
+  background-position: 0 0, 0 10px;
+  box-shadow: var(--shadow-card);
+  border-radius: 3px;
+}
+
+.places-board-root .tft-menu-card.is-pick { box-shadow: 0 0 0 3px var(--mustard), var(--shadow-card); }
+
+.places-board-root .tft-pick-ribbon {
+  position: absolute;
+  top: 12px;
+  right: -8px;
+  z-index: 2;
+  padding: 2px 14px 4px 12px;
+  background: var(--tomato);
+  color: var(--white);
+  font: 700 21px/1.1 var(--tft-hand-ayush);
+  clip-path: polygon(0 0, 100% 0, 94% 50%, 100% 100%, 0 100%);
+}
+
+.places-board-root .tft-menu-photo {
+  position: relative;
+  display: block;
+  aspect-ratio: 4 / 3;
+  margin: 10px 10px 0;
+  padding: 0;
+  border: none;
+  overflow: hidden;
+  background: #E9E1D1;
+  cursor: pointer;
+}
+
+.places-board-root .tft-menu-photo img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.places-board-root .tft-menu-nophoto {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  color: rgba(110, 94, 82, 0.6);
+  background: repeating-linear-gradient(45deg, rgba(216, 196, 162, 0.3) 0 8px, rgba(216, 196, 162, 0.12) 8px 16px);
+}
+
+.places-board-root .tft-menu-photo-note {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(42, 36, 32, 0.62);
+  color: var(--white);
+  font: 700 10px var(--tft-mono);
+  letter-spacing: 0.05em;
+}
+
+.places-board-root .tft-menu-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px 14px 36px;
+}
+
+.places-board-root .tft-menu-kicker {
+  font: 700 10.5px var(--tft-mono);
+  letter-spacing: 0.14em;
+  color: var(--tomato);
+}
+
+.places-board-root .tft-menu-dish {
+  margin: 0;
+  font: italic 600 24px/1.1 var(--tft-serif);
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+}
+
+.places-board-root .tft-menu-note {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--sepia);
+}
+
+.places-board-root .tft-menu-where { font-size: 14px; color: var(--sepia); }
+
+.places-board-root .tft-menu-place {
+  padding: 0;
+  border: none;
+  background: none;
+  font: 600 14px var(--tft-sans);
+  color: var(--ink);
+  text-decoration: underline;
+  text-decoration-color: var(--line-strong);
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.places-board-root .tft-menu-foot {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 10px 0 8px;
-  border-top: 1px solid var(--hairline);
-  font-size: 13px;
-  font-variant-numeric: tabular-nums;
+  gap: 8px;
+  margin-top: 4px;
+  font-size: 17px;
 }
 
-.items-logger { display: flex; flex-direction: column; gap: 8px; }
-.items-add { display: flex; gap: 8px; }
-.items-add .btn { width: 44px; height: 44px; padding: 0; flex-shrink: 0; }
-.items-empty { margin: 2px 0 0; }
+.places-board-root .tft-menu-foot .tft-ink-ayush { font-size: 20px; }
 
-.items-list {
+.places-board-root .tft-menu-date {
+  margin-left: auto;
+  font: 700 10.5px var(--tft-mono);
+  letter-spacing: 0.1em;
+  color: var(--tomato);
+  border: 1.5px solid currentColor;
+  border-radius: 4px;
+  padding: 2px 5px;
+  transform: rotate(-4deg);
+}
+
+.places-board-root .tft-menu-maps { width: 32px; height: 32px; }
+
+.places-board-root .tft-menu-grid.is-shuffling .tft-menu-card {
+  animation: tft-shuffle 0.5s cubic-bezier(0.3, 0.7, 0.4, 1.2);
+}
+
+.places-board-root .tft-menu-grid.is-shuffling .tft-menu-card:nth-child(2n) { animation-delay: 0.04s; }
+.places-board-root .tft-menu-grid.is-shuffling .tft-menu-card:nth-child(3n) { animation-delay: 0.08s; }
+
+@keyframes tft-shuffle {
+  0% { transform: rotate(var(--tilt)) translateY(0); }
+  35% { transform: rotate(calc(var(--tilt) * -3)) translateY(-14px) scale(0.97); }
+  70% { transform: rotate(calc(var(--tilt) * 2)) translateY(3px); }
+  100% { transform: rotate(var(--tilt)) translateY(0); }
+}
+
+/* ---------------------------------------------------------------- spread */
+
+.places-board-root .tft-spread-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3vh 2.5vw;
+  background: rgba(42, 36, 32, 0.58);
+}
+
+.places-board-root .tft-spread {
+  display: flex;
+  flex-direction: column;
+  width: min(1200px, 100%);
+  height: min(880px, 94vh);
+  overflow: hidden;
+  border-radius: 6px;
+  background-color: var(--paper);
+  background-image: var(--grain);
+  box-shadow: 0 40px 80px -30px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(42, 36, 32, 0.12);
+  outline: none;
+  animation: tft-open 0.22s ease-out;
+}
+
+@keyframes tft-open {
+  from { opacity: 0; transform: translateY(12px) scale(0.985); }
+  to { opacity: 1; transform: none; }
+}
+
+.places-board-root .tft-spread-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 16px 16px 10px 26px;
+  border-bottom: 1.5px dashed var(--line);
+}
+
+.places-board-root .tft-spread-titles { flex: 1; min-width: 0; }
+
+.places-board-root .tft-spread-name {
+  font: 700 clamp(26px, 3.2vw, 36px)/1.1 var(--tft-serif);
+  letter-spacing: -0.015em;
+  border-bottom-color: transparent;
+  padding: 0 2px 2px;
+}
+
+.places-board-root .tft-spread-name:hover { border-bottom-color: var(--line); }
+
+.places-board-root .tft-spread-byline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 13.5px;
+  color: var(--sepia);
+}
+
+.places-board-root .tft-spread-byline .tft-ink { font-size: 18px; }
+.places-board-root .tft-spread-byline .tft-ink-ayush { font-size: 21px; }
+
+.places-board-root .tft-save-dot {
+  font: 400 11px var(--tft-mono);
+  letter-spacing: 0.08em;
+  opacity: 0.7;
+}
+
+.places-board-root .tft-save-dot.is-busy { color: var(--mustard); opacity: 1; }
+.places-board-root .tft-pin-toggle.is-on { color: var(--tomato); }
+
+.places-board-root .tft-spread-pages {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 26px minmax(0, 1fr);
+}
+
+.places-board-root .tft-page {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 20px 26px 34px;
+}
+
+.places-board-root .tft-page-photos {
+  background: linear-gradient(270deg, rgba(42, 36, 32, 0.07), transparent 50px);
+}
+
+.places-board-root .tft-page-receipt {
+  background: linear-gradient(90deg, rgba(42, 36, 32, 0.07), transparent 50px);
+}
+
+.places-board-root .tft-page-photos.is-drop { box-shadow: inset 0 0 0 3px var(--mustard); }
+
+.places-board-root .tft-gutter {
+  background: linear-gradient(90deg, rgba(42, 36, 32, 0.16), rgba(42, 36, 32, 0.03) 42%, rgba(255, 255, 255, 0.45) 50%, rgba(42, 36, 32, 0.03) 58%, rgba(42, 36, 32, 0.16));
+}
+
+/* Feature photo (a big taped print) */
+.places-board-root .tft-feature {
+  position: relative;
+  margin: 6px 0 0;
+  padding: 12px 12px 6px;
+  background: var(--white);
+  box-shadow: var(--shadow-card);
+  transform: rotate(-0.8deg);
+}
+
+.places-board-root .tft-feature-photo {
+  position: relative;
+  display: block;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  padding: 0;
+  border: none;
+  overflow: hidden;
+  background: #2F2925;
+  cursor: zoom-in;
+}
+
+.places-board-root .tft-feature-photo img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.places-board-root .tft-feature-zoom {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: rgba(42, 36, 32, 0.55);
+  color: var(--white);
+}
+
+.places-board-root .tft-uploader {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  z-index: 2;
+  padding: 3px 10px 3px 8px;
+  color: var(--white);
+  font: 700 10.5px var(--tft-mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  clip-path: polygon(0 0, 100% 0, 92% 100%, 0 100%);
+}
+
+.places-board-root .tft-uploader-ayush { background: var(--ayush); }
+.places-board-root .tft-uploader-amrita { background: var(--amrita); }
+
+.places-board-root .tft-cover-sticker {
+  position: absolute;
+  top: 20px;
+  right: 20px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--mustard);
+  color: var(--ink);
+  font: 700 11px var(--tft-mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  transform: rotate(6deg);
+  box-shadow: 0 2px 4px rgba(42, 36, 32, 0.3);
+}
+
+.places-board-root .tft-dish-tag {
+  display: inline-block;
+  padding: 3px 9px 3px 8px;
+  background: var(--white);
+  color: var(--tomato);
+  font: 700 11px var(--tft-mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  border: 1px dashed rgba(216, 75, 53, 0.6);
+}
+
+.places-board-root .tft-feature-dish {
+  position: absolute;
+  left: 20px;
+  bottom: 58px;
+  transform: rotate(-3deg);
+  box-shadow: 0 2px 4px rgba(42, 36, 32, 0.25);
+}
+
+.places-board-root .tft-feature figcaption { padding: 6px 4px 2px; }
+.places-board-root .tft-caption-field { border-bottom-color: transparent; }
+.places-board-root .tft-caption-field:hover { border-bottom-color: var(--line); }
+
+.places-board-root .tft-feature-empty {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  aspect-ratio: 4 / 3.2;
+  border: none;
+  overflow: hidden;
+  cursor: pointer;
+  color: var(--sepia);
+}
+
+.places-board-root .tft-feature-ghost {
+  position: absolute;
+  inset: 12px;
+  width: calc(100% - 24px);
+  height: calc(100% - 24px);
+  object-fit: cover;
+  opacity: 0.22;
+  filter: sepia(0.8);
+}
+
+.places-board-root .tft-feature-empty-ink {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 30px 20px;
+  outline: 2px dashed rgba(110, 94, 82, 0.4);
+  outline-offset: 6px;
+}
+
+.places-board-root .tft-feature-empty-ink b { font: 700 32px/1 var(--tft-hand-ayush); color: var(--ink); }
+.places-board-root .tft-feature-empty-ink small { font-size: 13px; }
+.places-board-root .tft-feature-empty:hover .tft-feature-empty-ink { outline-color: var(--mustard); }
+
+.places-board-root .tft-photo-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 16px 0 4px;
+}
+
+.places-board-root .tft-tag-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 4px 0 12px;
+  border-radius: 999px;
+  box-shadow: inset 0 0 0 1.5px var(--line);
+  color: var(--tomato);
+}
+
+.places-board-root .tft-tag-select select {
+  max-width: 190px;
+  height: 34px;
+  border: none;
+  background: transparent;
+  font: 700 12px var(--tft-mono);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ink);
+}
+
+.places-board-root .tft-tag-select select:focus { outline: none; }
+
+/* Filmstrip with sprocket holes */
+.places-board-root .tft-filmstrip {
+  display: flex;
+  gap: 8px;
+  margin-top: 14px;
+  padding: 16px 12px;
+  overflow-x: auto;
+  scroll-snap-type: x mandatory;
+  -webkit-overflow-scrolling: touch;
+  background-color: #2A2420;
+  background-image:
+    radial-gradient(circle at 50% 50%, rgba(245, 238, 220, 0.85) 2.2px, transparent 2.8px),
+    radial-gradient(circle at 50% 50%, rgba(245, 238, 220, 0.85) 2.2px, transparent 2.8px);
+  background-size: 14px 8px, 14px 8px;
+  background-position: 0 2px, 0 calc(100% - 2px);
+  background-repeat: repeat-x;
+  border-radius: 3px;
+  scrollbar-width: thin;
+}
+
+.places-board-root .tft-film-frame {
+  position: relative;
+  flex: 0 0 auto;
+  width: 84px;
+  height: 84px;
+  padding: 0;
+  border: none;
+  overflow: hidden;
+  background: #3A322D;
+  scroll-snap-align: start;
+  cursor: pointer;
+  opacity: 0.78;
+  transition: opacity 0.15s, box-shadow 0.15s;
+}
+
+.places-board-root .tft-film-frame img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.places-board-root .tft-film-frame.is-on {
+  opacity: 1;
+  box-shadow: 0 0 0 2.5px var(--mustard);
+}
+
+.places-board-root .tft-film-frame:hover { opacity: 1; }
+.places-board-root .tft-film-frame.is-developing img { filter: sepia(0.8) blur(1px); opacity: 0.7; }
+.places-board-root .tft-film-frame.is-developing { animation: tft-develop 1.4s ease-in-out infinite alternate; }
+
+@keyframes tft-develop { from { opacity: 0.5; } to { opacity: 0.95; } }
+
+.places-board-root .tft-film-missing { display: block; width: 100%; height: 100%; background: #4A403A; }
+
+.places-board-root .tft-film-dot {
+  position: absolute;
+  left: 5px;
+  bottom: 5px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px rgba(255, 254, 250, 0.9);
+}
+
+.places-board-root .tft-film-star {
+  position: absolute;
+  top: 3px;
+  right: 5px;
+  color: var(--mustard);
+  font-size: 14px;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
+}
+
+.places-board-root .tft-film-add {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  background: transparent;
+  color: var(--paper);
+  opacity: 1;
+  outline: 1.5px dashed rgba(245, 238, 220, 0.5);
+  outline-offset: -6px;
+  font: 700 11px var(--tft-mono);
+  text-transform: uppercase;
+}
+
+.places-board-root .tft-upload-bar {
+  position: relative;
+  height: 26px;
+  margin-top: 10px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--kraft);
+}
+
+.places-board-root .tft-upload-bar span {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: var(--mustard);
+  transition: width 0.2s;
+}
+
+.places-board-root .tft-upload-bar em {
+  position: relative;
+  display: block;
+  padding: 0 12px;
+  font: normal 700 11px/26px var(--tft-mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink);
+}
+
+/* ---------------------------------------------------------------- thermal receipt */
+
+.places-board-root .tft-receipt-wrap {
+  max-width: 460px;
+  margin: 6px auto 26px;
+  filter: drop-shadow(0 1px 0 rgba(42, 36, 32, 0.08)) drop-shadow(0 12px 12px rgba(42, 36, 32, 0.2));
+  transform: rotate(0.6deg);
+}
+
+.places-board-root .tft-receipt {
+  --z: 8px;
+  padding: 28px 22px 30px;
+  background-color: #FEFDF8;
+  background-image: linear-gradient(180deg, rgba(0, 0, 0, 0.015), rgba(0, 0, 0, 0) 30%, rgba(110, 94, 82, 0.05));
+  color: #2F2A26;
+  font: 400 13.5px/1.45 var(--tft-mono);
+  /* Torn (zig-zag) top and bottom edges. */
+  -webkit-mask:
+    conic-gradient(from -45deg at bottom, #0000, #000 1deg 89deg, #0000 90deg) 50% / calc(var(--z) * 2) 100%,
+    conic-gradient(from 135deg at top, #0000, #000 1deg 89deg, #0000 90deg) 50% / calc(var(--z) * 2) 100%;
+  -webkit-mask-composite: source-in;
+  mask:
+    conic-gradient(from -45deg at bottom, #0000, #000 1deg 89deg, #0000 90deg) 50% / calc(var(--z) * 2) 100%,
+    conic-gradient(from 135deg at top, #0000, #000 1deg 89deg, #0000 90deg) 50% / calc(var(--z) * 2) 100%;
+  mask-composite: intersect;
+}
+
+.places-board-root .tft-receipt-head { text-align: center; }
+
+.places-board-root .tft-receipt-brand {
+  font-weight: 700;
+  letter-spacing: 0.2em;
+  font-size: 12px;
+  color: var(--sepia);
+}
+
+.places-board-root .tft-receipt-place {
+  margin: 6px 0 2px;
+  font-weight: 700;
+  font-size: 17px;
+  letter-spacing: 0.06em;
+  overflow-wrap: anywhere;
+}
+
+.places-board-root .tft-receipt-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 11.5px;
+  color: var(--sepia);
+}
+
+.places-board-root .tft-receipt-rule {
+  height: 0;
+  margin: 12px 0;
+  border-top: 2px dashed rgba(47, 42, 38, 0.45);
+}
+
+.places-board-root .tft-receipt-title {
+  font-weight: 700;
+  letter-spacing: 0.3em;
+  font-size: 13.5px;
+  margin-bottom: 6px;
+}
+
+.places-board-root .tft-receipt-empty {
+  margin: 8px 0 14px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--sepia);
+}
+
+.places-board-root .tft-receipt-items {
   list-style: none;
   margin: 0;
   padding: 0;
-  background: var(--surface);
-  border-radius: var(--radius-lg);
 }
 
-.items-row {
+.places-board-root .tft-receipt-row {
+  display: grid;
+  grid-template-columns: 66px minmax(0, 1fr);
+  column-gap: 8px;
+  padding: 7px 0;
+  border-bottom: 1px dotted rgba(47, 42, 38, 0.22);
+}
+
+.places-board-root .tft-verdict {
+  grid-row: span 2;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 10px 12px 10px;
-  border-bottom: 1px solid var(--hairline);
-}
-
-.items-row:last-child { border-bottom: none; }
-.items-row-main { display: flex; align-items: center; gap: 6px; }
-
-.items-name-input.input,
-.items-note-input.input {
-  height: 32px;
-  padding: 0 6px;
-  margin-left: -6px;
-  background: transparent;
-  border-color: transparent;
-  font-size: 14.5px;
-  font-weight: 500;
-}
-
-.items-note-input.input {
-  height: 28px;
-  font-size: 12.5px;
-  font-weight: 400;
-  color: var(--text-dim);
-}
-
-.items-name-input.input:focus,
-.items-note-input.input:focus { background: var(--bg); border-color: var(--hairline); }
-
-.items-del {
-  width: 30px;
-  height: 30px;
-  display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: 8px;
-  color: var(--text-faint);
-  flex-shrink: 0;
+  gap: 1px;
+  height: 46px;
+  padding: 0;
+  border: 1.5px solid rgba(47, 42, 38, 0.25);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--sepia);
+  font-family: var(--tft-mono);
+  cursor: pointer;
+  transition: transform 0.12s, background-color 0.15s;
 }
 
-.items-row-sub { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.items-by { font-size: 11.5px; flex-shrink: 0; }
+.places-board-root .tft-verdict:active { transform: scale(0.92) rotate(-4deg); }
+.places-board-root .tft-verdict-glyph { font-size: 18px; line-height: 1; }
+.places-board-root .tft-verdict-label { font-size: 9.5px; font-weight: 700; letter-spacing: 0.1em; }
 
-.verdicts { display: flex; flex-wrap: wrap; gap: 5px; }
+.places-board-root .verdict-loved .tft-verdict { color: var(--white); background: var(--tomato); border-color: var(--tomato); }
+.places-board-root .verdict-good .tft-verdict { color: var(--ayush); border-color: var(--ayush); }
+.places-board-root .verdict-meh .tft-verdict { color: #9A6B10; border-color: var(--mustard); }
+.places-board-root .verdict-skip .tft-verdict { color: #8C8279; border-style: dashed; }
+.places-board-root .verdict-skip .tft-receipt-name { text-decoration: line-through; text-decoration-color: rgba(47, 42, 38, 0.5); }
 
-.verdict-btn {
+.places-board-root .tft-receipt-line {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.places-board-root .tft-receipt-name {
+  flex: 0 1 auto;
+  width: auto;
+  min-width: 60px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+  border-bottom-color: transparent;
+  padding: 2px 0;
+  field-sizing: content;
+}
+
+.places-board-root .tft-receipt-name:hover { border-bottom-color: var(--line); }
+
+.places-board-root .tft-receipt-dots {
+  flex: 1;
+  min-width: 10px;
+  height: 0;
+  margin-top: 8px;
+  border-top: 2px dotted rgba(47, 42, 38, 0.3);
+}
+
+.places-board-root .tft-receipt-thumb {
+  flex-shrink: 0;
+  width: 34px;
+  height: 34px;
+  padding: 2px;
+  border: none;
+  background: var(--white);
+  box-shadow: 0 1px 3px rgba(42, 36, 32, 0.3);
+  transform: rotate(4deg);
+  cursor: zoom-in;
+}
+
+.places-board-root .tft-receipt-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+
+.places-board-root .tft-receipt-del {
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: rgba(47, 42, 38, 0.45);
+  cursor: pointer;
+}
+
+.places-board-root .tft-receipt-del:hover { color: var(--tomato); background: rgba(216, 75, 53, 0.08); }
+
+.places-board-root .tft-receipt-sub {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.places-board-root .tft-receipt-by { flex-shrink: 0; font-size: 16px; }
+.places-board-root .tft-receipt-by.tft-ink-ayush { font-size: 19px; }
+
+.places-board-root .tft-receipt-note {
+  font-size: 12px;
+  padding: 1px 0;
+  border-bottom-color: transparent;
+  color: var(--sepia);
+}
+
+.places-board-root .tft-receipt-note:hover,
+.places-board-root .tft-receipt-note:focus { border-bottom-color: var(--line); }
+
+.places-board-root .tft-receipt-add {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-weight: 700;
+}
+
+.places-board-root .tft-receipt-add .tft-field {
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.places-board-root .tft-receipt-total {
+  display: flex;
+  justify-content: space-between;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+.places-board-root .tft-receipt .tft-ratings { margin: 12px 0 4px; font-family: var(--tft-sans); }
+
+.places-board-root .tft-barcode {
+  height: 40px;
+  margin: 16px 12px 6px;
+  background: repeating-linear-gradient(90deg,
+    #2F2A26 0 2px, transparent 2px 4px, #2F2A26 4px 5px, transparent 5px 8px,
+    #2F2A26 8px 11px, transparent 11px 12px, #2F2A26 12px 13px, transparent 13px 16px);
+  opacity: 0.82;
+}
+
+.places-board-root .tft-receipt-foot {
+  text-align: center;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.22em;
+}
+
+/* Notes on ruled paper */
+.places-board-root .tft-notes-card {
+  position: relative;
+  margin: 0 0 22px;
+  padding: 14px 16px 12px 46px;
+  background-color: #FFFDF5;
+  background-image:
+    linear-gradient(90deg, transparent 32px, rgba(216, 75, 53, 0.4) 32px 33.5px, transparent 33.5px),
+    repeating-linear-gradient(180deg, transparent 0 29px, rgba(63, 106, 74, 0.16) 29px 30px);
+  background-position: 0 0, 0 36px;
+  box-shadow: var(--shadow-card);
+  transform: rotate(-0.5deg);
+}
+
+.places-board-root .tft-notes-field {
+  min-height: 124px;
+  border: none;
+  line-height: 30px;
+  padding: 0;
+}
+
+.places-board-root .tft-notes-field:focus { border: none; }
+
+.places-board-root .tft-details {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.places-board-root .tft-detail-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+}
+
+.places-board-root .tft-date {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  height: 28px;
-  padding: 0 10px;
-  border-radius: var(--radius-pill);
-  background: var(--bg);
-  border: 1px solid var(--hairline);
-  color: var(--text-faint);
-  font-size: 12px;
-  font-weight: 500;
-  touch-action: manipulation;
+  gap: 6px;
+  color: var(--tomato);
 }
 
-.verdict-btn:hover { color: var(--text-dim); }
-.verdict-btn.active { background: var(--surface-raised); color: var(--text); border-color: #3A3A3A; }
-.verdict-btn.verdict-loved.active { color: var(--amrita); border-color: rgba(231, 164, 172, 0.5); background: var(--amrita-soft); }
-.verdict-btn.verdict-good.active { color: var(--accent); border-color: rgba(61, 220, 151, 0.45); background: var(--accent-soft); }
-.verdict-btn.verdict-skip.active { color: var(--bad); border-color: rgba(242, 104, 90, 0.45); background: var(--bad-soft); }
-
-.places-notes.input {
-  height: auto;
-  min-height: 84px;
-  padding: 10px 14px;
-  resize: vertical;
-  line-height: 1.5;
+.places-board-root .tft-date .tft-field {
+  width: auto;
+  font: 700 13px var(--tft-mono);
+  color: var(--tomato);
 }
 
-.places-links { display: flex; flex-direction: column; gap: 8px; }
-.places-link-row { display: flex; align-items: center; gap: 10px; }
-.places-link-row .input { height: 40px; font-size: 13px; }
-
-.places-drawer-danger {
-  margin-top: 18px;
-  padding-top: 16px;
-  border-top: 1px solid var(--border-subtle);
+.places-board-root .tft-luggage {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 6px 16px;
+  border-radius: 6px 22px 22px 6px;
+  background: var(--kraft);
+  background-image: var(--grain);
+  color: var(--sepia);
+  position: relative;
 }
+
+.places-board-root .tft-luggage::before {
+  content: '';
+  position: absolute;
+  left: 6px;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  margin-top: -3px;
+  border-radius: 50%;
+  background: var(--paper);
+  box-shadow: inset 0 1px 1px rgba(42, 36, 32, 0.4);
+}
+
+.places-board-root .tft-luggage .tft-field { font-size: 13.5px; }
+.places-board-root .tft-danger-row { padding-top: 10px; border-top: 1.5px dashed var(--line); }
+
+/* ---------------------------------------------------------------- lightbox */
+
+.places-board-root .tft-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 50px 64px 30px;
+  background: rgba(24, 20, 17, 0.95);
+  color: var(--paper);
+  animation: tft-fade 0.16s ease-out;
+}
+
+@keyframes tft-fade { from { opacity: 0; } to { opacity: 1; } }
+
+.places-board-root .tft-lightbox-fig {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  margin: 0;
+  max-width: 100%;
+  max-height: 100%;
+}
+
+.places-board-root .tft-lightbox-img {
+  max-width: min(92vw, 1600px);
+  max-height: calc(100vh - 160px);
+  object-fit: contain;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
+  background: #fff;
+  padding: 8px;
+}
+
+.places-board-root .tft-lightbox-missing { padding: 60px; font-family: var(--tft-mono); }
+
+.places-board-root .tft-lightbox figcaption {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  text-align: center;
+  font-size: 22px;
+}
+
+.places-board-root .tft-lightbox .tft-ink-ayush { color: #A9CFA9; }
+.places-board-root .tft-lightbox .tft-ink-amrita { color: #F0A58E; }
+
+.places-board-root .tft-lightbox-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 12px;
+  font: 400 12px var(--tft-mono);
+  letter-spacing: 0.06em;
+  color: rgba(245, 238, 220, 0.75);
+}
+
+.places-board-root .tft-lightbox-close,
+.places-board-root .tft-lightbox-nav {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  border: none;
+  border-radius: 50%;
+  background: rgba(245, 238, 220, 0.12);
+  color: var(--paper);
+  cursor: pointer;
+}
+
+.places-board-root .tft-lightbox-close { top: 14px; right: 14px; width: 42px; height: 42px; }
+.places-board-root .tft-lightbox-nav { top: 50%; width: 48px; height: 48px; margin-top: -24px; }
+.places-board-root .tft-lightbox-nav.is-prev { left: 12px; }
+.places-board-root .tft-lightbox-nav.is-next { right: 12px; }
+.places-board-root .tft-lightbox-close:hover,
+.places-board-root .tft-lightbox-nav:hover { background: rgba(245, 238, 220, 0.24); }
 
 /* ---------------------------------------------------------------- responsive */
 
-@media (max-width: 767px) {
-  .places-quick { margin-bottom: 18px; }
-  .places-toolbar { flex-direction: column; align-items: stretch; }
-  .places-tabs { display: flex; }
-  .places-tabs .segmented-btn { flex: 1; padding: 0 8px; }
-  .places-toolbar-right { justify-content: stretch; }
-  .places-search { max-width: none; }
-  .places-filters { margin: 0 -18px 16px; padding: 0 18px 4px; }
-  .places-grid { grid-template-columns: 1fr; gap: 12px; }
-  .places-draft-grid,
-  .places-draft-more { grid-template-columns: 1fr; }
-  .places-draft-actions .btn-ghost { padding: 0 6px; }
+@media (max-width: 900px) {
+  .places-board-root .tft-spread-backdrop { padding: 0; }
 
-  .places-drawer-backdrop { align-items: flex-end; }
-  .places-drawer {
+  .places-board-root .tft-spread {
     width: 100%;
-    height: 94dvh;
-    border-left: none;
-    border-top: 1px solid var(--hairline);
-    border-radius: 18px 18px 0 0;
-    animation: places-slide-up 0.2s ease-out;
+    height: 100%;
+    border-radius: 0;
   }
+
+  .places-board-root .tft-spread-pages {
+    display: block;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .places-board-root .tft-page {
+    overflow: visible;
+    padding: 18px 18px 26px;
+    background: none;
+  }
+
+  .places-board-root .tft-gutter {
+    height: 14px;
+    margin: 0 18px;
+    background: none;
+    border-top: 2px dashed var(--line);
+  }
+
+  .places-board-root .tft-page-receipt { padding-bottom: calc(40px + env(safe-area-inset-bottom, 0px)); }
 }
 
-@media (hover: none) {
-  .place-card-title:hover { text-decoration: none; color: var(--text); }
+@media (max-width: 767px) {
+  .places-board-root {
+    padding-bottom: calc(var(--bottom-nav-h, 68px) + env(safe-area-inset-bottom, 0px) + 10px);
+  }
+
+  .places-board-root .tft-board { padding-top: 20px; }
+  .places-board-root .tft-toolbar { gap: 8px; }
+  .places-board-root .tft-search { flex: 1 1 100%; order: 3; }
+  .places-board-root .tft-grid { gap: 34px 20px; }
+  .places-board-root .tft-tab { padding: 0 12px; font-size: 14px; gap: 5px; }
+  .places-board-root .tft-lightbox { padding: 56px 8px 20px; }
+  .places-board-root .tft-lightbox-nav { display: none; }
+}
+
+@media (max-width: 480px) {
+  .places-board-root .tft-tab-count { display: none; }
+  .places-board-root .tft-tabs { gap: 2px; padding: 0 2px; }
+}
+
+@media (max-width: 420px) {
+  .places-board-root .tft-ticket { --stub: 86px; }
+  .places-board-root .tft-ticket-name { font-size: 21px; }
+  .places-board-root .tft-draft .tft-ticket { grid-template-columns: 1fr; }
+  .places-board-root .tft-draft .tft-ticket-stub { display: none; }
+  .places-board-root .tft-draft .tft-ticket { -webkit-mask: none; mask: none; }
+}
+
+/* ---------------------------------------------------------------- reduced motion */
+
+@media (prefers-reduced-motion: reduce) {
+  .places-board-root .tft-card,
+  .places-board-root .tft-card:hover,
+  .places-board-root .tft-card:focus-within {
+    transform: none;
+    transition: none;
+  }
+
+  .places-board-root .tft-masthead-names,
+  .places-board-root .tft-group-label,
+  .places-board-root .tft-empty,
+  .places-board-root .tft-feature,
+  .places-board-root .tft-receipt-wrap,
+  .places-board-root .tft-notes-card {
+    transform: none;
+  }
+
+  .places-board-root .tft-stamp-went {
+    animation: none;
+    transform: translate(-50%, -50%) rotate(-9deg);
+  }
+
+  .places-board-root *,
+  .places-board-root *::before,
+  .places-board-root *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

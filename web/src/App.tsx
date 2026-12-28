@@ -414,7 +414,7 @@ function Dashboard({ tab, whoami, isAdmin, canSpace, navigateTab, handleSignOut,
       {/* Main Content */}
       <main
         className={`main-area ${showMiniBar ? 'has-mini-bar' : ''} ${tab === 'jobs' ? 'main-area-jobs' : ''} ${
-          tab === 'watch' || tab === 'discover' ? 'main-area-fluid' : ''
+          tab === 'watch' || tab === 'discover' ? 'main-area-fluid' : tab === 'places' ? 'main-area-places' : ''
         } ${tab === 'watch' ? 'main-area-watch' : ''}`}
       >
         {isUserSession && (

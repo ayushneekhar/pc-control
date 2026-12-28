@@ -410,7 +410,8 @@ class ListTests(_Base):
     def test_default_sort_recent_and_meta(self):
         names, meta = self.names({})
         self.assertEqual(names, ["Anjuna Flea", "Dyu Art Cafe", "Glen's Bakehouse", "Toit"])
-        self.assertEqual(meta["counts"], {"all": 4, "want_to_go": 2, "visited": 2, "ayush": 2, "amrita": 2, "total": 4})
+        self.assertEqual(meta["counts"], {"all": 4, "want_to_go": 2, "visited": 2, "ayush": 2, "amrita": 2, "total": 4,
+                                          "pinned": 0, "photos": 0})
         self.assertEqual(meta["areas"][0], "Indiranagar")
         self.assertEqual(set(meta["areas"]), {"Indiranagar", "Koramangala", "Anjuna"})
         cats = {c["id"]: c["count"] for c in meta["categories"]}
@@ -886,6 +887,502 @@ class HttpPlacesTests(unittest.TestCase):
             self.assertIn(b"id=root", body)
         code, _, _ = self.req("GET", "/places/../etc/passwd")
         self.assertNotEqual(code, 200)
+
+
+# ---------------------------------------------------------------- photos, pinned, order again
+
+try:
+    from PIL import Image as PILImage
+except ImportError:  # pragma: no cover
+    PILImage = None
+
+import io  # noqa: E402
+import sqlite3  # noqa: E402
+
+
+def make_image(fmt="JPEG", size=(400, 200), color=(200, 80, 40), *, orientation=None, taken=None, gps=False, mode="RGB"):
+    img = PILImage.new(mode, size, color if mode == "RGB" else color + (128,))
+    exif = PILImage.Exif()
+    if orientation:
+        exif[0x0112] = orientation
+    if taken:
+        exif.get_ifd(0x8769)[36867] = taken
+    if gps:
+        exif.get_ifd(0x8825)[2] = (12.0, 58.0, 0.0)  # GPSLatitude
+    buf = io.BytesIO()
+    kw = {"exif": exif.tobytes()} if (orientation or taken or gps) else {}
+    img.save(buf, format=fmt, **kw)
+    return buf.getvalue()
+
+
+def multipart(files, fields=None, boundary="----tablefortwo7MA4YWxkTrZu0gW"):
+    out = io.BytesIO()
+    for k, v in (fields or {}).items():
+        out.write(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode())
+    for name, data, ctype in files:
+        out.write(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\n"
+            f"Content-Type: {ctype}\r\n\r\n".encode()
+        )
+        out.write(data)
+        out.write(b"\r\n")
+    out.write(f"--{boundary}--\r\n".encode())
+    return out.getvalue(), f"multipart/form-data; boundary={boundary}"
+
+
+def parts_for(*images, **fields):
+    body, ctype = multipart([(f"p{i}.jpg", d, "image/jpeg") for i, d in enumerate(images)], fields)
+    return places.parse_multipart(ctype, body)
+
+
+@unittest.skipIf(PILImage is None, "Pillow is not installed")
+class PhotoPipelineTests(unittest.TestCase):
+    def test_exif_is_read_then_stripped_and_orientation_applied(self):
+        raw = make_image(size=(400, 200), orientation=6, taken="2025:12:28 20:15:00", gps=True)
+        self.assertIn(b"Exif", raw)
+        out = places.process_photo(raw)
+        self.assertEqual((out["width"], out["height"]), (200, 400))  # rotated 90° by Orientation=6
+        self.assertEqual(out["taken_at"], int(__import__("time").mktime((2025, 12, 28, 20, 15, 0, 0, 0, -1))))
+        for blob in (out["full"], out["thumb"]):
+            self.assertEqual(blob[:4], b"RIFF")
+            self.assertEqual(blob[8:12], b"WEBP")
+            self.assertNotIn(b"Exif", blob)
+            with PILImage.open(io.BytesIO(blob)) as im:
+                self.assertEqual(im.format, "WEBP")
+                self.assertEqual(len(im.getexif()), 0)
+                self.assertNotIn("exif", im.info)
+
+    def test_offset_time_original_is_honoured(self):
+        img = PILImage.new("RGB", (10, 10))
+        exif = PILImage.Exif()
+        exif.get_ifd(0x8769)[36867] = "2025:01:01 05:30:00"
+        exif.get_ifd(0x8769)[36881] = "+05:30"
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", exif=exif.tobytes())
+        self.assertEqual(places.process_photo(buf.getvalue())["taken_at"], 1735689600)  # 2025-01-01T00:00Z
+
+    def test_downscales_full_and_thumb(self):
+        out = places.process_photo(make_image(fmt="PNG", size=(3000, 1500)))
+        self.assertEqual((out["width"], out["height"]), (1920, 960))
+        with PILImage.open(io.BytesIO(out["thumb"])) as im:
+            self.assertEqual(im.size, (600, 300))
+        self.assertIsNone(out["taken_at"])
+        small = places.process_photo(make_image(fmt="WEBP", size=(300, 200)))
+        self.assertEqual((small["width"], small["height"]), (300, 200))  # never upscaled
+
+    def test_png_alpha_survives(self):
+        out = places.process_photo(make_image(fmt="PNG", size=(50, 50), mode="RGBA"))
+        with PILImage.open(io.BytesIO(out["full"])) as im:
+            self.assertEqual(im.mode, "RGBA")
+
+    def test_rejects_non_images_corrupt_and_oversize(self):
+        for data, status in (
+            (b"", 400),
+            (b"<?php echo 1; ?>", 415),
+            (b"GIF89a" + b"\x00" * 40, 415),
+            (b"\xff\xd8\xff\xe0" + b"\x00" * 64, 400),  # JPEG magic, garbage body
+            (b"\x89PNG\r\n\x1a\n" + b"\x00" * 30, 400),
+            (b"\xff\xd8\xff" + b"\x00" * (places.MAX_PHOTO_BYTES), 413),
+        ):
+            with self.assertRaises(places.PlacesError) as cm:
+                places.process_photo(data)
+            self.assertEqual(cm.exception.status, status, data[:12])
+
+    def test_heic_without_decoder_is_a_clear_415(self):
+        heic = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic" + b"\x00" * 64
+        self.assertEqual(places.sniff_image(heic), "heic")
+        with mock.patch.object(places, "_heif_ready", return_value=False):
+            with self.assertRaises(places.PlacesError) as cm:
+                places.process_photo(heic)
+        self.assertEqual(cm.exception.status, 415)
+        self.assertIn("HEIC", cm.exception.message)
+
+
+class MultipartTests(unittest.TestCase):
+    def test_parses_files_and_fields(self):
+        body, ctype = multipart([("a.jpg", b"\xff\xd8\xffAAA\r\n--not-the-boundary", "image/jpeg"), ("b.png", b"BBB", "image/png")],
+                                {"caption": "Tasting menu ✨", "item_id": "7"})
+        parts = places.parse_multipart(ctype, body)
+        self.assertEqual([(p.name, p.filename) for p in parts],
+                         [("caption", None), ("item_id", None), ("file", "a.jpg"), ("file", "b.png")])
+        self.assertEqual(parts[0].text(), "Tasting menu ✨")
+        self.assertEqual(parts[2].data, b"\xff\xd8\xffAAA\r\n--not-the-boundary")
+        self.assertEqual(parts[3].content_type, "image/png")
+        quoted = places.parse_multipart(ctype.replace("boundary=", 'boundary="') + '"', body)
+        self.assertEqual(len(quoted), 4)
+
+    def test_rejects_bad_bodies(self):
+        body, ctype = multipart([("a.jpg", b"x", "image/jpeg")])
+        for c, b in (("application/json", body), ("multipart/form-data", body), (ctype, b"junk"),
+                     (ctype, body[: len(body) // 2])):
+            with self.assertRaises(places.PlacesError):
+                places.parse_multipart(c, b)
+
+
+@unittest.skipIf(PILImage is None, "Pillow is not installed")
+class PhotoServiceTests(_Base):
+    def setUp(self):
+        super().setUp()
+        self.photos_dir = self.store.photos_dir
+        _, res = self.call("POST", "/api/places", {"name": "Toit", "status": "visited",
+                                                     "items": [{"name": "Tintin Toit", "verdict": "loved"}, "Fries"]})
+        self.place = res["place"]
+        self.pid = self.place["id"]
+        self.dish = self.place["items"][0]["id"]
+
+    def upload(self, *images, **fields):
+        return self.svc.upload_photos(self.pid, parts_for(*images, **fields))
+
+    def test_photos_dir_defaults_next_to_db_and_env_override(self):
+        self.assertEqual(self.photos_dir, os.path.join(os.path.dirname(self.db_path), "places_photos"))
+        with mock.patch.dict(os.environ, {"PCAPI_PLACES_PHOTOS_DIR": "/tmp/pp-test"}):
+            self.assertEqual(places.default_photos_dir(self.db_path), "/tmp/pp-test")
+        self.assertEqual(places.default_photos_dir(places.DEFAULT_DB_PATH),
+                         os.path.join(os.path.expanduser("~"), ".local", "state", "pc-control", "places_photos"))
+
+    def test_upload_first_is_cover_files_private_and_attribution(self):
+        code, res = self.upload(make_image(), make_image(color=(1, 2, 3)), caption="Our table")
+        self.assertEqual(code, 201, res)
+        photos = res["photos"]
+        self.assertEqual([p["is_cover"] for p in photos], [True, False])
+        self.assertEqual({p["uploaded_by"] for p in photos}, {"ayush"})
+        self.assertEqual(photos[0]["uploaded_by_name"], "Ayush")
+        self.assertEqual(photos[0]["caption"], "Our table")
+        self.assertEqual(photos[0]["url"], f"/pc/api/places/{self.pid}/photos/{photos[0]['id']}")
+        self.assertEqual(photos[0]["thumb_url"], photos[0]["url"] + "?thumb=1")
+        self.assertEqual((photos[0]["width"], photos[0]["height"]), (400, 200))
+        place = res["place"]
+        self.assertEqual(place["photo_count"], 2)
+        self.assertEqual(place["cover_photo_id"], photos[0]["id"])
+        self.assertEqual(place["cover_source"], "photo")
+        self.assertEqual(stat.S_IMODE(os.stat(self.photos_dir).st_mode), 0o700)
+        names = sorted(os.listdir(self.photos_dir))
+        self.assertEqual(len(names), 4)
+        for n in names:
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.photos_dir, n)).st_mode), 0o600)
+        # A later upload by Amrita doesn't steal the cover.
+        self.as_("amrita")
+        code, res = self.upload(make_image())
+        self.assertEqual(code, 201)
+        self.assertFalse(res["photos"][0]["is_cover"])
+        self.assertEqual(res["photos"][0]["uploaded_by"], "amrita")
+        self.assertEqual(res["photos"][0]["position"], 2)
+
+    def test_user_photo_beats_scraped_thumbnail(self):
+        img = "https://scontent.cdninstagram.com/v/c.jpg"
+        self.web.add_bytes(img, JPEG, "image/jpeg")
+        _, res = self.call("PATCH", f"/api/places/{self.pid}", {"thumbnail_url": img})
+        self.assertTrue(res["place"]["cover_url"].startswith(f"/pc/api/places/{self.pid}/thumbnail"))
+        self.assertEqual(res["place"]["cover_source"], "thumbnail")
+        _, res = self.upload(make_image())
+        self.assertEqual(res["place"]["cover_url"], res["photos"][0]["url"])
+        self.assertEqual(res["place"]["cover_thumb_url"], res["photos"][0]["thumb_url"])
+        self.assertTrue(res["place"]["thumbnail"])  # scraped copy is still kept
+
+    def test_upload_validation_is_all_or_nothing(self):
+        with self.assertRaises(places.PlacesError) as cm:
+            self.upload(make_image(), b"not an image")
+        self.assertEqual(cm.exception.status, 415)
+        self.assertIn("p1.jpg", cm.exception.message)
+        self.assertFalse(os.path.exists(self.photos_dir) and os.listdir(self.photos_dir))
+        with self.assertRaises(places.PlacesError) as cm:
+            self.upload(*[make_image(size=(8, 8))] * 11)
+        self.assertEqual(cm.exception.status, 400)
+        with self.assertRaises(places.PlacesError) as cm:
+            self.svc.upload_photos(self.pid, places.parse_multipart(*reversed(multipart([], {"caption": "x"}))))
+        self.assertEqual(cm.exception.status, 400)
+        with self.assertRaises(places.PlacesError) as cm:
+            self.svc.upload_photos(999, parts_for(make_image()))
+        self.assertEqual(cm.exception.status, 404)
+        with self.assertRaises(places.PlacesError) as cm:
+            self.upload(make_image(), item_id="99999")
+        self.assertEqual(cm.exception.status, 400)
+        self.assertEqual(self.store.get(self.pid)["photos"], [])
+
+    def test_upload_with_dish_tag_and_patch_fields(self):
+        code, res = self.upload(make_image(), item_id=str(self.dish))
+        self.assertEqual(res["photos"][0]["item_id"], self.dish)
+        self.assertEqual(res["photos"][0]["item_name"], "Tintin Toit")
+        phid = res["photos"][0]["id"]
+        fries = self.place["items"][1]["id"]
+        code, res = self.call("PATCH", f"/api/places/{self.pid}/photos/{phid}",
+                              {"caption": "  so good  ", "item_id": fries, "position": 5})
+        self.assertEqual(code, 200, res)
+        self.assertEqual((res["photo"]["caption"], res["photo"]["item_id"], res["photo"]["position"]), ("so good", fries, 5))
+        code, res = self.call("PATCH", f"/api/places/{self.pid}/photos/{phid}", {"item_id": None, "caption": ""})
+        self.assertEqual((res["photo"]["item_id"], res["photo"]["caption"]), (None, None))
+        # A dish from another place can't be tagged.
+        _, other = self.call("POST", "/api/places", {"name": "Glen's", "items": ["Carrot cake"]})
+        code, res = self.call("PATCH", f"/api/places/{self.pid}/photos/{phid}", {"item_id": other["place"]["items"][0]["id"]})
+        self.assertEqual(code, 400)
+        for bad in ({"position": -1}, {"position": True}, {"is_cover": "maybe"}, {"caption": "x" * 301}):
+            code, _ = self.call("PATCH", f"/api/places/{self.pid}/photos/{phid}", bad)
+            self.assertEqual(code, 400, bad)
+        code, _ = self.call("PATCH", f"/api/places/{self.pid}/photos/999", {"caption": "x"})
+        self.assertEqual(code, 404)
+        code, _ = self.call("PATCH", f"/api/places/{other['place']['id']}/photos/{phid}", {"caption": "x"})
+        self.assertEqual(code, 404)
+
+    def test_deleting_a_tagged_dish_untags_the_photo(self):
+        _, res = self.upload(make_image(), item_id=str(self.dish))
+        phid = res["photos"][0]["id"]
+        code, _ = self.call("DELETE", f"/api/places/{self.pid}/items/{self.dish}")
+        self.assertEqual(code, 200)
+        self.assertIsNone(self.store.get_photo(self.pid, phid)["item_id"])
+
+    def test_set_cover_clears_siblings_and_unstar_promotes(self):
+        _, res = self.upload(make_image(), make_image(), make_image())
+        a, b, c = (p["id"] for p in res["photos"])
+        code, res = self.call("PATCH", f"/api/places/{self.pid}/photos/{c}", {"is_cover": True})
+        self.assertEqual(code, 200)
+        self.assertEqual({p["id"]: p["is_cover"] for p in res["place"]["photos"]}, {a: False, b: False, c: True})
+        self.assertEqual(res["place"]["cover_photo_id"], c)
+        _, res = self.call("PATCH", f"/api/places/{self.pid}/photos/{c}", {"is_cover": False})
+        self.assertEqual(res["place"]["cover_photo_id"], a)
+        self.assertEqual(sum(p["is_cover"] for p in res["place"]["photos"]), 1)
+
+    def test_delete_cover_promotes_next_and_removes_files(self):
+        _, res = self.upload(make_image(), make_image())
+        a, b = (p["id"] for p in res["photos"])
+        self.assertEqual(len(os.listdir(self.photos_dir)), 4)
+        self.as_("amrita")
+        code, res = self.call("DELETE", f"/api/places/{self.pid}/photos/{a}")
+        self.assertEqual(code, 200, res)
+        self.assertEqual(res["place"]["cover_photo_id"], b)
+        self.assertTrue(res["place"]["photos"][0]["is_cover"])
+        self.assertEqual(len(os.listdir(self.photos_dir)), 2)
+        code, res = self.call("DELETE", f"/api/places/{self.pid}/photos/{b}")
+        self.assertEqual((res["place"]["photo_count"], res["place"]["cover_photo_id"], res["place"]["cover_url"]), (0, None, None))
+        self.assertEqual(os.listdir(self.photos_dir), [])
+        code, _ = self.call("DELETE", f"/api/places/{self.pid}/photos/{b}")
+        self.assertEqual(code, 404)
+
+    def test_deleting_place_removes_photo_rows_and_files(self):
+        self.upload(make_image(), make_image())
+        code, _ = self.call("DELETE", f"/api/places/{self.pid}")
+        self.assertEqual(code, 200)
+        self.assertEqual(os.listdir(self.photos_dir), [])
+        with self.store.tx() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM place_photos").fetchone()[0], 0)
+
+    def test_photo_file_and_confinement(self):
+        _, res = self.upload(make_image(size=(2400, 1200)))
+        phid = res["photos"][0]["id"]
+        code, (data, ctype, etag) = self.svc.photo_file(self.pid, phid)
+        self.assertEqual((code, ctype), (200, "image/webp"))
+        code, (tdata, _, tetag) = self.svc.photo_file(self.pid, phid, thumb=True)
+        self.assertLess(len(tdata), len(data))
+        self.assertNotEqual(etag, tetag)
+        self.assertEqual(self.svc.photo_file(self.pid + 1, phid)[0], 404)
+        with self.store.tx() as c:
+            c.execute("UPDATE place_photos SET filename='../places.db' WHERE id=?", (phid,))
+        self.assertEqual(self.svc.photo_file(self.pid, phid)[0], 404)
+        self.assertFalse(places._safe_photo_name("../x.webp"))
+        self.assertTrue(places._safe_photo_name("12-0123456789abcdef-t.webp"))
+
+    def test_routes(self):
+        self.assertEqual(places.match_photo_path("/api/places/3/photos/9"), (3, 9))
+        self.assertIsNone(places.match_photo_path("/api/places/3/photos"))
+        self.assertEqual(places.match_photos_upload_path("/api/places/3/photos"), 3)
+        code, _ = self.call("POST", f"/api/places/{self.pid}/photos", {"file": "x"})
+        self.assertEqual(code, 415)
+        code, res = self.call("GET", f"/api/places/{self.pid}/photos")
+        self.assertEqual((code, res["photos"]), (200, []))
+        code, _ = self.call("PUT", f"/api/places/{self.pid}/photos/1", {})
+        self.assertEqual(code, 405)
+
+
+class PinnedAndMigrationTests(_Base):
+    def test_pinned_flag_and_sort(self):
+        ids = [self.call("POST", "/api/places", {"name": n})[1]["place"]["id"] for n in ("A", "B", "C")]
+        self.now[0] += 1
+        _, res = self.call("GET", "/api/places")
+        self.assertEqual([p["name"] for p in res["places"]], ["C", "B", "A"])
+        self.assertFalse(res["places"][0]["pinned"])
+        self.as_("amrita")
+        code, res = self.call("PATCH", f"/api/places/{ids[0]}", {"pinned": True})
+        self.assertEqual((code, res["place"]["pinned"]), (200, True))
+        for sort in ("recent", "name", "rating", "visited"):
+            _, res = self.call("GET", "/api/places", qs={"sort": [sort]})
+            self.assertEqual(res["places"][0]["name"], "A", sort)
+        self.assertEqual(res["meta"]["counts"]["pinned"], 1)
+        _, res = self.call("PATCH", f"/api/places/{ids[0]}", {"pinned": False})
+        self.assertFalse(res["place"]["pinned"])
+        code, _ = self.call("PATCH", f"/api/places/{ids[0]}", {"pinned": "sometimes"})
+        self.assertEqual(code, 400)
+
+    def test_best_dish_is_first_loved_item(self):
+        _, res = self.call("POST", "/api/places", {"name": "X", "items": [
+            {"name": "Okay noodles", "verdict": "good"}, {"name": "Pork belly", "verdict": "loved"},
+            {"name": "Bao", "verdict": "loved"}]})
+        self.assertEqual(res["place"]["best_dish"], "Pork belly")
+        _, res = self.call("POST", "/api/places", {"name": "Y"})
+        self.assertIsNone(res["place"]["best_dish"])
+        self.assertEqual((res["place"]["photos"], res["place"]["photo_count"]), ([], 0))
+
+    def test_old_database_is_migrated_idempotently(self):
+        path = os.path.join(self.tmp.name, "old", "places.db")
+        os.makedirs(os.path.dirname(path))
+        conn = sqlite3.connect(path)
+        conn.executescript(places.SCHEMA.split("CREATE TABLE IF NOT EXISTS place_photos")[0])
+        conn.execute("INSERT INTO places (name, added_by, created_at, updated_at) VALUES ('Legacy', 'amrita', 1, 1)")
+        conn.commit()
+        self.assertNotIn("pinned", [r[1] for r in conn.execute("PRAGMA table_info(places)")])
+        conn.close()
+        for _ in range(2):
+            st = places.PlacesStore(path)
+            cols = [r["name"] for r in st._conn.execute("PRAGMA table_info(places)")]
+            tables = {r[0] for r in st._conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            rows = st.list_all()
+            st.close()
+            self.assertIn("pinned", cols)
+            self.assertIn("place_photos", tables)
+            self.assertEqual(rows[0]["pinned"], 0)
+            self.assertEqual(rows[0]["photos"], [])
+
+
+@unittest.skipIf(PILImage is None, "Pillow is not installed")
+class OrderAgainTests(_Base):
+    def test_loved_items_with_best_photo_for_both_people(self):
+        _, a = self.call("POST", "/api/places", {"name": "Toit", "area": "Indiranagar", "status": "visited",
+                                                  "visited_at": "2025-12-28", "maps_url": "https://maps.app.goo.gl/T",
+                                                  "items": [{"name": "Tintin Toit", "verdict": "loved"},
+                                                            {"name": "Fries", "verdict": "meh"},
+                                                            {"name": "Pizza", "verdict": "loved"}]})
+        a = a["place"]
+        self.as_("amrita")
+        _, b = self.call("POST", "/api/places", {"name": "Glen's", "status": "visited", "visited_at": "2026-01-03",
+                                                  "items": [{"name": "Carrot cake", "verdict": "loved"}]})
+        b = b["place"]
+        _, c = self.call("POST", "/api/places", {"name": "Empty", "items": [{"name": "Water", "verdict": "good"}]})
+        tintin, pizza = a["items"][0]["id"], a["items"][2]["id"]
+        # Cover photo on Toit, a dish photo tagged to the pizza.
+        self.svc.upload_photos(a["id"], parts_for(make_image()))
+        _, up = self.svc.upload_photos(a["id"], parts_for(make_image(), item_id=str(pizza)))
+        pizza_photo = up["photos"][0]["id"]
+        for who in ("ayush", "amrita"):
+            self.as_(who)
+            code, res = self.call("GET", "/api/places/order-again")
+            self.assertEqual(code, 200, res)
+            self.assertEqual(res["count"], 3)
+            self.assertEqual([i["name"] for i in res["items"]], ["Carrot cake", "Tintin Toit", "Pizza"])
+            cake, tt, pz = res["items"]
+            self.assertEqual((cake["place_name"], cake["loved_by"], cake["loved_by_name"]), ("Glen's", "amrita", "Amrita"))
+            self.assertIsNone(cake["photo_url"])
+            self.assertIsNone(cake["photo_source"])
+            self.assertEqual((tt["place_id"], tt["area"], tt["visited_at"], tt["maps_url"]),
+                             (a["id"], "Indiranagar", "2025-12-28", "https://maps.app.goo.gl/T"))
+            self.assertEqual(tt["photo_source"], "cover")
+            self.assertEqual(tt["item"]["id"], tintin)
+            self.assertEqual(pz["photo_source"], "dish")
+            self.assertEqual(pz["photo_url"], f"/pc/api/places/{a['id']}/photos/{pizza_photo}")
+            self.assertEqual(pz["photo_thumb_url"], pz["photo_url"] + "?thumb=1")
+        code, _ = self.call("POST", "/api/places/order-again", {})
+        self.assertEqual(code, 405)
+
+    def test_thumbnail_fallback(self):
+        img = "https://scontent.cdninstagram.com/v/d.jpg"
+        self.web.add_bytes(img, JPEG, "image/jpeg")
+        self.call("POST", "/api/places", {"name": "Reel spot", "thumbnail_url": img,
+                                          "items": [{"name": "Bun maska", "verdict": "loved"}]})
+        _, res = self.call("GET", "/api/places/order-again")
+        self.assertEqual(res["items"][0]["photo_source"], "thumbnail")
+        self.assertIn("/thumbnail?v=", res["items"][0]["photo_url"])
+
+
+@unittest.skipIf(PILImage is None, "Pillow is not installed")
+class HttpPhotoTests(HttpPlacesTests):
+    """Runs the photo + order-again surface over real HTTP for both people (inherits the server fixture)."""
+
+    def upload(self, pid, files, headers, fields=None):
+        body, ctype = multipart(files, fields)
+        hdrs = dict(headers)
+        hdrs["Content-Type"] = ctype
+        r = urllib.request.Request(self.base + f"/pc/api/places/{pid}/photos", data=body, headers=hdrs, method="POST")
+        try:
+            with urllib.request.urlopen(r, timeout=15) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            raw = e.read()
+            e.close()
+            return e.code, (json.loads(raw) if raw else None)
+
+    def test_photo_lifecycle_over_http(self):
+        code, res, _ = self.req("POST", "/pc/api/places", {"name": "Toit", "status": "visited",
+                                                           "items": [{"name": "Tintin Toit", "verdict": "loved"}]}, self.ayush)
+        pid = res["place"]["id"]
+        dish = res["place"]["items"][0]["id"]
+        jpeg = make_image(size=(800, 600), orientation=3, taken="2025:12:28 21:00:00", gps=True)
+        code, res = self.upload(pid, [("a.jpg", jpeg, "image/jpeg"), ("b.png", make_image(fmt="PNG"), "image/png")],
+                                self.amrita, {"caption": "date night", "item_id": str(dish)})
+        self.assertEqual(code, 201, res)
+        self.assertEqual([p["uploaded_by"] for p in res["photos"]], ["amrita", "amrita"])
+        self.assertTrue(res["photos"][0]["is_cover"])
+        self.assertEqual(res["photos"][0]["item_id"], dish)
+        ph = res["photos"][0]
+        code, res = self.upload(pid, [("c.webp", make_image(fmt="WEBP"), "image/webp")], self.ayush)
+        self.assertEqual((code, res["photos"][0]["uploaded_by"]), (201, "ayush"))
+
+        for hdrs in (self.ayush, self.amrita):
+            code, body, h = self.req("GET", ph["url"], headers=hdrs)
+            self.assertEqual(code, 200)
+            self.assertEqual(h.get("Content-Type"), "image/webp")
+            self.assertEqual(h.get("Cache-Control"), "private, max-age=86400")
+            self.assertEqual(h.get("X-Content-Type-Options"), "nosniff")
+            self.assertNotIn(b"Exif", body)
+            etag = h.get("ETag")
+            self.assertTrue(etag)
+            code, _, h2 = self.req("GET", ph["url"], headers={**hdrs, "If-None-Match": etag})
+            self.assertEqual(code, 304)
+            code, tbody, _ = self.req("GET", ph["thumb_url"], headers=hdrs)
+            self.assertEqual(code, 200)
+            self.assertLess(len(tbody), len(body) + 1)
+        code, _, _ = self.req("GET", ph["url"])
+        self.assertIn(code, (401, 403))
+
+        code, res, _ = self.req("PATCH", ph["url"], {"caption": "anniversary"}, self.ayush)
+        self.assertEqual((code, res["photo"]["caption"]), (200, "anniversary"))
+        second = res["place"]["photos"][1]["id"]
+        code, res, _ = self.req("PATCH", f"/pc/api/places/{pid}/photos/{second}", {"is_cover": True}, self.amrita)
+        self.assertEqual(res["place"]["cover_photo_id"], second)
+
+        for hdrs in (self.ayush, self.amrita):
+            code, res, _ = self.req("GET", "/pc/api/places/order-again", headers=hdrs)
+            self.assertEqual(code, 200, res)
+            self.assertEqual([(i["name"], i["photo_source"], i["photo_id"]) for i in res["items"]],
+                             [("Tintin Toit", "dish", second)])  # both are tagged; the cover wins
+
+        code, res, _ = self.req("DELETE", f"/pc/api/places/{pid}/photos/{second}", headers=self.amrita)
+        self.assertEqual(code, 200)
+        self.assertEqual(res["place"]["cover_photo_id"], ph["id"])
+        code, res, _ = self.req("GET", f"/pc/api/places/{pid}", headers=self.amrita)
+        self.assertEqual(res["place"]["photo_count"], 2)
+        code, res, _ = self.req("PATCH", f"/pc/api/places/{pid}", {"pinned": True}, self.amrita)
+        self.assertTrue(res["place"]["pinned"])
+
+    def test_upload_errors_over_http(self):
+        code, res, _ = self.req("POST", "/pc/api/places", {"name": "A"}, self.ayush)
+        pid = res["place"]["id"]
+        code, res = self.upload(pid, [("x.txt", b"hello", "text/plain")], self.amrita)
+        self.assertEqual(code, 415, res)
+        code, res, _ = self.req("POST", f"/pc/api/places/{pid}/photos", {"file": "x"}, self.amrita)
+        self.assertEqual(code, 415)
+        code, res = self.upload(pid + 50, [("a.jpg", make_image(), "image/jpeg")], self.amrita)
+        self.assertEqual(code, 404)
+        code, res = self.upload(pid, [("a.jpg", make_image(), "image/jpeg")], {})
+        self.assertIn(code, (401, 403))
+        # Declared body beyond the cap is refused before it is read.
+        with mock.patch.object(places, "MAX_UPLOAD_BODY", 1000):
+            code, res = self.upload(pid, [("a.jpg", make_image(size=(300, 300)), "image/jpeg")], self.amrita)
+        self.assertEqual(code, 413)
+        self.assertEqual(self.places_store.get(pid)["photos"], [])
+
+    # Inherited HTTP tests already ran in HttpPlacesTests.
+    test_shared_logbook_for_both_users = None
+    test_resolve_url_over_http = None
+    test_unauthenticated_requests_are_rejected = None
+    test_thumbnail_route = None
+    test_spa_shell_routes = None
 
 
 if __name__ == "__main__":

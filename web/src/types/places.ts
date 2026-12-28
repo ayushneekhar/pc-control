@@ -47,6 +47,28 @@ export interface PlaceItem {
   updated_at: number;
 }
 
+export interface PlacePhoto {
+  id: number;
+  place_id: number;
+  /** `/pc/api/places/<id>/photos/<photo_id>` (WebP, <= 1920 px). */
+  url: string;
+  /** `url + "?thumb=1"` (600 px). */
+  thumb_url: string;
+  uploaded_by: PersonId;
+  uploaded_by_name: string;
+  caption: string | null;
+  /** Dish tag: a `PlaceItem.id` at this place. */
+  item_id: number | null;
+  item_name: string | null;
+  is_cover: boolean;
+  position: number;
+  width: number | null;
+  height: number | null;
+  /** EXIF DateTimeOriginal, epoch seconds. */
+  taken_at: number | null;
+  created_at: number;
+}
+
 export interface Place {
   id: number;
   name: string;
@@ -75,6 +97,16 @@ export interface Place {
   created_at: number;
   updated_at: number;
   items: PlaceItem[];
+  pinned: boolean;
+  photos: PlacePhoto[];
+  photo_count: number;
+  cover_photo_id: number | null;
+  /** Our cover photo, else the cached scraped thumbnail, else `thumbnail_url`. */
+  cover_url: string | null;
+  cover_thumb_url: string | null;
+  cover_source: 'photo' | 'thumbnail' | null;
+  /** First loved item's name. */
+  best_dish: string | null;
 }
 
 export interface PlacesMeta {
@@ -82,7 +114,16 @@ export interface PlacesMeta {
   cities: string[];
   categories: { id: PlaceCategory; label: string; count: number }[];
   people: { id: PersonId; name: string }[];
-  counts: { all: number; want_to_go: number; visited: number; ayush: number; amrita: number; total: number };
+  counts: {
+    all: number;
+    want_to_go: number;
+    visited: number;
+    ayush: number;
+    amrita: number;
+    total: number;
+    pinned?: number;
+    photos?: number;
+  };
 }
 
 export interface PlacesListResponse {
@@ -136,6 +177,47 @@ export interface PlaceInput {
   lng?: number | null;
   visited_at?: string | null;
   added_by?: PersonId;
+  pinned?: boolean;
   rating?: number | null;
   items?: { name: string; verdict?: ItemVerdict | null; note?: string | null }[];
+}
+
+/** One card in the "Order Again" collection (`GET /pc/api/places/order-again`). */
+export interface LovedDish {
+  key: string;
+  item_id: number;
+  name: string;
+  note: string | null;
+  loved_by: PersonId;
+  loved_by_name: string;
+  item: PlaceItem;
+  place_id: number;
+  place_name: string;
+  area: string | null;
+  city: string;
+  category: PlaceCategory;
+  category_label: string;
+  status: PlaceStatus;
+  visited_at: string | null;
+  maps_url: string | null;
+  instagram_url: string | null;
+  rating_ayush: number | null;
+  rating_amrita: number | null;
+  rating_avg: number | null;
+  photo_id: number | null;
+  photo_url: string | null;
+  photo_thumb_url: string | null;
+  photo_source: 'dish' | 'cover' | 'thumbnail' | null;
+}
+
+export interface OrderAgainResponse {
+  items: LovedDish[];
+  count: number;
+}
+
+export interface PhotoPatch {
+  caption?: string | null;
+  item_id?: number | null;
+  is_cover?: boolean;
+  position?: number;
 }

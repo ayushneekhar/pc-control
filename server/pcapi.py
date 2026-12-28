@@ -12878,6 +12878,9 @@ class H(BaseHTTPRequestHandler):
                     extra=extra_hdrs,
                     cache_control="public, max-age=86400",
                 )
+            photo_ref = places_mod.match_photo_path(path)
+            if photo_ref is not None:
+                return self.send_place_photo(*photo_ref, qs)
             thumb_place_id = places_mod.match_thumbnail_path(path)
             if thumb_place_id is not None:
                 code, res = _places_service().thumbnail_file(thumb_place_id)
@@ -12904,6 +12907,9 @@ class H(BaseHTTPRequestHandler):
                 ct = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
                 if ct and ct != "application/json":
                     return self.chat_upload_binary(qs)
+            upload_place_id = places_mod.match_photos_upload_path(path)
+            if upload_place_id is not None:
+                return self.places_photo_upload(upload_place_id)
             limit = {
                 "/api/notify": 16 * 1024 * 1024,
                 "/api/crash": 2 * 1024 * 1024,
@@ -13631,6 +13637,51 @@ class H(BaseHTTPRequestHandler):
             pass
         finally:
             mgr.unsubscribe(q)
+
+    def send_place_photo(self, place_id, photo_id, qs):
+        """GET /pc/api/places/<id>/photos/<photo_id>[?thumb=1]: re-encoded WebP, private + immutable per id."""
+        thumb = str((qs.get("thumb") or [""])[0]).strip().lower() in ("1", "true", "yes")
+        code, res = _places_service().photo_file(place_id, photo_id, thumb=thumb)
+        if code != 200:
+            return self.send_json(code, res)
+        data, ctype, etag = res
+        cache = "private, max-age=86400"
+        if _etag_matches(self.headers.get("If-None-Match") or "", etag):
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        return self.send_bytes(data, ctype, extra=[("ETag", etag), ("X-Content-Type-Options", "nosniff")],
+                               cache_control=cache)
+
+    def places_photo_upload(self, place_id):
+        """POST /pc/api/places/<id>/photos as multipart/form-data (1..10 `file` parts + `caption` / `item_id`)."""
+        ctype = self.headers.get("Content-Type") or ""
+        raw_cl = self.headers.get("Content-Length")
+        try:
+            n = int(raw_cl) if raw_cl is not None else -1
+        except ValueError:
+            n = -1
+        if n < 0:
+            return self.send_json(411, {"error": "Content-Length is required"})
+        if n > places_mod.MAX_UPLOAD_BODY:
+            self.close_connection = True
+            return self.send_json(413, {"error": "upload is too large (10 photos, 15 MB each)"})
+        body = self.rfile.read(n) if n else b""
+        if len(body) != n:
+            self.close_connection = True
+            return self.send_json(400, {"error": "upload was cut short"})
+        svc = _places_service()
+        try:
+            parts = places_mod.parse_multipart(ctype, body)
+            del body
+            return self.send_json(*svc.upload_photos(place_id, parts))
+        except places_mod.PlacesError as e:
+            return self.send_json(e.status, {"error": e.message})
+        except sqlite3.Error as e:
+            return self.send_json(500, {"error": f"places database error: {type(e).__name__}"})
 
     def chat_upload_binary(self, qs):
         """Accept raw binary attachment upload without base64/JSON wrapping overhead."""

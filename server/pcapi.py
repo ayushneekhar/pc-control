@@ -94,6 +94,7 @@ other tailnet nodes/users away from the service controls.
 """
 import base64, collections, concurrent.futures, contextvars, datetime, fcntl, glob, gzip, hashlib, hmac, ipaddress, json, math, mimetypes, os, queue, secrets, re, select, signal, socket, sqlite3, stat, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, zlib
 import urllib.request
+import html as html_mod
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 _SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -11716,6 +11717,77 @@ def _is_public_api_request(headers):
     return False
 
 
+PLACES_HOSTS = frozenset({"places.neekhar.dev"})
+
+# Link previews (WhatsApp / iMessage / Slack) for the SPA shell: (title, description, image under /pc/watch/).
+LINK_PREVIEWS = {
+    "places": ("Table for Two · Ayush & Amrita", "Our shared archive of places, plates & plans.", "og-places.png"),
+    "jobs": ("Jobs · Career Tracker", "Curated roles & tailored resumes.", "og-jobs.png"),
+    "watch": ("Watch · Personal Cinema", "Personal cinema & library.", "og-watch.png"),
+}
+_PUBLIC_HOST_RE = re.compile(r"[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?")
+
+
+def _link_preview_key(rel, headers):
+    """Which preview the shell gets: by host (places.neekhar.dev), else by the SPA route it renders."""
+    if _is_places_host(headers):
+        return "places"
+    head = rel.split("/", 1)[0]
+    return head if head in ("places", "jobs") else "watch"
+
+
+def _public_origin(headers):
+    """`https://host` for absolute og:image URLs (crawlers need them); '' if the Host header looks wrong."""
+    if headers is None:
+        return ""
+    proto = str(headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
+    if proto not in ("http", "https"):
+        proto = "https"
+    host = str(headers.get("X-Forwarded-Host") or headers.get("Host") or "").split(",", 1)[0].strip()
+    if not _PUBLIC_HOST_RE.fullmatch(host):
+        return ""
+    return f"{proto}://{host}"
+
+
+def inject_link_preview(index_html, key, origin):
+    """Swap the shell's <title> for a route-specific title plus Open Graph / Twitter card tags."""
+    title, desc, image = LINK_PREVIEWS.get(key) or LINK_PREVIEWS["watch"]
+    esc = lambda v: html_mod.escape(v, quote=True)  # noqa: E731
+    img = f"{origin}/pc/watch/{image}"
+    tags = "\n    ".join((
+        f"<title>{esc(title)}</title>",
+        f'<meta name="description" content="{esc(desc)}" />',
+        '<meta property="og:type" content="website" />',
+        f'<meta property="og:title" content="{esc(title)}" />',
+        f'<meta property="og:description" content="{esc(desc)}" />',
+        f'<meta property="og:image" content="{esc(img)}" />',
+        '<meta property="og:image:width" content="1200" />',
+        '<meta property="og:image:height" content="630" />',
+        '<meta name="twitter:card" content="summary_large_image" />',
+        f'<meta name="twitter:title" content="{esc(title)}" />',
+        f'<meta name="twitter:description" content="{esc(desc)}" />',
+        f'<meta name="twitter:image" content="{esc(img)}" />',
+    ))
+    text = index_html.decode("utf-8", "replace")
+    out, n = re.subn(r"<title>.*?</title>", lambda _m: tags, text, count=1, flags=re.S | re.I)
+    if not n:
+        out = re.sub(r"</head>", lambda _m: tags + "\n  </head>", text, count=1, flags=re.I)
+    return out.encode("utf-8")
+
+
+def _is_places_host(headers):
+    """True when the request is for the Places hostname (first X-Forwarded-Host value, else Host; port ignored)."""
+    if headers is None:
+        return False
+    for hdr in ("X-Forwarded-Host", "Host"):
+        raw = str(headers.get(hdr) or "").strip().lower()
+        if not raw:
+            continue
+        host_only = raw.split(",", 1)[0].strip().split(":", 1)[0].rstrip(".")
+        return host_only in PLACES_HOSTS
+    return False
+
+
 # ---------------------------------------------------------------- HTTP
 
 def rootd_or_503(msg, timeout=15):
@@ -12187,6 +12259,14 @@ class H(BaseHTTPRequestHandler):
         path, qs = raw_path.rstrip("/"), urllib.parse.parse_qs(u.query)
         has_traversal = _has_path_traversal(raw_path)
 
+        # places.neekhar.dev (Cloudflare tunnel) has no page at its root: send the bare host to the Places board.
+        if method in ("GET", "HEAD") and raw_path == "/" and _is_places_host(self.headers):
+            self.send_response(302)
+            self.send_header("Location", "/places" + (f"?{u.query}" if u.query else ""))
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         # Static Watch + Projector Remote Web SPA shell (/pc/watch and /pc/watch/*).
         # Served directly without API auth so the shell loads on both Tailscale and Cloudflare;
         # all /pc/api/* endpoints keep full Tailscale / Bearer token enforcement.
@@ -13347,6 +13427,8 @@ class H(BaseHTTPRequestHandler):
                 data = f.read()
         except OSError:
             return self.send_json(500, {"error": "failed to read watch web asset"})
+        if target_path == index_path:
+            data = inject_link_preview(data, _link_preview_key(rel, self.headers), _public_origin(self.headers))
 
         ctype = _watch_web_mime_type(target_path)
         compressible = any(ctype.startswith(p) for p in _WATCH_WEB_COMPRESSIBLE_PREFIXES)

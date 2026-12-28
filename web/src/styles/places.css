@@ -19,6 +19,11 @@
   --mustard: #D99B26;
   --card: #FFFBF2;
   --white: #FFFEFA;
+  --on-accent: #FFFEFA;
+  --dot: rgba(110, 94, 82, 0.34);
+  --hud-bg: rgba(255, 252, 244, 0.92);
+  --pill-bg: rgba(255, 253, 247, 0.6);
+  --hover: rgba(42, 36, 32, 0.07);
   --line: rgba(42, 36, 32, 0.16);
   --line-strong: rgba(42, 36, 32, 0.3);
   --shadow-card: 0 1px 1px rgba(42, 36, 32, 0.08), 0 14px 26px -14px rgba(42, 36, 32, 0.42);
@@ -106,61 +111,77 @@
 .places-board-root .tft-bg-ayush { background: var(--ayush); }
 .places-board-root .tft-bg-amrita { background: var(--amrita); }
 
-/* ---------------------------------------------------------------- masthead */
+/* ---------------------------------------------------------------- masthead (compact, one row) */
 
 .places-board-root .tft-masthead {
-  margin-bottom: 22px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 4px 18px;
+  margin-bottom: 14px;
 }
+
+.places-board-root .tft-masthead-brand { min-width: 0; }
 
 .places-board-root .tft-masthead-names {
   display: flex;
   align-items: baseline;
-  gap: 8px;
-  font-size: 23px;
+  gap: 6px;
+  font-size: 18px;
   transform: rotate(-1.5deg);
   transform-origin: left bottom;
-  margin: 0 0 -4px 4px;
+  margin: 0 0 -2px 3px;
 }
 
 .places-board-root .tft-amp {
   font-family: var(--tft-serif);
   font-style: italic;
   color: var(--sepia);
-  font-size: 20px;
+  font-size: 16px;
 }
 
 .places-board-root .tft-title {
   display: flex;
   align-items: flex-end;
-  gap: 10px;
+  gap: 8px;
   margin: 0;
   font-family: var(--tft-serif);
   font-weight: 800;
-  font-size: clamp(40px, 6.4vw, 72px);
-  line-height: 0.98;
+  font-size: clamp(30px, 4vw, 44px);
+  line-height: 1;
   letter-spacing: -0.025em;
   font-variation-settings: 'opsz' 144, 'SOFT' 50;
   color: var(--ink);
+  white-space: nowrap;
 }
 
 .places-board-root .tft-cups {
   flex-shrink: 0;
-  margin-bottom: 4px;
+  margin-bottom: 2px;
 }
 
 .places-board-root .tft-masthead-sub {
-  margin: 8px 0 0 2px;
+  margin: 0 0 4px;
   font-family: var(--tft-mono);
-  font-size: 13px;
+  font-size: 12.5px;
   letter-spacing: 0.06em;
   color: var(--sepia);
   text-transform: lowercase;
 }
 
+.places-board-root .tft-masthead-tools,
+.places-board-root .tft-toolbar-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.places-board-root .tft-masthead-tools { align-self: center; }
+
 /* ---------------------------------------------------------------- capture */
 
 .places-board-root .tft-capture {
-  margin-bottom: 26px;
+  margin-bottom: 16px;
 }
 
 .places-board-root .tft-capture-bar {
@@ -216,7 +237,7 @@
 .places-board-root .tft-capture-bar > button { position: relative; z-index: 1; }
 
 .places-board-root .tft-capture-hint {
-  margin: 6px 0 0 18px;
+  margin: 4px 0 0 18px;
   font-size: 15px;
   opacity: 0.85;
 }
@@ -274,7 +295,7 @@
   transform: rotate(-2deg);
 }
 
-.places-board-root .tft-btn-stamp:hover:not(:disabled) { background: var(--tomato); color: var(--white); }
+.places-board-root .tft-btn-stamp:hover:not(:disabled) { background: var(--tomato); color: var(--on-accent); }
 .places-board-root .tft-btn-stamp:active:not(:disabled) { transform: rotate(-2deg) scale(0.96); }
 
 .places-board-root .tft-icon-btn {
@@ -290,7 +311,7 @@
   cursor: pointer;
 }
 
-.places-board-root .tft-icon-btn:hover { background: rgba(42, 36, 32, 0.07); color: var(--ink); }
+.places-board-root .tft-icon-btn:hover { background: var(--hover); color: var(--ink); }
 
 .places-board-root .tft-spinner {
   width: 15px;
@@ -393,23 +414,25 @@
 /* ---------------------------------------------------------------- tabs + toolbar */
 
 .places-board-root .tft-tabs {
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 4px;
-  padding: 0 6px;
+  width: 100%;
+  /* Room for the raised active tab's top border and corners: the strip never clips vertically. */
+  padding: 3px 0 0;
+  overflow: visible;
   border-bottom: 2px solid var(--kraft-deep);
-  overflow-x: auto;
-  scrollbar-width: none;
 }
-
-.places-board-root .tft-tabs::-webkit-scrollbar { display: none; }
 
 .places-board-root .tft-tab {
   position: relative;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 7px;
+  min-width: 0;
   height: 44px;
-  padding: 0 18px;
+  padding: 0 10px;
   margin-bottom: -2px;
   border: none;
   border-radius: 12px 12px 0 0;
@@ -421,6 +444,12 @@
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.5), inset 0 -6px 8px -6px rgba(42, 36, 32, 0.18);
   transform: translateY(4px);
   transition: transform 0.15s, background-color 0.15s;
+}
+
+.places-board-root .tft-tab-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .places-board-root .tft-tab:hover { transform: translateY(2px); }
@@ -453,8 +482,8 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px 12px;
-  padding: 16px 2px 8px;
+  gap: 8px 12px;
+  padding: 12px 2px 8px;
 }
 
 .places-board-root .tft-pills {
@@ -470,7 +499,7 @@
   padding: 0 14px;
   border: none;
   border-radius: 999px;
-  background: rgba(255, 253, 247, 0.6);
+  background: var(--pill-bg);
   color: var(--sepia);
   box-shadow: inset 0 0 0 1.5px var(--line);
   font: 600 13.5px/1 var(--tft-sans);
@@ -482,7 +511,7 @@
 .places-board-root .tft-pill.is-on { background: var(--ink); color: var(--paper); box-shadow: none; }
 .places-board-root .tft-pill-ayush.is-on { background: var(--ayush); }
 .places-board-root .tft-pill-amrita.is-on { background: var(--amrita); }
-.places-board-root .tft-pill.is-on .tft-ink { color: var(--white); }
+.places-board-root .tft-pill.is-on .tft-ink { color: var(--on-accent); }
 
 .places-board-root .tft-search {
   display: flex;
@@ -514,7 +543,7 @@
   border: none;
   border-radius: 999px;
   box-shadow: inset 0 0 0 1.5px var(--line);
-  background: rgba(255, 253, 247, 0.6) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%236E5E52' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat right 12px center;
+  background: var(--pill-bg) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%236E5E52' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat right 12px center;
   appearance: none;
   font: 600 13.5px var(--tft-sans);
   color: var(--ink);
@@ -596,7 +625,20 @@
 /* ---------------------------------------------------------------- reservation tickets */
 
 .places-board-root .tft-ticket-wrap {
-  filter: drop-shadow(0 1px 0 rgba(42, 36, 32, 0.1)) drop-shadow(0 10px 12px rgba(42, 36, 32, 0.18));
+  position: relative;
+  --ticket-shadow: 0 1px 0 rgba(42, 36, 32, 0.1), 0 12px 16px -8px rgba(42, 36, 32, 0.3);
+}
+
+/* The shadow lives on a box the size of the ticket: an outer box-shadow is never painted inside its own box, so the
+   punched notches stay real holes onto the paper / canvas (a drop-shadow filter would fill them in). */
+.places-board-root .tft-ticket-wrap::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 10px;
+  box-shadow: var(--ticket-shadow);
+  pointer-events: none;
+  transition: box-shadow 0.16s ease-out;
 }
 
 .places-board-root .tft-ticket {
@@ -758,7 +800,7 @@
   transition: background-color 0.15s, color 0.15s;
 }
 
-.places-board-root .tft-went-btn:hover:not(:disabled) { background: var(--tomato); color: var(--white); }
+.places-board-root .tft-went-btn:hover:not(:disabled) { background: var(--tomato); color: var(--on-accent); }
 
 .places-board-root .tft-stub-links {
   display: flex;
@@ -1044,7 +1086,7 @@
   inset: auto 0 0 0;
   padding: 7px 10px;
   background: linear-gradient(90deg, rgba(217, 155, 38, 0.92) calc(var(--p, 0) * 100%), rgba(42, 36, 32, 0.72) 0);
-  color: var(--white);
+  color: var(--on-accent);
   font: 700 11px var(--tft-mono);
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -1057,7 +1099,7 @@
   padding: 3px 8px;
   border-radius: 999px;
   background: rgba(42, 36, 32, 0.66);
-  color: var(--white);
+  color: var(--on-accent);
   font: 700 10.5px var(--tft-mono);
   letter-spacing: 0.06em;
 }
@@ -1091,7 +1133,7 @@
 
 .places-board-root .tft-pin-btn.is-on {
   background: var(--tomato);
-  color: var(--white);
+  color: var(--on-accent);
   transform: rotate(24deg);
 }
 
@@ -1305,7 +1347,7 @@
   z-index: 2;
   padding: 2px 14px 4px 12px;
   background: var(--tomato);
-  color: var(--white);
+  color: var(--on-accent);
   font: 700 21px/1.1 var(--tft-hand-ayush);
   clip-path: polygon(0 0, 100% 0, 94% 50%, 100% 100%, 0 100%);
 }
@@ -1345,7 +1387,7 @@
   padding: 2px 8px;
   border-radius: 999px;
   background: rgba(42, 36, 32, 0.62);
-  color: var(--white);
+  color: var(--on-accent);
   font: 700 10px var(--tft-mono);
   letter-spacing: 0.05em;
 }
@@ -1566,7 +1608,7 @@
   height: 30px;
   border-radius: 50%;
   background: rgba(42, 36, 32, 0.55);
-  color: var(--white);
+  color: var(--on-accent);
 }
 
 .places-board-root .tft-uploader {
@@ -1575,7 +1617,7 @@
   left: 2px;
   z-index: 2;
   padding: 3px 10px 3px 8px;
-  color: var(--white);
+  color: var(--on-accent);
   font: 700 10.5px var(--tft-mono);
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -1915,7 +1957,7 @@
 .places-board-root .tft-verdict-glyph { font-size: 18px; line-height: 1; }
 .places-board-root .tft-verdict-label { font-size: 9.5px; font-weight: 700; letter-spacing: 0.1em; }
 
-.places-board-root .verdict-loved .tft-verdict { color: var(--white); background: var(--tomato); border-color: var(--tomato); }
+.places-board-root .verdict-loved .tft-verdict { color: var(--on-accent); background: var(--tomato); border-color: var(--tomato); }
 .places-board-root .verdict-good .tft-verdict { color: var(--ayush); border-color: var(--ayush); }
 .places-board-root .verdict-meh .tft-verdict { color: #9A6B10; border-color: var(--mustard); }
 .places-board-root .verdict-skip .tft-verdict { color: #8C8279; border-style: dashed; }
@@ -2198,6 +2240,340 @@
 
 /* ---------------------------------------------------------------- responsive */
 
+/* ---------------------------------------------------------------- infinite canvas */
+
+/* Canvas view: the root is exactly one screen tall below whatever sits above it; the chrome stays put and the
+   dotted paper takes the rest. */
+.places-board-root.is-canvas {
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - var(--tft-top, 0px));
+  height: calc(100dvh - var(--tft-top, 0px));
+  min-height: 460px;
+  overflow: hidden;
+}
+
+.places-board-root.is-canvas .tft-board {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  max-width: none;
+  padding: 0;
+}
+
+.places-board-root.is-canvas .tft-chrome {
+  flex: 0 0 auto;
+  width: 100%;
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 16px clamp(16px, 3.2vw, 44px) 0;
+}
+
+.places-board-root.is-canvas .tft-toolbar { padding-bottom: 10px; }
+.places-board-root.is-canvas .tft-capture-hint { display: none; }
+.places-board-root.is-canvas .tft-capture { margin-bottom: 12px; }
+.places-board-root.is-canvas .tft-capture-ticket {
+  max-height: 46vh;
+  max-height: 46dvh;
+  overflow-y: auto;
+  padding: 16px 6px 6px;
+  margin-top: 6px;
+}
+
+.places-board-root .tft-canvas {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  cursor: grab;
+  border-top: 1px solid var(--line);
+  background-image: radial-gradient(circle at center, var(--dot) 0, var(--dot) var(--dot-r, 1.25px), transparent calc(var(--dot-r, 1.25px) + 0.7px));
+  background-size: var(--dot-s, 24px) var(--dot-s, 24px);
+  background-position: var(--dot-x, 0) var(--dot-y, 0);
+  box-shadow: inset 0 10px 14px -14px rgba(42, 36, 32, 0.45);
+}
+
+.places-board-root .tft-canvas.is-panning { cursor: grabbing; }
+
+.places-board-root .tft-canvas-world {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  transform-origin: 0 0;
+}
+
+/* Only promote the world to its own layer while it moves; at rest the browser re-rasterises at the real zoom. */
+.places-board-root .tft-canvas.is-moving .tft-canvas-world { will-change: transform; }
+.places-board-root .tft-canvas.is-moving .tft-node { pointer-events: none; }
+
+.places-board-root .tft-node {
+  position: absolute;
+  top: 0;
+  left: 0;
+  cursor: grab;
+}
+
+.places-board-root .tft-node img { -webkit-user-drag: none; user-select: none; }
+.places-board-root .tft-node .tft-ticket-wrap { width: 340px; }
+.places-board-root .tft-node .tft-polaroid-wrap { width: 256px; }
+
+.places-board-root .tft-node .tft-went-btn,
+.places-board-root .tft-node .tft-stub-links a,
+.places-board-root .tft-node .tft-pin-btn,
+.places-board-root .tft-node .tft-heart-btn { cursor: pointer; }
+
+.places-board-root .tft-node.is-armed .tft-card,
+.places-board-root .tft-node.is-dragging .tft-card {
+  transform: rotate(0deg) scale(1.035);
+  transition: transform 0.16s ease-out;
+}
+
+.places-board-root .tft-node.is-dragging { cursor: grabbing; }
+.places-board-root .tft-node.is-dragging .tft-ticket-wrap,
+.places-board-root .tft-node.is-armed .tft-ticket-wrap {
+  --ticket-shadow: 0 2px 1px rgba(42, 36, 32, 0.12), 0 26px 30px -12px rgba(42, 36, 32, 0.42);
+}
+
+.places-board-root .tft-node.is-dragging .tft-polaroid,
+.places-board-root .tft-node.is-armed .tft-polaroid {
+  box-shadow: 0 2px 2px rgba(42, 36, 32, 0.12), 0 30px 40px -18px rgba(42, 36, 32, 0.55);
+}
+
+.places-board-root .tft-canvas-overlay {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  pointer-events: none;
+}
+
+.places-board-root .tft-canvas-overlay > * { pointer-events: auto; }
+.places-board-root .tft-canvas-overlay .tft-grid { width: min(100%, 980px); }
+.places-board-root .tft-canvas-overlay .tft-empty { margin: 0; }
+
+/* Floating HUD, bottom-right. */
+.places-board-root .tft-canvas-hud {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px;
+  border-radius: 14px;
+  background: var(--hud-bg);
+  box-shadow: 0 0 0 1px var(--line), 0 10px 24px -12px rgba(42, 36, 32, 0.45);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  cursor: default;
+}
+
+.places-board-root .tft-hud-zoom {
+  display: inline-flex;
+  align-items: center;
+}
+
+.places-board-root .tft-canvas-hud button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 32px;
+  min-width: 32px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--ink);
+  font: 600 13px/1 var(--tft-sans);
+  cursor: pointer;
+}
+
+.places-board-root .tft-canvas-hud button:hover { background: var(--hover); }
+.places-board-root .tft-canvas-hud .tft-hud-pct {
+  min-width: 52px;
+  padding: 0 4px;
+  font: 700 12px/1 var(--tft-mono);
+  color: var(--sepia);
+  font-variant-numeric: tabular-nums;
+}
+
+.places-board-root .tft-hud-fit { box-shadow: inset 0 0 0 1.5px var(--line); }
+
+/* Canvas / Grid segmented pill (HUD, and floating over the grid). */
+.places-board-root .tft-view-toggle {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 11px;
+  background: var(--kraft);
+  box-shadow: inset 0 1px 2px rgba(42, 36, 32, 0.12);
+}
+
+.places-board-root .tft-view-toggle button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--sepia);
+  font: 600 12.5px/1 var(--tft-sans);
+  cursor: pointer;
+}
+
+.places-board-root .tft-canvas-hud .tft-view-toggle button { height: 28px; min-width: 0; padding: 0 10px; color: var(--sepia); }
+.places-board-root .tft-view-toggle button.is-on,
+.places-board-root .tft-canvas-hud .tft-view-toggle button.is-on {
+  background: var(--white);
+  color: var(--ink);
+  box-shadow: 0 1px 2px rgba(42, 36, 32, 0.2);
+}
+
+.places-board-root .tft-view-float {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 40;
+  box-shadow: 0 0 0 1px var(--line), 0 10px 24px -12px rgba(42, 36, 32, 0.45);
+}
+
+.main-area.has-mini-bar .places-board-root .tft-view-float { bottom: calc(var(--mini-bar-h, 68px) + 18px); }
+.main-area.has-mini-bar .places-board-root.is-canvas { padding-bottom: calc(var(--mini-bar-h, 68px) + 12px); }
+
+/* Order Again keeps its card deck, on the same dotted paper (static). */
+.places-board-root.is-dotted {
+  background-image:
+    radial-gradient(circle at center, var(--dot) 0, var(--dot) 1.25px, transparent 1.95px),
+    var(--grain),
+    radial-gradient(1200px 600px at 12% -10%, rgba(255, 255, 255, 0.55), transparent 60%),
+    radial-gradient(900px 700px at 110% 110%, rgba(216, 196, 162, 0.45), transparent 60%);
+  background-size: 24px 24px, auto, auto, auto;
+}
+
+/* ---------------------------------------------------------------- warm dark paper */
+
+.places-board-root.is-dark {
+  --paper: #1A1715;
+  --kraft: #2A2420;
+  --kraft-deep: #3A322C;
+  --ink: #F2EAE0;
+  --sepia: #A89B8F;
+  --tomato: #E8664D;
+  --ayush: #6FA67B;
+  --amrita: #E07B5F;
+  --mustard: #D9A441;
+  --card: #25201D;
+  --white: #2B2521;
+  --on-accent: #FFF8EE;
+  --line: rgba(242, 234, 224, 0.13);
+  --line-strong: rgba(242, 234, 224, 0.28);
+  --shadow-card: 0 1px 1px rgba(0, 0, 0, 0.35), 0 16px 28px -14px rgba(0, 0, 0, 0.75);
+  --dot: rgba(214, 190, 160, 0.2);
+  --hud-bg: rgba(37, 32, 29, 0.92);
+  --pill-bg: rgba(242, 234, 224, 0.05);
+  --hover: rgba(242, 234, 224, 0.08);
+  --grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 .95 0 0 0 0 .86 0 0 0 0 .74 0 0 0 .05 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+
+  color-scheme: dark;
+  background-image:
+    var(--grain),
+    radial-gradient(1200px 600px at 12% -10%, rgba(255, 214, 170, 0.06), transparent 60%),
+    radial-gradient(900px 700px at 110% 110%, rgba(0, 0, 0, 0.35), transparent 60%);
+}
+
+.places-board-root.is-dark.is-dotted {
+  background-image:
+    radial-gradient(circle at center, var(--dot) 0, var(--dot) 1.25px, transparent 1.95px),
+    var(--grain),
+    radial-gradient(1200px 600px at 12% -10%, rgba(255, 214, 170, 0.06), transparent 60%);
+  background-size: 24px 24px, auto, auto;
+}
+
+.places-board-root.is-dark .tft-canvas { box-shadow: inset 0 10px 14px -14px rgba(0, 0, 0, 0.8); }
+.places-board-root.is-dark .tft-tab { box-shadow: inset 0 1px 0 rgba(255, 240, 220, 0.06), inset 0 -6px 8px -6px rgba(0, 0, 0, 0.4); }
+.places-board-root.is-dark .tft-tab-count { background: rgba(242, 234, 224, 0.1); }
+.places-board-root.is-dark .tft-capture-bar {
+  background-image: var(--grain), linear-gradient(180deg, rgba(255, 240, 220, 0.05), rgba(255, 240, 220, 0));
+  box-shadow: inset 0 1px 0 rgba(255, 240, 220, 0.06), inset 0 0 0 1px rgba(242, 234, 224, 0.1), 0 12px 22px -16px rgba(0, 0, 0, 0.8);
+}
+.places-board-root.is-dark .tft-capture-bar::after { border-color: rgba(242, 234, 224, 0.16); }
+.places-board-root.is-dark .tft-capture-input::placeholder { color: rgba(168, 155, 143, 0.85); }
+.places-board-root.is-dark .tft-btn-ink:hover:not(:disabled) { background: #FFF6EA; }
+.places-board-root.is-dark .tft-btn-quiet { background: rgba(242, 234, 224, 0.05); }
+.places-board-root.is-dark .tft-ticket-wrap {
+  --ticket-shadow: 0 1px 0 rgba(0, 0, 0, 0.45), 0 14px 18px -8px rgba(0, 0, 0, 0.7);
+}
+.places-board-root.is-dark .tft-node.is-dragging .tft-ticket-wrap,
+.places-board-root.is-dark .tft-node.is-armed .tft-ticket-wrap {
+  --ticket-shadow: 0 2px 1px rgba(0, 0, 0, 0.5), 0 28px 32px -12px rgba(0, 0, 0, 0.85);
+}
+.places-board-root.is-dark .tft-ticket {
+  background-image:
+    var(--grain),
+    linear-gradient(90deg, transparent calc(100% - var(--stub)), rgba(58, 50, 44, 0.55) calc(100% - var(--stub)));
+}
+.places-board-root.is-dark .tft-ticket-stub::before {
+  background: radial-gradient(circle, rgba(242, 234, 224, 0.28) 1.3px, transparent 1.6px) 0 0 / 3px 9px repeat-y;
+}
+.places-board-root.is-dark .tft-stub-links a:hover { background: var(--hover); }
+.places-board-root.is-dark .tft-stub-photo,
+.places-board-root.is-dark .tft-draft-thumb { background: #3A322C; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5); }
+.places-board-root.is-dark .tft-polaroid {
+  background: #2E2824;
+  box-shadow: 0 1px 1px rgba(0, 0, 0, 0.4), 0 18px 28px -14px rgba(0, 0, 0, 0.8);
+}
+.places-board-root.is-dark .tft-polaroid-frame { background: #1F1B18; box-shadow: inset 0 0 0 1px rgba(242, 234, 224, 0.06); }
+.places-board-root.is-dark .tft-polaroid-empty,
+.places-board-root.is-dark .tft-polaroid-blank {
+  background: repeating-linear-gradient(-45deg, rgba(168, 155, 143, 0.1) 0 10px, rgba(168, 155, 143, 0.04) 10px 20px);
+}
+.places-board-root.is-dark .tft-polaroid-empty { outline-color: rgba(168, 155, 143, 0.35); }
+.places-board-root.is-dark .tft-tape {
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0) 60%),
+    repeating-linear-gradient(90deg, rgba(0, 0, 0, 0.08) 0 2px, transparent 2px 5px),
+    rgba(150, 128, 96, 0.62);
+}
+.places-board-root.is-dark .tft-stamp-date { background: rgba(37, 32, 29, 0.92); }
+.places-board-root.is-dark .tft-stamp-went { background: rgba(26, 23, 21, 0.6); }
+.places-board-root.is-dark .tft-pin-btn { background: rgba(37, 32, 29, 0.92); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5); }
+.places-board-root.is-dark .tft-pin-btn.is-on { background: var(--tomato); }
+.places-board-root.is-dark .tft-hearts svg:not(.on) { color: rgba(168, 155, 143, 0.34); }
+.places-board-root.is-dark .tft-shimmer {
+  background: linear-gradient(100deg, rgba(58, 50, 44, 0.6) 30%, rgba(90, 78, 68, 0.75) 50%, rgba(58, 50, 44, 0.6) 70%) 0 0 / 300% 100%;
+}
+.places-board-root.is-dark .tft-skeleton {
+  background: linear-gradient(100deg, var(--kraft) 30%, #3A322C 50%, var(--kraft) 70%) 0 0 / 300% 100%;
+}
+.places-board-root.is-dark .tft-menu-card {
+  background-image:
+    linear-gradient(90deg, transparent 26px, rgba(232, 102, 77, 0.35) 26px 27.5px, transparent 27.5px),
+    repeating-linear-gradient(180deg, transparent 0 25px, rgba(111, 166, 123, 0.12) 25px 26px);
+}
+.places-board-root.is-dark .tft-menu-photo { background: #1F1B18; }
+.places-board-root.is-dark .tft-empty { background: var(--card); }
+.places-board-root.is-dark .tft-error { background: rgba(232, 102, 77, 0.14); color: #F3A08E; }
+.places-board-root.is-dark .tft-draft-warning { color: #F3A08E; }
+.places-board-root.is-dark .tft-group-label { box-shadow: 0 2px 5px -2px rgba(0, 0, 0, 0.6); }
+.places-board-root.is-dark .tft-view-toggle { box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.35); }
+.places-board-root.is-dark .tft-view-toggle button.is-on { background: #3A322C; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4); }
+.places-board-root.is-dark .tft-canvas-hud,
+.places-board-root.is-dark .tft-view-float { box-shadow: 0 0 0 1px var(--line), 0 12px 26px -12px rgba(0, 0, 0, 0.8); }
+.places-board-root.is-dark .tft-spread-backdrop { background: rgba(8, 6, 5, 0.66); }
+
+
 @media (max-width: 900px) {
   .places-board-root .tft-spread-backdrop { padding: 0; }
 
@@ -2234,18 +2610,43 @@
     padding-bottom: calc(var(--bottom-nav-h, 68px) + env(safe-area-inset-bottom, 0px) + 10px);
   }
 
-  .places-board-root .tft-board { padding-top: 20px; }
-  .places-board-root .tft-toolbar { gap: 8px; }
+  .places-board-root .tft-board { padding-top: 16px; }
+  .places-board-root.is-canvas .tft-chrome { padding: 12px 14px 0; }
+  .places-board-root .tft-masthead { gap: 2px 12px; margin-bottom: 10px; }
+  .places-board-root .tft-masthead-sub { flex: 1 1 100%; order: 3; margin: 2px 0 0 2px; font-size: 11.5px; }
+  .places-board-root .tft-toolbar { gap: 8px; padding-top: 10px; }
   .places-board-root .tft-search { flex: 1 1 100%; order: 3; }
+  .places-board-root.is-canvas .tft-search { flex: 1 1 120px; order: 0; min-width: 0; }
   .places-board-root .tft-grid { gap: 34px 20px; }
-  .places-board-root .tft-tab { padding: 0 12px; font-size: 14px; gap: 5px; }
+  .places-board-root .tft-tab { padding: 0 6px; font-size: 14px; gap: 5px; height: 40px; }
+  .places-board-root .tft-canvas-hud { right: 10px; bottom: 10px; gap: 4px; padding: 4px; }
+  .places-board-root .tft-canvas-hud .tft-view-toggle button { padding: 0 8px; }
+  .places-board-root .tft-view-float {
+    right: 12px;
+    bottom: calc(var(--bottom-nav-h, 68px) + env(safe-area-inset-bottom, 0px) + 12px);
+  }
+  .main-area.has-mini-bar .places-board-root .tft-view-float {
+    bottom: calc(var(--bottom-nav-h, 68px) + var(--mini-bar-h, 68px) + env(safe-area-inset-bottom, 0px) + 12px);
+  }
+  .main-area.has-mini-bar .places-board-root.is-canvas {
+    padding-bottom: calc(var(--bottom-nav-h, 68px) + var(--mini-bar-h, 68px) + env(safe-area-inset-bottom, 0px) + 10px);
+  }
   .places-board-root .tft-lightbox { padding: 56px 8px 20px; }
   .places-board-root .tft-lightbox-nav { display: none; }
 }
 
 @media (max-width: 480px) {
   .places-board-root .tft-tab-count { display: none; }
-  .places-board-root .tft-tabs { gap: 2px; padding: 0 2px; }
+  .places-board-root .tft-tabs { gap: 3px; }
+  .places-board-root .tft-tab { font-size: 13px; padding: 0 4px; gap: 4px; }
+  .places-board-root .tft-tab-heart { display: none; }
+  .places-board-root .tft-canvas-hud .tft-view-toggle button { padding: 0 7px; font-size: 12px; }
+  .places-board-root .tft-canvas-hud .tft-view-toggle svg,
+  .places-board-root .tft-hud-fit svg { display: none; }
+}
+
+@media (max-width: 360px) {
+  .places-board-root .tft-tab { font-size: 12.5px; padding: 0 2px; }
 }
 
 @media (max-width: 420px) {

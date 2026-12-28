@@ -224,6 +224,98 @@ class StoreTests(_Base):
         self.assertEqual(self.call("PATCH", f"/api/places/{pid}", {"name": "x"})[0], 404)
         self.assertEqual(self.call("DELETE", f"/api/places/{pid}")[0], 404)
 
+    def test_board_position_persists_for_both_people(self):
+        _, res = self.call("POST", "/api/places", {"name": "Toit"})
+        pid = res["place"]["id"]
+        self.assertIsNone(res["place"]["board_x"])
+        self.assertIsNone(res["place"]["board_y"])
+
+        for who, (x, y) in (("ayush", (120.5, -340)), ("amrita", (-49_999.95, 50_000))):
+            self.as_(who)
+            self.now[0] += 60
+            code, res = self.call("PATCH", f"/api/places/{pid}", {"board_x": x, "board_y": y})
+            self.assertEqual(code, 200, (who, res))
+            self.assertEqual((res["place"]["board_x"], res["place"]["board_y"]), (round(x, 1), float(y)))
+            # A move is layout, not an edit: it doesn't bump updated_at.
+            self.assertEqual(res["place"]["updated_at"], 1_760_000_000)
+            _, res = self.call("GET", f"/api/places/{pid}")
+            self.assertEqual((res["place"]["board_x"], res["place"]["board_y"]), (round(x, 1), float(y)))
+            _, res = self.call("GET", "/api/places")
+            listed = next(p for p in res["places"] if p["id"] == pid)
+            self.assertEqual((listed["board_x"], listed["board_y"]), (round(x, 1), float(y)))
+
+        # Ordinary edits still bump updated_at and keep the board position.
+        code, res = self.call("PATCH", f"/api/places/{pid}", {"notes": "rooftop", "board_x": 10, "board_y": 20})
+        self.assertEqual(code, 200)
+        self.assertEqual(res["place"]["updated_at"], int(self.now[0]))
+        self.assertEqual((res["place"]["board_x"], res["place"]["board_y"]), (10.0, 20.0))
+
+        code, res = self.call("POST", "/api/places", {"name": "Placed", "board_x": 1, "board_y": 2})
+        self.assertEqual((code, res["place"]["board_x"], res["place"]["board_y"]), (201, 1.0, 2.0))
+
+    def test_board_position_reset_to_null(self):
+        _, res = self.call("POST", "/api/places", {"name": "Truffles"})
+        pid = res["place"]["id"]
+        for who in ("ayush", "amrita"):
+            self.as_(who)
+            self.call("PATCH", f"/api/places/{pid}", {"board_x": 5, "board_y": 6})
+            code, res = self.call("PATCH", f"/api/places/{pid}", {"board_x": None, "board_y": None})
+            self.assertEqual(code, 200, who)
+            self.assertIsNone(res["place"]["board_x"])
+            self.assertIsNone(res["place"]["board_y"])
+            _, res = self.call("GET", f"/api/places/{pid}")
+            self.assertIsNone(res["place"]["board_x"])
+
+    def test_board_position_validation(self):
+        _, res = self.call("POST", "/api/places", {"name": "Truffles"})
+        pid = res["place"]["id"]
+        self.call("PATCH", f"/api/places/{pid}", {"board_x": 7, "board_y": 8})
+        bad = (
+            ({"board_x": 1}, "together"),
+            ({"board_y": 1}, "together"),
+            ({"board_x": 1, "board_y": None}, "both"),
+            ({"board_x": None, "board_y": 1}, "both"),
+            ({"board_x": "12", "board_y": 1}, "number"),
+            ({"board_x": True, "board_y": 1}, "number"),
+            ({"board_x": [1], "board_y": 1}, "number"),
+            ({"board_x": float("nan"), "board_y": 1}, "finite"),
+            ({"board_x": 1, "board_y": float("inf")}, "finite"),
+            ({"board_x": 50_000.5, "board_y": 0}, "between"),
+            ({"board_x": 0, "board_y": -60_000}, "between"),
+        )
+        for who in ("ayush", "amrita"):
+            self.as_(who)
+            for body, frag in bad:
+                code, res = self.call("PATCH", f"/api/places/{pid}", body)
+                self.assertEqual(code, 400, (who, body))
+                self.assertIn(frag, res["error"], (who, body))
+        _, res = self.call("GET", f"/api/places/{pid}")
+        self.assertEqual((res["place"]["board_x"], res["place"]["board_y"]), (7.0, 8.0))
+
+    def test_board_columns_migrate_idempotently(self):
+        self.store.close()
+        legacy = os.path.join(self.tmp.name, "legacy.db")
+        import sqlite3
+        conn = sqlite3.connect(legacy)
+        conn.executescript(
+            "CREATE TABLE places (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,"
+            " status TEXT NOT NULL DEFAULT 'want_to_go', category TEXT NOT NULL DEFAULT 'other', area TEXT,"
+            " city TEXT, maps_url TEXT, instagram_url TEXT, thumbnail_url TEXT, thumb_file TEXT, notes TEXT,"
+            " lat REAL, lng REAL, rating_ayush INTEGER, rating_amrita INTEGER, added_by TEXT NOT NULL,"
+            " visited_at TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);"
+            "INSERT INTO places (name, added_by, created_at, updated_at) VALUES ('Old', 'ayush', 1, 1);"
+        )
+        conn.commit()
+        conn.close()
+        for _ in range(2):  # second open must be a no-op
+            st = places.PlacesStore(legacy)
+            cols = {r["name"]: r["type"] for r in st._conn.execute("PRAGMA table_info(places)")}
+            self.assertEqual((cols["board_x"], cols["board_y"]), ("REAL", "REAL"))
+            row = st.list_all()[0]
+            self.assertIsNone(row["board_x"])
+            self.assertIsNone(row["board_y"])
+            st.close()
+
     def test_status_toggle_sets_and_clears_visited_at(self):
         _, res = self.call("POST", "/api/places", {"name": "Truffles"})
         pid = res["place"]["id"]
@@ -800,6 +892,52 @@ class HttpPlacesTests(unittest.TestCase):
             ctype = e.headers.get("Content-Type", "") if e.headers else ""
             e.close()
             return e.code, (json.loads(raw) if "json" in ctype and raw else raw), e.headers
+
+    def raw_get(self, path, headers):
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", self.srv.server_address[1], timeout=8)
+        self.addCleanup(conn.close)
+        conn.request("GET", path, headers=headers)
+        resp = conn.getresponse()
+        resp.read()
+        return resp.status, resp.getheader("Location")
+
+    def test_places_host_root_redirects_to_board(self):
+        for hdrs in ({"Host": "places.neekhar.dev"}, {"Host": "localhost", "X-Forwarded-Host": "Places.Neekhar.Dev:443"}):
+            self.assertEqual(self.raw_get("/", hdrs), (302, "/places"), hdrs)
+        self.assertEqual(self.raw_get("/?from=qr", {"Host": "places.neekhar.dev"}), (302, "/places?from=qr"))
+        # Only the bare root on that host; other hosts and paths are untouched.
+        status, loc = self.raw_get("/", {"Host": "api.neekhar.dev"})
+        self.assertNotEqual((status, loc), (302, "/places"))
+        status, loc = self.raw_get("/places", {"Host": "places.neekhar.dev"})
+        self.assertEqual((status, loc), (200, None))
+        status, loc = self.raw_get("/", {"Host": "evil.example", "X-Forwarded-Host": "places.neekhar.dev.evil.example"})
+        self.assertNotEqual(loc, "/places")
+
+    def test_link_previews_and_public_og_images(self):
+        with open(os.path.join(self.web_dist, "index.html"), "w", encoding="utf-8") as f:
+            f.write("<!doctype html><html><head><title>Watch · PC Control</title></head><body></body></html>")
+        with open(os.path.join(self.web_dist, "og-places.png"), "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+        fwd = {"X-Forwarded-Proto": "https", "X-Forwarded-Host": "places.neekhar.dev"}
+        code, body, _ = self.req("GET", "/places", headers=fwd)
+        self.assertEqual(code, 200)
+        page = body.decode("utf-8")
+        self.assertIn('<meta property="og:image" content="https://places.neekhar.dev/pc/watch/og-places.png" />', page)
+        self.assertIn("<title>Table for Two · Ayush &amp; Amrita</title>", page)
+        self.assertIn('<meta name="twitter:card" content="summary_large_image" />', page)
+        self.assertIn('<meta property="og:image:width" content="1200" />', page)
+        self.assertEqual(page.count("<title>"), 1)
+        # Same shell on other routes gets its own card; a junk Host never lands in the markup.
+        code, body, _ = self.req("GET", "/pc/watch/", headers={"Host": "pc.example:8443"})
+        self.assertIn("og-watch.png", body.decode("utf-8"))
+        code, body, _ = self.req("GET", "/pc/watch/jobs", headers={"X-Forwarded-Host": "a\"><script>"})
+        self.assertIn('content="/pc/watch/og-jobs.png"', body.decode("utf-8"))
+        self.assertNotIn("<script>", body.decode("utf-8"))
+        # The image itself is public (no auth headers at all): crawlers must be able to fetch it.
+        code, body, hdrs = self.req("GET", "/pc/watch/og-places.png")
+        self.assertEqual((code, hdrs.get("Content-Type")), (200, "image/png"))
+        self.assertTrue(body.startswith(b"\x89PNG"))
 
     def test_shared_logbook_for_both_users(self):
         code, res, _ = self.req("POST", "/pc/api/places", {"name": "Toit", "category": "bar"}, self.ayush)

@@ -1,12 +1,13 @@
 // "Table for Two": Ayush & Amrita's shared places logbook as a warm paper scrapbook board.
 // The whole theme is scoped under `.places-board-root`; the rest of PC Control keeps its dark ops look.
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Heart, Map as MapIcon, Search } from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ChevronDown, ChevronUp, Heart, Map as MapIcon, Moon, Search, Sun } from 'lucide-react';
 import { placeAverage, placesApi } from '../lib/placesApi';
-import { groupByArea, pinnedFirst } from '../lib/placesBoard';
+import { boardLayout, groupByArea, pinnedFirst } from '../lib/placesBoard';
 import { isPlacesPath, placeIdFromPath, placesUrl } from '../lib/placesRoute';
 import type { WhoAmIResponse } from '../types/api';
 import { PEOPLE, type LovedDish, type PersonId, type Place, type PlaceSort } from '../types/places';
+import { BoardCanvas, ViewToggle, type BoardView } from '../components/places/Canvas';
 import { CardSkeleton, PolaroidCard, TicketCard, type UploadState } from '../components/places/Cards';
 import { BoardDefs, CoffeeCups, errText, meFromWhoami, useBoardFonts, withRating } from '../components/places/ink';
 import { OrderAgain } from '../components/places/OrderAgain';
@@ -18,6 +19,25 @@ type BoardTab = 'want_to_go' | 'visited' | 'all' | 'order_again';
 type PersonFilter = PersonId | 'all';
 
 const GROUP_KEY = 'tft-group-by-area';
+const VIEW_KEY = 'tft-board-view';
+const THEME_KEY = 'tft-theme';
+const COLLAPSE_KEY = 'tft-header-collapsed';
+
+function readPref(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writePref(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    /* private mode */
+  }
+}
 
 function matchesSearch(p: Place, q: string): boolean {
   if (!q) return true;
@@ -81,14 +101,40 @@ export default function PlacesPage({
   const [dishVersion, setDishVersion] = useState(0);
   const lastLoad = useRef(0);
   const loadReq = useRef<AbortController | null>(null);
+  const [view, setView] = useState<BoardView>(() => (readPref(VIEW_KEY) === 'grid' ? 'grid' : 'canvas'));
+  const [dark, setDark] = useState(() => readPref(THEME_KEY) === 'dark');
+  const [collapsed, setCollapsed] = useState(() => readPref(COLLAPSE_KEY) === '1');
+  const [captureBusy, setCaptureBusy] = useState(false);
+  const [focusId, setFocusId] = useState<number | null>(null);
+  const moveSeq = useRef(new Map<number, number>());
+  const rootRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
-    try {
-      localStorage.setItem(GROUP_KEY, grouped ? '1' : '0');
-    } catch {
-      /* private mode */
-    }
-  }, [grouped]);
+  useEffect(() => writePref(GROUP_KEY, grouped ? '1' : '0'), [grouped]);
+  useEffect(() => writePref(VIEW_KEY, view), [view]);
+  useEffect(() => writePref(THEME_KEY, dark ? 'dark' : 'light'), [dark]);
+  useEffect(() => writePref(COLLAPSE_KEY, collapsed ? '1' : '0'), [collapsed]);
+
+  const isCanvas = view === 'canvas' && tab !== 'order_again';
+  const headerHidden = collapsed && !captureBusy;
+
+  // The canvas fills the viewport below whatever sits above the board (account bar, offline banner).
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    if (!root || !isCanvas) return;
+    const measure = () => {
+      const top = Math.max(0, Math.round(root.getBoundingClientRect().top + window.scrollY));
+      if (root.style.getPropertyValue('--tft-top') !== `${top}px`) root.style.setProperty('--tft-top', `${top}px`);
+    };
+    window.scrollTo(0, 0);
+    measure();
+    const ro = typeof ResizeObserver !== 'undefined' && root.parentElement ? new ResizeObserver(measure) : null;
+    if (ro && root.parentElement) ro.observe(root.parentElement);
+    window.addEventListener('resize', measure);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, [isCanvas]);
 
   const load = useCallback(async (silent = false) => {
     loadReq.current?.abort();
@@ -244,6 +290,26 @@ export default function PlacesPage({
     [upsert, onNotify],
   );
 
+  // Drop on the canvas: move now, save in the background; only the newest move per card may land.
+  const moveCard = useCallback(
+    async (p: Place, x: number, y: number) => {
+      const seq = (moveSeq.current.get(p.id) || 0) + 1;
+      moveSeq.current.set(p.id, seq);
+      const replace = (next: Place) => setPlaces((list) => list.map((q) => (q.id === next.id ? next : q)));
+      const before = { board_x: p.board_x, board_y: p.board_y };
+      setPlaces((list) => list.map((q) => (q.id === p.id ? { ...q, board_x: x, board_y: y } : q)));
+      try {
+        const res = await placesApi.moveOnBoard(p.id, x, y);
+        if (moveSeq.current.get(p.id) === seq) replace(res.place);
+      } catch (e) {
+        if (moveSeq.current.get(p.id) !== seq) return;
+        setPlaces((list) => list.map((q) => (q.id === p.id ? { ...q, ...before } : q)));
+        onNotify(errText(e, 'Could not save where that card goes'));
+      }
+    },
+    [onNotify],
+  );
+
   const uploadPhotos = useCallback(
     async (p: Place, files: File[]) => {
       if (!files.length) return;
@@ -288,6 +354,20 @@ export default function PlacesPage({
     );
   }, [places, tab, person, q, sort]);
 
+  // Canvas spots for every place (not just the visible ones) so filtering never shuffles the board.
+  const layout = useMemo(
+    () =>
+      boardLayout(
+        places.map((p) => ({
+          id: p.id,
+          kind: p.status === 'visited' ? ('polaroid' as const) : ('ticket' as const),
+          saved: p.board_x != null && p.board_y != null ? { x: p.board_x, y: p.board_y } : null,
+        })),
+      ),
+    [places],
+  );
+  const clearFocus = useCallback(() => setFocusId(null), []);
+
   const visibleDishes = useMemo(
     () =>
       dishes.filter(
@@ -330,159 +410,240 @@ export default function PlacesPage({
     ['order_again', 'Order Again', counts.loved],
   ];
 
-  return (
-    <div className="places-board-root">
-      <BoardDefs />
-      <div className="tft-board">
-        <header className="tft-masthead">
-          <div className="tft-masthead-names" aria-label="Ayush and Amrita">
-            <span className="tft-ink tft-ink-ayush">Ayush</span>
-            <span className="tft-amp">&amp;</span>
-            <span className="tft-ink tft-ink-amrita">Amrita</span>
-          </div>
-          <h1 className="tft-title">
-            Table for Two <CoffeeCups size={46} />
-          </h1>
-          <p className="tft-masthead-sub">
-            {loadError
-              ? 'offline · showing what we had'
-              : loading && !total
-                ? 'opening the logbook…'
-                : `${counts.ayush + counts.amrita} places · ${places.filter((p) => p.status === 'visited').length} visited · ${counts.loved} dishes loved`}
-          </p>
-        </header>
+  const changeTab = (id: BoardTab) => {
+    setTab(id);
+    if (id === 'visited' && sort === 'recent') setSort('visited');
+    if (id !== 'visited' && sort === 'visited') setSort('recent');
+  };
 
-        <QuickAdd
-          me={me}
-          isAdmin={isAdmin}
-          areas={areas}
-          pasteAnywhere={openPlaceObj == null}
-          onNotify={onNotify}
-          onCreated={(p) => {
-            upsert(p);
-            if (tab !== 'all' && tab !== p.status) setTab(p.status);
-          }}
-        />
+  const clearFilters = () => {
+    setPerson('all');
+    setQuery('');
+  };
 
-        <nav className="tft-tabs" role="tablist" aria-label="Board">
-          {tabs.map(([id, label, n]) => (
-            <button
-              key={id}
-              type="button"
-              role="tab"
-              aria-selected={tab === id}
-              className={`tft-tab tft-tab-${id} ${tab === id ? 'is-on' : ''}`}
-              onClick={() => {
-                setTab(id);
-                if (id === 'visited' && sort === 'recent') setSort('visited');
-                if (id !== 'visited' && sort === 'visited') setSort('recent');
-              }}
-            >
-              {id === 'order_again' && <Heart size={13} fill="currentColor" aria-hidden />}
-              {label}
-              <span className="tft-tab-count">{n}</span>
-            </button>
-          ))}
-        </nav>
-
-        <div className="tft-toolbar">
-          <div className="tft-pills" role="group" aria-label="Whose">
-            <button type="button" className={`tft-pill ${person === 'all' ? 'is-on' : ''}`} aria-pressed={person === 'all'} onClick={() => setPerson('all')}>
-              Both
-            </button>
-            {PEOPLE.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                className={`tft-pill tft-pill-${p.id} ${person === p.id ? 'is-on' : ''}`}
-                aria-pressed={person === p.id}
-                onClick={() => setPerson(person === p.id ? 'all' : p.id)}
-              >
-                <span className={`tft-ink tft-ink-${p.id}`}>{p.name}</span>
-              </button>
-            ))}
-          </div>
-          <label className="tft-search">
-            <Search size={15} aria-hidden />
-            <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="search places, dishes, notes" aria-label="Search" type="search" />
-          </label>
-          <span className="tft-grow" />
-          <button type="button" className={`tft-pill tft-pill-toggle ${grouped ? 'is-on' : ''}`} aria-pressed={grouped} onClick={() => setGrouped((g) => !g)} title="Group by neighbourhood">
-            <MapIcon size={14} /> Neighbourhood
-          </button>
-          {tab !== 'order_again' && (
-            <select className="tft-sort" value={sort} onChange={(e) => setSort(e.target.value as PlaceSort)} aria-label="Sort">
-              <option value="recent">Newest</option>
-              <option value="rating">Top rated</option>
-              <option value="visited">Last visited</option>
-              <option value="name">A–Z</option>
-            </select>
-          )}
-        </div>
-
-        {tab === 'order_again' ? (
-          <OrderAgain
-            dishes={visibleDishes}
-            loading={dishesLoading}
-            error={dishesError}
-            grouped={grouped}
-            onOpen={(id) => openPlace(id)}
-            onRetry={() => setDishVersion((v) => v + 1)}
-          />
-        ) : loadError && !total ? (
-          <div className="tft-empty" role="alert">
-            <p>{loadError}</p>
-            <button type="button" className="tft-btn tft-btn-ink" onClick={() => void load()}>
-              Try again
-            </button>
-          </div>
-        ) : loading && !total ? (
-          <div className="tft-grid" aria-busy="true">
-            {[0, 1, 2, 3].map((i) => (
-              <CardSkeleton key={i} i={i} />
-            ))}
-          </div>
-        ) : visible.length === 0 ? (
-          <div className="tft-empty">
-            {total === 0 ? (
-              <>
-                <p className="tft-empty-title">An empty table, for now</p>
-                <p>Paste an Instagram Reel or a Google Maps link anywhere on this page, or just write a name above.</p>
-              </>
-            ) : (
-              <>
-                <p className="tft-empty-title">
-                  {tab === 'visited' ? 'No polaroids here yet' : tab === 'want_to_go' ? 'No tickets here' : 'No matches'}
-                </p>
-                {tab === 'visited' && !filtersActive && <p>Tap “We went!” on a ticket once you’ve been.</p>}
-                {filtersActive && (
-                  <button
-                    type="button"
-                    className="tft-btn tft-btn-quiet"
-                    onClick={() => {
-                      setPerson('all');
-                      setQuery('');
-                    }}
-                  >
-                    Clear filters
-                  </button>
-                )}
-              </>
-            )}
-          </div>
-        ) : grouped ? (
-          groupByArea(visible).map((g) => (
-            <section key={g.area} className="tft-group" aria-label={g.area}>
-              <h2 className="tft-group-label">
-                {g.area} <span>{g.items.length}</span>
-              </h2>
-              <div className="tft-grid">{g.items.map(renderCard)}</div>
-            </section>
-          ))
+  // Error / loading / nothing-to-show, shared by the grid and the canvas (where it floats over the paper).
+  const boardMessage =
+    loadError && !total ? (
+      <div className="tft-empty" role="alert">
+        <p>{loadError}</p>
+        <button type="button" className="tft-btn tft-btn-ink" onClick={() => void load()}>
+          Try again
+        </button>
+      </div>
+    ) : loading && !total ? null : visible.length === 0 ? (
+      <div className="tft-empty">
+        {total === 0 ? (
+          <>
+            <p className="tft-empty-title">An empty table, for now</p>
+            <p>Paste an Instagram Reel or a Google Maps link anywhere on this page, or just write a name above.</p>
+          </>
         ) : (
-          <div className="tft-grid">{visible.map(renderCard)}</div>
+          <>
+            <p className="tft-empty-title">
+              {tab === 'visited' ? 'No polaroids here yet' : tab === 'want_to_go' ? 'No tickets here' : 'No matches'}
+            </p>
+            {tab === 'visited' && !filtersActive && <p>Tap “We went!” on a ticket once you’ve been.</p>}
+            {filtersActive && (
+              <button type="button" className="tft-btn tft-btn-quiet" onClick={clearFilters}>
+                Clear filters
+              </button>
+            )}
+          </>
         )}
       </div>
+    ) : null;
+
+  const skeletons = (
+    <div className="tft-grid" aria-busy="true">
+      {[0, 1, 2, 3].map((i) => (
+        <CardSkeleton key={i} i={i} />
+      ))}
+    </div>
+  );
+
+  const themeButton = (
+    <button
+      type="button"
+      className="tft-icon-btn tft-theme-btn"
+      onClick={() => setDark((d) => !d)}
+      aria-pressed={dark}
+      aria-label={dark ? 'Switch to light paper' : 'Switch to dark paper'}
+      title={dark ? 'Light paper' : 'Dark paper'}
+    >
+      {dark ? <Sun size={17} /> : <Moon size={17} />}
+    </button>
+  );
+
+  const sub = loadError
+    ? 'offline · showing what we had'
+    : loading && !total
+      ? 'opening the logbook…'
+      : `${counts.ayush + counts.amrita} places · ${places.filter((p) => p.status === 'visited').length} visited · ${counts.loved} dishes loved`;
+
+  let content: React.ReactNode;
+  if (tab === 'order_again') {
+    content = (
+      <OrderAgain
+        dishes={visibleDishes}
+        loading={dishesLoading}
+        error={dishesError}
+        grouped={grouped}
+        onOpen={(id) => openPlace(id)}
+        onRetry={() => setDishVersion((v) => v + 1)}
+      />
+    );
+  } else if (isCanvas) {
+    content = (
+      <BoardCanvas
+        places={visible}
+        layout={layout}
+        renderCard={renderCard}
+        onMove={moveCard}
+        onOpen={openPlace}
+        onView={setView}
+        paused={openPlaceObj != null}
+        fitKey={`${tab}|${person}|${q}`}
+        focusId={focusId}
+        onFocused={clearFocus}
+        overlay={boardMessage || (loading && !total ? skeletons : null)}
+      />
+    );
+  } else if (boardMessage) {
+    content = boardMessage;
+  } else if (loading && !total) {
+    content = skeletons;
+  } else if (grouped) {
+    content = groupByArea(visible).map((g) => (
+      <section key={g.area} className="tft-group" aria-label={g.area}>
+        <h2 className="tft-group-label">
+          {g.area} <span>{g.items.length}</span>
+        </h2>
+        <div className="tft-grid">{g.items.map(renderCard)}</div>
+      </section>
+    ));
+  } else {
+    content = <div className="tft-grid">{visible.map(renderCard)}</div>;
+  }
+
+  return (
+    <div
+      ref={rootRef}
+      className={`places-board-root ${dark ? 'is-dark' : ''} ${isCanvas ? 'is-canvas' : ''} ${tab === 'order_again' ? 'is-dotted' : ''}`}
+    >
+      <BoardDefs />
+      <div className="tft-board">
+        <div className="tft-chrome">
+          <div className="tft-chrome-top" hidden={headerHidden}>
+            <header className="tft-masthead">
+              <div className="tft-masthead-brand">
+                <div className="tft-masthead-names" aria-label="Ayush and Amrita">
+                  <span className="tft-ink tft-ink-ayush">Ayush</span>
+                  <span className="tft-amp">&amp;</span>
+                  <span className="tft-ink tft-ink-amrita">Amrita</span>
+                </div>
+                <h1 className="tft-title">
+                  Table for Two <CoffeeCups size={34} />
+                </h1>
+              </div>
+              <p className="tft-masthead-sub">{sub}</p>
+              <span className="tft-grow" />
+              <div className="tft-masthead-tools">
+                {themeButton}
+                <button
+                  type="button"
+                  className="tft-icon-btn"
+                  onClick={() => setCollapsed(true)}
+                  aria-label="Collapse the header"
+                  title="Collapse the header"
+                  aria-expanded
+                >
+                  <ChevronUp size={18} />
+                </button>
+              </div>
+            </header>
+
+            <QuickAdd
+              me={me}
+              isAdmin={isAdmin}
+              areas={areas}
+              pasteAnywhere={openPlaceObj == null}
+              onNotify={onNotify}
+              onBusyChange={setCaptureBusy}
+              onCreated={(p) => {
+                upsert(p);
+                if (tab !== 'all' && tab !== p.status) setTab(p.status);
+                if (view === 'canvas') setFocusId(p.id);
+              }}
+            />
+          </div>
+
+          <nav className="tft-tabs" role="tablist" aria-label="Board">
+            {tabs.map(([id, label, n]) => (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                aria-selected={tab === id}
+                className={`tft-tab tft-tab-${id} ${tab === id ? 'is-on' : ''}`}
+                onClick={() => changeTab(id)}
+              >
+                {id === 'order_again' && <Heart size={13} fill="currentColor" aria-hidden className="tft-tab-heart" />}
+                <span className="tft-tab-label">{label}</span>
+                <span className="tft-tab-count">{n}</span>
+              </button>
+            ))}
+          </nav>
+
+          <div className="tft-toolbar">
+            <div className="tft-pills" role="group" aria-label="Whose">
+              <button type="button" className={`tft-pill ${person === 'all' ? 'is-on' : ''}`} aria-pressed={person === 'all'} onClick={() => setPerson('all')}>
+                Both
+              </button>
+              {PEOPLE.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  className={`tft-pill tft-pill-${p.id} ${person === p.id ? 'is-on' : ''}`}
+                  aria-pressed={person === p.id}
+                  onClick={() => setPerson(person === p.id ? 'all' : p.id)}
+                >
+                  <span className={`tft-ink tft-ink-${p.id}`}>{p.name}</span>
+                </button>
+              ))}
+            </div>
+            <label className="tft-search">
+              <Search size={15} aria-hidden />
+              <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="search places, dishes, notes" aria-label="Search" type="search" />
+            </label>
+            <span className="tft-grow" />
+            {!isCanvas && (
+              <button type="button" className={`tft-pill tft-pill-toggle ${grouped ? 'is-on' : ''}`} aria-pressed={grouped} onClick={() => setGrouped((g) => !g)} title="Group by neighbourhood">
+                <MapIcon size={14} /> Neighbourhood
+              </button>
+            )}
+            {!isCanvas && tab !== 'order_again' && (
+              <select className="tft-sort" value={sort} onChange={(e) => setSort(e.target.value as PlaceSort)} aria-label="Sort">
+                <option value="recent">Newest</option>
+                <option value="rating">Top rated</option>
+                <option value="visited">Last visited</option>
+                <option value="name">A–Z</option>
+              </select>
+            )}
+            {headerHidden && (
+              <div className="tft-toolbar-tools">
+                {themeButton}
+                <button type="button" className="tft-icon-btn" onClick={() => setCollapsed(false)} aria-label="Show the header" title="Show the header" aria-expanded={false}>
+                  <ChevronDown size={18} />
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {content}
+      </div>
+
+      {!isCanvas && tab !== 'order_again' && <ViewToggle view="grid" onView={setView} className="tft-view-float" />}
 
       {openPlaceObj && (
         <PlaceSpread
@@ -507,4 +668,3 @@ export default function PlacesPage({
     </div>
   );
 }
-

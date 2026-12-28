@@ -30,6 +30,7 @@ import hashlib
 import io
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
@@ -167,12 +168,18 @@ CREATE INDEX IF NOT EXISTS idx_place_photos_item ON place_photos(item_id);
 # Idempotent column additions for logbooks created before the column existed: (table, column, DDL).
 MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("places", "pinned", "ALTER TABLE places ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0"),
+    ("places", "board_x", "ALTER TABLE places ADD COLUMN board_x REAL"),
+    ("places", "board_y", "ALTER TABLE places ADD COLUMN board_y REAL"),
 )
 
 PLACE_COLUMNS = (
     "name", "status", "category", "area", "city", "maps_url", "instagram_url", "thumbnail_url",
     "thumb_file", "notes", "lat", "lng", "rating_ayush", "rating_amrita", "added_by", "visited_at", "pinned",
+    "board_x", "board_y",
 )
+# Canvas-only columns: moving a card on the board is layout, not an edit, so it doesn't bump `updated_at`.
+BOARD_COLUMNS = frozenset(("board_x", "board_y"))
+BOARD_LIMIT = 50_000.0
 ITEM_COLUMNS = ("name", "verdict", "note")
 PHOTO_COLUMNS = ("caption", "item_id", "position")
 
@@ -305,11 +312,12 @@ class PlacesStore:
         with self.tx() as c:
             if c.execute("SELECT 1 FROM places WHERE id=?", (place_id,)).fetchone() is None:
                 return None
-            sets = ", ".join(f"{k}=?" for k in cols)
-            c.execute(
-                f"UPDATE places SET {sets + ', ' if sets else ''}updated_at=? WHERE id=?",
-                [fields[k] for k in cols] + [self._now(), place_id],
-            )
+            sets = [f"{k}=?" for k in cols]
+            vals: list[Any] = [fields[k] for k in cols]
+            if not cols or any(k not in BOARD_COLUMNS for k in cols):
+                sets.append("updated_at=?")
+                vals.append(self._now())
+            c.execute(f"UPDATE places SET {', '.join(sets)} WHERE id=?", vals + [place_id])
         return self.get(place_id)
 
     def delete(self, place_id: int) -> dict[str, Any] | None:
@@ -536,6 +544,20 @@ def _clean_coord(raw: Any, field: str, bound: float) -> float | None:
     return round(v, 7)
 
 
+def _clean_board(raw: Any, field: str) -> float | None:
+    """A canvas coordinate: a finite JSON number in [-BOARD_LIMIT, BOARD_LIMIT], or null (auto-layout)."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise PlacesError(400, f"{field} must be a number or null")
+    v = float(raw)
+    if not math.isfinite(v):
+        raise PlacesError(400, f"{field} must be a finite number")
+    if abs(v) > BOARD_LIMIT:
+        raise PlacesError(400, f"{field} must be between {-int(BOARD_LIMIT)} and {int(BOARD_LIMIT)}")
+    return round(v, 1)
+
+
 def _clean_date(raw: Any, field: str = "visited_at") -> str | None:
     if raw is None or raw == "":
         return None
@@ -717,6 +739,8 @@ def present_place(row: dict[str, Any]) -> dict[str, Any]:
         "created_at": int(row.get("created_at") or 0),
         "updated_at": int(row.get("updated_at") or 0),
         "pinned": bool(row.get("pinned")),
+        "board_x": row.get("board_x"),
+        "board_y": row.get("board_y"),
         "items": items,
         "photos": photos,
         "photo_count": len(photos),
@@ -1703,6 +1727,14 @@ class PlacesService:
             f["lng"] = _clean_coord(b.get("lng"), "lng", 180)
         if "pinned" in b:
             f["pinned"] = 1 if _clean_bool(b.get("pinned"), "pinned") else 0
+        # Canvas position: shared by both people, always sent as a pair (both numbers, or both null).
+        if "board_x" in b or "board_y" in b:
+            if "board_x" not in b or "board_y" not in b:
+                raise PlacesError(400, "board_x and board_y must be sent together")
+            bx, by = _clean_board(b.get("board_x"), "board_x"), _clean_board(b.get("board_y"), "board_y")
+            if (bx is None) != (by is None):
+                raise PlacesError(400, "board_x and board_y must both be numbers or both be null")
+            f["board_x"], f["board_y"] = bx, by
         if "added_by" in b or creating:
             who = self._person(b.get("added_by"), actor, is_admin, "added_by")
             if current is not None and who != current.get("added_by") and not is_admin:

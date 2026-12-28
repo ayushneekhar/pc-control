@@ -91,7 +91,9 @@ class WatchWebStaticTests(unittest.TestCase):
         self.assertEqual(hdrs.get("content-type"), "text/html; charset=utf-8")
         self.assertEqual(hdrs.get("cache-control"), "no-cache")
         self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
-        self.assertEqual(body, self.index_html)
+        # The shell is served with the Watch link-preview card in place of its <title>.
+        self.assertEqual(body, pcapi.inject_link_preview(self.index_html, "watch", "https://api.neekhar.dev"))
+        self.assertIn(b'content="https://api.neekhar.dev/pc/watch/og-watch.png"', body)
 
         # HEAD returns headers and empty body
         h_status, h_hdrs, h_body = self._raw_request("HEAD", "/pc/watch/", headers=pub_hdrs)
@@ -109,7 +111,8 @@ class WatchWebStaticTests(unittest.TestCase):
             self.assertEqual(status, 200, route)
             self.assertEqual(hdrs.get("content-type"), "text/html; charset=utf-8")
             self.assertEqual(hdrs.get("cache-control"), "no-cache")
-            self.assertEqual(body, self.index_html)
+            origin = f"https://127.0.0.1:{self.port}"
+            self.assertEqual(body, pcapi.inject_link_preview(self.index_html, "watch", origin), route)
 
     def test_hashed_assets_immutable_cache_and_mime_types(self):
         st_js, h_js, b_js = self._raw_request("GET", "/pc/watch/assets/index-abc123.js")

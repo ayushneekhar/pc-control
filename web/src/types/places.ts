@@ -98,6 +98,9 @@ export interface Place {
   updated_at: number;
   items: PlaceItem[];
   pinned: boolean;
+  /** Canvas position (top-left, px at 100 %), shared by both people; null = auto-layout. */
+  board_x: number | null;
+  board_y: number | null;
   photos: PlacePhoto[];
   photo_count: number;
   cover_photo_id: number | null;
@@ -178,6 +181,9 @@ export interface PlaceInput {
   visited_at?: string | null;
   added_by?: PersonId;
   pinned?: boolean;
+  /** Always sent together: both numbers, or both null to reset to auto-layout. */
+  board_x?: number | null;
+  board_y?: number | null;
   rating?: number | null;
   items?: { name: string; verdict?: ItemVerdict | null; note?: string | null }[];
 }

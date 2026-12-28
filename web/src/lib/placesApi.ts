@@ -97,6 +97,10 @@ export const placesApi = {
   setPinned: (id: number, pinned: boolean) =>
     apiFetchJson<PlaceRes>(`/pc/api/places/${id}`, { method: 'PATCH', body: { pinned } }),
 
+  /** Save (or with nulls, reset) a card's spot on the canvas. */
+  moveOnBoard: (id: number, x: number | null, y: number | null) =>
+    apiFetchJson<PlaceRes>(`/pc/api/places/${id}`, { method: 'PATCH', body: { board_x: x, board_y: y } }),
+
   /**
    * Uploads in requests of <= 10 files / 40 MB (Cloudflare caps bodies at 100 MB). Files over 15 MB are skipped
    * and reported in `skipped`. Resolves with the place after the last batch.

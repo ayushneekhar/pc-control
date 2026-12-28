@@ -7,7 +7,8 @@ place; the member RBAC allowlist covers `GET/HEAD/POST/PATCH/DELETE /api/places*
 Storage: `~/.local/state/pc-control/places.db` (chmod 600, WAL, foreign keys; `PCAPI_PLACES_DB` overrides).
 Cached thumbnails live next to it in `places-thumbs/`. Uploaded photos live in `places_photos/` next to the DB
 (`~/.local/state/pc-control/places_photos/`, dir 0700, files 0600; `PCAPI_PLACES_PHOTOS_DIR` overrides).
-Schema changes are applied idempotently on startup (`places.pinned` column, `place_photos` table).
+Schema changes are applied idempotently on startup (`places.pinned`, `places.board_x`, `places.board_y` columns,
+`place_photos` table).
 
 ## Attribution and ratings
 - `added_by` is stamped from the signed-in person. Only an admin may send `added_by` for someone else
@@ -22,7 +23,7 @@ Schema changes are applied idempotently on startup (`places.pinned` column, `pla
   maps_url, instagram_url, thumbnail_url (remote, as saved), thumbnail ("/pc/api/places/<id>/thumbnail?v=…" or null),
   notes, lat, lng, rating_ayush, rating_amrita, rating_avg, added_by, added_by_name, visited_at ("YYYY-MM-DD"|null),
   created_at, updated_at (epoch seconds), items: [Item],
-  pinned: bool, photos: [Photo] (ordered by position, id), photo_count, cover_photo_id (int|null),
+  pinned: bool, board_x: number|null, board_y: number|null (canvas position, see below), photos: [Photo] (ordered by position, id), photo_count, cover_photo_id (int|null),
   cover_url, cover_thumb_url (what to show as the picture: our cover photo, else the cached thumbnail, else
   thumbnail_url, else null), cover_source: "photo"|"thumbnail"|null, best_dish (first loved item's name|null) }
 Item = { id, name, verdict: "loved"|"good"|"meh"|"skip"|null, note, added_by, added_by_name, position, created_at, updated_at }
@@ -43,7 +44,7 @@ Categories: `cafe restaurant bar dessert street_food activity trip other` (defau
   counts: status counts ignore `status`, person counts ignore `added_by`, category counts ignore `category`.
   Pinned places come first in every sort; `q` also matches photo captions.
 - `POST /pc/api/places` `{ name, status?, category?, area?, city?, maps_url?, instagram_url?, thumbnail_url?, notes?,
-  lat?, lng?, visited_at?, pinned?, added_by? (admin), rating? (my rating), rating_ayush?, rating_amrita?, items?: [str | {name, verdict?, note?}] }`
+  lat?, lng?, visited_at?, pinned?, board_x?, board_y?, added_by? (admin), rating? (my rating), rating_ayush?, rating_amrita?, items?: [str | {name, verdict?, note?}] }`
   → 201 `{ ok, place }`.
 - `GET /pc/api/places/<id>` → `{ place }`.
 - `PATCH /pc/api/places/<id>` (any writable field above; unknown / read-only keys are ignored) → `{ ok, place }`.
@@ -64,6 +65,25 @@ Categories: `cafe restaurant bar dessert street_food activity trip other` (defau
   ```
   400 only when no link is found or it points at a private / non-http(s) address. A blocked, rate-limited or
   failed fetch still returns 200 with the cleaned link and whatever the URL and share text gave (`fetched: false`).
+
+## Board position (`board_x` / `board_y`)
+The web `/places` board is an infinite canvas; each card's saved spot is shared by both people.
+- Columns: `places.board_x REAL NULL`, `places.board_y REAL NULL`. Returned on every Place object
+  (`GET /pc/api/places`, `GET /pc/api/places/<id>`, and the `place` in `POST` / `PATCH` responses).
+- Units are canvas pixels at 100 % zoom, origin at the canvas centre, `x` grows right, `y` grows down. The point is
+  the card's **top-left corner**. Values are rounded to 0.1.
+- Write with `PATCH /pc/api/places/<id>` `{ "board_x": <number>, "board_y": <number> }`. Both `ayush` and
+  `amrita` may move any card. Can also be sent on `POST`.
+- Reset to auto-layout with `{ "board_x": null, "board_y": null }`. A card with nulls is placed by the client's
+  default layout (web: a non-overlapping spiral around the origin, skipping saved spots).
+- Validation (400 on failure, nothing is written):
+  - the two keys must be sent together (`"board_x and board_y must be sent together"`);
+  - both numbers or both null (`"... must both be numbers or both be null"`);
+  - each must be a JSON number (not a string or bool), finite (no NaN / Infinity), and within
+    `-50000..50000` inclusive.
+- Moving a card does **not** change `updated_at` (it's layout, not an edit). A PATCH that also changes another
+  field bumps `updated_at` as usual.
+- Clients that PATCH back a whole Place object may include the current `board_x` / `board_y` pair unchanged.
 
 ## Photos
 - `POST /pc/api/places/<id>/photos`, `Content-Type: multipart/form-data`, `Content-Length` required.
@@ -109,3 +129,6 @@ HTML capped at 512 KB, thumbnails at 3 MB and must be a real JPEG/PNG/WebP/GIF.
 
 ## Web routes
 `/places`, `/pc/places`, `/pc/watch/places` and `/<base>/<id>` (opens the detail spread) serve the SPA shell.
+`GET /` on `places.neekhar.dev` (`Host` or `X-Forwarded-Host`) → `302 Location: /places` (query kept).
+The shell's `<title>` and Open Graph / Twitter card tags are set per route (`/places*` or the places host → "Table for Two",
+`og:image` = `<proto>://<host>/pc/watch/og-places.png`, 1200×630). The `og-*.png` images are public, like the rest of `/pc/watch/`.

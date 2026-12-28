@@ -77,6 +77,7 @@ export function QuickAdd({
   pasteAnywhere,
   onCreated,
   onNotify,
+  onBusyChange,
 }: {
   me: PersonId;
   isAdmin: boolean;
@@ -85,6 +86,8 @@ export function QuickAdd({
   pasteAnywhere: boolean;
   onCreated: (p: Place) => void;
   onNotify: (msg: string) => void;
+  /** True while a link is being read, a draft is open or an error is showing (so a collapsed header can reopen). */
+  onBusyChange?: (busy: boolean) => void;
 }) {
   const [text, setText] = useState('');
   const [resolving, setResolving] = useState<string | null>(null);
@@ -98,6 +101,11 @@ export function QuickAdd({
   const [draftKey, setDraftKey] = useState(0);
 
   useEffect(() => () => resolveReq.current?.abort(), []);
+
+  const busy = Boolean(draft || resolving || error);
+  useEffect(() => {
+    onBusyChange?.(busy);
+  }, [busy, onBusyChange]);
 
   const openDraft = (d: Draft) => {
     setDraft(d);

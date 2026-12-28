@@ -1,311 +1,208 @@
 package com.neekhar.pccontrol.feature.places
 
-import android.content.Intent
-import android.net.Uri
-import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.staggeredgrid.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Star
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.Icon
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import coil3.compose.AsyncImage
-import coil3.network.NetworkHeaders
-import coil3.network.httpHeaders
-import coil3.request.ImageRequest
-import com.neekhar.pccontrol.core.theme.PcDimens
-import com.neekhar.pccontrol.core.theme.PcTheme
-import com.neekhar.pccontrol.core.ui.PcButton
-import com.neekhar.pccontrol.core.ui.PcButtonVariant
-import com.neekhar.pccontrol.core.ui.PcCard
-import com.neekhar.pccontrol.core.ui.PcCompactTextField
-import com.neekhar.pccontrol.core.ui.PcErrorBanner
-import com.neekhar.pccontrol.core.ui.PcFilterChip
-import com.neekhar.pccontrol.core.ui.PcIconButton
-import com.neekhar.pccontrol.core.ui.PcScaffold
-import com.neekhar.pccontrol.core.ui.PcSegmentedControl
-import com.neekhar.pccontrol.core.ui.PcTone
 
 @Composable
 fun PlacesScreen(viewModel: PlacesViewModel, onBack: () -> Unit) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
-    val list = rememberLazyListState()
-    val counts = state.meta?.counts
+    val context = LocalContext.current.applicationContext
+    var target by rememberSaveable { mutableStateOf<Long?>(null) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(MAX_PHOTOS)) { uris ->
+        target?.let { viewModel.upload(context, it, uris) }
+        target = null
+    }
+    val pick: (Place) -> Unit = { place ->
+        target = place.id
+        if (state.selected == null) viewModel.open(place.id, place)
+        picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+    }
     LifecycleResumeEffect(viewModel) {
         viewModel.refresh()
         onPauseOrDispose { }
     }
-    PcScaffold(
-        title = "Places",
-        statusText = when {
-            state.loadError != null -> "Couldn’t refresh"
-            counts == null -> "Loading logbook…"
-            else -> "${counts.wantToGo} to try · ${counts.visited} visited"
-        },
-        statusTone = if (state.loadError != null) PcTone.Warn else PcTone.Faint,
-        showStatusDot = true,
-        onBack = onBack,
-        listState = list,
-        actions = {
-            PcIconButton(Icons.Rounded.Refresh, "Refresh places", viewModel::refresh, enabled = !state.busy)
-            PcButton("Add", { viewModel.add() }, icon = Icons.Rounded.Add, compact = true, enabled = !state.busy)
-        },
-    ) { padding ->
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-            LazyColumn(
-                state = list,
-                modifier = Modifier.widthIn(max = 720.dp).fillMaxSize(),
-                contentPadding = PaddingValues(
-                    start = PcDimens.ScreenPad, end = PcDimens.ScreenPad,
-                    top = padding.calculateTopPadding() + 8.dp,
-                    bottom = padding.calculateBottomPadding() + 24.dp,
-                ),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                item("filters") { Filters(state.filters, state.meta, viewModel::filter) }
-                val error = state.error ?: state.loadError
-                if (error != null) {
-                    item("error") {
-                        PcErrorBanner(
-                            title = error, actionLabel = "Refresh",
-                            onAction = { viewModel.filter(state.filters) },
-                        )
+    PaperTheme {
+        Board(state, viewModel, onBack, pick)
+        val editor = state.editor
+        val selected = state.selected
+        when {
+            editor != null -> EditorSheet(editor, state, viewModel)
+            selected != null -> key(selected.id) { DetailSheet(selected, state, viewModel) { pick(selected) } }
+        }
+    }
+}
+
+@Composable
+private fun Board(state: PlacesState, vm: PlacesViewModel, back: () -> Unit, pick: (Place) -> Unit) {
+    val menu = remember(state.dishes, state.filters, state.shuffleOrder) {
+        state.dishes.menu(state.filters, state.shuffleOrder)
+    }
+    val places = remember(state.places, state.grouped) { state.places.sections(state.grouped) { it.area } }
+    val dishes = remember(menu, state.grouped) { menu.sections(state.grouped) { it.area } }
+    val error = state.error ?: state.loadError
+    val full = StaggeredGridItemSpan.FullLine
+    Box(Modifier.fillMaxSize().paperGrain().safeDrawingPadding(), contentAlignment = Alignment.TopCenter) {
+        LazyVerticalStaggeredGrid(
+            columns = StaggeredGridCells.Adaptive(156.dp),
+            modifier = Modifier.widthIn(max = 1000.dp).fillMaxSize(),
+            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 44.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            verticalItemSpacing = 16.dp,
+        ) {
+            item(key = "header", span = full) { Masthead(state, vm, back) }
+            if (error != null) {
+                item(key = "error", span = full) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(error, Modifier.weight(1f), color = Tomato)
+                        PaperButton("Retry", vm::retry)
                     }
                 }
-                if (state.places.isEmpty() && error == null) {
-                    item("empty") {
-                        PcCard(Modifier.fillMaxWidth()) {
-                            Text(
-                                when {
-                                    state.loading -> "Loading places…"
-                                    counts?.total == 0 -> "Save a Reel, a Maps link or a place you’d like to try."
-                                    else -> "No places match these filters."
-                                },
-                                style = PcTheme.type.body, color = PcTheme.colors.textDim,
-                            )
-                            if (!state.loading && counts?.total != 0) {
-                                PcButton("Show all places", { viewModel.filter(PlacesFilters(status = null)) },
-                                    variant = PcButtonVariant.Ghost)
-                            }
+            }
+            if (state.orderAgain) {
+                item(key = "shuffle", span = full) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("What should we eat?", Modifier.weight(1f), style = Heading)
+                            PaperButton("Shuffle", vm::shuffle, fill = Tomato, color = CardPaper, enabled = menu.size > 1)
+                        }
+                        if (state.shuffleOrder.isNotEmpty() && menu.isNotEmpty()) {
+                            val pickDish = menu.first()
+                            Text("How about the ${pickDish.name} at ${pickDish.placeName}?",
+                                style = Hand, color = inkFor(pickDish.lovedBy))
                         }
                     }
                 }
-                items(state.places, key = { it.id }) { place ->
-                    PcCard(Modifier.fillMaxWidth(), onClick = { viewModel.open(place) }) {
-                        PlaceHeading(place, viewModel)
-                        Ratings(place, viewModel, state.busy)
-                        if (place.items.isNotEmpty()) {
-                            Row(
-                                Modifier.padding(bottom = 8.dp).horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                place.items.take(3).forEach { dish ->
-                                    Badge(listOfNotNull(dish.name, dish.verdict?.label).joinToString(" · "))
-                                }
-                                if (place.items.size > 3) Badge("+${place.items.size - 3}")
-                            }
-                        }
-                        PlaceActions(place, viewModel, state.busy)
+                dishes.forEach { (area, rows) ->
+                    if (area != null) item(span = full) { Section(area, rows.size) }
+                    items(rows, key = { it.key }) { dish ->
+                        DishCard(dish, vm, state.shuffleOrder.isNotEmpty() && dish == menu.first())
+                    }
+                }
+            } else {
+                places.forEach { (area, rows) ->
+                    if (area != null) item(span = full) { Section(area, rows.size) }
+                    items(rows, key = { it.id }) { place ->
+                        if (place.status == PlaceStatus.Wanted) Ticket(place, vm, state.busy)
+                        else Polaroid(place, vm, state.busy) { pick(place) }
+                    }
+                }
+            }
+            if (!state.loading && error == null && (if (state.orderAgain) menu.isEmpty() else state.places.isEmpty())) {
+                item(span = full) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(when {
+                            state.orderAgain && state.dishes.isEmpty() -> "Mark a dish ♥ LOVED on a receipt to save it here."
+                            state.filters.query.isNotBlank() || state.filters.addedBy != null ||
+                                state.filters.category != null || state.filters.area != null -> "No matches for these filters."
+                            state.filters.status == PlaceStatus.Visited -> "Tap “We went!” on a ticket to make your first print."
+                            else -> "Save a Reel, a Maps link or a place you’d like to try."
+                        }, style = Hand, color = Sepia)
+                        PaperButton("Clear filters", { vm.filter(PlacesFilters(status = state.filters.status)) })
                     }
                 }
             }
         }
-    }
-
-    val editor = state.editor
-    val selected = state.selected
-    when {
-        editor != null -> EditorSheet(editor, state, viewModel)
-        selected != null -> DetailSheet(selected, state, viewModel)
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun Filters(filters: PlacesFilters, meta: PlacesMeta?, change: (PlacesFilters) -> Unit) {
-    val statuses = listOf(PlaceStatus.Wanted, PlaceStatus.Visited, null)
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        PcSegmentedControl(
-            options = statuses.map { it?.label ?: "All" },
-            selectedIndex = statuses.indexOf(filters.status),
-            onSelect = { change(filters.copy(status = statuses[it])) },
-        )
-        PcCompactTextField(
-            filters.query, { change(filters.copy(query = it)) }, Modifier.fillMaxWidth(),
-            placeholder = "Search places, areas, notes or dishes",
-        )
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            PcFilterChip("All", filters.addedBy == null, { change(filters.copy(addedBy = null)) })
-            meta?.people?.forEach { person ->
-                PcFilterChip(person.name, filters.addedBy == person.id, { change(filters.copy(addedBy = person.id)) })
-            }
-            ChoiceMenu(
-                "Category", filters.category, meta?.categories.orEmpty().map { it.id to it.label },
-            ) { change(filters.copy(category = it)) }
-            ChoiceMenu("Area", filters.area, meta?.areas.orEmpty().map { it to it }) {
-                change(filters.copy(area = it))
-            }
+        if (state.loading || state.busy || state.opening) {
+            LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp), color = Tomato, trackColor = Kraft)
         }
     }
 }
 
 @Composable
-internal fun ChoiceMenu(
-    label: String,
-    value: String?,
-    choices: List<Pair<String, String>>,
-    allowAll: Boolean = true,
-    change: (String?) -> Unit,
-) {
-    var expanded by remember { mutableStateOf(false) }
-    val selected = choices.firstOrNull { it.first == value }?.second ?: value
-    Box {
-        PcFilterChip("${selected ?: label} ▾", value != null && allowAll, { expanded = true })
-        DropdownMenu(expanded, { expanded = false }, containerColor = PcTheme.colors.surfaceRaised) {
-            if (allowAll) {
-                DropdownMenuItem(text = { Text("All", style = PcTheme.type.body) }, onClick = {
-                    expanded = false
-                    change(null)
-                })
-            }
-            choices.forEach { (id, title) ->
-                DropdownMenuItem(
-                    text = { Text(title, style = PcTheme.type.body) },
-                    onClick = {
-                        expanded = false
-                        change(id)
-                    },
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun Badge(label: String, color: Color = PcTheme.colors.textDim) {
-    Text(
-        label, style = PcTheme.type.label, color = color, maxLines = 1, overflow = TextOverflow.Ellipsis,
-        modifier = Modifier.widthIn(max = 200.dp)
-            .background(color.copy(alpha = .12f), RoundedCornerShape(PcDimens.RadiusPill))
-            .padding(horizontal = 10.dp, vertical = 4.dp),
-    )
-}
-
-@Composable
-internal fun PlaceHeading(place: Place, viewModel: PlacesViewModel) {
-    val colors = PcTheme.colors
-    val type = PcTheme.type
-    val context = LocalContext.current
+private fun Section(area: String, count: Int) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        viewModel.thumbnail(place)?.let { (url, headers) ->
-            val request = remember(context, url, headers) {
-                ImageRequest.Builder(context).data(url)
-                    .httpHeaders(NetworkHeaders.Builder().apply {
-                        headers.forEach { (name, value) -> set(name, value) }
-                    }.build()).build()
-            }
-            AsyncImage(
-                model = request, contentDescription = null, contentScale = ContentScale.Crop,
-                modifier = Modifier.size(76.dp).clip(RoundedCornerShape(PcDimens.RadiusMd)),
-            )
-        }
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(place.name, style = type.collapsedTitle, color = colors.text)
-            Text(listOfNotNull(place.area, place.city, place.categoryLabel).joinToString(" · "), style = type.caption)
-            val sage = if (colors.isDark) Color(0xFFB3CBB5) else Color(0xFF406349)
-            val rose = if (colors.isDark) Color(0xFFE1B6BE) else Color(0xFF894458)
-            Badge("Added by ${place.addedByName}", if (place.addedBy == "amrita") rose else sage)
-        }
+        Text("$area · $count", style = Hand, color = Sepia)
+        HorizontalDivider(Modifier.weight(1f), color = Rule)
     }
 }
 
 @Composable
-internal fun Ratings(place: Place, viewModel: PlacesViewModel, busy: Boolean) {
-    val colors = PcTheme.colors
-    val amrita = viewModel.amrita
-    val mine = place.rating(amrita)
-    val partner = place.rating(!amrita)
-    val name = if (amrita) "Ayush" else "Amrita"
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(if (amrita) "Amrita" else "Ayush", style = PcTheme.type.label)
-        for (stars in 1..5) {
-            val description = if (mine == stars) "Your rating is $stars out of 5. Tap to clear" else "Rate $stars out of 5"
-            Box(
-                Modifier.weight(1f).size(44.dp).clickable(enabled = !busy, role = Role.Button) {
-                    viewModel.rate(place, stars)
-                },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    Icons.Rounded.Star, description, Modifier.size(24.dp),
-                    tint = if (stars <= (mine ?: 0)) colors.warn else colors.textFaint,
-                )
+private fun Masthead(state: PlacesState, vm: PlacesViewModel, back: () -> Unit) {
+    val counts = state.meta?.counts
+    val f = state.filters
+    var link by rememberSaveable { mutableStateOf("") }
+    Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = back) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") }
+            Column(Modifier.weight(1f)) {
+                Text(buildAnnotatedString {
+                    withStyle(SpanStyle(color = Forest)) { append("Ayush") }
+                    append(" & ")
+                    withStyle(SpanStyle(color = Clay)) { append("Amrita") }
+                }, style = Hand, fontSize = 18.sp)
+                Text("Table for Two", style = Heading, fontSize = 33.sp, lineHeight = 38.sp, letterSpacing = (-1).sp)
+                if (counts != null) Text("${counts.wantToGo} to try · ${counts.visited} visited",
+                    style = Typewriter, color = Sepia)
+            }
+            IconButton(onClick = vm::refresh, enabled = !state.busy) { Icon(Icons.Rounded.Refresh, "Refresh") }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            PaperField(link, { link = it }, Modifier.weight(1f), "Paste a Reel, Maps link or name")
+            PaperButton("+ Add", { vm.add(link); link = "" }, fill = Ink, color = Paper, enabled = !state.busy)
+        }
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+            BoardTab.entries.forEach { tab ->
+                val active = if (state.orderAgain) tab == BoardTab.Again else tab != BoardTab.Again && tab.status == f.status
+                Column(Modifier.semantics { selected = active }.clickable(role = Role.Tab) {
+                    if (!active) vm.switchTab(tab)
+                }.width(IntrinsicSize.Max)) {
+                    Text(tab.label, Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+                        style = Small, fontWeight = FontWeight.Bold,
+                        color = if (active || tab == BoardTab.Again) Tomato else Ink)
+                    HorizontalDivider(thickness = if (active) 3.dp else 1.dp, color = if (active) Tomato else Rule)
+                }
             }
         }
-        Text(name, style = PcTheme.type.label)
-        Icon(Icons.Rounded.Star, null, Modifier.padding(horizontal = 4.dp).size(16.dp),
-            tint = if (partner == null) colors.textFaint else colors.warn)
-        Text(partner?.toString() ?: "–", style = PcTheme.type.chip, color = colors.text)
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-internal fun PlaceActions(place: Place, viewModel: PlacesViewModel, busy: Boolean) {
-    val context = LocalContext.current
-    fun open(url: String) {
-        val uri = Uri.parse(url)
-        if (uri.scheme?.lowercase() !in setOf("https", "http")) return
-        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }.onFailure {
-            Toast.makeText(context, "Couldn’t open link", Toast.LENGTH_SHORT).show()
-        }
-    }
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        PcButton(
-            if (place.status == PlaceStatus.Visited) "Want to go" else "Mark visited",
-            { viewModel.toggle(place) }, variant = PcButtonVariant.Subtle, compact = true, enabled = !busy,
-        )
-        PcButton("Maps", { open(place.mapsLink()) }, variant = PcButtonVariant.Subtle, compact = true)
-        place.instagramUrl?.let { url ->
-            PcButton("Watch Reel", { open(url) }, variant = PcButtonVariant.Subtle, compact = true)
+        PaperField(f.query, { vm.filter(f.copy(query = it)) }, Modifier.fillMaxWidth(),
+            if (state.orderAgain) "Search dishes, places or notes" else "Search places, dishes, notes or captions")
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf(null to "Both", "ayush" to "Ayush", "amrita" to "Amrita").forEach { (id, name) ->
+                val active = f.addedBy == id
+                val ink = id?.let(::inkFor) ?: Ink
+                PaperButton(name, { vm.filter(f.copy(addedBy = if (active) null else id)) },
+                    fill = if (active) ink else CardPaper, color = if (active) CardPaper else ink, style = Hand)
+            }
+            PaperButton("Neighbourhood", vm::group, fill = if (state.grouped) Ink else Kraft,
+                color = if (state.grouped) Paper else Ink)
+            if (!state.orderAgain) {
+                ChoiceMenu("Category", f.category, state.meta?.categories.orEmpty().map { it.id to it.label }) {
+                    vm.filter(f.copy(category = it))
+                }
+                ChoiceMenu("Area", f.area, state.meta?.areas.orEmpty().map { it to it }) {
+                    vm.filter(f.copy(area = it))
+                }
+                ChoiceMenu("Sort", f.sort, listOf("recent" to "Newest", "rating" to "Top rated",
+                    "visited" to "Last visited", "name" to "A–Z"), allowAll = false) {
+                    vm.filter(f.copy(sort = it ?: "recent"))
+                }
+            }
         }
     }
 }

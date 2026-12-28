@@ -56,7 +56,19 @@ data class Place(
     @SerialName("created_at") val createdAt: Long,
     @SerialName("updated_at") val updatedAt: Long,
     val items: List<PlaceItem> = emptyList(),
+    val pinned: Boolean = false,
+    val photos: List<PlacePhoto> = emptyList(),
+    @SerialName("best_dish") val bestDish: String? = null,
+    @SerialName("cover_url") val coverUrl: String? = null,
+    @SerialName("cover_thumb_url") val coverThumbUrl: String? = null,
 ) {
+    val coverPhoto get() = photos.firstOrNull { it.isCover } ?: photos.firstOrNull()
+
+    fun picture(thumb: Boolean): String? {
+        coverPhoto?.let { return if (thumb) it.thumbUrl else it.url }
+        return (if (thumb) coverThumbUrl else coverUrl) ?: thumbnail ?: thumbnailUrl
+    }
+
     fun rating(amrita: Boolean) = if (amrita) ratingAmrita else ratingAyush
 
     fun withRating(amrita: Boolean, stars: Int?): Place {
@@ -98,6 +110,8 @@ data class PlaceCounts(
     val ayush: Int,
     val amrita: Int,
     val total: Int,
+    val pinned: Int = 0,
+    val photos: Int = 0,
 )
 
 @Serializable
@@ -134,6 +148,7 @@ data class PlaceRequest(
     @SerialName("rating_ayush") val ratingAyush: Int? = null,
     @SerialName("rating_amrita") val ratingAmrita: Int? = null,
     val items: List<PlaceItemRequest>? = null,
+    val pinned: Boolean? = null,
 )
 
 @Serializable
@@ -202,4 +217,57 @@ data class PlacesFilters(
             "${it.key}=${encode(it.value.orEmpty())}"
         }
     }
+}
+
+@Serializable
+data class PlacePhoto(
+    val id: Long,
+    @SerialName("place_id") val placeId: Long,
+    @SerialName("uploaded_by") val uploadedBy: String,
+    @SerialName("uploaded_by_name") val uploadedByName: String,
+    val caption: String? = null,
+    @SerialName("item_id") val itemId: Long? = null,
+    @SerialName("item_name") val itemName: String? = null,
+    @SerialName("is_cover") val isCover: Boolean,
+    val position: Int,
+    val width: Int? = null,
+    val height: Int? = null,
+    val url: String,
+    @SerialName("thumb_url") val thumbUrl: String,
+    @SerialName("taken_at") val takenAt: Long? = null,
+    @SerialName("created_at") val createdAt: Long,
+)
+
+@Serializable
+data class OrderAgainResponse(val count: Int, val items: List<OrderAgainItem>)
+
+@Serializable
+data class OrderAgainItem(
+    val key: String,
+    @SerialName("item_id") val itemId: Long,
+    val name: String,
+    val note: String? = null,
+    @SerialName("loved_by") val lovedBy: String,
+    @SerialName("loved_by_name") val lovedByName: String,
+    val item: PlaceItem,
+    @SerialName("place_id") val placeId: Long,
+    @SerialName("place_name") val placeName: String,
+    val area: String? = null,
+    val city: String,
+    val category: String,
+    @SerialName("category_label") val categoryLabel: String,
+    val status: PlaceStatus,
+    @SerialName("visited_at") val visitedAt: String? = null,
+    @SerialName("maps_url") val mapsUrl: String? = null,
+    @SerialName("instagram_url") val instagramUrl: String? = null,
+    @SerialName("rating_ayush") val ratingAyush: Int? = null,
+    @SerialName("rating_amrita") val ratingAmrita: Int? = null,
+    @SerialName("rating_avg") val ratingAvg: Double? = null,
+    @SerialName("photo_id") val photoId: Long? = null,
+    @SerialName("photo_url") val photoUrl: String? = null,
+    @SerialName("photo_thumb_url") val photoThumbUrl: String? = null,
+    @SerialName("photo_source") val photoSource: String? = null,
+) {
+    fun mapsLink(): String = mapsUrl ?: "https://www.google.com/maps/search/?api=1&query=" +
+        encode(listOfNotNull(placeName, area, city).joinToString(", "))
 }

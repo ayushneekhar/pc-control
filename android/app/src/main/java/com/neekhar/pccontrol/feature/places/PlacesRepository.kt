@@ -1,10 +1,14 @@
 package com.neekhar.pccontrol.feature.places
 
+import android.content.Context
+import android.net.Uri
 import com.neekhar.pccontrol.core.network.PcApiClient
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.buildJsonObject
 
 // A cleared star rating must be sent as an explicit null. Leave the optional "who"
@@ -44,9 +48,34 @@ class PlacesRepository(private val api: PcApiClient) {
     suspend fun resolve(text: String) =
         api.postJson<ResolveUrlRequest, ResolveUrlResponse>("$PLACES_PATH/resolve-url", ResolveUrlRequest(text))
 
-    fun thumbnail(place: Place): Pair<String, Map<String, String>>? {
-        val path = "$PLACES_PATH/${place.id}/thumbnail"
-        val cached = place.thumbnail?.takeIf { it.substringBefore('?') == path } ?: return null
-        return api.resolveAuthenticatedImage(cached)
+    suspend fun orderAgain() =
+        api.getJson<OrderAgainResponse>("$PLACES_PATH/order-again", retryOnTransportError = true)
+
+    suspend fun upload(context: Context, id: Long, uris: List<Uri>, progress: (String) -> Unit) =
+        withPhotoBatch(context, uris, progress) { body ->
+            api.postMultipart<PlaceResponse>(
+                "$PLACES_PATH/$id/photos", body, timeoutMs = 120_000L,
+                onProgress = { sent, total ->
+                    progress(if (sent == total) "Saving photos…" else "Uploading · ${sent * 100 / total}%")
+                },
+            )
+        }
+
+    suspend fun patchPhoto(photo: PlacePhoto, patch: JsonObject) =
+        api.patchJson<JsonObject, PlaceResponse>("$PLACES_PATH/${photo.placeId}/photos/${photo.id}", patch)
+
+    suspend fun deletePhoto(photo: PlacePhoto) =
+        api.deleteJson<PlaceResponse>("$PLACES_PATH/${photo.placeId}/photos/${photo.id}")
+
+    fun image(path: String): Pair<String, Map<String, String>>? = when {
+        path.startsWith("$PLACES_PATH/") -> api.resolveAuthenticatedImage(path)
+        // Remote scrape fallbacks never receive API credentials.
+        path.startsWith("https://") -> path to emptyMap()
+        else -> null
     }
 }
+
+// An absent key leaves the partner's edits alone. Explicit null removes a tag or caption.
+internal fun photoTag(id: Long?) = buildJsonObject { put("item_id", JsonPrimitive(id)) }
+internal fun photoCaption(text: String) = buildJsonObject { put("caption", JsonPrimitive(text.trim().ifEmpty { null })) }
+internal val makeCover = buildJsonObject { put("is_cover", true) }

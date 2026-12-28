@@ -46,6 +46,10 @@ import okhttp3.Response
 import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
 import okhttp3.sse.EventSources
+import okio.Buffer
+import okio.BufferedSink
+import okio.ForwardingSink
+import okio.buffer
 import java.io.File
 import java.io.IOException
 import java.net.SocketTimeoutException
@@ -403,10 +407,11 @@ class PcApiClient(
         timeoutMs: Long = DEFAULT_UPLOAD_TIMEOUT_MS,
         useChatTarget: Boolean = false,
         forceTailscale: Boolean = false,
+        noinline onProgress: ((Long, Long) -> Unit)? = null,
     ): ApiResult<Res> = executeJson(
         method = "POST",
         pathOrUrl = pathOrUrl,
-        requestBody = body,
+        requestBody = if (onProgress == null) body else ProgressBody(body, onProgress),
         headers = headers,
         timeoutMs = timeoutMs,
         useChatTarget = useChatTarget,
@@ -1295,5 +1300,29 @@ class PcApiClient(
             if (!isAbsolute) return resolved to target.headers
             return if (isSameOrigin(resolved, target.baseUrl)) resolved to target.headers else resolved to emptyMap()
         }
+    }
+}
+
+// Keep the multipart boundary and Content-Length intact. A transport retry starts a new count.
+@PublishedApi
+internal class ProgressBody(
+    private val body: MultipartBody,
+    private val progress: (Long, Long) -> Unit,
+) : RequestBody() {
+    override fun contentType() = body.contentType()
+    override fun contentLength() = body.contentLength()
+
+    override fun writeTo(sink: BufferedSink) {
+        val total = contentLength()
+        val counting = object : ForwardingSink(sink) {
+            var sent = 0L
+            override fun write(source: Buffer, byteCount: Long) {
+                super.write(source, byteCount)
+                sent += byteCount
+                progress(sent, total)
+            }
+        }.buffer()
+        body.writeTo(counting)
+        counting.flush()
     }
 }

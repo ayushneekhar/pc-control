@@ -21,7 +21,10 @@ import kotlinx.coroutines.withTimeout
 import okhttp3.Cache
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
+import okhttp3.RequestBody.Companion.toRequestBody
+import okio.Buffer
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
@@ -37,6 +40,30 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class PcApiClientTest {
+
+    @Test
+    fun multipartProgressKeepsBoundaryAndLengthAndRestartsForRetry() {
+        val body = MultipartBody.Builder().setType(MultipartBody.FORM)
+            .addFormDataPart("file", "a.jpg", ByteArray(25_000).toRequestBody("image/jpeg".toMediaType()))
+            .addFormDataPart("file", "b.jpg", ByteArray(1024).toRequestBody("image/jpeg".toMediaType()))
+            .build()
+        val expected = Buffer().also { body.writeTo(it) }
+        val progress = mutableListOf<Long>()
+        val tracked = ProgressBody(body) { sent, total ->
+            assertEquals(expected.size, total)
+            progress.add(sent)
+        }
+        assertEquals(body.contentType(), tracked.contentType())
+        assertEquals(expected.size, tracked.contentLength())
+        repeat(2) {
+            progress.clear()
+            val actual = Buffer().also { tracked.writeTo(it) }
+            assertEquals(expected, actual)
+            assertEquals(expected.size, progress.last())
+            assertTrue(progress.zipWithNext().all { (a, b) -> a < b })
+        }
+    }
+
 
     private class FakePreferencesDataStore(
         private val initialGate: CompletableDeferred<Preferences>? = null,

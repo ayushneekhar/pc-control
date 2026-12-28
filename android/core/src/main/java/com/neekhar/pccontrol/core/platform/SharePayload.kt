@@ -65,9 +65,9 @@ data class SharePayload(
 
   val suggestedDestination: ShareDestination
     get() = when {
-      attachments.isNotEmpty() -> ShareDestination.CHAT
       saveToPlaces && !text.isNullOrBlank() -> ShareDestination.PLACES
       target is SharedTarget.WebUrl && ShareIntentParser.isPlaceUrl(target.url) -> ShareDestination.PLACES
+      attachments.isNotEmpty() -> ShareDestination.CHAT
       target is SharedTarget.YouTube -> ShareDestination.YOUTUBE
       target is SharedTarget.Magnet -> ShareDestination.MAGNET
       target is SharedTarget.Media -> ShareDestination.MEDIA_REQUEST

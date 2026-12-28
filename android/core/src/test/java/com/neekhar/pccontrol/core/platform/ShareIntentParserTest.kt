@@ -29,8 +29,15 @@ class ShareIntentParserTest {
     assertEquals(ShareDestination.CHAT, share("https://www.google.com/search?q=maps").suggestedDestination)
     val explicit = share("Corner cafe").copy(saveToPlaces = true)
     assertEquals(ShareDestination.PLACES, explicit.suggestedDestination)
-    val file = SharedAttachment("content://media/1", "image/jpeg")
-    assertEquals(ShareDestination.CHAT, explicit.copy(attachments = listOf(file)).suggestedDestination)
+    val thumb = SharedAttachment("content://media/1", "image/png", "thumbnail_image.png")
+    // Google Maps shares attach a preview thumbnail alongside the place URL; both must route to Places.
+    assertEquals(
+      ShareDestination.PLACES,
+      share("Bistro Claytopia\nhttps://maps.app.goo.gl/JGF785QnryGSpHYf9").copy(attachments = listOf(thumb)).suggestedDestination,
+    )
+    assertEquals(ShareDestination.PLACES, explicit.copy(attachments = listOf(thumb)).suggestedDestination)
+    // Plain image + non-place text without Save to Places alias still routes to Chat.
+    assertEquals(ShareDestination.CHAT, share("Check this out").copy(attachments = listOf(thumb)).suggestedDestination)
   }
 
 

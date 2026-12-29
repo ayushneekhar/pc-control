@@ -33,12 +33,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -71,6 +73,8 @@ enum class ScrapbookBoard(val id: String, val label: String) {
 private const val TURN_MS = 260
 private const val FADE_MS = 90
 private val EdgeShadow = 14.dp
+private val EdgeBrush = Brush.horizontalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .2f)))
+private val SearchHand = Hand.copy(fontSize = 21.sp, lineHeight = 22.sp)
 
 /**
  * Leafs between chapters like loose sheets in a stack. A later chapter always lies on top of an earlier one: going
@@ -118,11 +122,14 @@ internal fun PageTurn(board: ScrapbookBoard, modifier: Modifier, page: @Composab
             translationX = size.width * if (off > 0f) off else .18f * off
         }) {
             Box(Modifier.fillMaxSize().paperGrain()) { page(shown) }
-            Box(Modifier.matchParentSize().graphicsLayer { alpha = .1f * (-place.value).coerceIn(0f, 1f) }
-                .background(Color.Black))
+            Box(Modifier.matchParentSize().graphicsLayer {
+                alpha = .1f * (-place.value).coerceIn(0f, 1f)
+                // A single flat rect needs no full-screen buffer to fade it.
+                compositingStrategy = CompositingStrategy.ModulateAlpha
+            }.background(Color.Black))
             // The shadow this sheet casts to its left. It is outside the page, so it only shows mid-turn.
             Box(Modifier.fillMaxHeight().width(EdgeShadow).offset(x = -EdgeShadow)
-                .background(Brush.horizontalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .2f)))))
+                .background(EdgeBrush))
         }
     }
 }
@@ -171,7 +178,7 @@ internal fun ScrapbookBar(
                 val focus = remember { FocusRequester() }
                 LaunchedEffect(focus) { focus.requestFocus() }
                 PaperField(heading.query, heading.search, Modifier.weight(1f).focusRequester(focus),
-                    heading.placeholder, style = Hand.copy(fontSize = 21.sp, lineHeight = 22.sp))
+                    heading.placeholder, style = SearchHand)
             } else {
                 Text(heading.title, Modifier.weight(1f).padding(start = 4.dp), style = Heading, fontSize = 23.sp,
                     lineHeight = 27.sp, letterSpacing = (-.6).sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -205,7 +212,8 @@ internal fun ScrapbookBar(
 @Composable
 private fun FolderTabs(board: ScrapbookBoard, open: (ScrapbookBoard) -> Unit) {
     val rule = Rule
-    Row(Modifier.fillMaxWidth().height(40.dp).drawBehind {
+    // Its own layer, so the tabs can animate without redrawing the desk and the paper behind the page.
+    Row(Modifier.fillMaxWidth().height(40.dp).graphicsLayer().drawBehind {
         val line = 1.dp.toPx()
         drawRect(rule, Offset(0f, size.height - line), Size(size.width, line))
     }.padding(horizontal = 14.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -226,33 +234,44 @@ private fun RowScope.FolderTab(board: ScrapbookBoard, active: Boolean, open: () 
     // On top of its neighbours, so that both flared corners show.
     Box(Modifier.weight(1f).fillMaxHeight().zIndex(if (active) 1f else 0f).semantics { selected = active }
         .clickable(interactionSource = null, indication = null, role = Role.Tab) { if (!active) open() }
-        .drawBehind {
+        .drawWithCache {
             val line = 1.dp.toPx()
             val round = 12.dp.toPx()
-            val flare = 7.dp.toPx() * lift
-            val top = 3.dp.toPx() * (1f - lift) + line / 2
-            val base = size.height - line * (1f - lift / 2)
-            val foot = size.height - line * (1f - lift)
-            fun Path.edge() {
-                moveTo(-flare, base)
-                quadraticTo(0f, base, 0f, base - flare)
-                lineTo(0f, top + round)
-                quadraticTo(0f, top, round, top)
-                lineTo(size.width - round, top)
-                quadraticTo(size.width, top, size.width, top + round)
-                lineTo(size.width, base - flare)
-                quadraticTo(size.width, base, size.width + flare, base)
+            val stroke = Stroke(line)
+            val faded = paper.copy(alpha = .4f)
+            val edge = Path()
+            val fill = Path()
+            onDrawBehind {
+                // Only this block reads the lift, so a turn reuses both paths.
+                val flare = 7.dp.toPx() * lift
+                val top = 3.dp.toPx() * (1f - lift) + line / 2
+                val base = size.height - line * (1f - lift / 2)
+                val foot = size.height - line * (1f - lift)
+                edge.rewind()
+                edge.tabEdge(size, top, base, round, flare)
+                fill.rewind()
+                fill.tabEdge(size, top, base, round, flare)
+                fill.lineTo(size.width + flare, foot)
+                fill.lineTo(-flare, foot)
+                fill.close()
+                drawPath(fill, lerp(faded, paper, lift))
+                drawPath(edge, rule, alpha = lift, style = stroke)
             }
-            drawPath(Path().apply {
-                edge()
-                lineTo(size.width + flare, foot)
-                lineTo(-flare, foot)
-                close()
-            }, lerp(paper.copy(alpha = .4f), paper, lift))
-            drawPath(Path().apply { edge() }, rule, alpha = lift, style = Stroke(line))
         }, contentAlignment = Alignment.Center) {
         Text(board.label, Modifier.graphicsLayer { translationY = 2.dp.toPx() * (1f - lift) }, style = Heading,
             fontSize = 15.sp, lineHeight = 19.sp, maxLines = 1,
             fontWeight = if (active) FontWeight.Bold else FontWeight.Normal, color = if (active) Ink else Sepia)
     }
+}
+
+/** Up one side of a folder tab, over the top and down the other, flaring out by [flare] at the foot. */
+private fun Path.tabEdge(size: Size, top: Float, base: Float, round: Float, flare: Float) {
+    moveTo(-flare, base)
+    quadraticTo(0f, base, 0f, base - flare)
+    lineTo(0f, top + round)
+    quadraticTo(0f, top, round, top)
+    lineTo(size.width - round, top)
+    quadraticTo(size.width, top, size.width, top + round)
+    lineTo(size.width, base - flare)
+    quadraticTo(size.width, base, size.width + flare, base)
 }

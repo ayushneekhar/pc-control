@@ -5,7 +5,6 @@ import android.os.SystemClock
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -19,6 +18,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.TransformOrigin
@@ -39,28 +39,36 @@ import kotlin.math.sqrt
 @Composable
 internal fun DottedPaper(camera: () -> BoardCamera = { BoardCamera() }) {
     val color = Dot
-    val paint = remember(color) {
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    val latest by rememberUpdatedState(camera)
+    // Panning only slides the layer by less than one step. The dots are drawn again only when the zoom changes.
+    val zoom by remember { derivedStateOf { latest().zoom } }
+    Spacer(Modifier.fillMaxSize().graphicsLayer {
+        val cam = latest()
+        val step = 24.dp.toPx() * cam.zoom
+        translationX = (cam.x * density + step / 2).mod(step)
+        translationY = (cam.y * density + step / 2).mod(step)
+    }.drawWithCache {
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             this.color = color.toArgb()
             strokeCap = Paint.Cap.ROUND
         }
-    }
-    Canvas(Modifier.fillMaxSize()) {
-        val cam = camera()
-        val step = 24.dp.toPx() * cam.zoom
-        paint.strokeWidth = 2 * maxOf(.75f, 1.25f * sqrt(cam.zoom)) * density
-        // Reuse a single row of dots, even across the origin and at negative offsets.
-        val columns = (size.width / step).toInt() + 3
-        val row = FloatArray(columns * 2)
-        val x = (cam.x * density + step / 2) % step
-        for (i in 0 until columns) row[i * 2] = x + (i - 1) * step
-        var y = (cam.y * density + step / 2) % step - step
-        while (y < size.height + step) {
-            for (i in 0 until columns) row[i * 2 + 1] = y
-            drawContext.canvas.nativeCanvas.drawPoints(row, paint)
-            y += step
+        // One row of dots, reused for every row and every zoom level.
+        var row = FloatArray(0)
+        onDrawBehind {
+            val step = 24.dp.toPx() * zoom
+            paint.strokeWidth = 2 * maxOf(.75f, 1.25f * sqrt(zoom)) * density
+            // Start one step early, which is as far as the layer can slide.
+            val columns = (size.width / step).toInt() + 3
+            if (row.size < columns * 2) row = FloatArray(columns * 2)
+            for (i in 0 until columns) row[i * 2] = (i - 1) * step
+            var y = -step
+            while (y < size.height + step) {
+                for (i in 0 until columns) row[i * 2 + 1] = y
+                drawContext.canvas.nativeCanvas.drawPoints(row, 0, columns * 2, paint)
+                y += step
+            }
         }
-    }
+    })
 }
 
 internal class BoardViewport(initial: BoardCamera) {
@@ -164,7 +172,8 @@ internal fun <T : BoardCard> BoardCanvas(
     dock: @Composable (fit: (() -> Unit)?) -> Unit,
     card: @Composable (item: T, viewport: BoardViewport, lifted: Boolean) -> Unit,
 ) {
-    val layout = remember(all) { boardLayout(all) }
+    val spots = remember(all) { all.spots() }
+    val layout = remember(spots) { boardLayout(spots) }
     val rects = remember(visible, layout) { visible.associate { it.id to layout.getValue(it.id) } }
     val latestRects = rememberUpdatedState(rects)
     val reduced = rememberReducedMotion()
@@ -201,36 +210,9 @@ internal fun <T : BoardCard> BoardCanvas(
             focused()
         }
 
-        // Cull in world space with some overscan. For most frames only the layers and dots change.
-        val onScreen by remember(viewport, visible, rects) {
-            derivedStateOf {
-                val cam = viewport.camera
-                val view = BoardRect(-cam.x / cam.zoom, -cam.y / cam.zoom, width / cam.zoom, height / cam.zoom)
-                visible.filter { it.id == viewport.lifted || rects.getValue(it.id).overlaps(view, 100f) }
-            }
-        }
         Box(Modifier.fillMaxSize().boardGestures(viewport, latestRects, move)) {
             DottedPaper { viewport.camera }
-            onScreen.forEach { item ->
-                key(item.id) {
-                    val rect = rects.getValue(item.id)
-                    val lifted = viewport.lifted == item.id
-                    val lift by animateFloatAsState(if (lifted && !reduced) 1.045f else 1f, tween(140), label = "Lift")
-                    Box(Modifier.zIndex(if (lifted) 2f else if (item.pinned) 1f else 0f)
-                        .wrapContentSize(Alignment.TopStart, unbounded = true)
-                        .graphicsLayer {
-                            val cam = viewport.camera
-                            val offset = if (lifted) viewport.drag else Offset.Zero
-                            transformOrigin = TransformOrigin(0f, 0f)
-                            scaleX = cam.zoom * lift
-                            scaleY = scaleX
-                            translationX = (cam.x + rect.x * cam.zoom + offset.x) * density
-                            translationY = (cam.y + rect.y * cam.zoom + offset.y) * density
-                        }.size(rect.width.dp, rect.height.dp)) {
-                        card(item, viewport, lifted)
-                    }
-                }
-            }
+            BoardCards(visible, rects, viewport, width, height, focus, reduced, card)
         }
         ZoomChip(viewport, Modifier.align(Alignment.TopCenter).padding(top = 12.dp))
         Box(Modifier.align(Alignment.BottomCenter).padding(12.dp)) {
@@ -239,10 +221,81 @@ internal fun <T : BoardCard> BoardCanvas(
     }
 }
 
+/**
+ * The cards near the screen, in one layer that carries the camera. A pan or pinch frame only moves that layer.
+ * Crossing into a new [mountArea] recomposes this function, but not the cards that stay.
+ */
+@Composable
+private fun <T : BoardCard> BoardCards(
+    visible: List<T>,
+    rects: Map<Long, BoardRect>,
+    viewport: BoardViewport,
+    width: Float,
+    height: Float,
+    focus: Long?,
+    reduced: Boolean,
+    card: @Composable (item: T, viewport: BoardViewport, lifted: Boolean) -> Unit,
+) {
+    val area by remember(viewport, width, height) { derivedStateOf { viewport.camera.mountArea(width, height) } }
+    // The card in hand and the one the camera is travelling to stay mounted wherever they are.
+    val mounted by remember(viewport, visible, rects, focus) {
+        derivedStateOf {
+            visible.filter { it.id == viewport.lifted || it.id == focus || rects.getValue(it.id).overlaps(area) }
+        }
+    }
+    Box(Modifier.fillMaxSize().graphicsLayer {
+        val cam = viewport.camera
+        transformOrigin = TransformOrigin(0f, 0f)
+        scaleX = cam.zoom
+        scaleY = cam.zoom
+        translationX = cam.x * density
+        translationY = cam.y * density
+    }) {
+        mounted.forEach { item ->
+            key(item.id) { PinnedCard(item, rects.getValue(item.id), viewport, reduced, card) }
+        }
+    }
+}
+
+/** One card at its spot in the world. Only the lifted card follows [BoardViewport.drag]. */
+@Composable
+private fun <T : BoardCard> PinnedCard(
+    item: T,
+    rect: BoardRect,
+    viewport: BoardViewport,
+    reduced: Boolean,
+    card: @Composable (item: T, viewport: BoardViewport, lifted: Boolean) -> Unit,
+) {
+    // A refresh brings equal cards in new objects. Passing on the first one lets [card] skip.
+    val same = remember(item) { item }
+    val lifted by remember(viewport, item.id) { derivedStateOf { viewport.lifted == item.id } }
+    val lift by animateFloatAsState(if (lifted && !reduced) 1.045f else 1f, tween(140), label = "Lift")
+    Box(Modifier.zIndex(if (lifted) 2f else if (item.pinned) 1f else 0f)
+        .wrapContentSize(Alignment.TopStart, unbounded = true)
+        .graphicsLayer {
+            transformOrigin = TransformOrigin(0f, 0f)
+            scaleX = lift
+            scaleY = lift
+            var x = rect.x
+            var y = rect.y
+            if (lifted) {
+                // The finger moves in screen dp, the card in world units.
+                val zoom = viewport.camera.zoom
+                x += viewport.drag.x / zoom
+                y += viewport.drag.y / zoom
+            }
+            translationX = x * density
+            translationY = y * density
+        }.size(rect.width.dp, rect.height.dp)) {
+        card(same, viewport, lifted)
+    }
+}
+
 /** The zoom level, only while two fingers are changing it. */
 @Composable
 private fun ZoomChip(viewport: BoardViewport, modifier: Modifier) {
     if (!viewport.pinching) return
-    Text("${(viewport.camera.zoom * 100).roundToInt()}%", modifier.shadow(4.dp, CircleShape).background(CardPaper)
+    val percent by remember(viewport) { derivedStateOf { (viewport.camera.zoom * 100).roundToInt() } }
+    Text("$percent%", modifier.shadow(4.dp, CircleShape).background(CardPaper)
         .padding(horizontal = 12.dp, vertical = 6.dp), style = Typewriter, fontWeight = FontWeight.Bold)
 }

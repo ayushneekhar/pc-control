@@ -164,6 +164,30 @@ class PlacesBoardTest {
     }
 
     @Test
+    fun mountAreaCoversTheScreenWithOverscanAndHoldsStillWhilePanning() {
+        for (zoom in listOf(.4f, 1f, 1.8f)) for (pan in listOf(-3210f, 0f, 77f, 5000f)) {
+            val cam = BoardCamera(pan, -pan / 2, zoom)
+            val area = cam.mountArea(412f, 640f)
+            assertTrue(area.x <= -cam.x / zoom - 160f && area.y <= -cam.y / zoom - 160f)
+            assertTrue(area.x + area.width >= (412f - cam.x) / zoom + 160f)
+            assertTrue(area.y + area.height >= (640f - cam.y) / zoom + 160f)
+            // Never more than one extra cell on each side.
+            assertTrue(area.width <= 412f / zoom + 2 * (160f + 256f) && area.height <= 640f / zoom + 2 * (160f + 256f))
+        }
+        val areas = (0..256).map { BoardCamera(-it.toFloat(), 0f).mountArea(412f, 640f) }.distinct()
+        assertTrue("${areas.size} areas in 256 one-dp frames", areas.size <= 3)
+    }
+
+    @Test
+    fun onlyAMoveOrANewKindChangesTheLayoutInputs() {
+        val cards = (1L..20L).map(::place)
+        assertEquals(boardLayout(cards), boardLayout(cards.spots()))
+        assertEquals(cards.spots(), cards.map { it.copy(name = "Renamed", pinned = true, updatedAt = 9) }.spots())
+        assertFalse(cards.spots() == cards.map { it.copy(boardX = 1f, boardY = 2f) }.spots())
+        assertFalse(cards.spots() == cards.map { it.copy(coverThumbUrl = null) }.spots())
+    }
+
+    @Test
     fun datesAreStampedOneWay() {
         assertEquals("29 DEC", stampDate("2026-12-29"))
         assertEquals("29 DEC 2026", stampDate("2026-12-29", year = true))

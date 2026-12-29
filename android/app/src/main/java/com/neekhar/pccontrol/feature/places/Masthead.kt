@@ -13,11 +13,13 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -51,13 +53,16 @@ internal fun ScrapbookPage(
             Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.TopCenter, content = board)
         }
         if (firstLoad) {
-            LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp), color = Tomato, trackColor = Kraft)
+            // Its own layer, so its endless animation doesn't redraw the page.
+            LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp).graphicsLayer(), color = Tomato, trackColor = Kraft)
         }
     }
 }
 
 /** One underlined tab with its [count] once known; [weight] shares the row out by label length. */
 internal class InkTab(val label: String, val count: Int?, val weight: Float, val active: Boolean, val open: () -> Unit)
+
+private val CountStyle = Typewriter.toSpanStyle()
 
 @Composable
 internal fun InkTabs(tabs: List<InkTab>) {
@@ -68,11 +73,14 @@ internal fun InkTabs(tabs: List<InkTab>) {
                 Box(Modifier.weight(tab.weight).fillMaxHeight()
                     .semantics { selected = tab.active }.clickable(role = Role.Tab) { if (!tab.active) tab.open() },
                     contentAlignment = Alignment.Center) {
-                    val number = Typewriter.toSpanStyle().merge(SpanStyle(color = if (tab.active) Tomato else Sepia))
-                    Text(buildAnnotatedString {
-                        append(tab.label)
-                        if (tab.count != null) withStyle(number) { append(" ${tab.count}") }
-                    }, style = Small, fontWeight = FontWeight.Bold, color = if (tab.active) Tomato else Ink, maxLines = 1)
+                    val number = if (tab.active) Tomato else Sepia
+                    val label = remember(tab.label, tab.count, number) {
+                        buildAnnotatedString {
+                            append(tab.label)
+                            if (tab.count != null) withStyle(CountStyle.merge(SpanStyle(color = number))) { append(" ${tab.count}") }
+                        }
+                    }
+                    Text(label, style = Small, fontWeight = FontWeight.Bold, color = if (tab.active) Tomato else Ink, maxLines = 1)
                     if (tab.active) HorizontalDivider(Modifier.align(Alignment.BottomCenter), thickness = 3.dp, color = Tomato)
                 }
             }

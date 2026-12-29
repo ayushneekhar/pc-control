@@ -2,6 +2,7 @@ package com.neekhar.pccontrol.feature.places
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Paint
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.LocalActivity
@@ -18,11 +19,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
@@ -100,6 +102,12 @@ private val AmritaHand = TextStyle(fontFamily = GochiHand, fontWeight = FontWeig
 internal val Typewriter = TextStyle(fontFamily = CourierPrime, fontSize = 12.sp, lineHeight = 16.sp)
 internal val Small = TextStyle(fontFamily = FontFamily.SansSerif, fontSize = 13.sp, lineHeight = 17.sp)
 
+private val ButtonText = Small.copy(fontWeight = FontWeight.SemiBold)
+private val FieldText = Typewriter.copy(fontSize = 15.sp, lineHeight = 20.sp)
+private val ButtonShape = RoundedCornerShape(18.dp)
+private val FieldShape = RoundedCornerShape(8.dp)
+private val MaterialType = Typography()
+
 /** Handwriting for one person: Caveat for Ayush, Gochi Hand for Amrita. */
 internal fun handStyleFor(person: String) = if (person == "amrita") AmritaHand else Hand
 
@@ -129,7 +137,7 @@ internal fun PaperTheme(dark: Boolean, content: @Composable () -> Unit) {
             if (oldNav != null) bars?.isAppearanceLightNavigationBars = oldNav
         }
     }
-    MaterialTheme(colorScheme = colors, typography = Typography()) {
+    MaterialTheme(colorScheme = colors, typography = MaterialType) {
         CompositionLocalProvider(LocalPaper provides palette, LocalContentColor provides palette.ink, content = content)
     }
 }
@@ -139,18 +147,22 @@ internal fun Modifier.paperGrain() = grain(Paper, Sepia)
 
 private fun Modifier.grain(paper: Color, sepia: Color) = background(paper).drawWithCache {
     val random = Random(42)
-    val specks = List((size.width * size.height / 450).toInt()) {
-        Offset(random.nextFloat() * size.width, random.nextFloat() * size.height)
+    // x, y, x, y... for a single native call. Compose's own drawPoints makes one call per speck.
+    val specks = FloatArray((size.width * size.height / 450).toInt() * 2) {
+        random.nextFloat() * if (it % 2 == 0) size.width else size.height
     }
-    onDrawBehind {
-        drawPoints(specks, androidx.compose.ui.graphics.PointMode.Points, sepia.copy(alpha = .12f), .55.dp.toPx())
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = sepia.copy(alpha = .12f).toArgb()
+        strokeWidth = .55.dp.toPx()
     }
+    onDrawBehind { drawContext.canvas.nativeCanvas.drawPoints(specks, paint) }
 }
 
 @Composable
 internal fun Modifier.dashedFrame(color: Color = Sepia) = drawWithCache {
     val stroke = Stroke(1.dp.toPx(), pathEffect = PathEffect.dashPathEffect(floatArrayOf(5.dp.toPx(), 4.dp.toPx())))
-    onDrawBehind { drawRect(color.copy(alpha = .55f), style = stroke) }
+    val faded = color.copy(alpha = .55f)
+    onDrawBehind { drawRect(faded, style = stroke) }
 }
 
 @Composable
@@ -161,11 +173,11 @@ internal fun PaperButton(
     fill: Color = Kraft,
     color: Color = Ink,
     enabled: Boolean = true,
-    style: TextStyle = Small.copy(fontWeight = FontWeight.SemiBold),
+    style: TextStyle = ButtonText,
     compact: Boolean = false,
 ) {
     Box(
-        modifier.clip(RoundedCornerShape(18.dp)).background(if (enabled) fill else Kraft)
+        modifier.clip(ButtonShape).background(if (enabled) fill else Kraft)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .heightIn(min = if (compact) 30.dp else 36.dp)
             .padding(horizontal = if (compact) 10.dp else 11.dp, vertical = if (compact) 4.dp else 6.dp),
@@ -184,14 +196,17 @@ internal fun PaperField(
     placeholder: String = "",
     enabled: Boolean = true,
     lines: Int = 1,
-    style: TextStyle = Typewriter.copy(fontSize = 15.sp, lineHeight = 20.sp),
+    style: TextStyle = FieldText,
 ) {
-    val shape = RoundedCornerShape(8.dp)
+    val ink = Ink
+    val forest = Forest
+    val written = remember(style, ink) { style.copy(color = ink) }
+    val cursor = remember(forest) { SolidColor(forest) }
     BasicTextField(
-        value, change, modifier.background(CardPaper, shape).border(1.dp, Rule, shape)
+        value, change, modifier.background(CardPaper, FieldShape).border(1.dp, Rule, FieldShape)
             .heightIn(min = 44.dp).padding(11.dp).semantics { contentDescription = placeholder },
-        textStyle = style.copy(color = Ink),
-        enabled = enabled, cursorBrush = SolidColor(Forest), singleLine = lines == 1, minLines = lines,
+        textStyle = written,
+        enabled = enabled, cursorBrush = cursor, singleLine = lines == 1, minLines = lines,
         decorationBox = { input ->
             Box(contentAlignment = Alignment.CenterStart) {
                 if (value.isEmpty()) Text(placeholder, style = style, color = Sepia, maxLines = lines,

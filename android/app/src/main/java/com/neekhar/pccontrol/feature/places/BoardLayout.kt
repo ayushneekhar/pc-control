@@ -4,6 +4,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -44,6 +45,18 @@ interface BoardCard {
     val boardY: Float?
     val lattice: Lattice
 }
+
+/** The only parts of a card that [boardLayout] looks at, so an edit to anything else can keep the old layout. */
+internal data class BoardSpot(
+    override val id: Long,
+    override val boardX: Float?,
+    override val boardY: Float?,
+    override val lattice: Lattice,
+) : BoardCard {
+    override val pinned get() = false
+}
+
+internal fun List<BoardCard>.spots(): List<BoardSpot> = map { BoardSpot(it.id, it.boardX, it.boardY, it.lattice) }
 
 // Match Math.imul and unsigned right shifts in seededUnit, including Int overflow.
 private fun jitter(id: Long, salt: Int, radius: Int): Double {
@@ -128,6 +141,21 @@ internal data class BoardCamera(val x: Float = 0f, val y: Float = 0f, val zoom: 
     }
 
     fun pan(dx: Float, dy: Float) = copy(x = x + dx, y = y + dy)
+}
+
+private const val OVERSCAN = 160f
+private const val MOUNT_CELL = 256f
+
+/**
+ * The part of the world whose cards stay composed: the screen and some overscan, widened to whole cells. It is
+ * therefore the same rect for most pan frames, and cards are mounted a few at a time before they scroll in.
+ */
+internal fun BoardCamera.mountArea(width: Float, height: Float): BoardRect {
+    val left = floor((-x / zoom - OVERSCAN) / MOUNT_CELL) * MOUNT_CELL
+    val top = floor((-y / zoom - OVERSCAN) / MOUNT_CELL) * MOUNT_CELL
+    val right = ceil(((width - x) / zoom + OVERSCAN) / MOUNT_CELL) * MOUNT_CELL
+    val bottom = ceil(((height - y) / zoom + OVERSCAN) / MOUNT_CELL) * MOUNT_CELL
+    return BoardRect(left, top, right - left, bottom - top)
 }
 
 internal fun fitCamera(rects: Collection<BoardRect>, width: Float, height: Float, pad: Float = 28f): BoardCamera {

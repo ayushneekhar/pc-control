@@ -61,7 +61,6 @@ private fun ActivitiesMasthead(state: ActivitiesState, vm: ActivitiesViewModel, 
     val f = state.filters
     val ideas = matching.count { it.status == AdventureStatus.Idea }
     Column(Modifier.fillMaxWidth()) {
-        PageTitle(chrome, "Little Adventures", f.query, "Ideas, places or notes") { vm.filter(f.copy(query = it)) }
         InkTabs(listOf(AdventureStatus.Idea, AdventureStatus.Done, null).map { status ->
             val count = if (status == AdventureStatus.Idea) ideas else matching.size - ideas
             InkTab(status?.label ?: "All", count.takeIf { state.loaded && status != null }, 1f, f.status == status) {

@@ -1,6 +1,7 @@
 package com.neekhar.pccontrol.feature.places
 
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import com.neekhar.pccontrol.core.network.PcApiClient
 import kotlinx.serialization.encodeToString
 import org.junit.Assert.assertEquals
@@ -199,6 +200,8 @@ class PlacesBoardTest {
         assertEquals(Color(0xFF3F6A4A), light.inkFor("ayush"))
         assertEquals(Color(0xFFC45B3E), light.inkFor("amrita"))
         assertEquals(Color(0xFF1A1715), dark.paper)
+        // The open folder tab only reads as part of the page if the desk behind it is darker.
+        assertTrue(light.desk.luminance() < light.paper.luminance() && dark.desk.luminance() < dark.paper.luminance())
         assertEquals(Color(0xFF25201D), dark.card)
         assertEquals(Color(0xFF322B26), dark.kraft)
         assertEquals(Color(0xFFF2EAE0), dark.ink)

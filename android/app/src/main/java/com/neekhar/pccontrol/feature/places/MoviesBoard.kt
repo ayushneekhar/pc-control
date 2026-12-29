@@ -58,7 +58,6 @@ private fun MoviesMasthead(state: MoviesState, vm: MoviesViewModel, matching: Li
     val f = state.filters
     val wanted = matching.count { it.status == MovieStatus.Wanted }
     Column(Modifier.fillMaxWidth()) {
-        PageTitle(chrome, "Seats for Two", f.query, "Titles, people, quotes or notes") { vm.filter(f.copy(query = it)) }
         InkTabs(listOf(MovieStatus.Wanted to 1.5f, MovieStatus.Watched to 1.2f, null to .7f).map { (status, weight) ->
             val count = if (status == MovieStatus.Wanted) wanted else matching.size - wanted
             InkTab(status?.label ?: "All", count.takeIf { state.loaded && status != null }, weight, f.status == status) {

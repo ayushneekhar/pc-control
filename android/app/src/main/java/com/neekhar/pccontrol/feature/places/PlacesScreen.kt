@@ -46,13 +46,19 @@ fun PlacesScreen(
     var canvas by rememberSaveable { mutableStateOf(true) }
     var target by rememberSaveable { mutableStateOf<Long?>(null) }
 
+    val heading = when (board) {
+        ScrapbookBoard.PLACES -> ChapterHeading("Table for Two", state.filters.query,
+            if (state.orderAgain) "Dishes, places or notes" else "Places, dishes or notes") {
+            viewModel.filter(state.filters.copy(query = it))
+        }
+        ScrapbookBoard.MOVIES -> ChapterHeading("Seats for Two", movieState.filters.query,
+            "Titles, people, quotes or notes") { movies.filter(movieState.filters.copy(query = it)) }
+        ScrapbookBoard.ACTIVITIES -> ChapterHeading("Little Adventures", activityState.filters.query,
+            "Ideas, places or notes") { activities.filter(activityState.filters.copy(query = it)) }
+    }
     fun closeSearch() {
         searching = false
-        when (board) {
-            ScrapbookBoard.PLACES -> viewModel.filter(state.filters.copy(query = ""))
-            ScrapbookBoard.MOVIES -> movies.filter(movieState.filters.copy(query = ""))
-            ScrapbookBoard.ACTIVITIES -> activities.filter(activityState.filters.copy(query = ""))
-        }
+        heading.search("")
     }
     fun show(next: ScrapbookBoard) {
         if (next == board) return
@@ -102,15 +108,16 @@ fun PlacesScreen(
     }
     BackHandler(searching) { closeSearch() }
 
-    val chrome = ScrapbookChrome(canvas, { canvas = it }, searching)
+    val chrome = ScrapbookChrome(canvas) { canvas = it }
     PaperTheme(dark) {
-        Column(Modifier.fillMaxSize().paperGrain().safeDrawingPadding()) {
-            ScrapbookBar(board, ::show, onBack, searching, { if (it) searching = true else closeSearch() },
+        Column(Modifier.fillMaxSize().paperGrain()) {
+            ScrapbookBar(board, ::show, heading, onBack, searching, { if (it) searching = true else closeSearch() },
                 { refresh(board) }, dark, {
                     dark = !dark
                     prefs.edit().putBoolean("dark", dark).apply()
                 })
-            PageTurn(board, Modifier.fillMaxWidth().weight(1f)) { page ->
+            PageTurn(board, Modifier.fillMaxWidth().weight(1f)
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))) { page ->
                 when (page) {
                     ScrapbookBoard.PLACES -> PlacesBoard(state, viewModel, chrome)
                     ScrapbookBoard.MOVIES -> MoviesBoard(movieState, movies, chrome)
@@ -255,9 +262,6 @@ private fun PlacesMasthead(state: PlacesState, vm: PlacesViewModel, matching: Li
     val f = state.filters
     val wanted = matching.count { it.status == PlaceStatus.Wanted }
     Column(Modifier.fillMaxWidth()) {
-        PageTitle(chrome, "Table for Two", f.query, if (state.orderAgain) "Dishes, places or notes" else "Places, dishes or notes") {
-            vm.filter(f.copy(query = it))
-        }
         InkTabs(BoardTab.entries.map { tab ->
             val active = if (state.orderAgain) tab == BoardTab.Again else tab != BoardTab.Again && tab.status == f.status
             val (count, weight) = when (tab) {

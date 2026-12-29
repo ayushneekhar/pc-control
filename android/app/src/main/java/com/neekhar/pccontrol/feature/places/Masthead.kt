@@ -13,14 +13,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
@@ -30,10 +26,9 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 
 /** View choices every board shares. */
-internal class ScrapbookChrome(val canvas: Boolean, val showCanvas: (Boolean) -> Unit, val searching: Boolean)
+internal class ScrapbookChrome(val canvas: Boolean, val showCanvas: (Boolean) -> Unit)
 
 /** One board page: masthead, an error line, then the board. The progress bar is only for a board's first load. */
 @Composable
@@ -58,28 +53,6 @@ internal fun ScrapbookPage(
         if (firstLoad) {
             LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp), color = Tomato, trackColor = Kraft)
         }
-    }
-}
-
-/** The page's title and whose it is, or the search field in their place. */
-@Composable
-internal fun PageTitle(chrome: ScrapbookChrome, title: String, query: String, placeholder: String, search: (String) -> Unit) {
-    if (chrome.searching) {
-        val focus = remember { FocusRequester() }
-        LaunchedEffect(focus) { focus.requestFocus() }
-        PaperField(query, search, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp).focusRequester(focus),
-            placeholder, style = Hand.copy(fontSize = 21.sp, lineHeight = 24.sp))
-        return
-    }
-    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(title, Modifier.weight(1f), style = Heading, fontSize = 25.sp, lineHeight = 29.sp, letterSpacing = (-.8).sp, maxLines = 1)
-        val ayush = handStyleFor("ayush").toSpanStyle().copy(color = Forest)
-        val amrita = handStyleFor("amrita").toSpanStyle().copy(color = Clay)
-        Text(buildAnnotatedString {
-            withStyle(ayush) { append("Ayush") }
-            append(" & ")
-            withStyle(amrita) { append("Amrita") }
-        }, style = Hand, maxLines = 1)
     }
 }
 

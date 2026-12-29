@@ -47,6 +47,8 @@ import kotlin.random.Random
 internal data class PaperPalette(
     val paper: Color, val card: Color, val kraft: Color, val ink: Color, val sepia: Color,
     val forest: Color, val clay: Color, val tomato: Color, val mustard: Color, val dot: Color,
+    /** What the pages lie on, behind the folder tabs. */
+    val desk: Color,
 ) {
     val rule get() = ink.copy(alpha = .18f)
     fun inkFor(person: String) = if (person == "amrita") clay else forest
@@ -54,11 +56,11 @@ internal data class PaperPalette(
 
 private val lightPaper = PaperPalette(
     Color(0xFFF5EEDC), Color(0xFFFFFDF7), Color(0xFFE8DAC3), Color(0xFF2A2420), Color(0xFF6E5E52),
-    Color(0xFF3F6A4A), Color(0xFFC45B3E), Color(0xFFD84B35), Color(0xFFD99B26), Color(0x576E5E52),
+    Color(0xFF3F6A4A), Color(0xFFC45B3E), Color(0xFFD84B35), Color(0xFFD99B26), Color(0x576E5E52), Color(0xFFE9DCC5),
 )
 private val darkPaper = PaperPalette(
     Color(0xFF1A1715), Color(0xFF25201D), Color(0xFF322B26), Color(0xFFF2EAE0), Color(0xFFA89B8F),
-    Color(0xFF6FA67B), Color(0xFFE07B5F), Color(0xFFE2634F), Color(0xFFE2AD3B), Color(0x33D6BEA0),
+    Color(0xFF6FA67B), Color(0xFFE07B5F), Color(0xFFE2634F), Color(0xFFE2AD3B), Color(0x33D6BEA0), Color(0xFF0E0C0B),
 )
 
 internal fun paperPalette(dark: Boolean) = if (dark) darkPaper else lightPaper
@@ -74,6 +76,7 @@ internal val Clay @Composable get() = LocalPaper.current.clay
 internal val Mustard @Composable get() = LocalPaper.current.mustard
 internal val Rule @Composable get() = LocalPaper.current.rule
 internal val Dot @Composable get() = LocalPaper.current.dot
+internal val Desk @Composable get() = LocalPaper.current.desk
 internal val Espresso get() = lightPaper.ink
 @Composable
 internal fun inkFor(person: String) = LocalPaper.current.inkFor(person)

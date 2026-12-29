@@ -344,7 +344,11 @@ object ChatLogic {
     ): List<ChatMessage> {
         val existingIds = current.mapTo(HashSet(current.size)) { it.id }
         val prefix = older.filter { it.id !in existingIds }
-        return prefix + current
+        val merged = prefix + current
+        // A page fetched to reach one message can also fill a gap inside the loaded range.
+        val overlaps = prefix.isNotEmpty() && current.isNotEmpty() &&
+            prefix.last().createdAt > current.first().createdAt
+        return if (overlaps) merged.sortedBy { it.createdAt } else merged
     }
 
     /**

@@ -145,8 +145,13 @@ import com.neekhar.pccontrol.feature.jobs.JobsProfileIds
 import com.neekhar.pccontrol.feature.jobs.JobsRepository
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.roundToInt
+
+/** How long a jump waits for just-loaded history to reach the composed list. */
+private const val JUMP_COMPOSE_TIMEOUT_MS = 3_000L
 
 private data class ChatViewportPinSnapshot(
     val viewportHeight: Int,
@@ -185,6 +190,9 @@ fun ChatScreen(
         { url: String -> viewModel.resolveAttachmentSource(url) }
     }
     val listItems = state.listItems
+    // The list as last composed, which can trail viewModel.uiState by a frame.
+    val composedListItems by rememberUpdatedState(listItems)
+    val composedHasMore by rememberUpdatedState(state.hasMore)
 
     val visibleBrowserHandoff = state.visibleBrowserHandoff
     val activeBrowserHandoff = state.activeBrowserHandoff
@@ -480,22 +488,25 @@ fun ChatScreen(
                     }
                 }
 
-                is ChatUiEvent.ScrollToMessageIndex -> {
+                is ChatUiEvent.ScrollToMessage -> {
                     jumpScrollJob?.cancel()
                     jumpScrollJob = scope.launch {
+                        // Older pages may have been prepended just now. Scrolling before the list has
+                        // composed them lands on an old item, and the list then stays anchored to it.
+                        val wasShown = lazyIndexOfMessage(composedListItems, ev.messageId, composedHasMore) >= 0
+                        withTimeoutOrNull(JUMP_COMPOSE_TIMEOUT_MS) {
+                            snapshotFlow { lazyIndexOfMessage(composedListItems, ev.messageId, composedHasMore) }
+                                .first { it >= 0 }
+                        } ?: return@launch
                         withFrameNanos { }
-                        val cur = viewModel.uiState.value
-                        val size = cur.listItems.size
-                        if (ev.index in 0 until size) {
-                            val targetId = cur.listItems[ev.index].id
-                            val lazyIdx = ev.index + if (cur.hasMore) 1 else 0
-                            if (latestReducedMotion) {
-                                listState.scrollToItem(lazyIdx)
-                            } else {
-                                listState.animateScrollToItem(lazyIdx)
-                            }
-                            triggerMessageHighlight(targetId)
+                        val lazyIdx = lazyIndexOfMessage(composedListItems, ev.messageId, composedHasMore)
+                        if (lazyIdx < 0) return@launch
+                        if (latestReducedMotion || !wasShown) {
+                            listState.scrollToItem(lazyIdx)
+                        } else {
+                            listState.animateScrollToItem(lazyIdx)
                         }
+                        triggerMessageHighlight(ev.messageId)
                     }
                 }
 

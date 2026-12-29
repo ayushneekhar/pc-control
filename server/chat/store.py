@@ -360,22 +360,27 @@ class ChatHistoryStore:
         limit: int = DEFAULT_LIMIT,
         include_id: str | None = None,
     ) -> tuple[list[dict[str, Any]], bool]:
+        """Return a page ending just before `before`.
+
+        `include_id` widens the page, beyond `limit` if needed, so it reaches that message in one
+        request. It wins over a `before` cursor that is unknown or older than the target.
+        """
         lim = max(1, min(MAX_LIMIT, int(limit)))
         with self._lock:
             n_total = len(self._messages)
+            target_idx = self._index_by_id.get(include_id) if include_id else None
             if before:
                 idx = self._index_by_id.get(before)
+                if target_idx is not None and (idx is None or idx <= target_idx):
+                    idx = n_total
                 if idx is None:
                     return [], False
                 win_len = idx
             else:
                 win_len = n_total
-            if include_id:
-                target_idx = self._index_by_id.get(include_id)
-                if target_idx is not None and target_idx < win_len:
-                    start = max(0, min(win_len - lim, target_idx - 10))
-                    chunk = self._messages[start:win_len]
-                    return [dict(m) for m in chunk], start > 0
+            if target_idx is not None:
+                start = max(0, min(win_len - lim, target_idx - 10))
+                return [dict(m) for m in self._messages[start:win_len]], start > 0
             has_more = win_len > lim
             start = max(0, win_len - lim)
             chunk = self._messages[start:win_len]

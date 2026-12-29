@@ -3991,6 +3991,37 @@ class ChatSteerOrderingSearchAndTraceTests(unittest.TestCase):
             finally:
                 mgr.stop()
 
+    def test_include_id_reaches_oldest_match_in_one_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = chat_mod.ChatHistoryStore(
+                os.path.join(tmp, "hist.jsonl"), keep_messages=3000, max_lines=5000, max_bytes=64 * 1024 * 1024
+            )
+            for i in range(2500):
+                store.append_memory(
+                    {
+                        "id": f"m{i}",
+                        "role": "user",
+                        "engine": "claude",
+                        "text": "needle" if i in (12, 2400) else f"message {i}",
+                        "created_at": 1000.0 + i,
+                        "status": "done",
+                    }
+                )
+            matches, _ = store.search("needle")
+            oldest = matches[0]["id"]
+            self.assertEqual(oldest, "m12")
+
+            page, has_more = store.get_messages(before="m2450", limit=200, include_id=oldest)
+            self.assertEqual([m["id"] for m in page], [f"m{i}" for i in range(2, 2450)])
+            self.assertTrue(has_more)
+
+            # A cursor the server no longer knows, or one older than the target, must not hide it.
+            for cursor in ("gone", "m5"):
+                page, _ = store.get_messages(before=cursor, limit=200, include_id=oldest)
+                self.assertEqual((page[0]["id"], page[-1]["id"]), ("m2", "m2499"))
+            # Without a known target the cursor rules are unchanged.
+            self.assertEqual(store.get_messages(before="gone", limit=200, include_id="nope"), ([], False))
+
 
 class ChatLatencyOptimizationTests(unittest.TestCase):
     """Covers Phases 1, 3 & 4 server optimizations: keep-alive, rotation, streaming deltas, replay, delta sync, binary upload & gzip."""

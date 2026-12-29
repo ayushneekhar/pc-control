@@ -44,7 +44,7 @@ import java.util.Collections
 
 sealed interface ChatUiEvent {
     data class ScrollToBottom(val animated: Boolean) : ChatUiEvent
-    data class ScrollToMessageIndex(val index: Int) : ChatUiEvent
+    data class ScrollToMessage(val messageId: String) : ChatUiEvent
     data class ShowToast(val message: String) : ChatUiEvent
     data object FocusComposer : ChatUiEvent
 }
@@ -1134,17 +1134,15 @@ class ChatViewModel(
     }
 
     fun jumpToQuotedMessage(replyId: String) {
-        val idx = _uiState.value.listItems.indexOfFirst { it.id == replyId }
-        if (idx >= 0) {
-            _events.tryEmit(ChatUiEvent.ScrollToMessageIndex(idx))
+        if (_uiState.value.listItems.any { it.id == replyId }) {
+            _events.tryEmit(ChatUiEvent.ScrollToMessage(replyId))
             return
         }
         if (_uiState.value.hasMore) {
             searchJumpJob?.cancel()
             searchJumpJob = viewModelScope.launch {
-                val loadedIdx = loadMessagesUntilAndFindIndex(replyId)
-                if (loadedIdx >= 0) {
-                    _events.tryEmit(ChatUiEvent.ScrollToMessageIndex(loadedIdx))
+                if (loadHistoryUntil(replyId)) {
+                    _events.tryEmit(ChatUiEvent.ScrollToMessage(replyId))
                 }
             }
         }
@@ -1211,9 +1209,8 @@ class ChatViewModel(
         }
         if (initialIdx >= 0) {
             val targetId = localHits[initialIdx].messageId
-            val listIdx = _uiState.value.listItems.indexOfFirst { it.id == targetId }
-            if (listIdx >= 0) {
-                _events.tryEmit(ChatUiEvent.ScrollToMessageIndex(listIdx))
+            if (_uiState.value.listItems.any { it.id == targetId }) {
+                _events.tryEmit(ChatUiEvent.ScrollToMessage(targetId))
             }
         }
 
@@ -1274,24 +1271,24 @@ class ChatViewModel(
     }
 
     private fun jumpToSearchHit(hit: ChatSearchHit) {
-        val directIdx = _uiState.value.listItems.indexOfFirst { it.id == hit.messageId }
-        if (directIdx >= 0) {
-            _events.tryEmit(ChatUiEvent.ScrollToMessageIndex(directIdx))
+        // Drop any slower jump still loading, or it would scroll away from this hit when it lands.
+        searchJumpJob?.cancel()
+        if (_uiState.value.listItems.any { it.id == hit.messageId }) {
+            _uiState.update { it.copy(jumpingToSearchHit = false) }
+            _events.tryEmit(ChatUiEvent.ScrollToMessage(hit.messageId))
             return
         }
-        searchJumpJob?.cancel()
         searchJumpJob = viewModelScope.launch {
             _uiState.update { it.copy(jumpingToSearchHit = true) }
             try {
-                val loadedIdx = loadMessagesUntilAndFindIndex(hit.messageId)
-                if (loadedIdx >= 0) {
+                if (loadHistoryUntil(hit.messageId)) {
                     val cur = _uiState.value
                     val loadedIds = cur.messages.mapTo(HashSet(cur.messages.size)) { it.id }
                     val updatedHits = cur.searchHits.map { h ->
                         if (!h.loadedLocally && h.messageId in loadedIds) h.copy(loadedLocally = true) else h
                     }
                     _uiState.update { it.copy(searchHits = updatedHits, jumpingToSearchHit = false) }
-                    _events.tryEmit(ChatUiEvent.ScrollToMessageIndex(loadedIdx))
+                    _events.tryEmit(ChatUiEvent.ScrollToMessage(hit.messageId))
                 } else {
                     _uiState.update { it.copy(jumpingToSearchHit = false) }
                     _events.tryEmit(ChatUiEvent.ShowToast("Message no longer in history"))
@@ -1309,30 +1306,16 @@ class ChatViewModel(
         }
     }
 
-    private suspend fun loadMessagesUntilAndFindIndex(targetId: String): Int {
-        var guard = 0
-        while (guard < MAX_SEARCH_LOAD_PAGES) {
-            guard += 1
-            val state = _uiState.value
-            val found = state.listItems.indexOfFirst { it.id == targetId }
-            if (found >= 0) return found
-            if (!state.hasMore || state.messages.isEmpty()) return -1
-            val oldest = state.messages.firstOrNull { !it.optimistic } ?: return -1
-            val res = repository.fetchMessages(
-                before = oldest.id,
-                limit = 200,
-                includeId = targetId,
-            )
-            if (res.messages.isEmpty()) return -1
-            _uiState.update { cur ->
-                ChatReducer.onOlderMessagesLoaded(cur, res.messages, res.hasMore)
-            }
-            val afterIdx = _uiState.value.listItems.indexOfFirst { it.id == targetId }
-            if (afterIdx >= 0) return afterIdx
-            if (!res.hasMore) return -1
-        }
-        return _uiState.value.listItems.indexOfFirst { it.id == targetId }
-    }
+    private suspend fun loadHistoryUntil(targetId: String): Boolean = loadHistoryUntilMessage(
+        targetId = targetId,
+        current = { _uiState.value },
+        fetch = { beforeId ->
+            repository.fetchMessages(before = beforeId, limit = 200, includeId = targetId)
+        },
+        onLoaded = { res ->
+            _uiState.update { cur -> ChatReducer.onOlderMessagesLoaded(cur, res.messages, res.hasMore) }
+        },
+    )
 
     // ---------------------------------------------------------------- New session & Stop/Interrupt
 
@@ -2209,7 +2192,6 @@ class ChatViewModel(
         private const val DELTA_UI_BATCH_MS = 40L
         private const val PREWARM_THROTTLE_MS = 45_000L
         private const val SEARCH_DEBOUNCE_MS = 220L
-        private const val MAX_SEARCH_LOAD_PAGES = 6
         private const val MAX_STASHED_DRAFTS = 8
 
         fun factory(

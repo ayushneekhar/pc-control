@@ -14,10 +14,9 @@ import androidx.compose.ui.unit.dp
 internal fun AdventureSheet(card: Adventure, state: ActivitiesState, vm: ActivitiesViewModel, addPhotos: () -> Unit) {
     var lightbox by rememberSaveable { mutableStateOf<Long?>(null) }
     var showCalendar by rememberSaveable { mutableStateOf(false) }
-    val progress by vm.uploadProgress.collectAsState()
     val busy = state.busy
     val done = card.status == AdventureStatus.Done
-    val actions = buildList {
+    val actions = remember(card, vm) { buildList {
         add(SheetAction("Edit details & links") { vm.edit(card) })
         add(SheetAction(if (card.pinned) "Unpin" else "Pin to the top") { vm.pin(card) })
         if (done) add(SheetAction("Move back to ideas", Ask("Move back to ideas?",
@@ -25,24 +24,30 @@ internal fun AdventureSheet(card: Adventure, state: ActivitiesState, vm: Activit
         if (card.boardX != null) add(SheetAction("Reset board position", RESET_POSITION) { vm.resetPosition(card) })
         add(SheetAction("Delete activity", Ask("Delete ${card.title}?",
             "Both ratings, all comments and photos will be removed from your shared scrapbook.", "Delete")) { vm.delete(card) })
+    } }
+    // Kept across recompositions so the filmstrip can skip while the rest of the sheet changes.
+    val photoActions = remember(card, vm, addPhotos) {
+        PhotoActions(addPhotos, { photo, body -> vm.patchPhoto(card, photo, body) }) { vm.deletePhoto(card, it) }
     }
-    ScrapbookSheet(card.title, state.error, vm::dismiss, actions, !busy, footer = {
-        progress?.let { Text(it, color = Forest, style = Typewriter, modifier = Modifier.padding(8.dp)) }
-    }) {
+    val heading = remember(card.kind, card.venue, card.area) {
+        listOf(card.kind.label, card.whereabouts).filter { it.isNotEmpty() }.joinToString(" · ")
+    }
+    val facts = remember(card.effort, card.duration, card.setting, card.budget) {
+        listOf(card.effort.label, card.facts).filter { it.isNotEmpty() }.joinToString(" · ")
+    }
+    ScrapbookSheet(card.title, state.error, vm::dismiss, actions, !busy, footer = { UploadProgress(vm.uploadProgress) }) {
         Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(listOf(card.kind.label, card.whereabouts).filter { it.isNotEmpty() }.joinToString(" · "), style = Small,
-                fontWeight = FontWeight.Bold)
+            Text(heading, style = Small, fontWeight = FontWeight.Bold)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 EffortDots(card.effort)
-                Text(listOf(card.effort.label, card.facts).filter { it.isNotEmpty() }.joinToString(" · "), style = Small, color = Sepia)
+                Text(facts, style = Small, color = Sepia)
             }
             Text("from ${card.addedByName}", style = handStyleFor(card.addedBy), color = inkFor(card.addedBy))
         }
-        Filmstrip(card.photos, vm, busy, PhotoActions(addPhotos, { photo, body -> vm.patchPhoto(card, photo, body) }) {
-            vm.deletePhoto(card, it)
-        }) { lightbox = it }
+        Filmstrip(card.photos, vm, busy, photoActions) { lightbox = it }
         if (done) Row(verticalAlignment = Alignment.CenterVertically) {
-            DateStamp(listOfNotNull("DID IT", stampDate(card.doneAt, year = true)).joinToString(" · "))
+            val stamp = remember(card.doneAt) { listOfNotNull("DID IT", stampDate(card.doneAt, year = true)).joinToString(" · ") }
+            DateStamp(stamp)
             Spacer(Modifier.weight(1f))
             PaperButton("Change date", { showCalendar = true }, enabled = !busy, compact = true)
         } else {
@@ -53,7 +58,7 @@ internal fun AdventureSheet(card: Adventure, state: ActivitiesState, vm: Activit
         }
         if (done) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("Would we do it again?", Modifier.weight(1f), style = Hand)
-            Chips(listOf("yes" to "Yes", "no" to "No"), card.doAgain?.let { if (it) "yes" else "no" }, !busy) { answer ->
+            Chips(YesNo, card.doAgain?.let { if (it) "yes" else "no" }, !busy) { answer ->
                 vm.doAgain(card, answer?.let { it == "yes" })
             }
         }
@@ -67,6 +72,8 @@ internal fun AdventureSheet(card: Adventure, state: ActivitiesState, vm: Activit
         if (index >= 0) Lightbox(card.photos, index, vm) { lightbox = null }
     }
 }
+
+private val YesNo = listOf("yes" to "Yes", "no" to "No")
 
 @Composable
 private fun AdventureLinks(card: Adventure) {
@@ -85,6 +92,11 @@ internal fun AdventureEditorSheet(editor: ActivityEditor, state: ActivitiesState
     val editing = editor.original != null
     val enabled = !state.busy
     var showCalendar by rememberSaveable { mutableStateOf(false) }
+    // Callbacks read the latest fields through one State instead of capturing them, so they keep their identity across
+    // keystrokes and only the Field being typed in recomposes.
+    val latest = rememberUpdatedState(f)
+    val change: ((ActivityRequest) -> ActivityRequest) -> Unit = remember(vm) { { edit -> vm.change(edit(latest.value)) } }
+    val doneLabel = remember(f.doneAt) { "Did it · ${stampDate(f.doneAt, year = true) ?: "Today"}" }
     ScrapbookSheet(if (editing) "Edit activity" else "Add an activity", state.error, vm::dismiss, footer = { close ->
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             PaperButton("Cancel", close, enabled = enabled)
@@ -97,38 +109,53 @@ internal fun AdventureEditorSheet(editor: ActivityEditor, state: ActivitiesState
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             AdventureStatus.entries.forEach { status ->
                 val active = status == f.status
-                PaperButton(if (status == AdventureStatus.Idea) "An idea" else "We did it", { vm.change(f.copy(status = status)) },
+                PaperButton(if (status == AdventureStatus.Idea) "An idea" else "We did it", { change { it.copy(status = status) } },
                     Modifier.weight(1f), if (active) Ink else Kraft, if (active) Paper else Ink, enabled)
             }
         }
         if (f.status == AdventureStatus.Done) {
-            PaperButton("Did it · ${stampDate(f.doneAt, year = true) ?: "Today"}", { showCalendar = true }, enabled = enabled)
+            PaperButton(doneLabel, { showCalendar = true }, enabled = enabled)
         }
         if (editor.resolving) {
             Text("Reading that link…", style = Hand)
         } else {
             editor.hint?.let { Text(it, style = Small, maxLines = 3, color = Sepia) }
-            if (editing || editor.hasLink) Field("Title", f.title, enabled) { vm.change(f.copy(title = it)) }
+            if (editing || editor.hasLink) Field("Title", f.title, enabled) { v -> change { it.copy(title = v) } }
             // The first three always have a value, so tapping the active chip leaves it alone.
-            FacetChips("What kind?", AdventureKind.entries, f.kind, enabled) { vm.change(f.copy(kind = it ?: f.kind)) }
-            FacetChips("How much effort?", Effort.entries, f.effort, enabled) { vm.change(f.copy(effort = it ?: f.effort)) }
-            FacetChips("Indoors or outdoors?", Setting.entries, f.setting, enabled) { vm.change(f.copy(setting = it ?: f.setting)) }
-            FacetChips("How long? (optional)", TimeNeeded.entries, f.duration, enabled) { vm.change(f.copy(duration = it)) }
-            FacetChips("Budget? (optional)", Budget.entries, f.budget, enabled) { vm.change(f.copy(budget = it)) }
-            Field("Venue", f.venue, enabled) { vm.change(f.copy(venue = it)) }
-            Field("Area", f.area, enabled) { vm.change(f.copy(area = it)) }
-            Field("Google Maps link", f.mapsUrl, enabled) { vm.change(f.copy(mapsUrl = it)) }
-            Field("Reel or website", f.linkUrl, enabled) { vm.change(f.copy(linkUrl = it)) }
-            Field("Notes", f.notes, enabled, lines = 3) { vm.change(f.copy(notes = it)) }
+            FacetChips("What kind?", KindFacets, f.kind, enabled) { v -> change { it.copy(kind = v ?: it.kind) } }
+            FacetChips("How much effort?", EffortFacets, f.effort, enabled) { v -> change { it.copy(effort = v ?: it.effort) } }
+            FacetChips("Indoors or outdoors?", SettingFacets, f.setting, enabled) { v ->
+                change { it.copy(setting = v ?: it.setting) }
+            }
+            FacetChips("How long? (optional)", TimeFacets, f.duration, enabled) { v -> change { it.copy(duration = v) } }
+            FacetChips("Budget? (optional)", BudgetFacets, f.budget, enabled) { v -> change { it.copy(budget = v) } }
+            Field("Venue", f.venue, enabled) { v -> change { it.copy(venue = v) } }
+            Field("Area", f.area, enabled) { v -> change { it.copy(area = v) } }
+            Field("Google Maps link", f.mapsUrl, enabled) { v -> change { it.copy(mapsUrl = v) } }
+            Field("Reel or website", f.linkUrl, enabled) { v -> change { it.copy(linkUrl = v) } }
+            Field("Notes", f.notes, enabled, lines = 3) { v -> change { it.copy(notes = v) } }
         }
     }
-    if (showCalendar) DateDialog(f.doneAt, { showCalendar = false }) { vm.change(f.copy(doneAt = it)) }
+    if (showCalendar) DateDialog(f.doneAt, { showCalendar = false }) { v -> change { it.copy(doneAt = v) } }
 }
 
+// Each facet's chip choices, built once rather than on every keystroke in the editor.
+private val KindFacets by lazy { AdventureKind.entries.choices() }
+private val EffortFacets by lazy { Effort.entries.choices() }
+private val SettingFacets by lazy { Setting.entries.choices() }
+private val TimeFacets by lazy { TimeNeeded.entries.choices() }
+private val BudgetFacets by lazy { Budget.entries.choices() }
+
 @Composable
-private fun FacetChips(label: String, options: List<Facet>, value: String?, enabled: Boolean, change: (String?) -> Unit) {
+private fun FacetChips(
+    label: String,
+    choices: List<Pair<String, String>>,
+    value: String?,
+    enabled: Boolean,
+    change: (String?) -> Unit,
+) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(label, style = Small, color = Sepia)
-        Chips(options.choices(), value, enabled, change)
+        Chips(choices, value, enabled, change)
     }
 }

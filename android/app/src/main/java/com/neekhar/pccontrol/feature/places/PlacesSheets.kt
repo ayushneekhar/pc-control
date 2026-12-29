@@ -25,6 +25,7 @@ import androidx.compose.ui.unit.sp
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -94,6 +95,12 @@ internal fun EditorSheet(editor: PlaceEditor, state: PlacesState, vm: PlacesView
     val f = editor.fields
     val editing = editor.original != null
     var showCalendar by rememberSaveable { mutableStateOf(false) }
+    // Field callbacks read the latest fields through one State instead of capturing them, so they stay the same
+    // instance across keystrokes and every Field but the one being typed in skips recomposition.
+    val latest = rememberUpdatedState(f)
+    val change: ((PlaceRequest) -> PlaceRequest) -> Unit = remember(vm) { { edit -> vm.change(edit(latest.value)) } }
+    val categories = remember(state.meta) { state.meta.categoryChoices() }
+    val visitedLabel = remember(f.visitedAt) { "Visited · ${stampDate(f.visitedAt, year = true) ?: "Today"}" }
     ScrapbookSheet(if (editing) "Edit place" else "Add place", state.error, vm::dismiss, footer = { close ->
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             PaperButton("Cancel", close, enabled = !state.busy)
@@ -106,7 +113,7 @@ internal fun EditorSheet(editor: PlaceEditor, state: PlacesState, vm: PlacesView
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             PlaceStatus.entries.forEach { status ->
                 val active = status == f.status
-                PaperButton(status.label, { vm.change(f.copy(status = status)) }, Modifier.weight(1f),
+                PaperButton(status.label, { change { it.copy(status = status) } }, Modifier.weight(1f),
                     if (active) Ink else Kraft, if (active) Paper else Ink, !state.busy)
             }
         }
@@ -114,20 +121,20 @@ internal fun EditorSheet(editor: PlaceEditor, state: PlacesState, vm: PlacesView
             Text("Looking up this place…", style = Hand)
         } else {
             editor.hint?.let { Text(it, style = Small, maxLines = 3, color = Sepia) }
-            if (editing || editor.hasLink) Field("Place name", f.name, !state.busy) { vm.change(f.copy(name = it)) }
-            ChoiceMenu("Category", f.category.takeUnless { it == OTHER_CATEGORY }, state.meta.categoryChoices(),
-                emptyLabel = "No category", enabled = !state.busy) { vm.change(f.copy(category = it ?: OTHER_CATEGORY)) }
+            if (editing || editor.hasLink) Field("Place name", f.name, !state.busy) { v -> change { it.copy(name = v) } }
+            ChoiceMenu("Category", f.category.takeUnless { it == OTHER_CATEGORY }, categories,
+                emptyLabel = "No category", enabled = !state.busy) { v -> change { it.copy(category = v ?: OTHER_CATEGORY) } }
             if (f.status == PlaceStatus.Visited) {
-                PaperButton("Visited · ${stampDate(f.visitedAt, year = true) ?: "Today"}", { showCalendar = true }, enabled = !state.busy)
+                PaperButton(visitedLabel, { showCalendar = true }, enabled = !state.busy)
             }
-            Field("Area", f.area, !state.busy) { vm.change(f.copy(area = it)) }
-            Field("City", f.city, !state.busy) { vm.change(f.copy(city = it)) }
-            Field("Google Maps link", f.mapsUrl, !state.busy) { vm.change(f.copy(mapsUrl = it)) }
-            Field("Instagram link", f.instagramUrl, !state.busy) { vm.change(f.copy(instagramUrl = it)) }
-            Field("Notes", f.notes, !state.busy, lines = 3) { vm.change(f.copy(notes = it)) }
+            Field("Area", f.area, !state.busy) { v -> change { it.copy(area = v) } }
+            Field("City", f.city, !state.busy) { v -> change { it.copy(city = v) } }
+            Field("Google Maps link", f.mapsUrl, !state.busy) { v -> change { it.copy(mapsUrl = v) } }
+            Field("Instagram link", f.instagramUrl, !state.busy) { v -> change { it.copy(instagramUrl = v) } }
+            Field("Notes", f.notes, !state.busy, lines = 3) { v -> change { it.copy(notes = v) } }
         }
     }
-    if (showCalendar) DateDialog(f.visitedAt, { showCalendar = false }) { vm.change(f.copy(visitedAt = it)) }
+    if (showCalendar) DateDialog(f.visitedAt, { showCalendar = false }) { v -> change { it.copy(visitedAt = v) } }
 }
 
 /** Picks a `YYYY-MM-DD` date, starting from [initial] or today. */
@@ -163,9 +170,8 @@ internal fun Field(label: String, value: String?, enabled: Boolean, lines: Int =
 @Composable
 internal fun DetailSheet(place: Place, state: PlacesState, vm: PlacesViewModel, addPhotos: () -> Unit) {
     var lightbox by rememberSaveable { mutableStateOf<Long?>(null) }
-    val progress by vm.uploadProgress.collectAsState()
     val visited = place.status == PlaceStatus.Visited
-    val actions = buildList {
+    val actions = remember(place, vm) { buildList {
         add(SheetAction("Edit details & links") { vm.edit(place) })
         add(SheetAction(if (place.pinned) "Unpin" else "Pin to the top") { vm.pin(place) })
         if (visited) add(SheetAction("Move back to wishlist", Ask("Move back to wishlist?",
@@ -176,18 +182,22 @@ internal fun DetailSheet(place: Place, state: PlacesState, vm: PlacesViewModel, 
             "Both ratings, all dishes, comments and photos will be removed from your shared logbook.", "Delete")) {
             vm.delete(place)
         })
+    } }
+    val photoActions = remember(vm, addPhotos) { PhotoActions(addPhotos, vm::patchPhoto, vm::deletePhoto) }
+    val summary = remember(place.kindLabel, place.area, place.city) {
+        listOfNotNull(place.kindLabel, place.area, place.city).joinToString(" · ")
     }
-    ScrapbookSheet(place.name, state.error, vm::dismiss, actions, !state.busy, footer = {
-        progress?.let { Text(it, color = Forest, style = Typewriter, modifier = Modifier.padding(8.dp)) }
-    }) {
+    ScrapbookSheet(place.name, state.error, vm::dismiss, actions, !state.busy, footer = { UploadProgress(vm.uploadProgress) }) {
         Column {
-            Text(listOfNotNull(place.kindLabel, place.area, place.city).joinToString(" · "), style = Small)
+            Text(summary, style = Small)
             Text("saved by ${place.addedByName}", style = handStyleFor(place.addedBy), color = inkFor(place.addedBy))
         }
-        Filmstrip(place.photos, vm, state.busy, PhotoActions(addPhotos, vm::patchPhoto, vm::deletePhoto), place.items,
-            place.picture(thumb = false)) { lightbox = it }
+        Filmstrip(place.photos, vm, state.busy, photoActions, place.items, place.picture(thumb = false)) { lightbox = it }
         if (visited) {
-            DateStamp(listOfNotNull("VISITED", stampDate(place.visitedAt, year = true)).joinToString(" · "))
+            val stamp = remember(place.visitedAt) {
+                listOfNotNull("VISITED", stampDate(place.visitedAt, year = true)).joinToString(" · ")
+            }
+            DateStamp(stamp)
         } else {
             BigButton("We went!", !state.busy) { vm.toggle(place) }
         }
@@ -207,6 +217,16 @@ internal fun DetailSheet(place: Place, state: PlacesState, vm: PlacesViewModel, 
         val index = place.photos.indexOfFirst { it.id == id }
         if (index >= 0) Lightbox(place.photos, index, vm) { lightbox = null }
     }
+}
+
+/**
+ * The upload line under a sheet. It collects progress itself, so each percent recomposes only this line rather than
+ * the whole sheet with its filmstrip, receipt and comments.
+ */
+@Composable
+internal fun UploadProgress(flow: StateFlow<String?>) {
+    val progress by flow.collectAsState()
+    progress?.let { Text(it, color = Forest, style = Typewriter, modifier = Modifier.padding(8.dp)) }
 }
 
 internal val RESET_POSITION = Ask("Reset board position?", "The card goes back to its automatic spot on the canvas.", "Reset")
@@ -247,19 +267,22 @@ internal val TornEdge = GenericShape { size, _ ->
 
 @Composable
 private fun Receipt(place: Place, vm: PlacesViewModel, busy: Boolean, open: (Long) -> Unit) {
-    var dish by rememberSaveable { mutableStateOf("") }
     var deleting by remember { mutableStateOf<PlaceItem?>(null) }
+    // Each dish's first tagged photo, found once per photo list instead of a scan per row per recomposition.
+    val photoFor = remember(place.photos) { firstPhotoByItem(place.photos) }
+    val header = remember(place.id, place.visitedAt) {
+        "TABLE 02  /  #${place.id.toString().padStart(4, '0')}  /  ${stampDate(place.visitedAt, year = true) ?: "OPEN"}"
+    }
     Column(Modifier.fillMaxWidth().shadow(3.dp, TornEdge).background(CardPaper)
         .padding(horizontal = 12.dp, vertical = 20.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text("WHAT WE HAD", Modifier.align(Alignment.CenterHorizontally), style = Typewriter,
             fontSize = 16.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
-        Text("TABLE 02  /  #${place.id.toString().padStart(4, '0')}  /  ${stampDate(place.visitedAt, year = true) ?: "OPEN"}",
-            Modifier.align(Alignment.CenterHorizontally), color = Sepia, style = Typewriter)
+        Text(header, Modifier.align(Alignment.CenterHorizontally), color = Sepia, style = Typewriter)
         Perforation()
         place.items.forEach { item ->
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                val photo = place.photos.firstOrNull { it.itemId == item.id }
-                if (photo != null) Picture(vm, photo.thumbUrl, Modifier.padding(end = 6.dp).size(42.dp)
+            key(item.id) { Row(verticalAlignment = Alignment.CenterVertically) {
+                val photo = photoFor[item.id]
+                if (photo != null) CardPicture(vm, photo.thumbUrl, ReceiptThumb, Modifier.padding(end = 6.dp).size(42.dp)
                     .clickable { open(photo.id) }, "View ${item.name}")
                 Row(Modifier.weight(1f).clickable(enabled = !busy, role = Role.Button,
                     onClickLabel = "Change verdict") { vm.verdict(place, item) }.heightIn(min = 48.dp),
@@ -281,20 +304,31 @@ private fun Receipt(place: Place, vm: PlacesViewModel, busy: Boolean, open: (Lon
                 IconButton(onClick = { deleting = item }, enabled = !busy, modifier = Modifier.size(38.dp)) {
                     Icon(Icons.Rounded.Delete, "Delete ${item.name}", Modifier.size(18.dp), tint = Sepia)
                 }
-            }
+            } }
         }
         if (place.items.isNotEmpty()) {
             Text("Tap a dish to change its verdict", style = Small, color = Sepia)
             Perforation()
         }
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            PaperField(dish, { dish = it }, Modifier.weight(1f), "Dish or drink", !busy)
-            PaperButton("Add", { vm.addItem(place, dish) { dish = "" } },
-                fill = Ink, color = Paper, enabled = dish.isNotBlank() && !busy)
-        }
+        DishComposer(busy) { dish, done -> vm.addItem(place, dish, done) }
     }
     deleting?.let { item ->
         ConfirmDelete("Delete ${item.name}?", "Linked photos will stay, without the dish tag.",
             { deleting = null }, { vm.deleteItem(place, item) })
+    }
+}
+
+/** Each dish's first tagged photo; untagged photos are left out. */
+internal fun firstPhotoByItem(photos: List<PlacePhoto>): Map<Long, PlacePhoto> = buildMap {
+    for (photo in photos) photo.itemId?.let { if (it !in this) put(it, photo) }
+}
+
+/** The new-dish line. Its draft lives here, so typing a dish recomposes this row rather than the whole receipt. */
+@Composable
+private fun DishComposer(busy: Boolean, add: (dish: String, done: () -> Unit) -> Unit) {
+    var dish by rememberSaveable { mutableStateOf("") }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        PaperField(dish, { dish = it }, Modifier.weight(1f), "Dish or drink", !busy)
+        PaperButton("Add", { add(dish) { dish = "" } }, fill = Ink, color = Paper, enabled = dish.isNotBlank() && !busy)
     }
 }

@@ -22,19 +22,74 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil3.compose.AsyncImage
+import coil3.network.NetworkHeaders
+import coil3.network.httpHeaders
+import coil3.request.ImageRequest
+import coil3.request.crossfade
+import coil3.size.Precision
+import coil3.size.Scale
 import com.neekhar.pccontrol.core.ui.rememberReducedMotion
+
+// Decode bounds for card photos. Grid sizes cover the widest column (an adaptive 156dp column tops out near 320dp,
+// a 300dp postcard column near 600dp); canvas sizes match the card at 1x, which is what layout-sized loading gave.
+internal val TicketThumbCanvas = DpSize(82.dp, 75.dp)
+internal val TicketThumbGrid = DpSize(320.dp, 194.dp)
+internal val PolaroidThumbCanvas = DpSize(240.dp, 208.dp)
+internal val PolaroidThumbGrid = DpSize(320.dp, 320.dp)
+internal val DishThumb = DpSize(320.dp, 246.dp)
+internal val ReceiptThumb = DpSize(42.dp, 42.dp)
+
+private val People = listOf("ayush", "amrita")
+
+/**
+ * A card photo decoded at most [bound] (scaled to fill it, never up), faded in once loaded. Unlike [Picture] the size
+ * is known up front, so the request starts before layout and a small card never holds a full-size bitmap. Coil's
+ * default memory and disk caches apply; inexact precision lets a bigger cached copy serve a smaller card.
+ */
+@Composable
+internal fun CardPicture(
+    vm: ImageSource,
+    path: String,
+    bound: DpSize,
+    modifier: Modifier,
+    description: String? = null,
+) {
+    val context = LocalContext.current
+    val (url, headers) = vm.image(path) ?: return
+    val density = LocalDensity.current
+    val width = with(density) { bound.width.roundToPx() }.coerceAtLeast(1)
+    val height = with(density) { bound.height.roundToPx() }.coerceAtLeast(1)
+    val request = remember(context, url, headers, width, height) {
+        ImageRequest.Builder(context).data(url)
+            .httpHeaders(NetworkHeaders.Builder().apply {
+                headers.forEach { (name, value) -> set(name, value) }
+            }.build())
+            .size(width, height)
+            .scale(Scale.FILL)
+            .precision(Precision.INEXACT)
+            .crossfade(true)
+            .build()
+    }
+    AsyncImage(model = request, contentDescription = description, contentScale = ContentScale.Crop, modifier = modifier)
+}
+
+/** "No. 0042". */
+internal fun ticketNumber(id: Long) = "No. ${id.toString().padStart(4, '0')}"
 
 @Composable
 internal fun Print(
@@ -45,7 +100,8 @@ internal fun Print(
     lifted: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val angle = tilt(seed, rememberReducedMotion())
+    val reduced = rememberReducedMotion()
+    val angle = remember(seed, reduced) { tilt(seed, reduced) }
     val frame = if (viewport != null) Modifier.fillMaxSize() else Modifier.fillMaxWidth().padding(vertical = 5.dp)
     Column(frame.graphicsLayer { rotationZ = angle }
         .shadow(if (lifted) 16.dp else 4.dp, shape, clip = true)
@@ -83,6 +139,8 @@ internal fun Ticket(place: Place, vm: PlacesViewModel, busy: Boolean, viewport: 
     val radius = with(LocalDensity.current) { 7.dp.toPx() }
     var bodyHeight by remember { mutableIntStateOf(0) }
     val shape = remember(bodyHeight, radius) { ticketShape(bodyHeight + radius, radius) }
+    val admit = remember(place.kindLabel) { listOfNotNull("ADMIT TWO", place.kindLabel?.uppercase()).joinToString(" · ") }
+    val number = remember(place.id) { ticketNumber(place.id) }
     Print(place.id, { vm.open(place.id, place) }, shape, viewport, lifted) {
         val canvas = viewport != null
         Column(Modifier.onSizeChanged { bodyHeight = it.height }) {
@@ -91,7 +149,7 @@ internal fun Ticket(place: Place, vm: PlacesViewModel, busy: Boolean, viewport: 
             Row(body.padding(start = 12.dp, end = 12.dp, top = 9.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(if (canvas) 2.dp else 5.dp)) {
                     val lines = if (canvas) 1 else Int.MAX_VALUE
-                    Text(listOfNotNull("ADMIT TWO", place.kindLabel?.uppercase()).joinToString(" · "), color = ink, maxLines = lines,
+                    Text(admit, color = ink, maxLines = lines,
                         style = Typewriter, fontWeight = FontWeight.Bold, fontSize = 11.sp, overflow = TextOverflow.Ellipsis)
                     Text(place.name, style = Heading, maxLines = lines, overflow = TextOverflow.Ellipsis)
                     Text(place.area ?: place.city, style = Small, color = Sepia, maxLines = lines, overflow = TextOverflow.Ellipsis)
@@ -102,10 +160,11 @@ internal fun Ticket(place: Place, vm: PlacesViewModel, busy: Boolean, viewport: 
                 if (canvas) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         if (picture == null) PinMark(place.pinned)
-                        if (picture != null) Picture(vm, picture, Modifier.size(82.dp, 75.dp).clip(RoundedCornerShape(4.dp)))
+                        if (picture != null) CardPicture(vm, picture, TicketThumbCanvas,
+                            Modifier.size(82.dp, 75.dp).clip(RoundedCornerShape(4.dp)))
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (picture != null) PinMark(place.pinned)
-                            Text("No. ${place.id.toString().padStart(4, '0')}", style = Typewriter, color = Sepia)
+                            Text(number, style = Typewriter, color = Sepia)
                         }
                     }
                 }
@@ -120,9 +179,10 @@ internal fun Ticket(place: Place, vm: PlacesViewModel, busy: Boolean, viewport: 
         } else {
             Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (picture != null) Picture(vm, picture, Modifier.fillMaxWidth().aspectRatio(1.65f).clip(RoundedCornerShape(4.dp)))
+                if (picture != null) CardPicture(vm, picture, TicketThumbGrid,
+                    Modifier.fillMaxWidth().aspectRatio(1.65f).clip(RoundedCornerShape(4.dp)))
                 Row {
-                    Text("No. ${place.id.toString().padStart(4, '0')}", Modifier.weight(1f), style = Typewriter, color = Sepia)
+                    Text(number, Modifier.weight(1f), style = Typewriter, color = Sepia)
                     PinMark(place.pinned)
                 }
                 PaperButton("We went!", { vm.toggle(place) }, Modifier.fillMaxWidth(), ink, CardPaper, !busy)
@@ -182,7 +242,8 @@ internal fun Scores(
         if (ayush == null && amrita == null) {
             Text("not rated yet", style = Hand, color = Sepia, maxLines = 1)
         } else {
-            for ((person, score) in listOf("ayush" to ayush, "amrita" to amrita)) {
+            for (person in People) {
+                val score = if (person == "amrita") amrita else ayush
                 val isMine = (person == "amrita") == meAmrita
                 val label = if (person == "amrita") "Amrita" else "Ayush"
                 val shown = when {
@@ -198,18 +259,23 @@ internal fun Scores(
     }
 }
 
+private val TapeCorners = listOf(true, false)
+
 /** A visited place: a taped polaroid when there is a photo, otherwise a small keepsake card. */
 @Composable
 internal fun Memory(place: Place, vm: PlacesViewModel, viewport: BoardViewport? = null, lifted: Boolean = false) {
     val picture = place.picture(thumb = true)
     val reduced = rememberReducedMotion()
     val canvas = viewport != null
-    val stamp = listOfNotNull("VISITED", stampDate(place.visitedAt)).joinToString(" · ")
+    val stamp = remember(place.visitedAt) { listOfNotNull("VISITED", stampDate(place.visitedAt)).joinToString(" · ") }
+    val whereabouts = remember(place.area, place.city, place.kindLabel) {
+        listOfNotNull(place.area ?: place.city, place.kindLabel).joinToString(" · ")
+    }
     Print(place.id, { vm.open(place.id, place) }, RoundedCornerShape(2.dp), viewport, lifted) {
         if (picture != null) Box(Modifier.fillMaxWidth()) {
-            Picture(vm, picture, Modifier.padding(9.dp).fillMaxWidth()
+            CardPicture(vm, picture, if (canvas) PolaroidThumbCanvas else PolaroidThumbGrid, Modifier.padding(9.dp).fillMaxWidth()
                 .then(if (canvas) Modifier.height(208.dp) else Modifier.aspectRatio(1f)).background(Paper), place.name)
-            for (left in listOf(true, false)) {
+            for (left in TapeCorners) {
                 Spacer(Modifier.align(if (left) Alignment.TopStart else Alignment.BottomEnd)
                     .offset(y = if (left) 9.dp else (-9).dp).size(48.dp, 15.dp)
                     .graphicsLayer { rotationZ = if (reduced) 0f else -33f }
@@ -226,7 +292,7 @@ internal fun Memory(place: Place, vm: PlacesViewModel, viewport: BoardViewport? 
                 PinMark(place.pinned)
             }
             Text(place.name, style = Heading, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(listOfNotNull(place.area ?: place.city, place.kindLabel).joinToString(" · "), style = Small, color = Sepia,
+            Text(whereabouts, style = Small, color = Sepia,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             place.bestDish?.let { Text("♥ $it", style = Hand, color = Tomato, maxLines = 1, overflow = TextOverflow.Ellipsis) }
             if (canvas) Spacer(Modifier.weight(1f))
@@ -244,7 +310,7 @@ internal fun RatingRows(ayush: Int?, amrita: Int?, average: Double?, meAmrita: B
     val revealed = (if (meAmrita) amrita else ayush) != null
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            for (person in listOf("ayush", "amrita")) {
+            for (person in People) {
                 val mine = (person == "amrita") == meAmrita
                 val score = if (person == "amrita") amrita else ayush
                 val name = if (person == "amrita") "Amrita" else "Ayush"
@@ -279,19 +345,22 @@ internal fun RatingRows(ayush: Int?, amrita: Int?, average: Double?, meAmrita: B
 @Composable
 internal fun DishCard(dish: OrderAgainItem, vm: PlacesViewModel, pick: Boolean) {
     val context = LocalContext.current
+    val label = remember(dish.category, dish.categoryLabel) {
+        listOfNotNull("♥ LOVED", dish.categoryLabel.takeUnless { dish.category == OTHER_CATEGORY }?.uppercase()).joinToString(" · ")
+    }
+    val visited = remember(dish.visitedAt) { stampDate(dish.visitedAt) }
     Print(dish.itemId * 7 + dish.placeId, { vm.open(dish.placeId) }) {
         if (pick) Text("TONIGHT?", Modifier.fillMaxWidth().background(Mustard).padding(7.dp), color = Espresso, style = Typewriter)
         (dish.photoThumbUrl ?: dish.photoUrl)?.let {
-            Picture(vm, it, Modifier.fillMaxWidth().aspectRatio(1.3f), dish.name)
+            CardPicture(vm, it, DishThumb, Modifier.fillMaxWidth().aspectRatio(1.3f), dish.name)
         }
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            Text(listOfNotNull("♥ LOVED", dish.categoryLabel.takeUnless { dish.category == OTHER_CATEGORY }?.uppercase())
-                .joinToString(" · "), style = Typewriter, color = Tomato)
+            Text(label, style = Typewriter, color = Tomato)
             Text(dish.name, style = Heading)
             dish.note?.let { Text("“$it”", style = handStyleFor(dish.item.addedBy), color = Sepia) }
             Text("${dish.placeName} · ${dish.area ?: dish.city}", style = Small, fontWeight = FontWeight.Bold)
             Text("loved by ${dish.lovedByName}", style = handStyleFor(dish.lovedBy), color = inkFor(dish.lovedBy))
-            stampDate(dish.visitedAt)?.let { Text(it, style = Typewriter, color = Sepia) }
+            visited?.let { Text(it, style = Typewriter, color = Sepia) }
             PaperButton("Maps ↗", { context.openLink(dish.mapsLink()) })
         }
     }

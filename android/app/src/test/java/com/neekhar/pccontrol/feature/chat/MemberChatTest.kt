@@ -1,5 +1,6 @@
 package com.neekhar.pccontrol.feature.chat
 
+import com.neekhar.pccontrol.core.storage.ChatBusySendMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test

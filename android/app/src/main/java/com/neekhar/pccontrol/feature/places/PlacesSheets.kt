@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.sp
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 @Composable
@@ -31,22 +32,31 @@ private fun ScrapbookSheet(
     title: String,
     state: PlacesState,
     dismiss: () -> Unit,
-    footer: @Composable () -> Unit = {},
+    footer: @Composable (close: () -> Unit) -> Unit = {},
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    val close: () -> Unit = {
+        scope.launch { sheet.hide() }.invokeOnCompletion { if (!sheet.isVisible) dismiss() }
+    }
     ModalBottomSheet(
-        onDismissRequest = dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        onDismissRequest = dismiss, sheetState = sheet,
+        // Keep the top inset outside the sheet. Material otherwise pads the content by (inset - drag offset),
+        // so dragging a nearly full-height sheet resizes it, moves its anchor and snaps it back mid-swipe.
+        modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)),
         containerColor = Paper, contentColor = Ink,
     ) {
-        Column(Modifier.fillMaxWidth().imePadding().padding(start = 18.dp, end = 18.dp, bottom = 14.dp)) {
+        // ModalBottomSheet already applies the keyboard and navigation bar insets.
+        Column(Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, bottom = 14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(title, Modifier.weight(1f), style = Heading, maxLines = 2)
-                IconButton(onClick = dismiss) { Icon(Icons.Rounded.Close, "Close") }
+                IconButton(onClick = close) { Icon(Icons.Rounded.Close, "Close") }
             }
             Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
             state.error?.let { Text(it, style = Small, color = Tomato) }
-            footer()
+            footer(close)
         }
     }
 }
@@ -56,9 +66,9 @@ internal fun EditorSheet(editor: PlaceEditor, state: PlacesState, vm: PlacesView
     val f = editor.fields
     val editing = editor.original != null
     var showCalendar by rememberSaveable { mutableStateOf(false) }
-    ScrapbookSheet(if (editing) "Edit place" else "Add place", state, vm::dismiss, footer = {
+    ScrapbookSheet(if (editing) "Edit place" else "Add place", state, vm::dismiss, footer = { close ->
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            PaperButton("Cancel", vm::dismiss, enabled = !state.busy)
+            PaperButton("Cancel", close, enabled = !state.busy)
             PaperButton(if (editing) "Save changes" else "Save place", vm::save, Modifier.weight(1f),
                 Forest, CardPaper, !state.busy && !editor.resolving && !f.name.isNullOrBlank())
         }

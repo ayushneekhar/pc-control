@@ -125,7 +125,7 @@ def capabilities_for_role(role: str) -> dict[str, bool]:
         "downloadsRead": True,
         "downloadsWrite": is_admin,
         "tvRemote": True,
-        "chat": is_admin,
+        "chat": True,  # members get their own isolated thread (chat/member.py)
         "system": is_admin,
         "root": is_admin,
         "space": is_admin,
@@ -866,6 +866,20 @@ class AuthStore:
             "capabilities": capabilities_for_principal(principal),
         }, raw_token
 
+    def member_principal(self, user_id: str, auth_mode: str) -> Principal | None:
+        """Principal for an enabled member, so a trusted local caller can act with that member's rights."""
+        uid = str(user_id or "").strip().lower()
+        with self._lock:
+            for user in self._load_users_locked()["users"].values():
+                if (
+                    isinstance(user, dict)
+                    and str(user.get("user_id") or user.get("username") or "").lower() == uid
+                    and user.get("role") == "member"
+                    and user.get("enabled", False)
+                ):
+                    return self._user_to_principal(user, auth_mode)
+        return None
+
     def list_users(self) -> dict[str, Any]:
         now = int(self._wall())
         with self._lock:
@@ -1128,6 +1142,29 @@ def sanitize_info_for_principal(principal: Principal, info: dict[str, Any]) -> d
     }
 
 
+MEMBER_CHAT_GET_PATHS = frozenset({
+    "/api/chat/messages",
+    "/api/chat/search",
+    "/api/chat/events",
+    "/api/chat/link-preview",
+    "/api/chat/pending-requests",
+    "/api/chat/pending-input",
+    "/api/chat/queue",
+})
+MEMBER_CHAT_POST_PATHS = frozenset({
+    "/api/chat/upload",
+    "/api/chat/send",
+    "/api/chat/steer",
+    "/api/chat/queued/delete",
+    "/api/chat/new",
+    "/api/chat/stop",
+    "/api/chat/prewarm",
+    "/api/chat/pending-requests/respond",
+    "/api/chat/pending-input/answer",
+    "/api/chat/queue/action",
+})
+
+
 def is_member_allowed_request(method: str, stripped_path: str) -> bool:
     """Strict default-deny allowlist for `member` role on stripped `/api/...` paths.
 
@@ -1179,6 +1216,15 @@ def is_member_allowed_request(method: str, stripped_path: str) -> bool:
     if (p == "/api/tv/projector" or p.startswith("/api/tv/projector/")) and m in ("GET", "POST"):
         return True
     if (p == "/api/projector" or p.startswith("/api/projector/")) and m in ("GET", "POST"):
+        return True
+
+    # 6. Chat: served only from the member's own isolated ChatManager. Model/harness controls, thread peek and the
+    #    local-only push/wake/watch routes stay admin-only.
+    if m == "GET" and p in MEMBER_CHAT_GET_PATHS:
+        return True
+    if m == "POST" and p in MEMBER_CHAT_POST_PATHS:
+        return True
+    if m in ("GET", "HEAD") and re.fullmatch(r"/api/chat/file/[0-9a-f]{16}(?:/poster)?", p):
         return True
 
     # Everything else: STRICT DEFAULT-DENY

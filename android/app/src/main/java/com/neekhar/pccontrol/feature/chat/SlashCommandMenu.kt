@@ -165,16 +165,20 @@ object SlashCommands {
         ),
     )
 
+    /** Commands that do not touch models, usage or the admin's scheduler. */
+    private val MEMBER_COMMANDS = setOf("/new", "/plan", "/search", "/stop", "/stash")
+
     /**
      * Returns filtered slash commands when [draft] begins with `/` on a single token (no spaces/newlines),
      * or an empty list if the slash command picker should stay hidden.
      */
-    fun match(draft: String, running: Boolean): List<SlashCommandSpec> {
+    fun match(draft: String, running: Boolean, isMember: Boolean = false): List<SlashCommandSpec> {
         if (!draft.startsWith("/")) return emptyList()
         if (draft.contains('\n') || draft.contains(' ')) return emptyList()
         val query = draft.removePrefix("/").lowercase()
         val candidates = ALL.filter { spec ->
-            spec.action != SlashCommandAction.STOP_GENERATION || running
+            (spec.action != SlashCommandAction.STOP_GENERATION || running) &&
+                (!isMember || spec.command in MEMBER_COMMANDS)
         }
         if (query.isEmpty()) return candidates
         return candidates.filter { spec ->

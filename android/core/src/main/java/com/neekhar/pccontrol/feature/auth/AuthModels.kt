@@ -65,7 +65,7 @@ data class AuthCapabilities(
             downloadsRead = true,
             downloadsWrite = false,
             tvRemote = true,
-            chat = false,
+            chat = true,
             system = false,
             root = false,
             space = false,

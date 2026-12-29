@@ -65,7 +65,14 @@ class ChatRepository(
     private val apiClient: PcApiClient,
     private val localCache: LocalCache? = null,
     private val clockMs: () -> Long = System::currentTimeMillis,
+    /** Member id whose chat this is, or empty for the admin chat. Keeps the on-device history apart. */
+    cacheScope: String = "",
 ) {
+    private val cacheKeySuffix = if (cacheScope.isEmpty()) "" else ":member:$cacheScope"
+    private val chatStateCacheKey = CHAT_STATE_CACHE_KEY + cacheKeySuffix
+    private val pendingInputsCacheKey = PENDING_INPUTS_CACHE_KEY + cacheKeySuffix
+    private val lastSeenMsgIdCacheKey = LAST_SEEN_MSG_ID_CACHE_KEY + cacheKeySuffix
+
     private val json: Json get() = apiClient.json
     private val baseHttpClient: OkHttpClient get() = apiClient.okHttpClient
 
@@ -134,7 +141,7 @@ class ChatRepository(
     // ---------------------------------------------------------------- LocalCache persistence
 
     fun loadCachedChatState(): ChatCacheState? = synchronized(cacheLock) {
-        localCache?.get<ChatCacheState>(CHAT_STATE_CACHE_KEY)
+        localCache?.get<ChatCacheState>(chatStateCacheKey)
     }
 
     fun saveCachedChatState(messages: List<ChatMessage>, engine: String, hasMore: Boolean) {
@@ -142,7 +149,7 @@ class ChatRepository(
         val clean = messages.filterNot { it.optimistic || it.isStreaming }.takeLast(MAX_CACHED_MESSAGES)
         synchronized(cacheLock) {
             cache.put(
-                CHAT_STATE_CACHE_KEY,
+                chatStateCacheKey,
                 ChatCacheState(messages = clean, engine = engine, hasMore = hasMore),
             )
         }
@@ -156,7 +163,7 @@ class ChatRepository(
     }
 
     fun loadCachedPendingInputs(maxAgeMs: Long = PENDING_INPUTS_CACHE_MAX_AGE_MS): PendingInputsSnapshot? {
-        val cached = localCache?.get<ChatPendingInputsCache>(PENDING_INPUTS_CACHE_KEY, maxAgeMs = maxAgeMs)
+        val cached = localCache?.get<ChatPendingInputsCache>(pendingInputsCacheKey, maxAgeMs = maxAgeMs)
             ?: return null
         return PendingInputsSnapshot(
             inputs = PendingInputParser.parseAll(cached.pendingInputs),
@@ -172,10 +179,10 @@ class ChatRepository(
     ) {
         val cache = localCache ?: return
         if (rawInputs.isEmpty() && backgroundTasks.isEmpty()) {
-            cache.remove(PENDING_INPUTS_CACHE_KEY)
+            cache.remove(pendingInputsCacheKey)
         } else {
             cache.put(
-                PENDING_INPUTS_CACHE_KEY,
+                pendingInputsCacheKey,
                 ChatPendingInputsCache(
                     pendingInputs = rawInputs,
                     backgroundTasks = backgroundTasks,
@@ -202,7 +209,7 @@ class ChatRepository(
         if (payload.isOtaTrigger || payload.isPendingInput) return null
         val nowMs = clockMs()
         val seed = synchronized(cacheLock) {
-            val cached = localCache?.get<ChatCacheState>(CHAT_STATE_CACHE_KEY)
+            val cached = localCache?.get<ChatCacheState>(chatStateCacheKey)
             val existingMessages = cached?.messages.orEmpty()
             val maxExistingTs = existingMessages.maxOfOrNull { it.createdAt } ?: 0.0
             val fallbackTs = maxOf(nowMs / 1000.0, maxExistingTs + 0.001)
@@ -217,7 +224,7 @@ class ChatRepository(
             val nextHasMore = cached?.hasMore ?: false
             val clean = merged.filterNot { it.optimistic || it.isStreaming }.takeLast(MAX_CACHED_MESSAGES)
             localCache?.put(
-                CHAT_STATE_CACHE_KEY,
+                chatStateCacheKey,
                 ChatCacheState(messages = clean, engine = nextEngine, hasMore = nextHasMore),
             )
 
@@ -342,7 +349,7 @@ class ChatRepository(
     ): ChatBackgroundSyncEvent.AuthoritativeSync {
         val nowMs = clockMs()
         synchronized(cacheLock) {
-            val cached = localCache?.get<ChatCacheState>(CHAT_STATE_CACHE_KEY)
+            val cached = localCache?.get<ChatCacheState>(chatStateCacheKey)
             val currentMessages = cached?.messages.orEmpty()
             val merged = if (response.delta && response.afterFound == true) {
                 ChatLogic.mergeDeltaMessages(currentMessages, response.messages)
@@ -357,7 +364,7 @@ class ChatRepository(
                 response.hasMore
             }
             localCache?.put(
-                CHAT_STATE_CACHE_KEY,
+                chatStateCacheKey,
                 ChatCacheState(
                     messages = cleaned,
                     engine = nextEngine,
@@ -427,19 +434,19 @@ class ChatRepository(
     }
 
     fun loadLastSeenMessageId(): String? =
-        localCache?.getString(LAST_SEEN_MSG_ID_CACHE_KEY)?.takeIf { it.isNotBlank() }
+        localCache?.getString(lastSeenMsgIdCacheKey)?.takeIf { it.isNotBlank() }
 
     fun saveLastSeenMessageId(messageId: String) {
         val clean = messageId.trim()
         if (clean.isNotEmpty()) {
-            localCache?.putString(LAST_SEEN_MSG_ID_CACHE_KEY, clean)
+            localCache?.putString(lastSeenMsgIdCacheKey, clean)
         }
     }
 
     suspend fun saveLastSeenMessageIdAsync(messageId: String) {
         val clean = messageId.trim()
         if (clean.isNotEmpty()) {
-            localCache?.putStringAsync(LAST_SEEN_MSG_ID_CACHE_KEY, clean)
+            localCache?.putStringAsync(lastSeenMsgIdCacheKey, clean)
         }
     }
 

@@ -490,8 +490,11 @@ class AppPrefs(
             jobProfile = cleanJobProfile,
             jellyfinUser = cleanJfUser,
             capabilitiesJson = cleanCaps,
+            chatStashedDraftsJson = "",
         )
         dataStore.edit { prefs ->
+            // Stashed chat drafts belong to whoever was signed in before.
+            prefs.remove(Keys.CHAT_STASHED_DRAFTS)
             if (cleanToken.isEmpty()) prefs.remove(Keys.USER_TOKEN) else prefs[Keys.USER_TOKEN] = cleanToken
             if (cleanRole.isEmpty()) prefs.remove(Keys.USER_ROLE) else prefs[Keys.USER_ROLE] = cleanRole
             if (cleanUsername.isEmpty()) prefs.remove(Keys.USERNAME) else prefs[Keys.USERNAME] = cleanUsername
@@ -543,8 +546,10 @@ class AppPrefs(
             jobProfile = "",
             jellyfinUser = "",
             capabilitiesJson = "",
+            chatStashedDraftsJson = "",
         )
         dataStore.edit { prefs ->
+            prefs.remove(Keys.CHAT_STASHED_DRAFTS)
             prefs.remove(Keys.USER_TOKEN)
             prefs.remove(Keys.USER_ROLE)
             prefs.remove(Keys.USERNAME)

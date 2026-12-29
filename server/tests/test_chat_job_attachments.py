@@ -544,6 +544,7 @@ class ChatJobAttachmentsTests(unittest.TestCase):
             fake_auth = mock.MagicMock()
             fake_auth.authenticate_token.side_effect = lambda tok_val: member if tok_val == "pcc_u_member_tok" else None
             with mock.patch.object(pcapi, "_chat_manager", return_value=self.mgr), \
+                 mock.patch.object(pcapi, "_member_chat_manager", return_value=self.mgr), \
                  mock.patch.object(pcapi, "_jobs_service", return_value=self.registry), \
                  mock.patch.object(pcapi, "_auth_users", return_value=fake_auth), \
                  mock.patch.object(pcapi, "get_allowed_logins", return_value={"ayush@tailnet"}):
@@ -555,7 +556,7 @@ class ChatJobAttachmentsTests(unittest.TestCase):
                     }
                 ).encode("utf-8")
 
-                # Member session token is strictly denied /pc/api/chat/send
+                # Even if routed to the admin manager by mistake, a member session is denied
                 req_member = urllib.request.Request(
                     f"{base}/pc/api/chat/send",
                     data=payload,

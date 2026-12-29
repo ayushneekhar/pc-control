@@ -53,6 +53,8 @@ class ChatViewModel(
     private val repository: ChatRepository,
     private val appPrefs: AppPrefs? = null,
     private val browserHandoffRepository: BrowserHandoffRepository? = null,
+    /** A member's chat has no model, usage or T3 thread controls; those endpoints return 403 for them. */
+    private val isMember: Boolean = false,
 ) : ViewModel() {
 
     private val stashJson = Json { ignoreUnknownKeys = true }
@@ -181,12 +183,16 @@ class ChatViewModel(
         val cached = repository.loadCachedChatState()
         val bgSnap = repository.freshBackgroundSnapshot()
         val cachedPending = if (bgSnap?.pendingInputs == null) repository.loadCachedPendingInputs() else null
-        val cachedSettings = repository.loadCachedAgentSettings()
-        val cachedUsage = repository.loadCachedAgentUsage()
+        val cachedSettings = if (isMember) null else repository.loadCachedAgentSettings()
+        val cachedUsage = if (isMember) null else repository.loadCachedAgentUsage()
         val initialStash = appPrefs?.current?.value?.chatStashedDraftsJson?.let { decodeStashedDrafts(it) }.orEmpty()
         val initialBusySendMode = appPrefs?.current?.value?.chatBusySendMode ?: ChatBusySendMode.QUEUE
         val initialMessages = cached?.messages.orEmpty()
-        val initialEngine = ChatEngines.normalize(bgSnap?.engine ?: cached?.engine)
+        val initialEngine = if (isMember) {
+            ChatEngines.ASSISTANT
+        } else {
+            ChatEngines.normalize(bgSnap?.engine ?: cached?.engine)
+        }
         val initialRunning = bgSnap?.running ?: false
         val initialPendingInputs = bgSnap?.pendingInputs ?: cachedPending?.inputs.orEmpty()
         val initialBgTasks = when {
@@ -343,6 +349,21 @@ class ChatViewModel(
                 }
             }
         }
+    }
+
+    /**
+     * The shell switched to another account's chat. Stops this one's stream and pending cache write at once,
+     * so it cannot reconnect with the new account's credentials.
+     */
+    fun onSessionEnded() {
+        setForeground(false)
+        pauseGraceJob?.cancel()
+        pauseGraceJob = null
+        sseJob?.cancel()
+        sseJob = null
+        refreshMessagesJob?.cancel()
+        persistJob?.cancel()
+        _uiState.update { it.copy(sseConnected = false) }
     }
 
     fun triggerPrewarm() {
@@ -1384,6 +1405,7 @@ class ChatViewModel(
         force: Boolean = true,
         maxAgeMs: Long = AGENT_SETTINGS_TTL_MS,
     ) {
+        if (isMember) return
         val cur = _uiState.value.agentSettings
         val incomplete = isAgentSettingsCacheIncomplete(cur)
         val now = System.currentTimeMillis()
@@ -1551,7 +1573,7 @@ class ChatViewModel(
 
     fun requestT3ThreadPeek(threadId: String, force: Boolean = false) {
         val key = threadId.trim()
-        if (key.isEmpty()) return
+        if (key.isEmpty() || isMember) return
         if (!force) {
             val (hit, cached) = repository.getCachedT3ThreadPeek(key)
             if (hit) {
@@ -1949,6 +1971,7 @@ class ChatViewModel(
     }
 
     fun refreshAgentUsage(force: Boolean = false) {
+        if (isMember) return
         val now = System.currentTimeMillis()
         if (!force &&
             _uiState.value.agentUsage != null &&
@@ -2198,6 +2221,7 @@ class ChatViewModel(
             repository: ChatRepository,
             appPrefs: AppPrefs? = null,
             browserHandoffRepository: BrowserHandoffRepository? = null,
+            isMember: Boolean = false,
         ): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
@@ -2205,7 +2229,7 @@ class ChatViewModel(
                     require(modelClass.isAssignableFrom(ChatViewModel::class.java)) {
                         "Unknown ViewModel class: ${modelClass.name}"
                     }
-                    return ChatViewModel(repository, appPrefs, browserHandoffRepository) as T
+                    return ChatViewModel(repository, appPrefs, browserHandoffRepository, isMember) as T
                 }
             }
     }

@@ -119,6 +119,9 @@ class ChatHandlersMixin:
         principal = _auth_users_mod.get_current_principal()
         if principal is None or getattr(principal, "is_admin", True):
             return None
+        # A member may only use the manager bound to them, never the admin chat.
+        if getattr(self, "member_user_id", None) != str(getattr(principal, "user_id", "")).lower():
+            return 403, {"error": "Forbidden: insufficient permissions for chat"}
         caps = _auth_users_mod.capabilities_for_principal(principal)
         if not caps.get("chat"):
             return 403, {"error": "Forbidden: insufficient permissions for chat"}

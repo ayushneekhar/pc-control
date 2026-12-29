@@ -64,6 +64,7 @@ import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Application-scoped dependency container providing core storage, networking,
@@ -152,6 +153,12 @@ class AppContainer(
 
     // Feature repositories
     val chatRepository: ChatRepository = ChatRepository(apiClient, cache)
+    private val memberChatRepositories = ConcurrentHashMap<String, ChatRepository>()
+
+    /** A member's own chat. The history cached on this device never mixes with the admin's. */
+    fun memberChatRepository(userId: String): ChatRepository =
+        memberChatRepositories.getOrPut(userId) { ChatRepository(apiClient, cache, cacheScope = userId) }
+
     val browserHandoffRepository: BrowserHandoffRepository = BrowserHandoffRepository(apiClient)
     val jobsRepository: JobsRepository = JobsRepository(apiClient, appContext.cacheDir)
     val camsRepository: CamsRepository by lazy { CamsRepository(apiClient, cache) }

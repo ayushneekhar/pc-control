@@ -217,6 +217,13 @@ def _write_json_dict_atomic(path: str | Path, data: dict[str, Any]) -> None:
         _JSON_DICT_CACHE[resolved] = (sig, copy.deepcopy(data))
 
 
+def _thread_state_key(engine: str) -> str:
+    """Key in chat-threads.json: an engine name, or `member:<user_id>` for an isolated member thread."""
+    if engine in VALID_ENGINES or (isinstance(engine, str) and engine.startswith("member:")):
+        return engine
+    return "gemini"
+
+
 def read_engine_thread_state(
     engine: str,
     *,
@@ -224,7 +231,7 @@ def read_engine_thread_state(
     legacy_thread_file: str | None = None,
 ) -> dict[str, Any]:
     """Read per-engine T3 thread state from unified chat-threads.json, migrating legacy files seamlessly."""
-    eng = engine if engine in VALID_ENGINES else "gemini"
+    eng = _thread_state_key(engine)
     store_path = threads_file if threads_file is not None else CHAT_THREADS_FILE
     # Fast lock-free path when unified store already has the thread_id.
     fast_state = _read_json_dict(store_path)
@@ -256,7 +263,7 @@ def write_engine_thread_state(
     threads_file: str | None = None,
 ) -> None:
     """Atomically persist per-engine T3 thread state into unified chat-threads.json."""
-    eng = engine if engine in VALID_ENGINES else "gemini"
+    eng = _thread_state_key(engine)
     store_path = threads_file if threads_file is not None else CHAT_THREADS_FILE
     with _THREADS_FILE_LOCK:
         all_state = _read_json_dict(store_path)

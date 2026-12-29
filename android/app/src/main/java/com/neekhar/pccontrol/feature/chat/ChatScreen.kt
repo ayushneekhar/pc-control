@@ -170,6 +170,7 @@ fun ChatScreen(
     jobsRepository: JobsRepository? = null,
     canSwitchJobProfiles: Boolean = true,
     defaultJobProfile: String = JobsProfileIds.DEFAULT,
+    isMember: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalPcColors.current
@@ -1034,7 +1035,7 @@ fun ChatScreen(
                                         },
                                         t3ThreadPeeks = itemT3Peeks,
                                         onRequestT3ThreadPeek = viewModel::requestT3ThreadPeek,
-                                        onPeekT3Thread = onItemPeekT3Thread,
+                                        onPeekT3Thread = onItemPeekT3Thread.takeUnless { isMember },
                                         onNotify = onItemNotify,
                                         isLatestAssistant = item.id == latestCompletedAssistantId,
                                         onApprovePlan = viewModel::approveProposedPlan,
@@ -1580,8 +1581,8 @@ fun ChatScreen(
                 onRemoveCitation = viewModel::removeQuotedCitation,
                 onCancelEdit = viewModel::cancelEdit,
                 onError = onItemNotify,
-                activeQuota = state.activeQuota,
-                showQuotaBanner = state.showQuotaSwitchBanner,
+                activeQuota = if (isMember) null else state.activeQuota,
+                showQuotaBanner = !isMember && state.showQuotaSwitchBanner,
                 stashedDrafts = state.stashedDrafts,
                 pendingQuestion = state.visiblePendingQuestion,
                 pendingSecret = state.visibleSecretRequest,
@@ -1615,6 +1616,7 @@ fun ChatScreen(
                 onCancelBrowserHandoff = { ho ->
                     viewModel.completeBrowserHandoff(ho.id, "cancelled")
                 },
+                isMember = isMember,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .widthIn(max = composerMaxWidth)
@@ -1676,7 +1678,7 @@ fun ChatScreen(
     }
 
     // Unified Model & Effort Picker Sheet
-    if (showModelPicker) {
+    if (showModelPicker && !isMember) {
         AgentModelPickerSheet(
             engine = state.engine,
             settings = state.agentSettings,
@@ -1695,7 +1697,11 @@ fun ChatScreen(
     if (showNewChatDialog) {
         PcConfirmDialog(
             title = "New conversation",
-            message = "Start a fresh ${ChatLogic.formatEngineLabel(state.engine)} session?",
+            message = if (isMember) {
+                "Start a fresh chat?"
+            } else {
+                "Start a fresh ${ChatLogic.formatEngineLabel(state.engine)} session?"
+            },
             confirmLabel = "New",
             dismissLabel = "Cancel",
             onConfirm = {
@@ -2023,7 +2029,11 @@ private fun ChatEmptyState(
         )
         Spacer(Modifier.height(4.dp))
         Text(
-            text = "Ask ${ChatLogic.formatEngineLabel(engine)} anything or paste a screenshot",
+            text = if (engine == ChatEngines.ASSISTANT) {
+                "Ask anything or paste a screenshot"
+            } else {
+                "Ask ${ChatLogic.formatEngineLabel(engine)} anything or paste a screenshot"
+            },
             color = colors.textFaint,
             style = type.caption,
         )

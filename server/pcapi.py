@@ -365,6 +365,44 @@ def _chat_manager():
     return CHAT
 
 
+MEMBER_CHATS = {}
+_MEMBER_CHATS_LOCK = threading.Lock()
+
+
+def _agent_usage_snapshot():
+    """Cached agent usage only: a chat message must never wait for a usage refresh."""
+    if AGENT_USAGE._cached is None:
+        AGENT_USAGE._ensure_bg_refresh()
+        return {}
+    return AGENT_USAGE.get()[1]
+
+
+def _member_chat_manager(principal):
+    """The isolated ChatManager of one member: own history, uploads, SSE stream and T3 thread."""
+    uid = str(principal.user_id).strip().lower()
+    with _MEMBER_CHATS_LOCK:
+        mgr = MEMBER_CHATS.get(uid)
+        if mgr is None:
+            mgr = MEMBER_CHATS[uid] = chat_mod.MemberChatManager(
+                user_id=uid,
+                display_name=principal.display_name,
+                data_dir=DATA_DIR,
+                usage_fn=_agent_usage_snapshot,
+                notify=NOTIFY,
+                watch_t3_events=True,
+                jobs_fn=_jobs_service,
+            )
+        return mgr
+
+
+def _request_chat_manager():
+    """Chat of whoever made this request. `_chat_manager()` is always the admin's."""
+    principal = auth_users_mod.get_current_principal()
+    if principal is not None and not principal.is_admin:
+        return _member_chat_manager(principal)
+    return _chat_manager()
+
+
 def _scheduler():
     global SCHEDULER
     if SCHEDULER is None:
@@ -1580,6 +1618,20 @@ class Notify:
         else:
             res["echo"] = "off"
         return 200, res
+
+    def send_to_user(self, user_id, cat, title, body="", link=None, extra=None):
+        """App push to one person's own devices only. No Echo, no broadcast: without a registered device it is dropped."""
+        uid = str(user_id or "").strip().lower()
+        if not uid or not self.push.configured():
+            return False
+        with self.push.lock:
+            if not any(_token_user(meta) == uid for meta in self.push.tokens.values()):
+                return False
+        data = {"kind": "notify", "id": secrets.token_hex(8), "title": clip(title, 120),
+                "body": clip(str(body or "").strip(), 500), "cat": cat, **({"link": link} if link else {})}
+        data.update(_fit_fcm_extra(data, extra))
+        self.push.enqueue(data, True, 3600, user_id=uid)
+        return True
 
     def live_kick(self, why=""):
         """A download started: wake the phone's live progress notification with a high-priority data message
@@ -12602,6 +12654,13 @@ class H(BaseHTTPRequestHandler):
 
         path = path[3:]
 
+        # A member's own agent calls in with the local token. This header only ever lowers its rights to that member.
+        act_as = (self.headers.get("X-PC-Act-As") or "").strip()
+        if act_as and auth_mode == "local":
+            principal = _auth_users().member_principal(act_as, auth_mode)
+            if principal is None:
+                return self.send_json(403, {"error": "unknown member in X-PC-Act-As"})
+
         # Strict default-deny RBAC check for non-admin principals
         rbac_ok, rbac_err = auth_users_mod.check_rbac(principal, method, path)
         if not rbac_ok:
@@ -12671,7 +12730,7 @@ class H(BaseHTTPRequestHandler):
             # Chat attachments (videos stream with Range / 206 for ExoPlayer seeking).
             m = re.fullmatch(r"/api/chat/file/([0-9a-f]{16})/poster", path)
             if m:
-                poster = _chat_manager().video_poster_path(m.group(1))
+                poster = _request_chat_manager().video_poster_path(m.group(1))
                 if poster is None:
                     return self.send_json(404, {"error": "poster not found"})
                 try:
@@ -12687,7 +12746,7 @@ class H(BaseHTTPRequestHandler):
             if m:
                 att_id = m.group(1)
                 etag = f'"{att_id}"'
-                res = _chat_manager().resolve_file_for_serving(att_id)
+                res = _request_chat_manager().resolve_file_for_serving(att_id)
                 if res is None:
                     return self.send_json(404, {"error": "attachment not found"})
                 abs_path, ctype, filename, size = res
@@ -12932,9 +12991,9 @@ class H(BaseHTTPRequestHandler):
                     refresh = qs.get("refresh", [""])[0] in ("1", "true", "yes")
                     return self.send_ota_file(ota_name, refresh=refresh)
             if path == "/api/chat/messages":
-                return self.send_json(*_chat_manager().handle_get_messages(qs))
+                return self.send_json(*_request_chat_manager().handle_get_messages(qs))
             if path == "/api/chat/search":
-                return self.send_json(*_chat_manager().handle_search(qs))
+                return self.send_json(*_request_chat_manager().handle_search(qs))
             if path == "/api/chat/events":
                 return self.sse_chat()
             if path == "/api/chat/agent":
@@ -12942,13 +13001,13 @@ class H(BaseHTTPRequestHandler):
             if path == "/api/chat/link-preview":
                 return self.send_json(*link_preview_mod.handle_link_preview((qs.get("url") or [""])[0]))
             if path == "/api/chat/t3-thread":
-                return self.send_json(*_chat_manager().handle_t3_thread_peek(qs))
+                return self.send_json(*_request_chat_manager().handle_t3_thread_peek(qs))
             if path == "/api/chat/pending-requests":
-                return self.send_json(*_chat_manager().handle_get_pending_requests(qs))
+                return self.send_json(*_request_chat_manager().handle_get_pending_requests(qs))
             if path == "/api/chat/pending-input":
-                return self.send_json(*_chat_manager().handle_get_pending_inputs(qs))
+                return self.send_json(*_request_chat_manager().handle_get_pending_inputs(qs))
             if path == "/api/chat/queue":
-                return self.send_json(*_chat_manager().handle_get_queue(qs))
+                return self.send_json(*_request_chat_manager().handle_get_queue(qs))
             if path == "/api/chat/watch-thread":
                 return self.send_json(*_chat_manager().handle_list_watched_threads())
             if path == "/api/browser-handoff/active":
@@ -13243,13 +13302,13 @@ class H(BaseHTTPRequestHandler):
             if path == "/api/ota/trigger":
                 return self.send_json(*OTA_TRIGGER.trigger(b))
             if path == "/api/chat/upload":
-                return self.send_json(*_chat_manager().handle_upload(b))
+                return self.send_json(*_request_chat_manager().handle_upload(b))
             if path == "/api/chat/send":
-                return self.send_json(*_chat_manager().handle_send(b))
+                return self.send_json(*_request_chat_manager().handle_send(b))
             if path == "/api/chat/steer":
-                return self.send_json(*_chat_manager().handle_steer(b))
+                return self.send_json(*_request_chat_manager().handle_steer(b))
             if path == "/api/chat/queued/delete":
-                return self.send_json(*_chat_manager().handle_delete_queued(b))
+                return self.send_json(*_request_chat_manager().handle_delete_queued(b))
             if path == "/api/chat/push":
                 return self.send_json(*_chat_manager().handle_push(b))
             if path == "/api/chat/wake":
@@ -13257,21 +13316,21 @@ class H(BaseHTTPRequestHandler):
             if path == "/api/chat/watch-thread":
                 return self.send_json(*_chat_manager().handle_watch_thread(b))
             if path == "/api/chat/new":
-                return self.send_json(*_chat_manager().handle_new(b))
+                return self.send_json(*_request_chat_manager().handle_new(b))
             if path == "/api/chat/stop":
-                return self.send_json(*_chat_manager().handle_stop(b))
+                return self.send_json(*_request_chat_manager().handle_stop(b))
             if path == "/api/chat/prewarm":
-                return self.send_json(*_chat_manager().handle_prewarm(b))
+                return self.send_json(*_request_chat_manager().handle_prewarm(b))
             if path == "/api/chat/agent":
                 return self.send_json(*AGENT_SETTINGS.update(b))
             if path == "/api/chat/agent/switch":
                 return self.send_json(*AGENT.switch(b.get("engine")))
             if path == "/api/chat/pending-requests/respond":
-                return self.send_json(*_chat_manager().handle_respond_pending_request(b))
+                return self.send_json(*_request_chat_manager().handle_respond_pending_request(b))
             if path == "/api/chat/pending-input/answer":
-                return self.send_json(*_chat_manager().handle_answer_pending_input(b))
+                return self.send_json(*_request_chat_manager().handle_answer_pending_input(b))
             if path == "/api/chat/queue/action":
-                return self.send_json(*_chat_manager().handle_queue_action(b))
+                return self.send_json(*_request_chat_manager().handle_queue_action(b))
             if path == "/api/local/browser-handoff/notify":
                 return self.send_json(*_browser_handoff().handle_notify(b))
             m = re.fullmatch(r"/api/browser-handoff/([A-Za-z0-9_-]{3,80})/input", path)
@@ -13889,7 +13948,7 @@ class H(BaseHTTPRequestHandler):
             or (qs.get("mime_type") or [""])[0]
             or (self.headers.get("Content-Type") or "").split(";", 1)[0].strip()
         )
-        return self.send_json(*_chat_manager().handle_upload_binary(data, name=name, mime_type=raw_mime))
+        return self.send_json(*_request_chat_manager().handle_upload_binary(data, name=name, mime_type=raw_mime))
 
     def _format_sse_frame(self, event, data, event_id=None, mgr=None):
         if mgr is not None and event_id is not None and hasattr(mgr, "encode_sse_frame"):
@@ -13898,7 +13957,7 @@ class H(BaseHTTPRequestHandler):
         return f"{prefix}event: {event}\ndata: {json.dumps(data, ensure_ascii=False, separators=(',', ':'))}\n\n".encode("utf-8", errors="replace")
 
     def sse_chat(self):
-        mgr = _chat_manager()
+        mgr = _request_chat_manager()
         u = urllib.parse.urlsplit(self.path)
         qs = urllib.parse.parse_qs(u.query)
         raw_last_id = (

@@ -26,6 +26,7 @@ from . import (
     interactive as _interactive,
     manager as _manager,
     media as _media,
+    member as _member,
     pending as _pending,
     sse as _sse,
     state as _state,
@@ -52,6 +53,7 @@ _SUBMODULES = (
     _worker,
     _handlers,
     _manager,
+    _member,
 )
 _SUBMODULE_NAMES = frozenset(
     {
@@ -71,6 +73,7 @@ _SUBMODULE_NAMES = frozenset(
         "worker",
         "handlers",
         "manager",
+        "member",
     }
 )
 

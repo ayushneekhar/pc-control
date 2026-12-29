@@ -24,10 +24,14 @@ object ChatEngines {
     const val KIRO = "kiro"
     const val CODEX = "codex"
 
+    /** Neutral engine of a member's chat: the server never says which model answered. */
+    const val ASSISTANT = "assistant"
+
     fun normalize(raw: String?): String = when (raw?.trim()?.lowercase()) {
         GEMINI -> GEMINI
         KIRO -> KIRO
         CODEX -> CODEX
+        ASSISTANT -> ASSISTANT
         else -> CLAUDE
     }
 }
@@ -1220,15 +1224,21 @@ object QuestionComposerLogic {
     }
 
     /** Composer placeholder: question mode replaces the normal Steer/Queue/Message copy. */
+    /** [engineLabel] is null in a member's chat, which never names a model. */
     fun placeholder(
         activeQuestion: PendingQuestion?,
-        engineLabel: String,
+        engineLabel: String?,
         canSteerOrQueue: Boolean,
         busySendMode: ChatBusySendMode,
     ): String = when {
         activeQuestion != null && activeQuestion.options.isEmpty() -> "Type your answer…"
         activeQuestion != null && acceptsTypedAnswer(activeQuestion) -> "Or type another answer…"
         activeQuestion != null -> "Pick an option above…"
+        engineLabel == null -> when {
+            !canSteerOrQueue -> "Message…"
+            busySendMode == ChatBusySendMode.STEER -> "Steer…"
+            else -> "Queue a follow-up…"
+        }
         canSteerOrQueue && busySendMode == ChatBusySendMode.STEER -> "Steer $engineLabel…"
         canSteerOrQueue -> "Queue follow-up for $engineLabel…"
         else -> "Message $engineLabel"

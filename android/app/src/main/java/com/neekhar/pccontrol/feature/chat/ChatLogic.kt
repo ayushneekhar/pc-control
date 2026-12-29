@@ -797,6 +797,7 @@ object ChatLogic {
                             ChatEngines.CLAUDE -> ChatEngines.CLAUDE
                             ChatEngines.KIRO -> ChatEngines.KIRO
                             ChatEngines.CODEX -> ChatEngines.CODEX
+                            ChatEngines.ASSISTANT -> ChatEngines.ASSISTANT
                             else -> null
                         }
                         val delta = (obj["delta"] as? JsonPrimitive)?.contentOrNull
@@ -831,6 +832,7 @@ object ChatLogic {
                         ChatEngines.CLAUDE -> ChatEngines.CLAUDE
                         ChatEngines.KIRO -> ChatEngines.KIRO
                         ChatEngines.CODEX -> ChatEngines.CODEX
+                        ChatEngines.ASSISTANT -> ChatEngines.ASSISTANT
                         else -> null
                     }
                     val hasProgressField = obj.containsKey("progress")
@@ -887,6 +889,7 @@ object ChatLogic {
                         ChatEngines.CLAUDE -> ChatEngines.CLAUDE
                         ChatEngines.KIRO -> ChatEngines.KIRO
                         ChatEngines.CODEX -> ChatEngines.CODEX
+                        ChatEngines.ASSISTANT -> ChatEngines.ASSISTANT
                         else -> null
                     }
                     val queuedIds = (obj["queued_ids"] as? JsonArray)
@@ -1957,6 +1960,7 @@ object ChatLogic {
         ChatEngines.GEMINI -> "Gemini"
         ChatEngines.KIRO -> "Kiro"
         ChatEngines.CODEX -> "Codex"
+        ChatEngines.ASSISTANT -> "Assistant"
         else -> "Claude"
     }
 

@@ -70,6 +70,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -190,7 +191,7 @@ import kotlinx.serialization.Serializable
 /**
  * Material 3 Expressive bottom navigation / rail destinations.
  * - Admin (`ayush`): Home, System, Chat, Root, Settings
- * - Member (`amrita`): Home, Jobs, Settings
+ * - Member (`amrita`): Home, Chat, Jobs, Settings
  */
 enum class PcBottomTab(
     val label: String,
@@ -209,7 +210,7 @@ enum class PcBottomTab(
 
     companion object {
         val ADMIN_TABS: List<PcBottomTab> = listOf(Home, System, Chat, Root, Settings)
-        val MEMBER_TABS: List<PcBottomTab> = listOf(Home, Jobs, Settings)
+        val MEMBER_TABS: List<PcBottomTab> = listOf(Home, Chat, Jobs, Settings)
     }
 }
 
@@ -338,14 +339,6 @@ fun PcAppShell(
         container.createSettingsPlatformBridge(binding::current)
     }
 
-    val chatViewModel = rememberLazyViewModel<ChatViewModel>(
-        key = "pc_chat_vm",
-        factory = ChatViewModel.factory(
-            repository = container.chatRepository,
-            appPrefs = container.prefs,
-            browserHandoffRepository = container.browserHandoffRepository,
-        ),
-    )
     val rootViewModel: RootViewModel = viewModel(
         key = "pc_root_vm",
         factory = simpleViewModelFactory { RootViewModel(container.apiClient, rootSignerBridge, autoLoad = false) },
@@ -392,6 +385,25 @@ fun PcAppShell(
     )
 
     val authSession by container.authSessionManager.session.collectAsStateWithLifecycle()
+    val memberChatId = authSession.userId.takeIf { authSession.isMember }
+    val chatViewModel = rememberLazyViewModel<ChatViewModel>(
+        key = if (memberChatId == null) "pc_chat_vm" else "pc_chat_vm_member_$memberChatId",
+        factory = ChatViewModel.factory(
+            repository = memberChatId?.let(container::memberChatRepository) ?: container.chatRepository,
+            appPrefs = container.prefs,
+            browserHandoffRepository = container.browserHandoffRepository.takeIf { memberChatId == null },
+            isMember = memberChatId != null,
+        ),
+    )
+    // Only a different account ends the previous chat; an activity recreation keeps its stream.
+    val shownChatViewModel = remember { arrayOfNulls<Lazy<ChatViewModel>>(1) }
+    SideEffect {
+        val previous = shownChatViewModel[0]
+        if (previous !== chatViewModel) {
+            shownChatViewModel[0] = chatViewModel
+            if (previous != null && previous.isInitialized()) previous.value.onSessionEnded()
+        }
+    }
     val placesViewModel = rememberLazyViewModel<PlacesViewModel>(
         key = "pc_places_${authSession.userId}",
         factory = simpleViewModelFactory {
@@ -556,7 +568,11 @@ fun PcAppShell(
                 ChatScreen(
                     viewModel = chatViewModel.value,
                     onOpenExternalUrl = onOpenExternalUrl,
-                    onOpenAgentSettings = { nav.navigate(PcRoute.AgentSettings) { launchSingleTop = true } },
+                    onOpenAgentSettings = if (authSession.isAdmin) {
+                        { nav.navigate(PcRoute.AgentSettings) { launchSingleTop = true } }
+                    } else {
+                        null
+                    },
                     onOpenJob = if (authSession.capabilities.jobs) {
                         { jobAttachment ->
                             val targetProfile = if (authSession.capabilities.jobsAllProfiles) {
@@ -584,6 +600,7 @@ fun PcAppShell(
                     jobsRepository = if (authSession.capabilities.jobs) container.jobsRepository else null,
                     canSwitchJobProfiles = authSession.capabilities.jobsAllProfiles,
                     defaultJobProfile = authSession.effectiveJobProfile,
+                    isMember = authSession.isMember,
                 )
             },
             root = { nav, route ->
@@ -1118,8 +1135,9 @@ private fun launchWatchApp(context: Context, sharedMediaUrl: String? = null): Bo
     }.getOrDefault(false)
 }
 
-private fun coerceMemberRoute(route: PcRoute, jobProfile: String): PcRoute = when (route) {
+internal fun coerceMemberRoute(route: PcRoute, jobProfile: String): PcRoute = when (route) {
     is PcRoute.Home,
+    is PcRoute.Chat,
     is PcRoute.Downloads,
     is PcRoute.Places,
     is PcRoute.Settings,

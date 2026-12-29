@@ -770,11 +770,13 @@ class HttpRbacAndIsolationTests(unittest.TestCase):
             ("POST", "/pc/api/downloads/delete", {"hashes": ["abc"]}),
             ("POST", "/pc/api/downloads/add", {"magnet": "magnet:?xt=urn:btih:123"}),
             ("POST", "/pc/api/downloads/started", {"hash": "abc", "title": "x"}),
-            # Chat (personal AI agent)
-            ("GET", "/pc/api/chat/messages", None),
-            ("POST", "/pc/api/chat/send", {"text": "hi"}),
-            ("GET", "/pc/api/chat/events", None),
-            ("GET", "/pc/api/chat/search?q=hi", None),
+            # Chat: members have their own chat (test_member_chat.py), but no model, thread or wake controls
+            ("GET", "/pc/api/chat/agent", None),
+            ("POST", "/pc/api/chat/agent", {"engine": "claude"}),
+            ("POST", "/pc/api/chat/agent/switch", {"engine": "claude"}),
+            ("GET", "/pc/api/chat/t3-thread?threadId=x", None),
+            ("POST", "/pc/api/chat/push", {"text": "hi"}),
+            ("POST", "/pc/api/chat/wake", {"label": "x"}),
             # Root & Enroll & Root SSE
             ("GET", "/pc/api/root/pending", None),
             ("GET", "/pc/api/root/history", None),

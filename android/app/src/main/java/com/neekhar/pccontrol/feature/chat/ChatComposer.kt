@@ -230,6 +230,8 @@ fun ChatComposer(
     browserHandoffPreview: ImageBitmap? = null,
     onTakeBrowserHandoffControl: (BrowserHandoffSession) -> Unit = {},
     onCancelBrowserHandoff: (BrowserHandoffSession) -> Unit = {},
+    /** Members get a plain composer: no model button and no model names. */
+    isMember: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalPcColors.current
@@ -411,8 +413,8 @@ fun ChatComposer(
         },
         onError = onError,
     )
-    val matchedSlashCommands = remember(slashDraftQuery, running) {
-        if (slashDraftQuery.isEmpty()) emptyList() else SlashCommands.match(slashDraftQuery, running)
+    val matchedSlashCommands = remember(slashDraftQuery, running, isMember) {
+        if (slashDraftQuery.isEmpty()) emptyList() else SlashCommands.match(slashDraftQuery, running, isMember)
     }
 
     // Preserve last non-empty tray payloads so slide-down exit animations render complete content.
@@ -969,7 +971,7 @@ fun ChatComposer(
                                 if (draftState.text.isEmpty()) {
                                     val basePlaceholder = QuestionComposerLogic.placeholder(
                                         activeQuestion = activeQuestion,
-                                        engineLabel = ChatLogic.formatEngineLabel(engine),
+                                        engineLabel = if (isMember) null else ChatLogic.formatEngineLabel(engine),
                                         canSteerOrQueue = canSteerOrQueue,
                                         busySendMode = busySendMode,
                                     )
@@ -1035,30 +1037,32 @@ fun ChatComposer(
                 }
 
                 // Icon-only official provider button directly left of Send/Stop (40dp touch target)
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(40.dp)
-                        .clip(CircleShape)
-                        .pcHoverHighlight()
-                        .clickable(onClick = onOpenModelPicker),
-                ) {
+                if (!isMember) {
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .size(34.dp)
+                            .size(40.dp)
                             .clip(CircleShape)
-                            .background(innerButtonBg),
+                            .pcHoverHighlight()
+                            .clickable(onClick = onOpenModelPicker),
                     ) {
-                        ProviderBrandIcon(
-                            provider = engine,
-                            contentDescription = if (modelChipLabel.isNotBlank()) {
-                                "Switch model ($modelChipLabel)"
-                            } else {
-                                "Switch model and effort"
-                            },
-                            modifier = Modifier.size(17.dp),
-                        )
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(innerButtonBg),
+                        ) {
+                            ProviderBrandIcon(
+                                provider = engine,
+                                contentDescription = if (modelChipLabel.isNotBlank()) {
+                                    "Switch model ($modelChipLabel)"
+                                } else {
+                                    "Switch model and effort"
+                                },
+                                modifier = Modifier.size(17.dp),
+                            )
+                        }
                     }
                 }
 

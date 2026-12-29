@@ -11,6 +11,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -28,10 +29,12 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 @Composable
-private fun ScrapbookSheet(
+internal fun ScrapbookSheet(
     title: String,
-    state: PlacesState,
+    error: String?,
     dismiss: () -> Unit,
+    delete: (() -> Unit)? = null,
+    canDelete: Boolean = true,
     footer: @Composable (close: () -> Unit) -> Unit = {},
     content: @Composable ColumnScope.() -> Unit,
 ) {
@@ -51,11 +54,14 @@ private fun ScrapbookSheet(
         Column(Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, bottom = 14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(title, Modifier.weight(1f), style = Heading, maxLines = 2)
+                if (delete != null) IconButton(onClick = delete, enabled = canDelete) {
+                    Icon(Icons.Rounded.DeleteOutline, "Delete $title", tint = Sepia)
+                }
                 IconButton(onClick = close) { Icon(Icons.Rounded.Close, "Close") }
             }
             Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
-            state.error?.let { Text(it, style = Small, color = Tomato) }
+            error?.let { Text(it, style = Small, color = Tomato) }
             footer(close)
         }
     }
@@ -66,7 +72,7 @@ internal fun EditorSheet(editor: PlaceEditor, state: PlacesState, vm: PlacesView
     val f = editor.fields
     val editing = editor.original != null
     var showCalendar by rememberSaveable { mutableStateOf(false) }
-    ScrapbookSheet(if (editing) "Edit place" else "Add place", state, vm::dismiss, footer = { close ->
+    ScrapbookSheet(if (editing) "Edit place" else "Add place", state.error, vm::dismiss, footer = { close ->
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             PaperButton("Cancel", close, enabled = !state.busy)
             PaperButton(if (editing) "Save changes" else "Save place", vm::save, Modifier.weight(1f),
@@ -99,30 +105,33 @@ internal fun EditorSheet(editor: PlaceEditor, state: PlacesState, vm: PlacesView
             Field("Notes", f.notes, !state.busy, lines = 3) { vm.change(f.copy(notes = it)) }
         }
     }
-    if (showCalendar) {
-        val date = f.visitedAt?.let { LocalDate.parse(it) } ?: LocalDate.now()
-        val picker = rememberDatePickerState(
-            initialSelectedDateMillis = date.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli(),
-            yearRange = 1990..2200,
-        )
-        DatePickerDialog(
-            onDismissRequest = { showCalendar = false },
-            confirmButton = {
-                PaperButton("Set date", {
-                    picker.selectedDateMillis?.let { millis ->
-                        val selected = Instant.ofEpochMilli(millis).atZone(ZoneOffset.UTC).toLocalDate()
-                        vm.change(f.copy(visitedAt = selected.toString()))
-                    }
-                    showCalendar = false
-                })
-            },
-            dismissButton = { PaperButton("Cancel", { showCalendar = false }) },
-        ) { DatePicker(state = picker) }
-    }
+    if (showCalendar) DateDialog(f.visitedAt, { showCalendar = false }) { vm.change(f.copy(visitedAt = it)) }
+}
+
+/** Picks a `YYYY-MM-DD` date, starting from [initial] or today. */
+@Composable
+internal fun DateDialog(initial: String?, dismiss: () -> Unit, pick: (String) -> Unit) {
+    val date = initial?.let { LocalDate.parse(it) } ?: LocalDate.now()
+    val picker = rememberDatePickerState(
+        initialSelectedDateMillis = date.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli(),
+        yearRange = 1990..2200,
+    )
+    DatePickerDialog(
+        onDismissRequest = dismiss,
+        confirmButton = {
+            PaperButton("Set date", {
+                picker.selectedDateMillis?.let { millis ->
+                    pick(Instant.ofEpochMilli(millis).atZone(ZoneOffset.UTC).toLocalDate().toString())
+                }
+                dismiss()
+            })
+        },
+        dismissButton = { PaperButton("Cancel", dismiss) },
+    ) { DatePicker(state = picker) }
 }
 
 @Composable
-private fun Field(label: String, value: String?, enabled: Boolean, lines: Int = 1, change: (String) -> Unit) {
+internal fun Field(label: String, value: String?, enabled: Boolean, lines: Int = 1, change: (String) -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(label, style = Small, color = Sepia)
         PaperField(value.orEmpty(), change, Modifier.fillMaxWidth(), label, enabled, lines)
@@ -134,13 +143,13 @@ internal fun DetailSheet(place: Place, state: PlacesState, vm: PlacesViewModel, 
     var confirm by remember { mutableStateOf(false) }
     var lightbox by rememberSaveable { mutableStateOf<Long?>(null) }
     val progress by vm.uploadProgress.collectAsState()
-    ScrapbookSheet(place.name, state, vm::dismiss, footer = {
+    ScrapbookSheet(place.name, state.error, vm::dismiss, delete = { confirm = true }, canDelete = !state.busy, footer = {
         progress?.let { Text(it, color = Forest, style = Typewriter, modifier = Modifier.padding(8.dp)) }
     }) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(listOfNotNull(place.categoryLabel, place.area, place.city).joinToString(" · "), style = Small)
-                Text("saved by ${place.addedByName}", style = Hand, color = inkFor(place.addedBy))
+                Text("saved by ${place.addedByName}", style = handStyleFor(place.addedBy), color = inkFor(place.addedBy))
             }
             Pin(place, vm, state.busy)
         }
@@ -159,6 +168,9 @@ internal fun DetailSheet(place: Place, state: PlacesState, vm: PlacesViewModel, 
             PaperButton("Edit details & links", { vm.edit(place) }, enabled = !state.busy)
         }
         Receipt(place, vm, state.busy) { lightbox = it }
+        Comments(place.comments, vm.amrita, state.busy, { body, done -> vm.comment(place, body, done) }) {
+            vm.deleteComment(place, it)
+        }
         PaperButton("Delete place", { confirm = true }, Modifier.fillMaxWidth(), color = Tomato, enabled = !state.busy)
     }
     lightbox?.let { id ->
@@ -166,7 +178,7 @@ internal fun DetailSheet(place: Place, state: PlacesState, vm: PlacesViewModel, 
         if (index >= 0) Lightbox(place.photos, index, vm) { lightbox = null }
     }
     if (confirm) ConfirmDelete("Delete ${place.name}?",
-        "Both ratings, all dishes and all photos will be removed from your shared logbook.",
+        "Both ratings, all dishes, comments and photos will be removed from your shared logbook.",
         { confirm = false }, { vm.delete(place) })
 }
 
@@ -177,7 +189,7 @@ internal fun ConfirmDelete(title: String, message: String, dismiss: () -> Unit, 
         dismissButton = { PaperButton("Cancel", dismiss) })
 }
 
-private val TornEdge = GenericShape { size, _ ->
+internal val TornEdge = GenericShape { size, _ ->
     val teeth = (size.width / 24f).roundToInt().coerceAtLeast(1)
     val step = size.width / teeth
     moveTo(0f, 0f)
@@ -215,7 +227,7 @@ private fun Receipt(place: Place, vm: PlacesViewModel, busy: Boolean, open: (Lon
                     Column(Modifier.weight(1f)) {
                         Text(item.name, style = Typewriter, fontSize = 15.sp, fontWeight = FontWeight.Bold)
                         Text(listOfNotNull(item.addedByName, item.note).joinToString(" · "),
-                            style = Hand, fontSize = 14.sp, color = inkFor(item.addedBy))
+                            style = handStyleFor(item.addedBy), color = inkFor(item.addedBy))
                     }
                     val (label, ink) = when (item.verdict) {
                         Verdict.Loved -> "♥ LOVED" to Tomato

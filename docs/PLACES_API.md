@@ -8,7 +8,7 @@ Storage: `~/.local/state/pc-control/places.db` (chmod 600, WAL, foreign keys; `P
 Cached thumbnails live next to it in `places-thumbs/`. Uploaded photos live in `places_photos/` next to the DB
 (`~/.local/state/pc-control/places_photos/`, dir 0700, files 0600; `PCAPI_PLACES_PHOTOS_DIR` overrides).
 Schema changes are applied idempotently on startup (`places.pinned`, `places.board_x`, `places.board_y` columns,
-`place_photos` table).
+`place_photos` and `place_comments` tables).
 
 ## Attribution and ratings
 - `added_by` is stamped from the signed-in person. Only an admin may send `added_by` for someone else
@@ -25,8 +25,10 @@ Schema changes are applied idempotently on startup (`places.pinned`, `places.boa
   created_at, updated_at (epoch seconds), items: [Item],
   pinned: bool, board_x: number|null, board_y: number|null (canvas position, see below), photos: [Photo] (ordered by position, id), photo_count, cover_photo_id (int|null),
   cover_url, cover_thumb_url (what to show as the picture: our cover photo, else the cached thumbnail, else
-  thumbnail_url, else null), cover_source: "photo"|"thumbnail"|null, best_dish (first loved item's name|null) }
+  thumbnail_url, else null), cover_source: "photo"|"thumbnail"|null, best_dish (first loved item's name|null),
+  comments: [Comment] (oldest first) }
 Item = { id, name, verdict: "loved"|"good"|"meh"|"skip"|null, note, added_by, added_by_name, position, created_at, updated_at }
+Comment = { id, body, added_by: "ayush"|"amrita", added_by_name, created_at (epoch seconds) }
 Photo = { id, place_id, url ("/pc/api/places/<id>/photos/<photo_id>"), thumb_url (url + "?thumb=1"),
   uploaded_by: "ayush"|"amrita", uploaded_by_name, caption (str|null), item_id (dish tag, int|null),
   item_name (str|null), is_cover: bool, position, width, height (of the stored full image),
@@ -56,6 +58,9 @@ Categories: `cafe restaurant bar dessert street_food activity trip other` (defau
 - `POST /pc/api/places/<id>/items` `{ name, verdict?, note? }` → 201 `{ ok, item, place }`.
 - `PATCH /pc/api/places/<id>/items/<item_id>` `{ name?, verdict?, note? }` → `{ ok, item, place }`.
 - `DELETE /pc/api/places/<id>/items/<item_id>` → `{ ok, deleted, place }` (photos tagged with it are untagged).
+- `POST /pc/api/places/<id>/comments` `{ body }` (1..1000 chars) → 201 `{ ok, comment, place }`. Always stamped with the
+  signed-in person.
+- `DELETE /pc/api/places/<id>/comments/<comment_id>` → `{ ok, deleted, place }`. The author or an admin; otherwise 403.
 - `GET /pc/api/places/<id>/thumbnail` → image bytes (`private, max-age=604800`), 404 when none cached.
 - `POST /pc/api/places/resolve-url` `{ url }` (a URL or raw share text containing one) →
   ```

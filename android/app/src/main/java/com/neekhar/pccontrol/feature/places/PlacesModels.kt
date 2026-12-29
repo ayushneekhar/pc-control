@@ -31,9 +31,22 @@ data class PlaceItem(
     @SerialName("updated_at") val updatedAt: Long,
 )
 
+/** A comment on a place or a movie. */
+@Serializable
+data class Comment(
+    val id: Long,
+    val body: String,
+    @SerialName("added_by") val addedBy: String,
+    @SerialName("added_by_name") val addedByName: String,
+    @SerialName("created_at") val createdAt: Long,
+)
+
+@Serializable
+data class CommentRequest(val body: String)
+
 @Serializable
 data class Place(
-    val id: Long,
+    override val id: Long,
     val name: String,
     val status: PlaceStatus,
     val category: String,
@@ -56,14 +69,17 @@ data class Place(
     @SerialName("created_at") val createdAt: Long,
     @SerialName("updated_at") val updatedAt: Long,
     val items: List<PlaceItem> = emptyList(),
-    val pinned: Boolean = false,
-    @SerialName("board_x") val boardX: Float? = null,
-    @SerialName("board_y") val boardY: Float? = null,
+    override val pinned: Boolean = false,
+    @SerialName("board_x") override val boardX: Float? = null,
+    @SerialName("board_y") override val boardY: Float? = null,
+    val comments: List<Comment> = emptyList(),
     val photos: List<PlacePhoto> = emptyList(),
     @SerialName("best_dish") val bestDish: String? = null,
     @SerialName("cover_url") val coverUrl: String? = null,
     @SerialName("cover_thumb_url") val coverThumbUrl: String? = null,
-) {
+) : BoardCard {
+    override val lattice get() = if (status == PlaceStatus.Wanted) Lattice.Ticket else Lattice.Polaroid
+
     val coverPhoto get() = photos.firstOrNull { it.isCover } ?: photos.firstOrNull()
 
     fun picture(thumb: Boolean): String? {
@@ -212,7 +228,7 @@ data class PlacePreview(
 
 internal const val PLACES_PATH = "/pc/api/places"
 
-private fun encode(text: String) = URLEncoder.encode(text, "UTF-8")
+internal fun encode(text: String) = URLEncoder.encode(text, "UTF-8")
 
 data class PlacesFilters(
     val status: PlaceStatus? = PlaceStatus.Wanted,

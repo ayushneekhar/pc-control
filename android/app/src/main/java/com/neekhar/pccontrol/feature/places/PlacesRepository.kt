@@ -53,6 +53,12 @@ class PlacesRepository(private val api: PcApiClient) {
     suspend fun deleteItem(id: Long, itemId: Long) =
         api.deleteJson<PlaceResponse>("$PLACES_PATH/$id/items/$itemId")
 
+    suspend fun addComment(id: Long, body: String) =
+        api.postJson<CommentRequest, PlaceResponse>("$PLACES_PATH/$id/comments", CommentRequest(body))
+
+    suspend fun deleteComment(id: Long, commentId: Long) =
+        api.deleteJson<PlaceResponse>("$PLACES_PATH/$id/comments/$commentId")
+
     suspend fun resolve(text: String) =
         api.postJson<ResolveUrlRequest, ResolveUrlResponse>("$PLACES_PATH/resolve-url", ResolveUrlRequest(text))
 

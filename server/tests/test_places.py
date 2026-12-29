@@ -474,6 +474,43 @@ class ItemTests(_Base):
 # ---------------------------------------------------------------- list / filters / meta
 
 
+class CommentTests(_Base):
+    def test_either_person_comments_and_only_the_author_or_admin_deletes(self):
+        _, res = self.call("POST", "/api/places", {"name": "Toit"})
+        path = f"/api/places/{res['place']['id']}/comments"
+        self.assertEqual(res["place"]["comments"], [])
+        self.now[0] += 5
+        code, res = self.call("POST", path, {"body": " corner table \n by the window "})
+        self.assertEqual(code, 201, res)
+        self.assertEqual(res["comment"], {"id": 1, "body": "corner table \n by the window", "added_by": "ayush",
+                                          "added_by_name": "Ayush", "created_at": int(self.now[0])})
+        self.assertEqual(res["place"]["updated_at"], int(self.now[0]))
+        self.as_("amrita")
+        self.assertEqual(self.call("DELETE", f"{path}/1")[0], 403)
+        code, res = self.call("POST", path, {"body": "mine", "added_by": "ayush"})
+        self.assertEqual([c["added_by_name"] for c in res["place"]["comments"]], ["Ayush", "Amrita"])
+        self.assertEqual(self.call("GET", "/api/places")[1]["places"][0]["comments"], res["place"]["comments"])
+        self.assertEqual(self.call("DELETE", f"{path}/2")[0], 200)
+        self.call("POST", path, {"body": "one more"})
+        self.as_("ayush")
+        self.assertEqual(self.call("DELETE", f"{path}/3")[0], 200)
+        self.assertEqual(self.call("GET", "/api/places/1")[1]["place"]["comments"][0]["id"], 1)
+
+    def test_comment_errors_and_cascade(self):
+        self.call("POST", "/api/places", {"name": "A"})
+        self.call("POST", "/api/places", {"name": "B"})
+        for bad in ({}, {"body": "  "}, {"body": "x" * 1001}, {"body": 7 * [1]}):
+            self.assertEqual(self.call("POST", "/api/places/1/comments", bad)[0], 400, bad)
+        self.assertEqual(self.call("POST", "/api/places/9/comments", {"body": "x"})[0], 404)
+        self.assertEqual(self.call("GET", "/api/places/1/comments")[0], 405)
+        self.assertEqual(self.call("PATCH", "/api/places/1/comments/1", {"body": "x"})[0], 405)
+        self.call("POST", "/api/places/1/comments", {"body": "x"})
+        self.assertEqual(self.call("DELETE", "/api/places/2/comments/1")[0], 404)
+        self.call("DELETE", "/api/places/1")
+        with self.store.tx() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM place_comments").fetchone()[0], 0)
+
+
 class ListTests(_Base):
     def setUp(self):
         super().setUp()

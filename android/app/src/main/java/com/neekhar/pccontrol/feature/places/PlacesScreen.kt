@@ -1,39 +1,32 @@
 package com.neekhar.pccontrol.feature.places
 
+import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.staggeredgrid.*
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.DarkMode
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.WbSunny
-import androidx.compose.material3.*
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
+/** The shared scrapbook: the Places board and its Movies sibling, one tap apart. */
 @Composable
-fun PlacesScreen(viewModel: PlacesViewModel, onBack: () -> Unit) {
+fun PlacesScreen(viewModel: PlacesViewModel, movies: MoviesViewModel, onBack: () -> Unit) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val movieState by movies.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current.applicationContext
+    val prefs = remember(context) { context.getSharedPreferences("places", Context.MODE_PRIVATE) }
+    var dark by remember { mutableStateOf(prefs.getBoolean("dark", false)) }
+    var showMovies by remember { mutableStateOf(prefs.getBoolean("movies", false)) }
+    var canvas by rememberSaveable { mutableStateOf(true) }
     var target by rememberSaveable { mutableStateOf<Long?>(null) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(MAX_PHOTOS)) { uris ->
         target?.let { viewModel.upload(context, it, uris) }
@@ -44,36 +37,53 @@ fun PlacesScreen(viewModel: PlacesViewModel, onBack: () -> Unit) {
         if (state.selected == null) viewModel.open(place.id, place)
         picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
     }
-    LifecycleResumeEffect(viewModel) {
-        viewModel.refresh()
+    // Sharing a link to the app opens the place editor, whichever board was open last.
+    val sharing = state.editor != null
+    LaunchedEffect(sharing) { if (sharing) showMovies = false }
+    LifecycleResumeEffect(viewModel, movies, showMovies) {
+        if (showMovies) movies.refresh() else viewModel.refresh()
         onPauseOrDispose { }
     }
-    val prefs = remember(context) { context.getSharedPreferences("places", android.content.Context.MODE_PRIVATE) }
-    var dark by remember { mutableStateOf(prefs.getBoolean("dark", false)) }
-    PaperTheme(dark) {
-        Board(state, viewModel, onBack, pick, dark) {
+    val chrome = ScrapbookChrome(
+        movies = showMovies,
+        switchBoard = {
+            showMovies = it
+            prefs.edit().putBoolean("movies", it).apply()
+        },
+        canvas = canvas,
+        showCanvas = { canvas = it },
+        dark = dark,
+        toggleDark = {
             dark = !dark
             prefs.edit().putBoolean("dark", dark).apply()
-        }
-        val editor = state.editor
-        val selected = state.selected
-        when {
-            editor != null -> EditorSheet(editor, state, viewModel)
-            selected != null -> key(selected.id) { DetailSheet(selected, state, viewModel) { pick(selected) } }
+        },
+        back = onBack,
+    )
+    PaperTheme(dark) {
+        if (showMovies) {
+            MoviesBoard(movieState, movies, chrome)
+            val editor = movieState.editor
+            val selected = movieState.selected
+            val tonight = movieState.tonight
+            when {
+                editor != null -> MovieEditorSheet(editor, movieState, movies)
+                selected != null -> key(selected.id) { MovieDetailSheet(selected, movieState, movies) }
+                tonight != null -> TonightTicket(tonight, movieState.movies.tonightPool(movieState.filters).size, movies)
+            }
+        } else {
+            PlacesBoard(state, viewModel, chrome, pick)
+            val editor = state.editor
+            val selected = state.selected
+            when {
+                editor != null -> EditorSheet(editor, state, viewModel)
+                selected != null -> key(selected.id) { DetailSheet(selected, state, viewModel) { pick(selected) } }
+            }
         }
     }
 }
 
 @Composable
-private fun Board(
-    state: PlacesState,
-    vm: PlacesViewModel,
-    back: () -> Unit,
-    pick: (Place) -> Unit,
-    dark: Boolean,
-    toggleDark: () -> Unit,
-) {
-    var canvas by rememberSaveable { mutableStateOf(true) }
+private fun PlacesBoard(state: PlacesState, vm: PlacesViewModel, chrome: ScrapbookChrome, pick: (Place) -> Unit) {
     val all = remember(state.places, state.moves) { state.positionedPlaces() }
     val matching = remember(all, state.filters) { all.filter { it.matches(state.filters) } }
     val visible = remember(matching, state.filters.status) {
@@ -84,41 +94,27 @@ private fun Board(
     }
     val error = state.error ?: state.loadError
     val empty = if (state.orderAgain) menu.isEmpty() else visible.isEmpty()
-    Box(Modifier.fillMaxSize().paperGrain().safeDrawingPadding()) {
-        Column(Modifier.fillMaxSize()) {
-            Masthead(state, vm, back, matching, canvas, dark, toggleDark)
-            if (error != null) {
-                Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(error, Modifier.weight(1f), color = Tomato, maxLines = 2)
-                    PaperButton("Retry", vm::retry)
-                }
+    ScrapbookPage(state.loading || state.busy || state.opening, error, vm::retry, { PlacesMasthead(state, vm, matching, chrome) }) {
+        if (chrome.canvas && !state.orderAgain) {
+            BoardCanvas(all, visible, state.filters, vm::move, { chrome.showCanvas(false) }) { place, viewport, lifted ->
+                if (place.status == PlaceStatus.Wanted) Ticket(place, vm, state.busy, viewport, lifted)
+                else Polaroid(place, vm, state.busy, viewport, lifted) { pick(place) }
             }
-            Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.TopCenter) {
-                if (canvas && !state.orderAgain) {
-                    PlacesCanvas(all, visible, state.filters, vm, state.busy, pick) { canvas = false }
-                } else {
-                    DottedPaper()
-                    key(state.orderAgain, state.filters) { PlaceGrid(visible, menu, state, vm, pick) }
-                    if (!state.orderAgain) {
-                        ViewPill(false, Modifier.align(Alignment.BottomEnd).padding(12.dp)) { canvas = true }
-                    }
-                }
-                if (empty && !state.loading && error == null) {
-                    Column(Modifier.padding(22.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text(when {
-                            state.orderAgain && state.dishes.isEmpty() -> "Mark a dish ♥ LOVED on a receipt to save it here."
-                            state.filters.query.isNotBlank() || state.filters.addedBy != null ||
-                                state.filters.category != null || state.filters.area != null -> "No matches for these filters."
-                            state.filters.status == PlaceStatus.Visited -> "Tap “We went!” on a ticket to make your first print."
-                            else -> "Save a Reel, a Maps link or a place you’d like to try."
-                        }, style = Hand, color = Sepia)
-                        PaperButton("Clear filters", { vm.filter(PlacesFilters(status = state.filters.status)) })
-                    }
-                }
+        } else {
+            DottedPaper()
+            key(state.orderAgain, state.filters) { PlaceGrid(visible, menu, state, vm, pick) }
+            if (!state.orderAgain) {
+                ViewPill(false, Modifier.align(Alignment.BottomEnd).padding(12.dp)) { chrome.showCanvas(true) }
             }
         }
-        if (state.loading || state.busy || state.opening) {
-            LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp), color = Tomato, trackColor = Kraft)
+        if (empty && !state.loading && error == null) {
+            EmptyBoard(when {
+                state.orderAgain && state.dishes.isEmpty() -> "Mark a dish ♥ LOVED on a receipt to save it here."
+                state.filters.query.isNotBlank() || state.filters.addedBy != null ||
+                    state.filters.category != null || state.filters.area != null -> "No matches for these filters."
+                state.filters.status == PlaceStatus.Visited -> "Tap “We went!” on a ticket to make your first print."
+                else -> "Save a Reel, a Maps link or a place you’d like to try."
+            }) { vm.filter(PlacesFilters(status = state.filters.status)) }
         }
     }
 }
@@ -151,7 +147,7 @@ private fun PlaceGrid(
                     if (state.shuffleOrder.isNotEmpty() && menu.isNotEmpty()) {
                         val pickDish = menu.first()
                         Text("How about the ${pickDish.name} at ${pickDish.placeName}?",
-                            style = Hand, color = inkFor(pickDish.lovedBy))
+                            style = handStyleFor(pickDish.lovedBy), color = inkFor(pickDish.lovedBy))
                     }
                 }
             }
@@ -182,74 +178,27 @@ private fun Section(area: String, count: Int) {
 }
 
 @Composable
-private fun Masthead(
-    state: PlacesState,
-    vm: PlacesViewModel,
-    back: () -> Unit,
-    matching: List<Place>,
-    canvas: Boolean,
-    dark: Boolean,
-    toggleDark: () -> Unit,
-) {
+private fun PlacesMasthead(state: PlacesState, vm: PlacesViewModel, matching: List<Place>, chrome: ScrapbookChrome) {
     val f = state.filters
     val wanted = matching.count { it.status == PlaceStatus.Wanted }
+    val counted = state.meta != null && !state.orderAgain
     Column(Modifier.fillMaxWidth().padding(top = 6.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = back) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") }
-            Column(Modifier.weight(1f)) {
-                Text(buildAnnotatedString {
-                    withStyle(SpanStyle(color = Forest)) { append("Ayush") }
-                    append(" & ")
-                    withStyle(SpanStyle(color = Clay)) { append("Amrita") }
-                }, style = Hand, fontSize = 16.sp)
-                Text("Table for Two", style = Heading, fontSize = 27.sp, lineHeight = 31.sp, letterSpacing = (-1).sp)
-                if (state.meta != null && !state.orderAgain) Text("$wanted to try · ${matching.size - wanted} visited",
-                    style = Typewriter, color = Sepia, maxLines = 1)
+        MastheadTitle(chrome, "Table for Two", if (counted) "$wanted to try · ${matching.size - wanted} visited" else null,
+            !state.busy, vm::refresh)
+        InkTabs(BoardTab.entries.map { tab ->
+            val active = if (state.orderAgain) tab == BoardTab.Again else tab != BoardTab.Again && tab.status == f.status
+            val weight = when (tab) {
+                BoardTab.Wanted -> 1.2f
+                BoardTab.Visited -> 1f
+                BoardTab.All -> .65f
+                BoardTab.Again -> 1.35f
             }
-            IconButton(onClick = toggleDark) {
-                Icon(if (dark) Icons.Rounded.WbSunny else Icons.Rounded.DarkMode,
-                    if (dark) "Use light paper" else "Use dark paper", tint = if (dark) Mustard else Ink)
-            }
-            IconButton(onClick = vm::refresh, enabled = !state.busy) { Icon(Icons.Rounded.Refresh, "Refresh") }
-        }
-        Box(Modifier.fillMaxWidth()) {
-            HorizontalDivider(Modifier.align(Alignment.BottomCenter), color = Rule)
-            Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
-                BoardTab.entries.forEach { tab ->
-                    val active = if (state.orderAgain) tab == BoardTab.Again else tab != BoardTab.Again && tab.status == f.status
-                    val weight = when (tab) {
-                        BoardTab.Wanted -> 1.2f
-                        BoardTab.Visited -> 1f
-                        BoardTab.All -> .65f
-                        BoardTab.Again -> 1.35f
-                    }
-                    Box(Modifier.weight(weight).fillMaxHeight().heightIn(min = 44.dp)
-                        .semantics { selected = active }.clickable(role = Role.Tab) {
-                            if (!active) vm.switchTab(tab)
-                        }, contentAlignment = Alignment.Center) {
-                        Text(tab.label, Modifier.padding(vertical = 12.dp), style = Small, fontWeight = FontWeight.Bold,
-                            color = if (active) Tomato else Ink)
-                        if (active) HorizontalDivider(Modifier.align(Alignment.BottomCenter), thickness = 3.dp, color = Tomato)
-                    }
-                }
-            }
-        }
-        Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            PaperField(f.query, { vm.filter(f.copy(query = it)) }, Modifier.weight(1f),
-                if (state.orderAgain) "Search dishes, places or notes" else "Search places, dishes or notes")
-            PaperButton("+ Add", { vm.add() }, fill = Ink, color = Paper, enabled = !state.busy)
-        }
-        LazyRow(Modifier.fillMaxWidth().padding(bottom = 8.dp),
-            contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf(null to "Both", "ayush" to "Ayush", "amrita" to "Amrita").forEach { (id, name) ->
-                item {
-                    val active = f.addedBy == id
-                    val ink = if (id == null) Ink else inkFor(id)
-                    PaperButton(name, { vm.filter(f.copy(addedBy = if (active) null else id)) },
-                        fill = if (active) ink else CardPaper, color = if (active) CardPaper else ink, style = Hand)
-                }
-            }
+            InkTab(tab.label, weight, active) { vm.switchTab(tab) }
+        })
+        SearchRow(f.query, if (state.orderAgain) "Search dishes, places or notes" else "Search places, dishes or notes",
+            !state.busy, { vm.filter(f.copy(query = it)) }) { vm.add() }
+        FilterRow {
+            people(f.addedBy) { vm.filter(f.copy(addedBy = it)) }
             if (!state.orderAgain) {
                 item {
                     ChoiceMenu("Category", f.category, state.meta?.categories.orEmpty().map { it.id to it.label }) {
@@ -261,17 +210,14 @@ private fun Masthead(
                         vm.filter(f.copy(area = it))
                     }
                 }
-                if (!canvas) item {
+                if (!chrome.canvas) item {
                     ChoiceMenu("Sort", f.sort, listOf("recent" to "Newest", "rating" to "Top rated",
                         "visited" to "Last visited", "name" to "A–Z"), allowAll = false) {
                         vm.filter(f.copy(sort = it ?: "recent"))
                     }
                 }
             }
-            if (!canvas || state.orderAgain) item {
-                PaperButton("Neighbourhood", vm::group, fill = if (state.grouped) Ink else Kraft,
-                    color = if (state.grouped) Paper else Ink)
-            }
+            if (!chrome.canvas || state.orderAgain) item { TogglePill("Neighbourhood", state.grouped, vm::group) }
         }
     }
 }

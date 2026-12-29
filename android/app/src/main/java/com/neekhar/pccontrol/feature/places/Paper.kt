@@ -29,8 +29,8 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -40,6 +40,7 @@ import coil3.compose.AsyncImage
 import coil3.network.NetworkHeaders
 import coil3.network.httpHeaders
 import coil3.request.ImageRequest
+import com.neekhar.pccontrol.R
 import kotlin.random.Random
 
 @Immutable
@@ -77,10 +78,27 @@ internal val Espresso get() = lightPaper.ink
 @Composable
 internal fun inkFor(person: String) = LocalPaper.current.inkFor(person)
 
-internal val Heading = TextStyle(fontFamily = FontFamily.Serif, fontWeight = FontWeight.Bold, fontSize = 21.sp, lineHeight = 25.sp)
-internal val Hand = TextStyle(fontFamily = FontFamily.Serif, fontStyle = FontStyle.Italic, fontSize = 16.sp, lineHeight = 20.sp)
-internal val Typewriter = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 16.sp)
+// The web board's typefaces (web/src/components/places/ink.tsx). Only this scrapbook uses them.
+private val Fraunces = FontFamily(
+    Font(R.font.fraunces_regular, FontWeight.Normal), Font(R.font.fraunces_bold, FontWeight.Bold),
+)
+private val CourierPrime = FontFamily(
+    Font(R.font.courier_prime_regular, FontWeight.Normal), Font(R.font.courier_prime_bold, FontWeight.Bold),
+)
+private val Caveat = FontFamily(
+    Font(R.font.caveat_medium, FontWeight.Medium), Font(R.font.caveat_bold, FontWeight.Bold),
+)
+private val GochiHand = FontFamily(Font(R.font.gochi_hand_regular, FontWeight.Normal))
+
+internal val Heading = TextStyle(fontFamily = Fraunces, fontWeight = FontWeight.Bold, fontSize = 21.sp, lineHeight = 25.sp)
+// Caveat is drawn much smaller than Gochi Hand, so equal-looking handwriting needs different sizes.
+internal val Hand = TextStyle(fontFamily = Caveat, fontWeight = FontWeight.Medium, fontSize = 19.sp, lineHeight = 20.sp)
+private val AmritaHand = TextStyle(fontFamily = GochiHand, fontWeight = FontWeight.Normal, fontSize = 16.sp, lineHeight = 20.sp)
+internal val Typewriter = TextStyle(fontFamily = CourierPrime, fontSize = 12.sp, lineHeight = 16.sp)
 internal val Small = TextStyle(fontFamily = FontFamily.SansSerif, fontSize = 13.sp, lineHeight = 17.sp)
+
+/** Handwriting for one person: Caveat for Ayush, Gochi Hand for Amrita. */
+internal fun handStyleFor(person: String) = if (person == "amrita") AmritaHand else Hand
 
 @Composable
 internal fun PaperTheme(dark: Boolean, content: @Composable () -> Unit) {
@@ -176,9 +194,14 @@ internal fun PaperField(
     )
 }
 
+/** Turns an API or remote image path into a URL plus the headers it needs. */
+interface ImageSource {
+    fun image(path: String): Pair<String, Map<String, String>>?
+}
+
 @Composable
 internal fun Picture(
-    vm: PlacesViewModel,
+    vm: ImageSource,
     path: String,
     modifier: Modifier,
     description: String? = null,

@@ -22,6 +22,9 @@ Photos the two of us upload (`/pc/api/places/<id>/photos*`) live in `places_phot
 stripped of EXIF / XMP (after `DateTimeOriginal` is read into `taken_at`), and re-encoded as a <=1920 px WebP plus
 a 600 px WebP thumbnail, so nothing the client sent is ever served back verbatim. A place's cover photo (the first
 upload unless another is starred) wins over the scraped Instagram / Maps thumbnail.
+
+`LogbookStore` and `SharedLogbook` hold what this logbook has in common with its sibling `movies.py`: the private
+SQLite file, who is asking, per-person ratings, the board position and per-person comments.
 """
 
 from __future__ import annotations
@@ -79,6 +82,8 @@ MAX_NOTES = 4000
 MAX_ITEM_NAME = 120
 MAX_ITEM_NOTE = 500
 MAX_ITEMS_PER_PLACE = 200
+MAX_COMMENT = 1000
+MAX_COMMENTS = 500
 MAX_CAPTION = 300
 MAX_PHOTOS_PER_PLACE = 200
 MAX_PHOTOS_PER_UPLOAD = 10
@@ -163,6 +168,14 @@ CREATE TABLE IF NOT EXISTS place_photos (
 );
 CREATE INDEX IF NOT EXISTS idx_place_photos_place ON place_photos(place_id, position, id);
 CREATE INDEX IF NOT EXISTS idx_place_photos_item ON place_photos(item_id);
+CREATE TABLE IF NOT EXISTS place_comments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  place_id INTEGER NOT NULL REFERENCES places(id) ON DELETE CASCADE,
+  body TEXT NOT NULL,
+  added_by TEXT NOT NULL CHECK (added_by IN ('ayush','amrita')),
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_place_comments_place ON place_comments(place_id, id);
 """
 
 # Idempotent column additions for logbooks created before the column existed: (table, column, DDL).
@@ -184,17 +197,19 @@ ITEM_COLUMNS = ("name", "verdict", "note")
 PHOTO_COLUMNS = ("caption", "item_id", "position")
 
 
-class PlacesStore:
-    """Thread-safe SQLite store. Callers pass already-validated column values."""
+class LogbookStore:
+    """Private (0600) WAL SQLite file shared by both people, with comments on every entry.
 
-    def __init__(
-        self,
-        db_path: str | None = None,
-        clock: Callable[[], float] = time.time,
-        photos_dir: str | None = None,
-    ) -> None:
-        self.path = db_path or default_db_path()
-        self.photos_dir = photos_dir or default_photos_dir(self.path)
+    Thread-safe. Callers pass already-validated column values.
+    """
+
+    SCHEMA = ""
+    MIGRATIONS: tuple[tuple[str, str, str], ...] = ()
+    TABLE = ""    # the main table; its child tables are `<ENTRY>_comments` etc. with an `<ENTRY>_id` column
+    ENTRY = ""
+
+    def __init__(self, path: str, clock: Callable[[], float] = time.time) -> None:
+        self.path = path
         self._clock = clock
         parent = os.path.dirname(os.path.abspath(self.path))
         os.makedirs(parent, mode=0o700, exist_ok=True)
@@ -205,7 +220,7 @@ class PlacesStore:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
-        self._conn.executescript(SCHEMA)
+        self._conn.executescript(self.SCHEMA)
         self._migrate()
         self._conn.commit()
         try:
@@ -214,14 +229,10 @@ class PlacesStore:
             pass
 
     def _migrate(self) -> None:
-        for table, column, ddl in MIGRATIONS:
+        for table, column, ddl in self.MIGRATIONS:
             cols = {str(r["name"]) for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
             if column not in cols:
                 self._conn.execute(ddl)
-
-    @property
-    def thumbs_dir(self) -> str:
-        return os.path.join(os.path.dirname(os.path.abspath(self.path)), "places-thumbs")
 
     def _now(self) -> int:
         return int(self._clock())
@@ -240,33 +251,91 @@ class PlacesStore:
         with self._lock:
             self._conn.close()
 
+    def _children(self, conn: sqlite3.Connection, table: str, ids: list[int],
+                  order: str = "id") -> dict[int, list[dict[str, Any]]]:
+        """Rows of a child table grouped by parent id, in `order`."""
+        out: dict[int, list[dict[str, Any]]] = {i: [] for i in ids}
+        if not ids:
+            return out
+        key = f"{self.ENTRY}_id"
+        marks = ",".join("?" * len(ids))
+        for r in conn.execute(f"SELECT * FROM {table} WHERE {key} IN ({marks}) ORDER BY {key}, {order}", ids).fetchall():
+            out[int(r[key])].append(dict(r))
+        return out
+
+    def _exists(self, conn: sqlite3.Connection, entry_id: int) -> bool:
+        return conn.execute(f"SELECT 1 FROM {self.TABLE} WHERE id=?", (entry_id,)).fetchone() is not None
+
+    def _touch(self, conn: sqlite3.Connection, entry_id: int, now: int) -> None:
+        conn.execute(f"UPDATE {self.TABLE} SET updated_at=? WHERE id=?", (now, entry_id))
+
+    def _add_child(self, table: str, entry_id: int, fields: dict[str, Any], limit: int, noun: str) -> dict[str, Any] | None:
+        """Append one row to a child table; None when the parent entry is gone."""
+        now = self._now()
+        key = f"{self.ENTRY}_id"
+        with self.tx() as c:
+            if not self._exists(c, entry_id):
+                return None
+            if int(c.execute(f"SELECT COUNT(*) FROM {table} WHERE {key}=?", (entry_id,)).fetchone()[0]) >= limit:
+                raise PlacesError(409, f"At most {limit} {noun} can be saved here")
+            cur = c.execute(
+                f"INSERT INTO {table} ({key}, {', '.join(fields)}, created_at) VALUES (?, {'?, ' * len(fields)}?)",
+                [entry_id, *fields.values(), now],
+            )
+            self._touch(c, entry_id, now)
+            row = c.execute(f"SELECT * FROM {table} WHERE id=?", (int(cur.lastrowid),)).fetchone()
+        return dict(row)
+
+    def _delete_child(self, table: str, entry_id: int, child_id: int) -> bool:
+        with self.tx() as c:
+            cur = c.execute(f"DELETE FROM {table} WHERE id=? AND {self.ENTRY}_id=?", (child_id, entry_id))
+            if cur.rowcount:
+                self._touch(c, entry_id, self._now())
+            return bool(cur.rowcount)
+
+    # ------------------------------------------------------------ comments
+
+    def add_comment(self, entry_id: int, body: str, added_by: str) -> dict[str, Any] | None:
+        return self._add_child(f"{self.ENTRY}_comments", entry_id, {"body": body, "added_by": added_by},
+                               MAX_COMMENTS, "comments")
+
+    def get_comment(self, entry_id: int, comment_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT * FROM {self.ENTRY}_comments WHERE id=? AND {self.ENTRY}_id=?", (comment_id, entry_id)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def delete_comment(self, entry_id: int, comment_id: int) -> bool:
+        return self._delete_child(f"{self.ENTRY}_comments", entry_id, comment_id)
+
+
+class PlacesStore(LogbookStore):
+    SCHEMA = SCHEMA
+    MIGRATIONS = MIGRATIONS
+    TABLE = "places"
+    ENTRY = "place"
+
+    def __init__(
+        self,
+        db_path: str | None = None,
+        clock: Callable[[], float] = time.time,
+        photos_dir: str | None = None,
+    ) -> None:
+        super().__init__(db_path or default_db_path(), clock)
+        self.photos_dir = photos_dir or default_photos_dir(self.path)
+
+    @property
+    def thumbs_dir(self) -> str:
+        return os.path.join(os.path.dirname(os.path.abspath(self.path)), "places-thumbs")
+
     # ------------------------------------------------------------ places
 
     def _items_for(self, conn: sqlite3.Connection, ids: list[int]) -> dict[int, list[dict[str, Any]]]:
-        out: dict[int, list[dict[str, Any]]] = {i: [] for i in ids}
-        if not ids:
-            return out
-        marks = ",".join("?" * len(ids))
-        rows = conn.execute(
-            f"SELECT * FROM place_items WHERE place_id IN ({marks}) ORDER BY place_id, position, id",
-            ids,
-        ).fetchall()
-        for r in rows:
-            out.setdefault(int(r["place_id"]), []).append(dict(r))
-        return out
+        return self._children(conn, "place_items", ids, "position, id")
 
     def _photos_for(self, conn: sqlite3.Connection, ids: list[int]) -> dict[int, list[dict[str, Any]]]:
-        out: dict[int, list[dict[str, Any]]] = {i: [] for i in ids}
-        if not ids:
-            return out
-        marks = ",".join("?" * len(ids))
-        rows = conn.execute(
-            f"SELECT * FROM place_photos WHERE place_id IN ({marks}) ORDER BY place_id, position, id",
-            ids,
-        ).fetchall()
-        for r in rows:
-            out.setdefault(int(r["place_id"]), []).append(dict(r))
-        return out
+        return self._children(conn, "place_photos", ids, "position, id")
 
     def list_all(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -274,7 +343,9 @@ class PlacesStore:
             ids = [int(r["id"]) for r in rows]
             items = self._items_for(self._conn, ids)
             photos = self._photos_for(self._conn, ids)
+            comments = self._children(self._conn, "place_comments", ids)
         for r in rows:
+            r["comments"] = comments.get(int(r["id"]), [])
             r["items"] = items.get(int(r["id"]), [])
             r["photos"] = photos.get(int(r["id"]), [])
         return rows
@@ -287,6 +358,7 @@ class PlacesStore:
             out = dict(row)
             out["items"] = self._items_for(self._conn, [place_id]).get(place_id, [])
             out["photos"] = self._photos_for(self._conn, [place_id]).get(place_id, [])
+            out["comments"] = self._children(self._conn, "place_comments", [place_id])[place_id]
         return out
 
     def create(self, fields: dict[str, Any], items: list[dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -668,6 +740,17 @@ def present_item(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def present_comment(row: dict[str, Any]) -> dict[str, Any]:
+    who = str(row.get("added_by") or "ayush")
+    return {
+        "id": int(row["id"]),
+        "body": row["body"],
+        "added_by": who,
+        "added_by_name": PEOPLE.get(who, who.title()),
+        "created_at": int(row.get("created_at") or 0),
+    }
+
+
 def photo_urls(place_id: int, photo_id: int) -> tuple[str, str]:
     base = f"/pc/api/places/{int(place_id)}/photos/{int(photo_id)}"
     return base, base + "?thumb=1"
@@ -744,6 +827,7 @@ def present_place(row: dict[str, Any]) -> dict[str, Any]:
         "items": items,
         "photos": photos,
         "photo_count": len(photos),
+        "comments": [present_comment(c) for c in row.get("comments") or []],
         "cover_photo_id": cover["id"] if cover else None,
         # Our own cover photo always wins over the scraped Instagram / Maps thumbnail.
         "cover_url": cover["url"] if cover else remote_cover,
@@ -1435,6 +1519,8 @@ def _safe_thumb_name(name: str) -> bool:
 
 
 _PLACE_RE = re.compile(r"/api/places/(\d{1,19})")
+_COMMENTS_RE = re.compile(r"/api/places/(\d{1,19})/comments")
+_COMMENT_RE = re.compile(r"/api/places/(\d{1,19})/comments/(\d{1,19})")
 _RATE_RE = re.compile(r"/api/places/(\d{1,19})/rate")
 _ITEMS_RE = re.compile(r"/api/places/(\d{1,19})/items")
 _ITEM_RE = re.compile(r"/api/places/(\d{1,19})/items/(\d{1,19})")
@@ -1469,7 +1555,117 @@ def is_places_path(path: str) -> bool:
     return path == "/api/places" or path.startswith("/api/places/")
 
 
-class PlacesService:
+class SharedLogbook:
+    """Who is asking, and the rules both logbooks apply to ratings, board positions and comments."""
+
+    NOUN = ""             # key of one entry in responses, also used in messages
+    store: LogbookStore
+    _principal_fn: Callable[[], Any]
+
+    # ------------------------------------------------------------ identity
+
+    def _principal(self) -> Any:
+        try:
+            return self._principal_fn()
+        except Exception:
+            return None
+
+    def _actor(self) -> tuple[str, bool]:
+        """(person_id, is_admin) for the current request."""
+        p = self._principal()
+        if p is None:
+            return "ayush", True  # in-process / system callers
+        uid = str(getattr(p, "user_id", "") or "").strip().lower()
+        is_admin = bool(getattr(p, "is_admin", False))
+        if uid in PEOPLE:
+            return uid, is_admin
+        if is_admin:
+            return "ayush", True
+        raise PlacesError(403, "Forbidden: not part of the shared logbook")
+
+    def _person(self, raw: Any, actor: str, is_admin: bool, field: str) -> str:
+        if raw is None or raw == "":
+            return actor
+        who = str(raw).strip().lower()
+        if who not in PEOPLE:
+            raise PlacesError(400, f"{field} must be one of: {', '.join(PEOPLE)}")
+        if who != actor and not is_admin:
+            raise PlacesError(403, f"Forbidden: only an admin can set {field} for someone else")
+        return who
+
+    # ------------------------------------------------------------ shared fields
+
+    @staticmethod
+    def _board_fields(b: dict[str, Any]) -> dict[str, Any]:
+        """Canvas position: shared by both people, always sent as a pair (both numbers, or both null)."""
+        if "board_x" not in b and "board_y" not in b:
+            return {}
+        if "board_x" not in b or "board_y" not in b:
+            raise PlacesError(400, "board_x and board_y must be sent together")
+        bx, by = _clean_board(b.get("board_x"), "board_x"), _clean_board(b.get("board_y"), "board_y")
+        if (bx is None) != (by is None):
+            raise PlacesError(400, "board_x and board_y must both be numbers or both be null")
+        return {"board_x": bx, "board_y": by}
+
+    def _added_by_field(self, b: dict[str, Any], current: dict[str, Any] | None, actor: str, is_admin: bool) -> dict[str, Any]:
+        if "added_by" not in b and current is not None:
+            return {}
+        who = self._person(b.get("added_by"), actor, is_admin, "added_by")
+        if current is not None and who != current.get("added_by") and not is_admin:
+            raise PlacesError(403, f"Forbidden: only an admin can change who added a {self.NOUN}")
+        return {"added_by": who}
+
+    @staticmethod
+    def _rating_fields(b: dict[str, Any], current: dict[str, Any] | None, actor: str, is_admin: bool) -> dict[str, Any]:
+        """Own column freely, partner's column only for admins (unchanged values are ignored so a client
+        can PATCH back a whole object)."""
+        f: dict[str, Any] = {}
+        if "rating" in b:
+            f[f"rating_{actor}"] = _clean_rating(b.get("rating"), "rating")
+        for person in PEOPLE:
+            key = f"rating_{person}"
+            if key not in b:
+                continue
+            val = _clean_rating(b.get(key), key)
+            existing = None if current is None else current.get(key)
+            if person != actor and not is_admin:
+                if val == existing:
+                    continue
+                raise PlacesError(403, "Forbidden: you can only change your own rating")
+            f[key] = val
+        return f
+
+    # ------------------------------------------------------------ comments
+
+    def _present(self, row: dict[str, Any]) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def _entry(self, entry_id: int) -> dict[str, Any] | None:
+        row = self.store.get(entry_id)  # type: ignore[attr-defined]
+        return self._present(row) if row else None
+
+    def add_comment(self, entry_id: int, b: dict[str, Any]):
+        actor, _ = self._actor()
+        body = _clean_str(b.get("body"), "body", MAX_COMMENT, required=True, multiline=True)
+        row = self.store.add_comment(entry_id, str(body), actor)
+        if row is None:
+            raise PlacesError(404, f"{self.NOUN} not found")
+        return 201, {"ok": True, "comment": present_comment(row), self.NOUN: self._entry(entry_id)}
+
+    def delete_comment(self, entry_id: int, comment_id: int):
+        actor, is_admin = self._actor()
+        row = self.store.get_comment(entry_id, comment_id)
+        if row is None:
+            raise PlacesError(404, "comment not found")
+        if row["added_by"] != actor and not is_admin:
+            raise PlacesError(403, "Forbidden: you can only delete your own comments")
+        self.store.delete_comment(entry_id, comment_id)
+        return 200, {"ok": True, "deleted": comment_id, self.NOUN: self._entry(entry_id)}
+
+
+class PlacesService(SharedLogbook):
+    NOUN = "place"
+
     def __init__(
         self,
         store: PlacesStore | None = None,
@@ -1493,36 +1689,8 @@ class PlacesService:
                     self._store = PlacesStore(clock=self.clock)
         return self._store
 
-    # ------------------------------------------------------------ identity
-
-    def _principal(self) -> Any:
-        try:
-            return self._principal_fn()
-        except Exception:
-            return None
-
-    def _actor(self) -> tuple[str, bool]:
-        """(person_id, is_admin) for the current request."""
-        p = self._principal()
-        if p is None:
-            return "ayush", True  # in-process / system callers
-        uid = str(getattr(p, "user_id", "") or "").strip().lower()
-        is_admin = bool(getattr(p, "is_admin", False))
-        if uid in PEOPLE:
-            return uid, is_admin
-        if is_admin:
-            return "ayush", True
-        raise PlacesError(403, "Forbidden: not part of the shared places logbook")
-
-    def _person(self, raw: Any, actor: str, is_admin: bool, field: str) -> str:
-        if raw is None or raw == "":
-            return actor
-        who = str(raw).strip().lower()
-        if who not in PEOPLE:
-            raise PlacesError(400, f"{field} must be one of: {', '.join(PEOPLE)}")
-        if who != actor and not is_admin:
-            raise PlacesError(403, f"Forbidden: only an admin can set {field} for someone else")
-        return who
+    def _present(self, row: dict[str, Any]) -> dict[str, Any]:
+        return present_place(row)
 
     # ------------------------------------------------------------ routing
 
@@ -1578,6 +1746,16 @@ class PlacesService:
             if mt:
                 if m == "POST":
                     return self.add_item(_int_id(mt.group(1)), b)
+                return 405, {"error": "method not allowed"}
+            mt = _COMMENTS_RE.fullmatch(path)
+            if mt:
+                if m == "POST":
+                    return self.add_comment(_int_id(mt.group(1)), b)
+                return 405, {"error": "method not allowed"}
+            mt = _COMMENT_RE.fullmatch(path)
+            if mt:
+                if m == "DELETE":
+                    return self.delete_comment(_int_id(mt.group(1)), _int_id(mt.group(2)))
                 return 405, {"error": "method not allowed"}
             mt = _RATE_RE.fullmatch(path)
             if mt:
@@ -1727,34 +1905,9 @@ class PlacesService:
             f["lng"] = _clean_coord(b.get("lng"), "lng", 180)
         if "pinned" in b:
             f["pinned"] = 1 if _clean_bool(b.get("pinned"), "pinned") else 0
-        # Canvas position: shared by both people, always sent as a pair (both numbers, or both null).
-        if "board_x" in b or "board_y" in b:
-            if "board_x" not in b or "board_y" not in b:
-                raise PlacesError(400, "board_x and board_y must be sent together")
-            bx, by = _clean_board(b.get("board_x"), "board_x"), _clean_board(b.get("board_y"), "board_y")
-            if (bx is None) != (by is None):
-                raise PlacesError(400, "board_x and board_y must both be numbers or both be null")
-            f["board_x"], f["board_y"] = bx, by
-        if "added_by" in b or creating:
-            who = self._person(b.get("added_by"), actor, is_admin, "added_by")
-            if current is not None and who != current.get("added_by") and not is_admin:
-                raise PlacesError(403, "Forbidden: only an admin can change who added a place")
-            f["added_by"] = who
-        # Ratings: own column freely, partner's column only for admins (unchanged values are ignored
-        # so a client can PATCH back a whole place object).
-        if "rating" in b:
-            f[f"rating_{actor}"] = _clean_rating(b.get("rating"), "rating")
-        for person in PEOPLE:
-            key = f"rating_{person}"
-            if key not in b:
-                continue
-            val = _clean_rating(b.get(key), key)
-            existing = None if current is None else current.get(key)
-            if person != actor and not is_admin:
-                if val == existing:
-                    continue
-                raise PlacesError(403, "Forbidden: you can only change your own rating")
-            f[key] = val
+        f.update(self._board_fields(b))
+        f.update(self._added_by_field(b, current, actor, is_admin))
+        f.update(self._rating_fields(b, current, actor, is_admin))
         # Status <-> visited_at: becoming visited stamps today unless a date was given; a
         # want-to-go place never carries a visit date.
         final_status = f.get("status") or (current or {}).get("status") or "want_to_go"

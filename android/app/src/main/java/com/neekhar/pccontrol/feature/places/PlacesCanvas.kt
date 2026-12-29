@@ -159,14 +159,13 @@ private fun Modifier.boardGestures(
 }
 
 @Composable
-internal fun PlacesCanvas(
-    all: List<Place>,
-    visible: List<Place>,
-    filters: PlacesFilters,
-    vm: PlacesViewModel,
-    busy: Boolean,
-    pick: (Place) -> Unit,
+internal fun <T : BoardCard> BoardCanvas(
+    all: List<T>,
+    visible: List<T>,
+    filters: Any, // a new value refits the camera
+    move: (Long, PlacePatch) -> Unit,
     showGrid: () -> Unit,
+    card: @Composable (item: T, viewport: BoardViewport, lifted: Boolean) -> Unit,
 ) {
     val layout = remember(all) { boardLayout(all) }
     val rects = remember(visible, layout) { visible.associate { it.id to layout.getValue(it.id) } }
@@ -204,14 +203,14 @@ internal fun PlacesCanvas(
                 visible.filter { it.id == viewport.lifted || rects.getValue(it.id).overlaps(view, 100f) }
             }
         }
-        Box(Modifier.fillMaxSize().boardGestures(viewport, latestRects, vm::move)) {
+        Box(Modifier.fillMaxSize().boardGestures(viewport, latestRects, move)) {
             DottedPaper { viewport.camera }
-            onScreen.forEach { place ->
-                key(place.id) {
-                    val rect = rects.getValue(place.id)
-                    val lifted = viewport.lifted == place.id
+            onScreen.forEach { item ->
+                key(item.id) {
+                    val rect = rects.getValue(item.id)
+                    val lifted = viewport.lifted == item.id
                     val lift by animateFloatAsState(if (lifted && !reduced) 1.045f else 1f, tween(140), label = "Lift")
-                    Box(Modifier.zIndex(if (lifted) 2f else if (place.pinned) 1f else 0f)
+                    Box(Modifier.zIndex(if (lifted) 2f else if (item.pinned) 1f else 0f)
                         .wrapContentSize(Alignment.TopStart, unbounded = true)
                         .graphicsLayer {
                             val cam = viewport.camera
@@ -222,8 +221,7 @@ internal fun PlacesCanvas(
                             translationX = (cam.x + rect.x * cam.zoom + offset.x) * density
                             translationY = (cam.y + rect.y * cam.zoom + offset.y) * density
                         }.size(rect.width.dp, rect.height.dp)) {
-                        if (place.status == PlaceStatus.Wanted) Ticket(place, vm, busy, viewport, lifted)
-                        else Polaroid(place, vm, busy, viewport, lifted) { pick(place) }
+                        card(item, viewport, lifted)
                     }
                 }
             }
@@ -259,13 +257,16 @@ private fun ZoomReset(viewport: BoardViewport, reset: () -> Unit) {
 @Composable
 internal fun ViewPill(canvas: Boolean, modifier: Modifier, toggle: () -> Unit) {
     Row(modifier.shadow(5.dp, CircleShape).background(CardPaper).padding(3.dp)) {
-        for (label in listOf("Canvas", "Grid")) {
-            val active = (label == "Canvas") == canvas
-            Box(Modifier.clip(CircleShape).background(if (active) Ink else CardPaper)
-                .semantics { selected = active }.clickable(role = Role.Tab) { if (!active) toggle() }
-                .height(36.dp).padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
-                Text(label, style = Small, fontWeight = FontWeight.Bold, color = if (active) Paper else Sepia)
-            }
-        }
+        for (label in listOf("Canvas", "Grid")) Segment(label, (label == "Canvas") == canvas, onClick = toggle)
+    }
+}
+
+/** One side of a paper pill switch. */
+@Composable
+internal fun Segment(label: String, active: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    Box(modifier.clip(CircleShape).background(if (active) Ink else CardPaper)
+        .semantics { selected = active }.clickable(role = Role.Tab) { if (!active) onClick() }
+        .height(36.dp).padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
+        Text(label, style = Small, fontWeight = FontWeight.Bold, color = if (active) Paper else Sepia)
     }
 }

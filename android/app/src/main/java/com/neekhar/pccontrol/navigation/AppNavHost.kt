@@ -161,6 +161,8 @@ import com.neekhar.pccontrol.feature.expenses.ExpensesScreen
 import com.neekhar.pccontrol.feature.home.HomeScreen
 import com.neekhar.pccontrol.feature.jobs.JobsScreen
 import com.neekhar.pccontrol.feature.jobs.JobsViewModel
+import com.neekhar.pccontrol.feature.places.MoviesRepository
+import com.neekhar.pccontrol.feature.places.MoviesViewModel
 import com.neekhar.pccontrol.feature.places.PlacesRepository
 import com.neekhar.pccontrol.feature.places.PlacesScreen
 import com.neekhar.pccontrol.feature.places.PlacesViewModel
@@ -394,6 +396,12 @@ fun PcAppShell(
             PlacesViewModel(PlacesRepository(container.apiClient), authSession.userId.equals("amrita", ignoreCase = true))
         },
     )
+    val moviesViewModel = rememberLazyViewModel<MoviesViewModel>(
+        key = "pc_movies_${authSession.userId}",
+        factory = simpleViewModelFactory {
+            MoviesViewModel(MoviesRepository(container.apiClient), authSession.userId.equals("amrita", ignoreCase = true))
+        },
+    )
     var pendingInviteInput by remember { mutableStateOf<String?>(null) }
     var showAuthOverlay by remember { mutableStateOf(false) }
     var showPreAuthConnection by remember { mutableStateOf(false) }
@@ -458,6 +466,7 @@ fun PcAppShell(
         spaceViewModel,
         jobsViewModel,
         placesViewModel,
+        moviesViewModel,
         onOpenExternalUrl,
         authSession,
     ) {
@@ -628,7 +637,7 @@ fun PcAppShell(
                 )
             },
             places = { nav ->
-                PlacesScreen(placesViewModel.value, onBack = { nav.popBackStack() })
+                PlacesScreen(placesViewModel.value, moviesViewModel.value, onBack = { nav.popBackStack() })
             },
             expenses = { nav ->
                 ExpensesScreen(

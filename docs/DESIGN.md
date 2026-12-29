@@ -14,7 +14,7 @@ Light: bg `#F4F4F4`, surface `#FFFFFF`, surfaceRaised `#EBEBEB`, hairline `#E2E2
 Radius: 16 for cards/lists, 12 small, 999 pills. Spacing 4-pt grid; screen side padding 18.
 
 ## Type
-- System font only (Roboto on Android, no custom fonts). Weights: 400 body, 500 labels/values, 600 titles. Never 700/800.
+- System font only (Roboto on Android, no custom fonts). The one exception is the Places | Movies scrapbook, a paper world with its own type (`feature/places/Paper.kt`): Fraunces headings, Courier Prime stamps, Caveat for Ayush's handwriting and Gochi Hand for Amrita's. Never use those outside `PaperTheme`. Weights: 400 body, 500 labels/values, 600 titles. Never 700/800.
 - Screen title 30 / 600 / letterSpacing -0.5, left-aligned, under a 12.5 / textDim status line with a 7px dot (e.g. "● hp-pavilion · up 10 days", "● Live · every 2 s", "● Checked 6 s ago").
 - Section label: 12.5 / 500 / textDim, sentence case, sits OUTSIDE the card.
 - Every number uses `fontVariant: ['tabular-nums']`; units are smaller (≈60%) and textDim, e.g. "13" + "%".

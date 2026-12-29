@@ -1147,9 +1147,11 @@ def is_member_allowed_request(method: str, stripped_path: str) -> bool:
     if (p == "/api/jobs" or p.startswith("/api/jobs/")) and m in ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"):
         return True
 
-    # 2b. Shared Places Logbook (both people read and write; per-person rating / attribution
+    # 2b. Shared Places and Movies logbooks (both people read and write; per-person rating / attribution
     #     rules are enforced in places.py)
     if (p == "/api/places" or p.startswith("/api/places/")) and m in ("GET", "HEAD", "POST", "PATCH", "DELETE"):
+        return True
+    if (p == "/api/movies" or p.startswith("/api/movies/")) and m in ("GET", "HEAD", "POST", "PATCH", "DELETE"):
         return True
 
     # 3. Watch, Seerr, Jellyfin

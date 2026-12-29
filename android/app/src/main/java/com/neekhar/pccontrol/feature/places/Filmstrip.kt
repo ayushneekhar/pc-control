@@ -63,7 +63,7 @@ internal fun Filmstrip(place: Place, vm: PlacesViewModel, busy: Boolean, pick: (
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Text("${index + 1}/${photos.size}", style = Typewriter)
             Text(photo.uploadedByName, Modifier.background(inkFor(photo.uploadedBy).copy(alpha = .12f)).padding(4.dp),
-                color = inkFor(photo.uploadedBy), style = Hand)
+                color = inkFor(photo.uploadedBy), style = handStyleFor(photo.uploadedBy))
             Spacer(Modifier.weight(1f))
             PaperButton("Add photos", pick, fill = Ink, color = Paper, enabled = !busy)
         }
@@ -120,7 +120,7 @@ internal fun Lightbox(photos: List<PlacePhoto>, index: Int, vm: PlacesViewModel,
                 }
                 Spacer(Modifier.weight(1f))
                 Text(listOfNotNull(photo.uploadedByName, photo.itemName, photo.caption).joinToString(" · "),
-                    Modifier.background(Color.Black.copy(alpha = .65f)).padding(8.dp), color = Color.White, style = Hand)
+                    Modifier.background(Color.Black.copy(alpha = .65f)).padding(8.dp), color = Color.White, style = handStyleFor(photo.uploadedBy))
             }
         }
     }

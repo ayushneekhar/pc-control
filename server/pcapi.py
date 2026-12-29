@@ -112,6 +112,7 @@ import jobs as jobs_mod  # noqa: E402
 import link_preview as link_preview_mod  # noqa: E402
 import mcp_servers as mcp_servers_mod  # noqa: E402
 import places as places_mod  # noqa: E402
+import movies as movies_mod  # noqa: E402
 import media_lifecycle as media_lifecycle_mod  # noqa: E402
 import presence as presence_mod  # noqa: E402
 import projector as projector_mod  # noqa: E402
@@ -141,6 +142,7 @@ AUTH_USERS = None
 SMS = None
 EXPENSES = None
 PLACES = None
+MOVIES = None
 EVENT_BUS = event_bus_mod.TopicEventBus()
 DOWNLOADS_PUBLISHER = None
 SYNCPLAY_PUBLISHER = None
@@ -189,6 +191,13 @@ def _places_service():
     if PLACES is None:
         PLACES = places_mod.PlacesService()
     return PLACES
+
+
+def _movies_service():
+    global MOVIES
+    if MOVIES is None:
+        MOVIES = movies_mod.MoviesService(seerr_fn=lambda: SEERR)
+    return MOVIES
 
 
 def _sms_store():
@@ -10629,7 +10638,16 @@ class SeerrClient:
             for entry in ranked
         ]
 
-    def search(self, query):
+    def media_statuses(self, timeout=5):
+        """`{(media_type, tmdb_id): status}` for everything Seerr tracks, in one local call."""
+        data = self._req("GET", "/media?take=5000&skip=0&filter=all", timeout=timeout)
+        return {
+            (m["mediaType"], m["tmdbId"]): self._media_status(m)
+            for m in data["results"]
+            if m.get("mediaType") in ("movie", "tv") and isinstance(m.get("tmdbId"), int)
+        }
+
+    def search(self, query, with_collections=True):
         q = str(query or "").strip()
         if not q:
             return 200, {"results": []}
@@ -10646,7 +10664,7 @@ class SeerrClient:
                 out.append(item)
             if len(out) >= 20:
                 break
-        discovered = self._discover_collections(q, out)
+        discovered = self._discover_collections(q, out) if with_collections else []
         if discovered:
             out = discovered + out
         return 200, {"results": out}
@@ -12992,6 +13010,16 @@ class H(BaseHTTPRequestHandler):
             places_res = _places_service().route(method, path, None, qs)
             if places_res is not None:
                 return self.send_json(*places_res)
+            if path == movies_mod.POSTER_PATH:
+                code, res = _movies_service().poster_file(qs)
+                if code != 200:
+                    return self.send_json(code, res)
+                # TMDB never reuses a file name, so a poster can be kept for good.
+                return self.send_bytes(res[0], res[1], extra=[("X-Content-Type-Options", "nosniff")],
+                                       cache_control="private, max-age=31536000, immutable")
+            movies_res = _movies_service().route(method, path, None, qs)
+            if movies_res is not None:
+                return self.send_json(*movies_res)
             pdf_job_id = jobs_mod.JobsService.match_pdf_path(path)
             if pdf_job_id is not None:
                 return self.send_job_pdf(pdf_job_id, (qs.get("resume_id") or [None])[0], qs)
@@ -13235,6 +13263,9 @@ class H(BaseHTTPRequestHandler):
             places_res = _places_service().route("POST", path, b, qs)
             if places_res is not None:
                 return self.send_json(*places_res)
+            movies_res = _movies_service().route("POST", path, b, qs)
+            if movies_res is not None:
+                return self.send_json(*movies_res)
             r4 = route_round4_post(path, b, qs)
             if r4 is not None:
                 return self.send_json(*r4)
@@ -13250,6 +13281,9 @@ class H(BaseHTTPRequestHandler):
             places_res = _places_service().route(method, path, b, qs)
             if places_res is not None:
                 return self.send_json(*places_res)
+            movies_res = _movies_service().route(method, path, b, qs)
+            if movies_res is not None:
+                return self.send_json(*movies_res)
             if method == "PATCH":
                 m = re.fullmatch(r"/api/schedules/([A-Za-z0-9_-]{1,64})", path)
                 if m:
@@ -13262,6 +13296,9 @@ class H(BaseHTTPRequestHandler):
             places_res = _places_service().route("DELETE", path, None, qs)
             if places_res is not None:
                 return self.send_json(*places_res)
+            movies_res = _movies_service().route("DELETE", path, None, qs)
+            if movies_res is not None:
+                return self.send_json(*movies_res)
             if path == "/api/chat/watch-thread":
                 try:
                     b = self.body(64 * 1024)

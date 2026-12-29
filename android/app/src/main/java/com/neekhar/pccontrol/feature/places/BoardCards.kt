@@ -34,7 +34,7 @@ import androidx.compose.ui.unit.sp
 import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 
 @Composable
-private fun Print(
+internal fun Print(
     seed: Long,
     onClick: () -> Unit,
     shape: Shape = RoundedCornerShape(6.dp),
@@ -60,7 +60,7 @@ internal fun Perforation() {
 }
 
 // Trace inward semicircles on both edges. The same outline clips paper, content, ripple and shadow.
-private fun ticketShape(y: Float, r: Float) = GenericShape { size, _ ->
+internal fun ticketShape(y: Float, r: Float) = GenericShape { size, _ ->
     val w = size.width
     val h = size.height
     moveTo(r, 0f)
@@ -94,7 +94,7 @@ internal fun Ticket(place: Place, vm: PlacesViewModel, busy: Boolean, viewport: 
                     Text(place.area ?: place.city, style = Small, color = Sepia, maxLines = lines, overflow = TextOverflow.Ellipsis)
                     place.notes?.let { Text(it, style = Hand, color = Sepia, maxLines = if (canvas) 1 else 3,
                         overflow = TextOverflow.Ellipsis) }
-                    Text("saved by ${place.addedByName}", style = Hand, color = ink, fontSize = 14.sp, maxLines = lines)
+                    Text("saved by ${place.addedByName}", style = handStyleFor(place.addedBy), color = ink, maxLines = lines)
                 }
                 if (canvas) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -136,9 +136,12 @@ internal fun PlaceLinks(place: Place) {
 }
 
 @Composable
-internal fun Pin(place: Place, vm: PlacesViewModel, busy: Boolean) {
-    PaperButton(if (place.pinned) "Unpin" else "Pin", { vm.pin(place) },
-        fill = if (place.pinned) Mustard else Kraft, color = if (place.pinned) Espresso else Ink, enabled = !busy)
+internal fun Pin(place: Place, vm: PlacesViewModel, busy: Boolean) = PinButton(place.pinned, busy) { vm.pin(place) }
+
+@Composable
+internal fun PinButton(pinned: Boolean, busy: Boolean, toggle: () -> Unit) {
+    PaperButton(if (pinned) "Unpin" else "Pin", toggle,
+        fill = if (pinned) Mustard else Kraft, color = if (pinned) Espresso else Ink, enabled = !busy)
 }
 
 @Composable
@@ -202,7 +205,7 @@ internal fun Ratings(place: Place, vm: PlacesViewModel, busy: Boolean) {
         if (average == null) {
             val waiting = if (place.rating(!vm.amrita) == null) partner else me
             Text("waiting on $waiting", Modifier.background(Mustard.copy(alpha = .23f)).padding(5.dp),
-                style = Hand, fontSize = 14.sp, color = Sepia)
+                style = Hand, color = Sepia)
         } else {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Box(Modifier.size(44.dp).shadow(2.dp, CircleShape).background(Mustard)
@@ -230,9 +233,9 @@ internal fun DishCard(dish: OrderAgainItem, vm: PlacesViewModel, pick: Boolean) 
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Text("♥ LOVED · ${dish.categoryLabel.uppercase()}", style = Typewriter, color = Tomato)
             Text(dish.name, style = Heading)
-            dish.note?.let { Text("“$it”", style = Hand, color = Sepia) }
+            dish.note?.let { Text("“$it”", style = handStyleFor(dish.item.addedBy), color = Sepia) }
             Text("${dish.placeName} · ${dish.area ?: dish.city}", style = Small, fontWeight = FontWeight.Bold)
-            Text("loved by ${dish.lovedByName}", style = Hand, color = inkFor(dish.lovedBy))
+            Text("loved by ${dish.lovedByName}", style = handStyleFor(dish.lovedBy), color = inkFor(dish.lovedBy))
             stampDate(dish.visitedAt)?.let { Text(it, style = Typewriter, color = Sepia) }
             PaperButton("Maps", { context.openLink(dish.mapsLink()) })
         }

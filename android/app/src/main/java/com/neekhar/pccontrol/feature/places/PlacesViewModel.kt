@@ -85,7 +85,7 @@ data class PlacesState(
 class PlacesViewModel(
     private val repository: PlacesRepository,
     val amrita: Boolean,
-) : ViewModel() {
+) : ViewModel(), ImageSource {
     private val mutable = MutableStateFlow(PlacesState())
     val uiState = mutable.asStateFlow()
     private var state: PlacesState
@@ -99,7 +99,7 @@ class PlacesViewModel(
     private val progress = MutableStateFlow<String?>(null)
     val uploadProgress = progress.asStateFlow()
 
-    fun image(path: String) = repository.image(path)
+    override fun image(path: String) = repository.image(path)
 
     fun switchTab(tab: BoardTab) {
         state = state.copy(
@@ -280,6 +280,15 @@ class PlacesViewModel(
     fun addItem(place: Place, name: String, done: () -> Unit) {
         if (name.isBlank()) return
         write(call = { repository.addItem(place.id, PlaceItemRequest(name.trim())) }, success = { done() })
+    }
+
+    fun comment(place: Place, body: String, done: () -> Unit) {
+        if (body.isBlank()) return
+        write(call = { repository.addComment(place.id, body.trim()) }, success = { done() })
+    }
+
+    fun deleteComment(place: Place, comment: Comment) {
+        write(call = { repository.deleteComment(place.id, comment.id) })
     }
 
     fun pin(place: Place) {

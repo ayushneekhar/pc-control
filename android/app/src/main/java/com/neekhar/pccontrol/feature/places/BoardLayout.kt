@@ -20,14 +20,23 @@ internal data class BoardRect(val x: Float, val y: Float, val width: Float, val 
             y < other.y + other.height + gap && other.y < y + height + gap
 }
 
-private enum class Lattice(val width: Int, val height: Int, val stepX: Int, val stepY: Int, val side: Int) {
+/** Card sizes and the grid each kind spirals out on: tickets to the left of the origin, prints to the right. */
+enum class Lattice(val width: Int, val height: Int, val stepX: Int, val stepY: Int, val side: Int) {
     Ticket(340, 180, 384, 236, -1),
-    Polaroid(256, 410, 316, 462, 1);
+    Polaroid(256, 410, 316, 462, 1),
+    Poster(216, 436, 276, 488, 1);
 
-    fun rect(x: Float, y: Float) = BoardRect(x, y, width.toFloat(), height.toFloat())
+    internal fun rect(x: Float, y: Float) = BoardRect(x, y, width.toFloat(), height.toFloat())
 }
 
-private val Place.lattice get() = if (status == PlaceStatus.Wanted) Lattice.Ticket else Lattice.Polaroid
+/** Anything that can be pinned to the canvas. */
+interface BoardCard {
+    val id: Long
+    val pinned: Boolean
+    val boardX: Float?
+    val boardY: Float?
+    val lattice: Lattice
+}
 
 // Match Math.imul and unsigned right shifts in seededUnit, including Int overflow.
 private fun jitter(id: Long, salt: Int, radius: Int): Double {
@@ -38,9 +47,9 @@ private fun jitter(id: Long, salt: Int, radius: Int): Double {
 }
 
 private data class Slot(val x: Int, val y: Int, val distance: Int, val angle: Double) {
-    fun forPlace(place: Place) = place.lattice.rect(
-        (x - place.lattice.width / 2 + jitter(place.id, 11, 10)).roundToInt().toFloat(),
-        (y - place.lattice.height / 2 + jitter(place.id, 13, 8)).roundToInt().toFloat(),
+    fun forCard(card: BoardCard) = card.lattice.rect(
+        (x - card.lattice.width / 2 + jitter(card.id, 11, 10)).roundToInt().toFloat(),
+        (y - card.lattice.height / 2 + jitter(card.id, 13, 8)).roundToInt().toFloat(),
     )
 }
 
@@ -64,33 +73,33 @@ private fun Lattice.spiral(count: Int): List<Slot> {
     }
 }
 
-internal fun boardLayout(places: List<Place>): Map<Long, BoardRect> {
+internal fun boardLayout(cards: List<BoardCard>): Map<Long, BoardRect> {
     val layout = mutableMapOf<Long, BoardRect>()
-    val sorted = places.sortedBy { it.id }
-    for (place in sorted) {
-        if (place.boardX != null && place.boardY != null) {
-            layout[place.id] = place.lattice.rect(place.boardX, place.boardY)
-        }
+    val sorted = cards.sortedBy { it.id }
+    for (card in sorted) {
+        val x = card.boardX
+        val y = card.boardY
+        if (x != null && y != null) layout[card.id] = card.lattice.rect(x, y)
     }
     val saved = layout.values.toList()
     for (kind in Lattice.entries) {
         val group = sorted.filter { it.lattice == kind }
         var slots = kind.spiral(group.size)
-        val bumped = mutableListOf<Place>()
+        val bumped = mutableListOf<BoardCard>()
         // Even saved cards reserve their rank. Only displaced cards move to the outer rings.
-        group.forEachIndexed { index, place ->
-            if (place.id !in layout) {
-                val rect = slots[index].forPlace(place)
-                if (saved.any { it.overlaps(rect, 16f) }) bumped += place else layout[place.id] = rect
+        group.forEachIndexed { index, card ->
+            if (card.id !in layout) {
+                val rect = slots[index].forCard(card)
+                if (saved.any { it.overlaps(rect, 16f) }) bumped += card else layout[card.id] = rect
             }
         }
         var next = group.size
-        for (place in bumped) {
+        for (card in bumped) {
             while (true) {
                 if (next >= slots.size) slots = kind.spiral(maxOf(8, slots.size * 2))
-                val rect = slots[next++].forPlace(place)
+                val rect = slots[next++].forCard(card)
                 if (layout.values.none { it.overlaps(rect, 16f) }) {
-                    layout[place.id] = rect
+                    layout[card.id] = rect
                     break
                 }
             }

@@ -221,16 +221,18 @@ private fun PlaceGrid(
         verticalItemSpacing = 16.dp,
     ) {
         if (state.orderAgain) {
-            item(key = "shuffle", span = full) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("What should we eat?", Modifier.weight(1f), style = Heading)
-                        PaperButton("Shuffle", vm::shuffle, fill = Tomato, color = CardPaper, enabled = menu.size > 1)
-                    }
-                    if (state.shuffleOrder.isNotEmpty() && menu.isNotEmpty()) {
-                        val pickDish = menu.first()
-                        Text("How about the ${pickDish.name} at ${pickDish.placeName}?",
-                            style = handStyleFor(pickDish.lovedBy), color = inkFor(pickDish.lovedBy))
+            if (menu.isNotEmpty()) {
+                item(key = "shuffle", span = full) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("What should we eat?", Modifier.weight(1f), style = Heading)
+                            PaperButton("Shuffle", vm::shuffle, fill = Tomato, color = CardPaper, enabled = menu.size > 1)
+                        }
+                        if (state.shuffleOrder.isNotEmpty()) {
+                            val pickDish = menu.first()
+                            Text("How about the ${pickDish.name} at ${pickDish.placeName}?",
+                                style = handStyleFor(pickDish.lovedBy), color = inkFor(pickDish.lovedBy))
+                        }
                     }
                 }
             }

@@ -682,6 +682,15 @@ def test_active_run_with_pending_bg_tasks_reports_busy_kind_running(tmp_path):
         assert res["busy_reason"] == "Agent is working…"
         # Background agents stay visible while the main agent is also running its own turn.
         assert len(res["background_tasks"]) >= 1
+
+        # Once that run's reply is delivered, only the background work is left.
+        mgr.delivery_store.has_run = lambda t, r: (t, r) == (tid, "run-parent-9")
+        _, res = mgr.handle_get_messages({})
+        assert res["running"] is True
+        assert res["busy_kind"] == "waiting_for_children"
+        assert "Agent is working" not in res["busy_reason"]
+        assert res["progress"] is None
+        assert [t["task_id"] for t in res["background_tasks"]] == ["bg-1"]
     finally:
         mgr.stop()
 

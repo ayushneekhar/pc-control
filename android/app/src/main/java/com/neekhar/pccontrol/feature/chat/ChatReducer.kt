@@ -71,6 +71,9 @@ data class ChatUiState(
     val activeSearchMessageId: String?
         get() = searchHits.getOrNull(activeSearchHitIndex)?.messageId
 
+    val activityPhase: ChatActivityPhase
+        get() = ChatLogic.activityPhase(running = running, sending = sending, busyKind = busyKind)
+
     val listItems: List<ChatMessage> by lazy(LazyThreadSafetyMode.NONE) {
         val rawItems = ChatLogic.buildChatListItems(
             messages = messages,
@@ -79,6 +82,7 @@ data class ChatUiState(
             engine = engine,
             activeProgress = activeProgress,
             queuedIds = queuedIds,
+            waitingOnBackground = activityPhase == ChatActivityPhase.BACKGROUND,
         )
         // Suppress queued user messages from the timeline while they are already shown in
         // QueuedRunsBar above the composer so follow-ups never appear twice on screen.
@@ -900,6 +904,7 @@ object ChatReducer {
                         } else {
                             state.busyKind
                         },
+                        busyReason = if (state.busyKind == ChatBusyKinds.WAITING_FOR_CHILDREN) null else state.busyReason,
                         messages = nextMessages,
                         lastSseEventId = nextEvId,
                     )
@@ -907,20 +912,30 @@ object ChatReducer {
             }
         }
 
-        is ChatSseEvent.Progress -> state.copy(
-            running = event.running,
-            busyKind = if (event.running) state.busyKind else null,
-            busyReason = if (event.running) state.busyReason else null,
-            busySince = if (event.running) state.busySince else null,
-            backgroundTasks = if (event.running) state.backgroundTasks else emptyList(),
-            activeProgress = if (event.running) {
-                ChatLogic.mergeProgress(state.activeProgress, event.progress)
-            } else {
-                null
-            },
-            queuedIds = if (event.running) state.queuedIds else emptySet(),
-            lastSseEventId = advanceEventId(state.lastSseEventId, event.eventId),
-        )
+        is ChatSseEvent.Progress -> {
+            // A new step means the agent is working again, not waiting on background work.
+            val lastStep = event.progress?.steps?.lastOrNull()
+            val resumed = state.busyKind == ChatBusyKinds.WAITING_FOR_CHILDREN &&
+                lastStep != null && lastStep != state.activeProgress?.steps?.lastOrNull()
+            state.copy(
+                running = event.running,
+                busyKind = when {
+                    !event.running -> null
+                    resumed -> ChatBusyKinds.RUNNING
+                    else -> state.busyKind
+                },
+                busyReason = if (event.running && !resumed) state.busyReason else null,
+                busySince = if (event.running) state.busySince else null,
+                backgroundTasks = if (event.running) state.backgroundTasks else emptyList(),
+                activeProgress = if (event.running) {
+                    ChatLogic.mergeProgress(state.activeProgress, event.progress)
+                } else {
+                    null
+                },
+                queuedIds = if (event.running) state.queuedIds else emptySet(),
+                lastSseEventId = advanceEventId(state.lastSseEventId, event.eventId),
+            )
+        }
 
         is ChatSseEvent.MessageDeleted -> {
             val updated = onMessageDeleted(

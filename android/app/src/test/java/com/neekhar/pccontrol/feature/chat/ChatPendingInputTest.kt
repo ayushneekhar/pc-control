@@ -231,6 +231,76 @@ class ChatPendingInputTest {
         assertEquals(ChatStatuses.DONE, next.messages.single().status)
     }
 
+    private val timerTask = ChatBackgroundTask(taskId = "t1", kind = "timer")
+
+    private val oneStep = ChatProgress(
+        engine = ChatEngines.GEMINI,
+        started = 1.0,
+        steps = listOf(ChatProgressStep(t = 1.0, text = "Run schedule")),
+    )
+
+    private fun assistant(id: String, status: String) =
+        ChatMessage(id = id, role = ChatRoles.ASSISTANT, text = "Timer set.", createdAt = 1.0, status = status)
+
+    @Test
+    fun activityPhaseIsReplyingOrBackgroundNeverBoth() {
+        val waiting = ChatBusyKinds.WAITING_FOR_CHILDREN
+        assertEquals(ChatActivityPhase.IDLE, ChatLogic.activityPhase(running = false, sending = false, busyKind = null))
+        assertEquals(ChatActivityPhase.REPLYING, ChatLogic.activityPhase(true, false, ChatBusyKinds.RUNNING))
+        assertEquals(ChatActivityPhase.REPLYING, ChatLogic.activityPhase(true, false, null))
+        assertEquals(ChatActivityPhase.BACKGROUND, ChatLogic.activityPhase(true, false, waiting))
+        // Sending a message starts a reply even while background work is still running.
+        assertEquals(ChatActivityPhase.REPLYING, ChatLogic.activityPhase(true, true, waiting))
+    }
+
+    @Test
+    fun backgroundPhaseShowsFinishedReplyAndOneCardWithoutWorkLog() {
+        val state = ChatUiState(
+            messages = listOf(assistant("a1", ChatStatuses.STREAMING)),
+            running = true,
+            busyKind = ChatBusyKinds.WAITING_FOR_CHILDREN,
+            backgroundTasks = listOf(timerTask),
+            activeProgress = oneStep,
+        )
+        val items = state.listItems
+        assertEquals(listOf(ChatStatuses.DONE, ChatStatuses.PENDING), items.map { it.status })
+        assertNull(items.last().progress)
+
+        // Replying again brings the live text back and drops the card.
+        val replying = state.copy(busyKind = ChatBusyKinds.RUNNING)
+        assertEquals(listOf(ChatStatuses.STREAMING), replying.listItems.map { it.status })
+    }
+
+    @Test
+    fun replyingLabelNeverUsesGenericServerTextOrWaitLabel() {
+        val running = ChatBusyKinds.RUNNING
+        assertEquals("Thinking…", ChatLogic.replyingLabel(null, running, "Agent is working…"))
+        assertEquals("Thinking…", ChatLogic.replyingLabel(null, running, "Waiting on scheduled timer…"))
+        assertEquals("Run schedule", ChatLogic.replyingLabel(oneStep, running, "Agent is working…"))
+        assertEquals(
+            "Waiting for input…",
+            ChatLogic.replyingLabel(null, ChatBusyKinds.WAITING_FOR_INPUT, "Waiting for input…"),
+        )
+    }
+
+    @Test
+    fun newStepLeavesBackgroundPhaseButRepeatedStepDoesNot() {
+        val waiting = ChatUiState(
+            running = true,
+            busyKind = ChatBusyKinds.WAITING_FOR_CHILDREN,
+            busyReason = "Waiting on scheduled timer…",
+            backgroundTasks = listOf(timerTask),
+            activeProgress = oneStep,
+        )
+        fun after(progress: ChatProgress) =
+            ChatReducer.onSseEvent(waiting, ChatSseEvent.Progress(running = true, progress = progress, ts = 2L), emptySet(), true)
+
+        assertEquals(ChatActivityPhase.BACKGROUND, after(oneStep).activityPhase)
+        val resumed = after(oneStep.copy(steps = oneStep.steps + ChatProgressStep(t = 2.0, text = "Run pytest")))
+        assertEquals(ChatActivityPhase.REPLYING, resumed.activityPhase)
+        assertNull(resumed.busyReason)
+    }
+
     @Test
     fun backgroundTaskSubtitlePrefersLiveStepAndFlagsNeedsInput() {
         assertEquals("$ ls", ChatLogic.backgroundTaskSubtitle(ChatBackgroundTask(latestStep = "$ ls\nmore")))

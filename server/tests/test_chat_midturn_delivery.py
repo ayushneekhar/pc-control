@@ -1076,8 +1076,17 @@ def test_external_reply_held_open_by_timer_is_delivered_and_revised(tmp_path, mo
         time.sleep(0.08)
         assert [m["text"] for m in tail()] == ["Checking later."]
         snap = mgr.snapshot_state()
-        assert snap["streaming"] is None
+        assert snap["streaming"] is None and snap["progress"] is None
         assert snap["busy_reason"] == "Waiting on scheduled timer…"
+        # T3 still reports the run as active, but a fresh probe must not claim the agent is working.
+        probed = mgr._probe_t3_thread_busy("gemini", force=True)
+        assert (probed["busy_kind"], probed["reason"]) == ("waiting_for_children", "Waiting on scheduled timer…")
+        assert [t["kind"] for t in probed["background_tasks"]] == ["timer"]
+        # Resuming work leaves the wait at once, even while the busy cache is still fresh.
+        mgr._t3_busy_cache_ttl = 60.0
+        mgr._set_held_background("gemini", [])
+        assert mgr.snapshot_state()["busy_kind"] == "running"
+        mgr._t3_busy_cache_ttl = 0.0
         reply.update(status="completed", text="Checking later. Bye.")
         assert [m["text"] for m in tail()] == ["Checking later. Bye."]
     finally:

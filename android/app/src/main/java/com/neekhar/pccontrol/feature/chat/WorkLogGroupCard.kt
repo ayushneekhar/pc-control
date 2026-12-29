@@ -146,6 +146,7 @@ private data class ActiveStepLabelState(
 fun LiveStreamingActivityCard(
     progress: ChatProgress?,
     modifier: Modifier = Modifier,
+    busyKind: String? = null,
     busyReason: String? = null,
     busySince: Double? = null,
     backgroundTasks: List<ChatBackgroundTask> = emptyList(),
@@ -159,11 +160,7 @@ fun LiveStreamingActivityCard(
     var expanded by remember { mutableStateOf(false) }
     val steps = progress?.steps.orEmpty()
     val latestStep = steps.lastOrNull()
-    val currentStep = when {
-        steps.isEmpty() && backgroundTasks.isNotEmpty() -> ChatLogic.backgroundWaitLabel(backgroundTasks)
-        steps.isEmpty() && !busyReason.isNullOrBlank() -> busyReason
-        else -> ChatLogic.currentProgressStepText(progress)
-    }
+    val currentStep = ChatLogic.replyingLabel(progress, busyKind, busyReason)
     val activeStepState = remember(currentStep, latestStep) {
         ActiveStepLabelState(
             text = currentStep,
@@ -364,97 +361,7 @@ fun LiveStreamingActivityCard(
 
         // Background tasks stay listed while the main agent is also streaming its own steps.
         if (backgroundTasks.isNotEmpty()) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(colors.surface)
-                    .border(0.5.dp, colors.hairline, RoundedCornerShape(12.dp)),
-            ) {
-                backgroundTasks.forEachIndexed { idx, task ->
-                    if (idx > 0) {
-                        HorizontalDivider(thickness = 0.5.dp, color = colors.hairline)
-                    }
-                    val tid = task.threadId?.takeIf { it.isNotBlank() }
-                    val canPeek = tid != null && onPeekT3Thread != null
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 38.dp)
-                            .then(
-                                if (canPeek) {
-                                    Modifier
-                                        .pcHoverHighlight()
-                                        .clickable {
-                                            onPeekT3Thread.invoke(
-                                                T3ThreadPeekTarget(
-                                                    label = ChatLogic.backgroundTaskTitle(task),
-                                                    url = task.link.orEmpty(),
-                                                    threadId = tid,
-                                                ),
-                                            )
-                                        }
-                                } else {
-                                    Modifier
-                                },
-                            )
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                    ) {
-                        val needsInput = task.status == "needs_input"
-                        Column(
-                            verticalArrangement = Arrangement.spacedBy(1.dp),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text(
-                                text = ChatLogic.backgroundTaskTitle(task),
-                                color = colors.text,
-                                style = TextStyle(
-                                    fontFamily = type.body.fontFamily,
-                                    fontSize = 13.sp,
-                                    lineHeight = 18.sp,
-                                    fontWeight = FontWeight.Medium,
-                                ),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            val subtitle = ChatLogic.backgroundTaskSubtitle(task)
-                            if (subtitle != null) {
-                                Text(
-                                    text = subtitle,
-                                    color = if (needsInput) colors.warn else colors.textFaint,
-                                    style = type.micro,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                        val modelLabel = task.model?.trim()?.takeIf { it.isNotEmpty() }
-                        if (modelLabel != null) {
-                            Text(
-                                text = modelLabel,
-                                style = type.micro,
-                                color = colors.textFaint,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(colors.surfaceRaised)
-                                    .padding(horizontal = 7.dp, vertical = 2.dp),
-                            )
-                        }
-                        if (tid != null) {
-                            Icon(
-                                imageVector = Icons.Rounded.ChevronRight,
-                                contentDescription = "Open background agent",
-                                tint = colors.textFaint,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
-                    }
-                }
-            }
+            BackgroundTaskList(tasks = backgroundTasks, onPeekT3Thread = onPeekT3Thread)
         }
 
         WorkLogExpandVisibility(
@@ -474,6 +381,152 @@ fun LiveStreamingActivityCard(
                     startedEpochSec = progress?.started ?: 0.0,
                     onCopyCommand = onCopyCommand,
                 )
+            }
+        }
+    }
+}
+
+/**
+ * Quiet card for a finished reply whose background agents, commands or timers are still going:
+ * a static header and the tasks. No live dot, shimmer or work log, since nothing is being written.
+ */
+@Composable
+fun BackgroundWorkCard(
+    tasks: List<ChatBackgroundTask>,
+    modifier: Modifier = Modifier,
+    busySince: Double? = null,
+    onPeekT3Thread: ((T3ThreadPeekTarget) -> Unit)? = null,
+) {
+    val colors = LocalPcColors.current
+    val type = LocalPcType.current
+    Column(
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 32.dp)
+                .padding(vertical = 4.dp),
+        ) {
+            Text(
+                text = ChatLogic.backgroundWaitLabel(tasks),
+                color = colors.textDim,
+                style = TextStyle(
+                    fontFamily = type.body.fontFamily,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                    fontWeight = FontWeight.Medium,
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            LiveElapsedTimerText(startedSec = ChatLogic.resolveActivityStartedSec(null, busySince))
+        }
+        if (tasks.isNotEmpty()) {
+            BackgroundTaskList(tasks = tasks, onPeekT3Thread = onPeekT3Thread)
+        }
+    }
+}
+
+@Composable
+private fun BackgroundTaskList(
+    tasks: List<ChatBackgroundTask>,
+    onPeekT3Thread: ((T3ThreadPeekTarget) -> Unit)?,
+) {
+    val colors = LocalPcColors.current
+    val type = LocalPcType.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(colors.surface)
+            .border(0.5.dp, colors.hairline, RoundedCornerShape(12.dp)),
+    ) {
+        tasks.forEachIndexed { idx, task ->
+            if (idx > 0) {
+                HorizontalDivider(thickness = 0.5.dp, color = colors.hairline)
+            }
+            val tid = task.threadId?.takeIf { it.isNotBlank() }
+            val canPeek = tid != null && onPeekT3Thread != null
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 38.dp)
+                    .then(
+                        if (canPeek) {
+                            Modifier
+                                .pcHoverHighlight()
+                                .clickable {
+                                    onPeekT3Thread.invoke(
+                                        T3ThreadPeekTarget(
+                                            label = ChatLogic.backgroundTaskTitle(task),
+                                            url = task.link.orEmpty(),
+                                            threadId = tid,
+                                        ),
+                                    )
+                                }
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+            ) {
+                val needsInput = task.status == "needs_input"
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(1.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(
+                        text = ChatLogic.backgroundTaskTitle(task),
+                        color = colors.text,
+                        style = TextStyle(
+                            fontFamily = type.body.fontFamily,
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val subtitle = ChatLogic.backgroundTaskSubtitle(task)
+                    if (subtitle != null) {
+                        Text(
+                            text = subtitle,
+                            color = if (needsInput) colors.warn else colors.textFaint,
+                            style = type.micro,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                val modelLabel = task.model?.trim()?.takeIf { it.isNotEmpty() }
+                if (modelLabel != null) {
+                    Text(
+                        text = modelLabel,
+                        style = type.micro,
+                        color = colors.textFaint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(colors.surfaceRaised)
+                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                    )
+                }
+                if (tid != null) {
+                    Icon(
+                        imageVector = Icons.Rounded.ChevronRight,
+                        contentDescription = "Open background agent",
+                        tint = colors.textFaint,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
             }
         }
     }

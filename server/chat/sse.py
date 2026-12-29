@@ -196,6 +196,31 @@ class ChatSseMixin:
     def _local_running_locked(self) -> bool:
         return self._in_flight > 0 or bool(self._queue) or self.store.has_pending()
 
+    def _resolve_waiting_info(self, engine: str, thread_id: str, info: dict[str, Any]) -> dict[str, Any]:
+        """Report an answered turn as `waiting_for_children`, even while T3 keeps its run active."""
+        run_id = info.get("active_run_id")
+        if not info.get("busy") or info.get("busy_kind") != "running":
+            return info
+        tasks = list(info.get("background_tasks") or [])
+        with self._lock:
+            held = [dict(t) for t in self._held_background.get(engine) or []]
+        count = int(info.get("pending_bg_tasks") or 0)
+        delivered = (
+            isinstance(run_id, str)
+            and bool(run_id)
+            and (count > 0 or info.get("work_state") == "waiting_for_children")
+            and self.delivery_store.has_run(thread_id, run_id)
+        )
+        if not held and not delivered:
+            return info
+        tasks = tasks or held
+        return {
+            **info,
+            "busy_kind": "waiting_for_children",
+            "reason": _background_wait_reason(tasks, max(count, len(tasks))),
+            "background_tasks": tasks,
+        }
+
     def _probe_t3_thread_busy(
         self,
         engine: str | None = None,
@@ -304,6 +329,7 @@ class ChatSseMixin:
                     }
                 elif info.get("background_tasks"):
                     info = {**info, "background_tasks": self._enrich_background_tasks(client, info["background_tasks"])}
+                info = self._resolve_waiting_info(eng, tid, info)
             except Exception:
                 rpc_failed = True
                 info = {
@@ -562,6 +588,12 @@ class ChatSseMixin:
             background_tasks = background_tasks or held
             busy_kind = "waiting_for_children"
             busy_reason = _background_wait_reason(background_tasks)
+            if busy_since is None and prog is not None:
+                busy_since = prog["started"]
+        if running and busy_kind == "waiting_for_children":
+            # The reply is finished: no work log or live text while only background work runs.
+            prog = None
+            streaming = None
         with self._pending_lock:
             pending_inputs = [dict(x) for x in self._pending_inputs]
             queued_runs = _filter_user_queued_items(list(self._last_queue_items))
@@ -590,6 +622,10 @@ class ChatSseMixin:
                 self._held_background[engine] = tasks
             else:
                 self._held_background.pop(engine, None)
+                cached = self._t3_busy_cache.get(engine)
+                if cached and cached.get("active_run_id") and cached.get("busy_kind") == "waiting_for_children":
+                    # The turn resumed: don't keep reporting the wait until the cache expires.
+                    self._t3_busy_cache[engine] = {**cached, "busy_kind": "running", "reason": "Agent is working…"}
         self.emit_state_change(engine)
 
     def _revise_delivered_message(self, engine: str, msg_id: str, text: str) -> None:

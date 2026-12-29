@@ -776,9 +776,11 @@ class ChatExternalMixin:
             should_emit_state = False
             queued_ids: list[str] = []
             with self._lock:
+                self._held_background.pop(engine, None)
+            info = self._resolve_waiting_info(engine, thread_id, info)
+            with self._lock:
                 self._ext_progress.pop(engine, None)
                 self._ext_stream.pop(engine, None)
-                self._held_background.pop(engine, None)
                 if self._ext_tail_state.get(engine) is st:
                     self._ext_tail_state.pop(engine, None)
                 old_c = self._t3_busy_cache.get(engine)

@@ -1267,26 +1267,15 @@ class ChatHandlersMixin:
             )
             queued_ids = self._queued_message_ids_locked()
             cached_busy = self._t3_busy_cache.get(engine)
-            busy_kind = (
-                cached_busy.get("busy_kind")
-                if isinstance(cached_busy, dict) and cached_busy.get("busy")
-                else "running"
-            )
-            busy_reason = (
-                cached_busy.get("reason")
-                if isinstance(cached_busy, dict) and cached_busy.get("busy")
-                else None
-            )
-            busy_since = (
-                cached_busy.get("busy_since")
-                if isinstance(cached_busy, dict) and cached_busy.get("busy")
-                else None
-            )
-            bg_tasks = (
-                list(cached_busy.get("background_tasks") or [])
-                if isinstance(cached_busy, dict) and cached_busy.get("busy")
-                else []
-            )
+            if not isinstance(cached_busy, dict) or not cached_busy.get("busy"):
+                cached_busy = {}
+            bg_tasks = list(cached_busy.get("background_tasks") or [])
+            if cached_busy.get("busy_kind") == "waiting_for_children":
+                # The wake starts a reply, so the chat no longer only waits on background work.
+                cached_busy = {}
+            busy_kind = cached_busy.get("busy_kind") or "running"
+            busy_reason = cached_busy.get("reason")
+            busy_since = cached_busy.get("busy_since")
             self._cond.notify_all()
 
         self._emit(

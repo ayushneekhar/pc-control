@@ -1042,6 +1042,8 @@ fun ChatScreen(
                                         searchQuery = activeSearchQuery,
                                         isActiveSearchMatch = state.searchActive && state.activeSearchMessageId == item.id,
                                         showStreamingCursor = ChatLogic.showStreamingCursor(item, state.busyKind),
+                                        activityPhase = state.activityPhase,
+                                        busyKind = if (item.isPending) state.busyKind else null,
                                         busyReason = if (item.isPending) state.busyReason else null,
                                         busySince = if (item.isPending) state.busySince else null,
                                         backgroundTasks = if (item.isPending) state.backgroundTasks else emptyList(),

@@ -254,6 +254,12 @@ data class ChatMessage(
     }
 }
 
+/**
+ * The one source of truth for what the chat shows as "busy". At most one indicator is ever on
+ * screen: the live work log while [REPLYING], the quiet background-work card while [BACKGROUND].
+ */
+enum class ChatActivityPhase { IDLE, REPLYING, BACKGROUND }
+
 object ChatBusyKinds {
     const val RUNNING = "running"
     const val WAITING_FOR_CHILDREN = "waiting_for_children"

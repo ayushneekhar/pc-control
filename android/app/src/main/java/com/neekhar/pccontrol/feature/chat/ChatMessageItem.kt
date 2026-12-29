@@ -222,6 +222,8 @@ fun ChatMessageItem(
     searchQuery: String = "",
     isActiveSearchMatch: Boolean = false,
     showStreamingCursor: Boolean = msg.isStreaming,
+    activityPhase: ChatActivityPhase = ChatActivityPhase.IDLE,
+    busyKind: String? = null,
     busyReason: String? = null,
     busySince: Double? = null,
     backgroundTasks: List<ChatBackgroundTask> = emptyList(),
@@ -270,15 +272,24 @@ fun ChatMessageItem(
                 .fillMaxWidth()
                 .padding(vertical = 2.dp),
         ) {
-            LiveStreamingActivityCard(
-                progress = msg.progress,
-                busyReason = busyReason,
-                busySince = busySince,
-                backgroundTasks = backgroundTasks,
-                onPeekT3Thread = onPeekT3Thread,
-                onToggleExpand = onToggleActivityExpand,
-                onCopyCommand = onCopyCode,
-            )
+            if (activityPhase == ChatActivityPhase.BACKGROUND) {
+                BackgroundWorkCard(
+                    tasks = backgroundTasks,
+                    busySince = busySince,
+                    onPeekT3Thread = onPeekT3Thread,
+                )
+            } else {
+                LiveStreamingActivityCard(
+                    progress = msg.progress,
+                    busyKind = busyKind,
+                    busyReason = busyReason,
+                    busySince = busySince,
+                    backgroundTasks = backgroundTasks,
+                    onPeekT3Thread = onPeekT3Thread,
+                    onToggleExpand = onToggleActivityExpand,
+                    onCopyCommand = onCopyCode,
+                )
+            }
         }
         return
     }

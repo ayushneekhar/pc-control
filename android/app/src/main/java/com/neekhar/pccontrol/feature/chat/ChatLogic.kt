@@ -191,6 +191,14 @@ object ChatLogic {
         return msg.id
     }
 
+    /** Collapse the server's busy signals into the single phase the chat renders. */
+    fun activityPhase(running: Boolean, sending: Boolean, busyKind: String?): ChatActivityPhase = when {
+        sending -> ChatActivityPhase.REPLYING
+        !running -> ChatActivityPhase.IDLE
+        busyKind == ChatBusyKinds.WAITING_FOR_CHILDREN -> ChatActivityPhase.BACKGROUND
+        else -> ChatActivityPhase.REPLYING
+    }
+
     /**
      * Builds the rendered list, inserting a synthetic thinking/activity item whenever a reply is
      * in flight and no pending assistant message already exists.
@@ -199,6 +207,9 @@ object ChatLogic {
      * render BELOW the active turn's live thinking trace so visual order always matches execution
      * order, even when a later queued message is steered ahead of an earlier queued one or an
      * unsolicited assistant message arrives mid-turn.
+     *
+     * While [waitingOnBackground] the reply is finished: any message still marked streaming renders
+     * as done and the synthetic item (the background-work card) carries no work-log progress.
      */
     fun buildChatListItems(
         messages: List<ChatMessage>,
@@ -207,11 +218,12 @@ object ChatLogic {
         engine: String,
         activeProgress: ChatProgress? = null,
         queuedIds: Set<String> = emptySet(),
+        waitingOnBackground: Boolean = false,
     ): List<ChatMessage> {
         if (!running && !sending) {
             return messages
         }
-        val hasPendingOrStreaming = messages.any {
+        val hasPendingOrStreaming = !waitingOnBackground && messages.any {
             it.status == ChatStatuses.PENDING || it.status == ChatStatuses.STREAMING
         }
         val activeItems = ArrayList<ChatMessage>(messages.size + 1)
@@ -220,6 +232,10 @@ object ChatLogic {
             val isQueuedUser = msg.isUser && (msg.queued || msg.id in queuedIds)
             if (isQueuedUser) {
                 queuedItems.add(msg)
+            } else if (waitingOnBackground && msg.isPending) {
+                continue
+            } else if (waitingOnBackground && msg.isStreaming) {
+                activeItems.add(msg.copy(status = ChatStatuses.DONE))
             } else {
                 activeItems.add(msg)
             }
@@ -233,7 +249,7 @@ object ChatLogic {
                     text = "",
                     createdAt = activeProgress?.started ?: 0.0,
                     status = ChatStatuses.PENDING,
-                    progress = activeProgress,
+                    progress = if (waitingOnBackground) null else activeProgress,
                     optimistic = true,
                 )
             )
@@ -2076,7 +2092,20 @@ object ChatLogic {
         return "+${if (delta == 0) "0s" else formatProgressDuration(delta.toDouble())}"
     }
 
-    /** Work-log header while the chat only waits on [tasks] (kept in step with the server's `_waiting_label`). */
+    /**
+     * Live work-log header while the agent is replying: its latest step, or a plain fallback until
+     * the first step arrives. The server's generic busy text is never shown, only a wait on the user.
+     */
+    fun replyingLabel(progress: ChatProgress?, busyKind: String?, busyReason: String?): String {
+        val waitingForInput = busyKind == ChatBusyKinds.WAITING_FOR_INPUT && !busyReason.isNullOrBlank()
+        return if (waitingForInput && progress?.steps.isNullOrEmpty()) {
+            busyReason.orEmpty()
+        } else {
+            currentProgressStepText(progress)
+        }
+    }
+
+    /** Background-work card header while the chat only waits on [tasks] (kept in step with the server's `_waiting_label`). */
     fun backgroundWaitLabel(tasks: List<ChatBackgroundTask>): String {
         val kind = tasks.map { it.kind }.distinct().singleOrNull()
         if (tasks.size > 1) {

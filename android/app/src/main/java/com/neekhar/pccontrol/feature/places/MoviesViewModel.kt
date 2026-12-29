@@ -17,6 +17,7 @@ data class MoviesState(
     val tonight: Movie? = null,
     val meta: MoviesMeta = MoviesMeta(),
     val loaded: Boolean = false,
+    val added: Long? = null, // just created: the canvas still has to travel to it
     val loading: Boolean = true,
     val loadError: String? = null,
     val opening: Boolean = false,
@@ -85,6 +86,10 @@ class MoviesViewModel(
                 is ApiResult.Error -> state.copy(loading = false, loadError = result.message)
             }
         }
+    }
+
+    fun addedSeen() {
+        state = state.copy(added = null)
     }
 
     fun pickTonight() {
@@ -197,7 +202,8 @@ class MoviesViewModel(
                     if (result.duplicate) {
                         state = state.copy(selected = movie, error = "Already in your scrapbook, so here it is.")
                     } else if (id == null) {
-                        state = state.copy(filters = MoviesFilters(status = movie.status), movies = state.movies + movie)
+                        state = state.copy(filters = MoviesFilters(status = movie.status), movies = state.movies + movie,
+                            added = movie.id)
                     }
                 }
             },
@@ -234,6 +240,8 @@ class MoviesViewModel(
         optimistic = movie.copy(pinned = !movie.pinned),
         call = { repository.patch(movie.id, MovieRequest(pinned = !movie.pinned)) },
     )
+
+    fun resetPosition(movie: Movie) = move(movie.id, PlacePatch(null, null))
 
     fun request(movie: Movie) = write(call = { repository.request(movie.id) })
 

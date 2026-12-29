@@ -27,12 +27,12 @@ internal fun photoDimensions(width: Int, height: Int): Pair<Int, Int> {
 
 // Decode one sampled, orientation-corrected image at a time. Stream the resulting files
 // to OkHttp so even a full picker selection never needs ten bitmaps or a 40 MB byte array.
-internal suspend fun withPhotoBatch(
+internal suspend fun <T> withPhotoBatch(
     context: Context,
     uris: List<Uri>,
     progress: (String) -> Unit,
-    send: suspend (MultipartBody) -> ApiResult<PlaceResponse>,
-): ApiResult<PlaceResponse> = withContext(Dispatchers.IO) {
+    send: suspend (MultipartBody) -> ApiResult<T>,
+): ApiResult<T> = withContext(Dispatchers.IO) {
     val files = mutableListOf<File>()
     try {
         require(uris.size in 1..MAX_PHOTOS) { "Choose up to $MAX_PHOTOS photos." }

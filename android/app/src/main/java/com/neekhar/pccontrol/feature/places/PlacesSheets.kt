@@ -1,4 +1,4 @@
-@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@file:OptIn(ExperimentalMaterial3Api::class)
 
 package com.neekhar.pccontrol.feature.places
 
@@ -11,7 +11,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -28,18 +28,25 @@ import java.time.ZoneOffset
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
+/** One entry of a sheet's overflow menu. With an [ask], it is confirmed first. */
+internal class SheetAction(val label: String, val ask: Ask? = null, val run: () -> Unit)
+
+internal class Ask(val title: String, val message: String, val button: String)
+
 @Composable
 internal fun ScrapbookSheet(
     title: String,
     error: String?,
     dismiss: () -> Unit,
-    delete: (() -> Unit)? = null,
-    canDelete: Boolean = true,
+    actions: List<SheetAction> = emptyList(),
+    canAct: Boolean = true,
     footer: @Composable (close: () -> Unit) -> Unit = {},
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
+    var menu by remember { mutableStateOf(false) }
+    var asking by remember { mutableStateOf<SheetAction?>(null) }
     val close: () -> Unit = {
         scope.launch { sheet.hide() }.invokeOnCompletion { if (!sheet.isVisible) dismiss() }
     }
@@ -54,8 +61,16 @@ internal fun ScrapbookSheet(
         Column(Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, bottom = 14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(title, Modifier.weight(1f), style = Heading, maxLines = 2)
-                if (delete != null) IconButton(onClick = delete, enabled = canDelete) {
-                    Icon(Icons.Rounded.DeleteOutline, "Delete $title", tint = Sepia)
+                if (actions.isNotEmpty()) Box {
+                    IconButton(onClick = { menu = true }, enabled = canAct) { Icon(Icons.Rounded.MoreVert, "More for $title") }
+                    DropdownMenu(menu, { menu = false }, containerColor = CardPaper) {
+                        actions.forEach { action ->
+                            DropdownMenuItem(text = { Text(action.label, style = Typewriter, fontSize = 14.sp) }, onClick = {
+                                menu = false
+                                if (action.ask != null) asking = action else action.run()
+                            })
+                        }
+                    }
                 }
                 IconButton(onClick = close) { Icon(Icons.Rounded.Close, "Close") }
             }
@@ -65,7 +80,14 @@ internal fun ScrapbookSheet(
             footer(close)
         }
     }
+    asking?.let { action ->
+        action.ask?.let { Confirm(it.title, it.message, it.button, { asking = null }, action.run) }
+    }
 }
+
+/** Categories to choose from, without the "Other" that stands for none. */
+internal fun PlacesMeta?.categoryChoices() =
+    this?.categories.orEmpty().filter { it.id != OTHER_CATEGORY }.map { it.id to it.label }
 
 @Composable
 internal fun EditorSheet(editor: PlaceEditor, state: PlacesState, vm: PlacesViewModel) {
@@ -75,7 +97,7 @@ internal fun EditorSheet(editor: PlaceEditor, state: PlacesState, vm: PlacesView
     ScrapbookSheet(if (editing) "Edit place" else "Add place", state.error, vm::dismiss, footer = { close ->
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             PaperButton("Cancel", close, enabled = !state.busy)
-            PaperButton(if (editing) "Save changes" else "Save place", vm::save, Modifier.weight(1f),
+            PaperButton(if (state.busy) "Saving…" else if (editing) "Save changes" else "Save place", vm::save, Modifier.weight(1f),
                 Forest, CardPaper, !state.busy && !editor.resolving && !f.name.isNullOrBlank())
         }
     }) {
@@ -93,10 +115,10 @@ internal fun EditorSheet(editor: PlaceEditor, state: PlacesState, vm: PlacesView
         } else {
             editor.hint?.let { Text(it, style = Small, maxLines = 3, color = Sepia) }
             if (editing || editor.hasLink) Field("Place name", f.name, !state.busy) { vm.change(f.copy(name = it)) }
-            ChoiceMenu("Category", f.category, state.meta?.categories.orEmpty().map { it.id to it.label },
-                allowAll = false, enabled = !state.busy) { vm.change(f.copy(category = it)) }
+            ChoiceMenu("Category", f.category.takeUnless { it == OTHER_CATEGORY }, state.meta.categoryChoices(),
+                emptyLabel = "No category", enabled = !state.busy) { vm.change(f.copy(category = it ?: OTHER_CATEGORY)) }
             if (f.status == PlaceStatus.Visited) {
-                PaperButton("Visited · ${f.visitedAt ?: "Today"}", { showCalendar = true }, enabled = !state.busy)
+                PaperButton("Visited · ${stampDate(f.visitedAt, year = true) ?: "Today"}", { showCalendar = true }, enabled = !state.busy)
             }
             Field("Area", f.area, !state.busy) { vm.change(f.copy(area = it)) }
             Field("City", f.city, !state.busy) { vm.change(f.copy(city = it)) }
@@ -140,52 +162,70 @@ internal fun Field(label: String, value: String?, enabled: Boolean, lines: Int =
 
 @Composable
 internal fun DetailSheet(place: Place, state: PlacesState, vm: PlacesViewModel, addPhotos: () -> Unit) {
-    var confirm by remember { mutableStateOf(false) }
     var lightbox by rememberSaveable { mutableStateOf<Long?>(null) }
     val progress by vm.uploadProgress.collectAsState()
-    ScrapbookSheet(place.name, state.error, vm::dismiss, delete = { confirm = true }, canDelete = !state.busy, footer = {
+    val visited = place.status == PlaceStatus.Visited
+    val actions = buildList {
+        add(SheetAction("Edit details & links") { vm.edit(place) })
+        add(SheetAction(if (place.pinned) "Unpin" else "Pin to the top") { vm.pin(place) })
+        if (visited) add(SheetAction("Move back to wishlist", Ask("Move back to wishlist?",
+            "${place.name} becomes a place to try again. Its visit date is cleared; ratings, photos and dishes stay.",
+            "Move back")) { vm.toggle(place) })
+        if (place.boardX != null) add(SheetAction("Reset board position", RESET_POSITION) { vm.resetPosition(place) })
+        add(SheetAction("Delete place", Ask("Delete ${place.name}?",
+            "Both ratings, all dishes, comments and photos will be removed from your shared logbook.", "Delete")) {
+            vm.delete(place)
+        })
+    }
+    ScrapbookSheet(place.name, state.error, vm::dismiss, actions, !state.busy, footer = {
         progress?.let { Text(it, color = Forest, style = Typewriter, modifier = Modifier.padding(8.dp)) }
     }) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text(listOfNotNull(place.categoryLabel, place.area, place.city).joinToString(" · "), style = Small)
-                Text("saved by ${place.addedByName}", style = handStyleFor(place.addedBy), color = inkFor(place.addedBy))
-            }
-            Pin(place, vm, state.busy)
+        Column {
+            Text(listOfNotNull(place.kindLabel, place.area, place.city).joinToString(" · "), style = Small)
+            Text("saved by ${place.addedByName}", style = handStyleFor(place.addedBy), color = inkFor(place.addedBy))
         }
-        Filmstrip(place, vm, state.busy, addPhotos) { lightbox = it }
-        Text(listOfNotNull(place.status.label, place.visitedAt).joinToString(" · ").uppercase(),
-            style = Typewriter, color = Tomato)
-        place.notes?.let { Text(it, style = Hand) }
-        Ratings(place, vm, state.busy)
+        Filmstrip(place.photos, vm, state.busy, PhotoActions(addPhotos, vm::patchPhoto, vm::deletePhoto), place.items,
+            place.picture(thumb = false)) { lightbox = it }
+        if (visited) {
+            DateStamp(listOfNotNull("VISITED", stampDate(place.visitedAt, year = true)).joinToString(" · "))
+        } else {
+            BigButton("We went!", !state.busy) { vm.toggle(place) }
+        }
+        if (visited || place.ratingAyush != null || place.ratingAmrita != null) {
+            RatingRows(place.ratingAyush, place.ratingAmrita, place.ratingAvg, vm.amrita, state.busy, stars = false) {
+                vm.rate(place, it)
+            }
+        }
         PlaceLinks(place)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            PaperButton(if (place.status == PlaceStatus.Visited) "Want to go" else "We went!",
-                { vm.toggle(place) }, fill = Forest, color = CardPaper, enabled = !state.busy)
-            if (place.boardX != null && place.boardY != null) {
-                PaperButton("Reset board position", { vm.move(place.id, PlacePatch(null, null)) }, enabled = !state.busy)
-            }
-            PaperButton("Edit details & links", { vm.edit(place) }, enabled = !state.busy)
-        }
+        place.notes?.let { Text(it, style = Hand) }
         Receipt(place, vm, state.busy) { lightbox = it }
         Comments(place.comments, vm.amrita, state.busy, { body, done -> vm.comment(place, body, done) }) {
             vm.deleteComment(place, it)
         }
-        PaperButton("Delete place", { confirm = true }, Modifier.fillMaxWidth(), color = Tomato, enabled = !state.busy)
     }
     lightbox?.let { id ->
         val index = place.photos.indexOfFirst { it.id == id }
         if (index >= 0) Lightbox(place.photos, index, vm) { lightbox = null }
     }
-    if (confirm) ConfirmDelete("Delete ${place.name}?",
-        "Both ratings, all dishes, comments and photos will be removed from your shared logbook.",
-        { confirm = false }, { vm.delete(place) })
+}
+
+internal val RESET_POSITION = Ask("Reset board position?", "The card goes back to its automatic spot on the canvas.", "Reset")
+
+/** The one thing to do with a wish: tick it off. */
+@Composable
+internal fun BigButton(label: String, enabled: Boolean, onClick: () -> Unit) {
+    PaperButton(label, onClick, Modifier.fillMaxWidth().heightIn(min = 48.dp), Forest, CardPaper, enabled,
+        Heading.copy(fontSize = 17.sp))
 }
 
 @Composable
-internal fun ConfirmDelete(title: String, message: String, dismiss: () -> Unit, delete: () -> Unit) {
+internal fun ConfirmDelete(title: String, message: String, dismiss: () -> Unit, delete: () -> Unit) =
+    Confirm(title, message, "Delete", dismiss, delete)
+
+@Composable
+internal fun Confirm(title: String, message: String, button: String, dismiss: () -> Unit, confirmed: () -> Unit) {
     AlertDialog(onDismissRequest = dismiss, title = { Text(title, style = Heading) }, text = { Text(message) },
-        confirmButton = { PaperButton("Delete", { dismiss(); delete() }, fill = Tomato, color = CardPaper) },
+        confirmButton = { PaperButton(button, { dismiss(); confirmed() }, fill = Tomato, color = CardPaper) },
         dismissButton = { PaperButton("Cancel", dismiss) })
 }
 
@@ -213,7 +253,7 @@ private fun Receipt(place: Place, vm: PlacesViewModel, busy: Boolean, open: (Lon
         .padding(horizontal = 12.dp, vertical = 20.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text("WHAT WE HAD", Modifier.align(Alignment.CenterHorizontally), style = Typewriter,
             fontSize = 16.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
-        Text("TABLE 02  /  #${place.id.toString().padStart(4, '0')}  /  ${place.visitedAt ?: "OPEN"}",
+        Text("TABLE 02  /  #${place.id.toString().padStart(4, '0')}  /  ${stampDate(place.visitedAt, year = true) ?: "OPEN"}",
             Modifier.align(Alignment.CenterHorizontally), color = Sepia, style = Typewriter)
         Perforation()
         place.items.forEach { item ->

@@ -34,6 +34,7 @@ data class HomeUiState(
     val driveJobs: List<TransferJob> = emptyList(),
     val catCam: CatCamState = CatCamState(enabled = false),
     val keyring: KeyringStatus? = null,
+    val scrapbook: ScrapbookSummary? = null,
     val loaded: Boolean = false,
     val offlineError: Boolean = false,
     val isRefreshing: Boolean = false,
@@ -55,7 +56,9 @@ class HomeViewModel(
     private val api: PcApiClient,
     private val cache: LocalCache,
     private val isMember: Boolean = false,
+    userId: String = "",
 ) : ViewModel() {
+    private val scrapbookCache = "home:scrapbook:$userId"
 
     private val _uiState = MutableStateFlow(HomeUiState(baseUrl = api.baseUrl))
     val uiState: StateFlow<HomeUiState> = _uiState.asStateFlow()
@@ -75,6 +78,7 @@ class HomeViewModel(
             val cachedInfo = cache.get<InfoResponse>(CACHE_INFO)
             val cachedRoutes = cache.get<List<RouteItem>>(CACHE_ROUTES).orEmpty()
             val cachedDownloads = cache.get<DownloadsReply>(CACHE_DOWNLOADS)
+            val cachedScrapbook = cache.get<ScrapbookSummary>(scrapbookCache)
             if (isMember) {
                 HomeUiState(
                     baseUrl = api.baseUrl,
@@ -82,6 +86,7 @@ class HomeViewModel(
                     routes = cachedRoutes,
                     downloads = cachedDownloads,
                     catCam = CatCamState(enabled = false),
+                    scrapbook = cachedScrapbook,
                 )
             } else {
                 val cachedVitals = cache.get<VitalsResponse>(CACHE_VITALS)
@@ -101,6 +106,7 @@ class HomeViewModel(
                     downloads = cachedDownloads,
                     driveJobs = cachedJobs,
                     catCam = cachedCatCam,
+                    scrapbook = cachedScrapbook,
                 )
             }
         }
@@ -117,6 +123,7 @@ class HomeViewModel(
                     downloads = cur.downloads ?: cached.downloads,
                     driveJobs = if (receivedJobs) cur.driveJobs else cached.driveJobs,
                     catCam = cached.catCam,
+                    scrapbook = cur.scrapbook ?: cached.scrapbook,
                 )
             }
         }
@@ -162,6 +169,7 @@ class HomeViewModel(
     }
 
     private suspend fun fetchAll() = coroutineScope {
+        launch { fetchScrapbook() }
         if (isMember) {
             val infoDef = async { api.getJson<InfoResponse>("/pc/api/info").getOrNull() }
             val routesDef = async { api.getJson<RoutesResponse>("/pc/api/routes").getOrNull() }
@@ -247,6 +255,12 @@ class HomeViewModel(
         }
     }
 
+    private suspend fun fetchScrapbook() {
+        val summary = api.getJson<ScrapbookSummary>("/pc/api/scrapbook/summary").getOrNull() ?: return
+        _uiState.update { it.copy(scrapbook = summary) }
+        cache.putAsync(scrapbookCache, summary)
+    }
+
     private fun startSpaceJobsStream() {
         sseJobsJob?.cancel()
         sseJobsJob = viewModelScope.launch {
@@ -287,11 +301,12 @@ class HomeViewModel(
             api: PcApiClient,
             cache: LocalCache,
             isMember: Boolean = false,
+            userId: String = "",
         ): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                    return HomeViewModel(api, cache, isMember = isMember) as T
+                    return HomeViewModel(api, cache, isMember = isMember, userId = userId) as T
                 }
             }
     }

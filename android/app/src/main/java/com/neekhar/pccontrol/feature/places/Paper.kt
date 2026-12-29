@@ -159,17 +159,20 @@ internal fun PaperButton(
     color: Color = Ink,
     enabled: Boolean = true,
     style: TextStyle = Small.copy(fontWeight = FontWeight.SemiBold),
+    compact: Boolean = false,
 ) {
     Box(
         modifier.clip(RoundedCornerShape(18.dp)).background(if (enabled) fill else Kraft)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .heightIn(min = 36.dp).padding(horizontal = 11.dp, vertical = 6.dp),
+            .heightIn(min = if (compact) 30.dp else 36.dp)
+            .padding(horizontal = if (compact) 10.dp else 11.dp, vertical = if (compact) 4.dp else 6.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(text, style = style, color = if (enabled) color else Sepia, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
+/** A paper text box, typewritten unless [style] says whose hand it is. */
 @Composable
 internal fun PaperField(
     value: String,
@@ -178,16 +181,18 @@ internal fun PaperField(
     placeholder: String = "",
     enabled: Boolean = true,
     lines: Int = 1,
+    style: TextStyle = Typewriter.copy(fontSize = 15.sp, lineHeight = 20.sp),
 ) {
     val shape = RoundedCornerShape(8.dp)
     BasicTextField(
         value, change, modifier.background(CardPaper, shape).border(1.dp, Rule, shape)
             .heightIn(min = 44.dp).padding(11.dp).semantics { contentDescription = placeholder },
-        textStyle = Small.copy(color = Ink, fontSize = 15.sp, lineHeight = 20.sp),
+        textStyle = style.copy(color = Ink),
         enabled = enabled, cursorBrush = SolidColor(Forest), singleLine = lines == 1, minLines = lines,
         decorationBox = { input ->
             Box(contentAlignment = Alignment.CenterStart) {
-                if (value.isEmpty()) Text(placeholder, style = Small, color = Sepia)
+                if (value.isEmpty()) Text(placeholder, style = style, color = Sepia, maxLines = lines,
+                    overflow = TextOverflow.Ellipsis)
                 input()
             }
         },
@@ -234,6 +239,7 @@ internal fun ChoiceMenu(
     allowAll: Boolean = true,
     emptyLabel: String = "All",
     enabled: Boolean = true,
+    compact: Boolean = false,
     change: (String?) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
@@ -241,7 +247,7 @@ internal fun ChoiceMenu(
     Box {
         PaperButton("${selected ?: label} ▾", { expanded = true }, Modifier.widthIn(max = 210.dp),
             fill = if (value != null && allowAll) Ink else Kraft,
-            color = if (value != null && allowAll) Paper else Ink, enabled = enabled)
+            color = if (value != null && allowAll) Paper else Ink, enabled = enabled, compact = compact)
         DropdownMenu(expanded, { expanded = false }, containerColor = CardPaper) {
             if (allowAll) {
                 DropdownMenuItem(text = { Text(emptyLabel) }, onClick = {

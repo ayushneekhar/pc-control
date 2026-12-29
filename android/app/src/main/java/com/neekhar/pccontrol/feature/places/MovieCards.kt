@@ -4,7 +4,6 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -46,18 +45,6 @@ internal fun Tag(text: String, color: Color, modifier: Modifier = Modifier, fill
         style = Typewriter, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = color, maxLines = 1)
 }
 
-/** "Ayush ★4  Amrita ★–", each in their own ink. */
-@Composable
-internal fun DualStars(movie: Movie, modifier: Modifier = Modifier) {
-    Row(modifier, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        for (person in listOf("ayush", "amrita")) {
-            val amrita = person == "amrita"
-            Text("${if (amrita) "Amrita" else "Ayush"} ★${movie.rating(amrita) ?: "–"}", style = Small,
-                fontWeight = FontWeight.Bold, color = inkFor(person), maxLines = 1)
-        }
-    }
-}
-
 @Composable
 internal fun MovieTicket(movie: Movie, vm: MoviesViewModel, busy: Boolean, viewport: BoardViewport? = null, lifted: Boolean = false) {
     val ink = inkFor(movie.addedBy)
@@ -92,7 +79,7 @@ internal fun MovieTicket(movie: Movie, vm: MoviesViewModel, busy: Boolean, viewp
                 verticalAlignment = Alignment.CenterVertically) {
                 watched(Modifier)
                 Box(Modifier.weight(1f)) { if (movie.onJellyfin) Tag("On Jellyfin", Forest, fill = Forest.copy(alpha = .13f)) }
-                PinButton(movie.pinned, busy) { vm.pin(movie) }
+                PinMark(movie.pinned)
             }
         } else {
             Box(Modifier.onSizeChanged { bodyHeight = it.height }) {
@@ -110,7 +97,7 @@ internal fun MovieTicket(movie: Movie, vm: MoviesViewModel, busy: Boolean, viewp
                 if (movie.genres.isNotEmpty()) Text(movie.genres.take(3).joinToString(", "), style = Small, color = Sepia)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("saved by ${movie.addedByName}", Modifier.weight(1f), style = handStyleFor(movie.addedBy), color = ink)
-                    PinButton(movie.pinned, busy) { vm.pin(movie) }
+                    PinMark(movie.pinned)
                 }
                 watched(Modifier.fillMaxWidth())
             }
@@ -119,27 +106,23 @@ internal fun MovieTicket(movie: Movie, vm: MoviesViewModel, busy: Boolean, viewp
 }
 
 @Composable
-internal fun MoviePrint(movie: Movie, vm: MoviesViewModel, busy: Boolean, viewport: BoardViewport? = null, lifted: Boolean = false) {
-    val reduced = rememberReducedMotion()
+internal fun MoviePrint(movie: Movie, vm: MoviesViewModel, viewport: BoardViewport? = null, lifted: Boolean = false) {
     Print(movie.id, { vm.open(movie.id, movie) }, RoundedCornerShape(2.dp), viewport, lifted) {
         val canvas = viewport != null
         Box(Modifier.padding(9.dp)) {
             Poster(movie.title, movie.poster, vm, Modifier.fillMaxWidth()
                 .then(if (canvas) Modifier.height(280.dp) else Modifier.aspectRatio(POSTER_RATIO)))
             Tag(movie.kind.label.uppercase(), Ink, Modifier.align(Alignment.TopStart).padding(6.dp))
-            Box(Modifier.align(Alignment.TopEnd).padding(4.dp)) { PinButton(movie.pinned, busy) { vm.pin(movie) } }
+            PinMark(movie.pinned, Modifier.align(Alignment.TopEnd).padding(4.dp))
+            movie.ratingAvg?.let { Seal(it, 44.dp, Modifier.align(Alignment.BottomEnd).padding(5.dp)) }
             if (movie.onJellyfin) Tag("On Jellyfin", Forest, Modifier.align(Alignment.BottomStart).padding(6.dp))
         }
         Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             val lines = if (canvas) 1 else Int.MAX_VALUE
-            Text(listOfNotNull("WATCHED", stampDate(movie.watchedAt), movie.whereLabel?.uppercase()).joinToString(" · "),
-                Modifier.graphicsLayer { rotationZ = if (reduced) 0f else -2f }
-                    .border(1.dp, Tomato, RoundedCornerShape(2.dp)).padding(horizontal = 4.dp, vertical = 2.dp),
-                style = Typewriter, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Tomato,
-                maxLines = lines, overflow = TextOverflow.Ellipsis)
+            DateStamp(listOfNotNull("WATCHED", stampDate(movie.watchedAt), movie.whereLabel?.uppercase()).joinToString(" · "))
             Text(movie.title, style = Heading, maxLines = lines, overflow = TextOverflow.Ellipsis)
             if (movie.facts.isNotEmpty()) Text(movie.facts, style = Small, color = Sepia, maxLines = lines)
-            DualStars(movie)
+            Scores(movie.ratingAyush, movie.ratingAmrita, null, "★")
             movie.bestMoment?.let {
                 Text("“${it.text}”", style = handStyleFor(it.addedBy), color = inkFor(it.addedBy),
                     maxLines = if (canvas) 1 else 3, overflow = TextOverflow.Ellipsis)
@@ -148,12 +131,32 @@ internal fun MoviePrint(movie: Movie, vm: MoviesViewModel, busy: Boolean, viewpo
     }
 }
 
-/** The "Pick tonight" reveal: a ticket is dealt onto the table, with another shuffle one tap away. */
+/** The "Pick tonight" reveal. */
 @Composable
 internal fun TonightTicket(movie: Movie, pool: Int, vm: MoviesViewModel) {
+    DealtCard(movie.id, "TONIGHT’S FEATURE", pool, vm::pickTonight, { vm.open(movie.id, movie) }, vm::closeTonight) {
+        Poster(movie.title, movie.poster, vm, Modifier.width(168.dp).aspectRatio(POSTER_RATIO).clip(RoundedCornerShape(4.dp)))
+        Text(movie.title, style = Heading, textAlign = TextAlign.Center)
+        if (movie.facts.isNotEmpty()) Text(movie.facts, style = Small, color = Sepia)
+        Text("saved by ${movie.addedByName}", style = handStyleFor(movie.addedBy), color = inkFor(movie.addedBy))
+        if (movie.onJellyfin) Tag("Ready on Jellyfin", Forest, fill = Forest.copy(alpha = .13f))
+    }
+}
+
+/** A random pick dealt onto the table, with another shuffle one tap away. A new [id] deals a new card. */
+@Composable
+internal fun DealtCard(
+    id: Long,
+    banner: String,
+    pool: Int,
+    shuffle: () -> Unit,
+    choose: () -> Unit,
+    dismiss: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
+) {
     val reduced = rememberReducedMotion()
-    Dialog(onDismissRequest = vm::closeTonight) {
-        val deal = remember(movie.id) { Animatable(if (reduced) 1f else 0f) }
+    Dialog(onDismissRequest = dismiss) {
+        val deal = remember(id) { Animatable(if (reduced) 1f else 0f) }
         LaunchedEffect(deal) {
             deal.animateTo(1f, spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow))
         }
@@ -165,22 +168,16 @@ internal fun TonightTicket(movie: Movie, pool: Int, vm: MoviesViewModel) {
             alpha = deal.value.coerceIn(0f, 1f)
         }.shadow(14.dp, shape).background(CardPaper).verticalScroll(rememberScrollState()),
             horizontalAlignment = Alignment.CenterHorizontally) {
-            Text("TONIGHT’S FEATURE", Modifier.fillMaxWidth().background(Mustard).padding(10.dp), color = Espresso,
+            Text(banner, Modifier.fillMaxWidth().background(Mustard).padding(10.dp), color = Espresso,
                 style = Typewriter, fontSize = 15.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp,
                 textAlign = TextAlign.Center)
             Column(Modifier.padding(start = 18.dp, end = 18.dp, top = 16.dp), verticalArrangement = Arrangement.spacedBy(6.dp),
-                horizontalAlignment = Alignment.CenterHorizontally) {
-                Poster(movie.title, movie.poster, vm, Modifier.width(168.dp).aspectRatio(POSTER_RATIO).clip(RoundedCornerShape(4.dp)))
-                Text(movie.title, style = Heading, textAlign = TextAlign.Center)
-                if (movie.facts.isNotEmpty()) Text(movie.facts, style = Small, color = Sepia)
-                Text("saved by ${movie.addedByName}", style = handStyleFor(movie.addedBy), color = inkFor(movie.addedBy))
-                if (movie.onJellyfin) Tag("Ready on Jellyfin", Forest, fill = Forest.copy(alpha = .13f))
-            }
+                horizontalAlignment = Alignment.CenterHorizontally, content = content)
             Perforation()
             Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PaperButton("Shuffle again", vm::pickTonight, Modifier.weight(1f), enabled = pool > 1)
-                PaperButton("This one!", { vm.open(movie.id, movie) }, Modifier.weight(1f), Tomato, CardPaper)
+                PaperButton("Shuffle again", shuffle, Modifier.weight(1f), enabled = pool > 1)
+                PaperButton("This one!", choose, Modifier.weight(1f), Tomato, CardPaper)
             }
         }
     }

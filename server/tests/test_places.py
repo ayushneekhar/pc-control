@@ -519,7 +519,7 @@ class ListTests(_Base):
             ("ayush", {"name": "Toit", "category": "bar", "area": "Indiranagar", "status": "visited", "visited_at": "2026-01-10"}),
             ("amrita", {"name": "Glen's Bakehouse", "category": "dessert", "area": "Indiranagar", "notes": "red velvet"}),
             ("amrita", {"name": "Dyu Art Cafe", "category": "cafe", "area": "Koramangala", "status": "visited", "visited_at": "2026-02-01"}),
-            ("ayush", {"name": "Anjuna Flea", "category": "activity", "area": "Anjuna", "city": "Goa"}),
+            ("ayush", {"name": "Anjuna Flea", "category": "other", "area": "Anjuna", "city": "Goa"}),
         ]
         for who, body in rows:
             self.as_(who)
@@ -545,8 +545,14 @@ class ListTests(_Base):
         self.assertEqual(set(meta["areas"]), {"Indiranagar", "Koramangala", "Anjuna"})
         cats = {c["id"]: c["count"] for c in meta["categories"]}
         self.assertEqual(cats["bar"], 1)
-        self.assertEqual(cats["trip"], 0)
+        self.assertEqual(cats["street_food"], 0)
+        self.assertFalse(cats.keys() & {"activity", "trip"})  # those live on the Activities board now
         self.assertEqual([p["id"] for p in meta["people"]], ["ayush", "amrita"])
+
+    def test_outing_categories_from_old_apps_save_as_other(self):
+        for old in ("activity", "trip", "travel"):
+            code, res = self.call("POST", "/api/places", {"name": f"Old {old}", "category": old})
+            self.assertEqual((code, res["place"]["category"]), (201, "other"))
 
     def test_filters(self):
         self.assertEqual(self.names({"status": "visited"})[0], ["Dyu Art Cafe", "Toit"])

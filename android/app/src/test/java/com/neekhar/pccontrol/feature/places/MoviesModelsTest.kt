@@ -153,8 +153,8 @@ class MoviesModelsTest {
         assertEquals("5h", age(5 * 3600))
         assertEquals("yesterday", age(20 * 3600))
         assertEquals("3d", age(3 * 86_400))
-        assertEquals("19 Dec", age(10 * 86_400))
-        assertEquals("29 Dec 2025", age(365 * 86_400))
+        assertEquals("19 DEC", age(10 * 86_400))
+        assertEquals("29 DEC 2025", age(365 * 86_400))
     }
 
     @Test

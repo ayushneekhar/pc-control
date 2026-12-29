@@ -20,11 +20,18 @@ internal data class BoardRect(val x: Float, val y: Float, val width: Float, val 
             y < other.y + other.height + gap && other.y < y + height + gap
 }
 
-/** Card sizes and the grid each kind spirals out on: tickets to the left of the origin, prints to the right. */
+/**
+ * Card sizes and the grid each kind spirals out on: wishes to the left of the origin, memories to the right.
+ * Kinds are placed in this order, and a later one works around the cards already on its side.
+ */
 enum class Lattice(val width: Int, val height: Int, val stepX: Int, val stepY: Int, val side: Int) {
     Ticket(340, 180, 384, 236, -1),
     Polaroid(256, 410, 316, 462, 1),
-    Poster(216, 436, 276, 488, 1);
+    Poster(216, 436, 276, 488, 1),
+    Keepsake(256, 192, 316, 244, 1),   // a visited place without a photo
+    Postcard(340, 216, 384, 268, -1),  // an activity idea
+    Snapshot(300, 372, 352, 424, 1),   // a done activity with a photo
+    Postmarked(340, 216, 384, 268, 1); // a done activity without one
 
     internal fun rect(x: Float, y: Float) = BoardRect(x, y, width.toFloat(), height.toFloat())
 }
@@ -84,13 +91,16 @@ internal fun boardLayout(cards: List<BoardCard>): Map<Long, BoardRect> {
     val saved = layout.values.toList()
     for (kind in Lattice.entries) {
         val group = sorted.filter { it.lattice == kind }
+        // An earlier kind on the same side has already taken some of these spots.
+        val shared = sorted.any { it.lattice < kind && it.lattice.side == kind.side }
+        val taken = if (shared) layout.values.toList() else saved
         var slots = kind.spiral(group.size)
         val bumped = mutableListOf<BoardCard>()
         // Even saved cards reserve their rank. Only displaced cards move to the outer rings.
         group.forEachIndexed { index, card ->
             if (card.id !in layout) {
                 val rect = slots[index].forCard(card)
-                if (saved.any { it.overlaps(rect, 16f) }) bumped += card else layout[card.id] = rect
+                if (taken.any { it.overlaps(rect, 16f) }) bumped += card else layout[card.id] = rect
             }
         }
         var next = group.size
@@ -132,4 +142,11 @@ internal fun fitCamera(rects: Collection<BoardRect>, width: Float, height: Float
         1f,
     ))
     return BoardCamera((width - (left + right) * z) / 2, (height - (top + bottom) * z) / 2, z)
+}
+
+/** Centres one card, close enough to read whatever the zoom was before. */
+internal fun focusCamera(rect: BoardRect, zoom: Float, width: Float, height: Float, pad: Float = 28f): BoardCamera {
+    val room = minOf((width - 2 * pad) / rect.width, (height - 2 * pad) / rect.height)
+    val z = clampZoom(minOf(zoom.coerceIn(.9f, 1.1f), room))
+    return BoardCamera(width / 2 - (rect.x + rect.width / 2) * z, height / 2 - (rect.y + rect.height / 2) * z, z)
 }

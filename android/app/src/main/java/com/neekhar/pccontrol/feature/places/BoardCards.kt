@@ -11,6 +11,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -29,6 +31,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.neekhar.pccontrol.core.ui.rememberReducedMotion
@@ -88,7 +91,7 @@ internal fun Ticket(place: Place, vm: PlacesViewModel, busy: Boolean, viewport: 
             Row(body.padding(start = 12.dp, end = 12.dp, top = 9.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(if (canvas) 2.dp else 5.dp)) {
                     val lines = if (canvas) 1 else Int.MAX_VALUE
-                    Text("ADMIT TWO · ${place.categoryLabel.uppercase()}", color = ink, maxLines = lines,
+                    Text(listOfNotNull("ADMIT TWO", place.kindLabel?.uppercase()).joinToString(" · "), color = ink, maxLines = lines,
                         style = Typewriter, fontWeight = FontWeight.Bold, fontSize = 11.sp, overflow = TextOverflow.Ellipsis)
                     Text(place.name, style = Heading, maxLines = lines, overflow = TextOverflow.Ellipsis)
                     Text(place.area ?: place.city, style = Small, color = Sepia, maxLines = lines, overflow = TextOverflow.Ellipsis)
@@ -98,8 +101,12 @@ internal fun Ticket(place: Place, vm: PlacesViewModel, busy: Boolean, viewport: 
                 }
                 if (canvas) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        if (picture == null) PinMark(place.pinned)
                         if (picture != null) Picture(vm, picture, Modifier.size(82.dp, 75.dp).clip(RoundedCornerShape(4.dp)))
-                        Text("No. ${place.id.toString().padStart(4, '0')}", style = Typewriter, color = Sepia)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (picture != null) PinMark(place.pinned)
+                            Text("No. ${place.id.toString().padStart(4, '0')}", style = Typewriter, color = Sepia)
+                        }
                     }
                 }
             }
@@ -109,15 +116,14 @@ internal fun Ticket(place: Place, vm: PlacesViewModel, busy: Boolean, viewport: 
             Row(Modifier.padding(horizontal = 10.dp), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 PaperButton("We went!", { vm.toggle(place) }, fill = ink, color = CardPaper, enabled = !busy)
                 Box(Modifier.weight(1f)) { PlaceLinks(place) }
-                Pin(place, vm, busy)
             }
         } else {
             Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (picture != null) Picture(vm, picture, Modifier.fillMaxWidth().aspectRatio(1.65f).clip(RoundedCornerShape(4.dp)))
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row {
                     Text("No. ${place.id.toString().padStart(4, '0')}", Modifier.weight(1f), style = Typewriter, color = Sepia)
-                    Pin(place, vm, busy)
+                    PinMark(place.pinned)
                 }
                 PaperButton("We went!", { vm.toggle(place) }, Modifier.fillMaxWidth(), ink, CardPaper, !busy)
                 PlaceLinks(place)
@@ -130,95 +136,126 @@ internal fun Ticket(place: Place, vm: PlacesViewModel, busy: Boolean, viewport: 
 internal fun PlaceLinks(place: Place) {
     val context = LocalContext.current
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        PaperButton("Maps", { context.openLink(place.mapsLink()) }, Modifier.weight(1f))
-        place.instagramUrl?.let { PaperButton("Reel", { context.openLink(it) }, Modifier.weight(1f)) }
+        PaperButton("Maps ↗", { context.openLink(place.mapsLink()) }, Modifier.weight(1f))
+        place.instagramUrl?.let { PaperButton("Reel ↗", { context.openLink(it) }, Modifier.weight(1f)) }
     }
 }
 
+/** A pushpin through the corner of a pinned card; nothing on the others. */
 @Composable
-internal fun Pin(place: Place, vm: PlacesViewModel, busy: Boolean) = PinButton(place.pinned, busy) { vm.pin(place) }
-
-@Composable
-internal fun PinButton(pinned: Boolean, busy: Boolean, toggle: () -> Unit) {
-    PaperButton(if (pinned) "Unpin" else "Pin", toggle,
-        fill = if (pinned) Mustard else Kraft, color = if (pinned) Espresso else Ink, enabled = !busy)
+internal fun PinMark(pinned: Boolean, modifier: Modifier = Modifier) {
+    if (pinned) Icon(Icons.Rounded.PushPin, "Pinned", modifier.size(18.dp).graphicsLayer { rotationZ = 24f }, tint = Tomato)
 }
 
+/** "VISITED · 29 DEC", stamped slightly askew. */
 @Composable
-internal fun Polaroid(place: Place, vm: PlacesViewModel, busy: Boolean, viewport: BoardViewport? = null,
-    lifted: Boolean = false, addPhotos: () -> Unit) {
-    val reduced = rememberReducedMotion()
-    Print(place.id, { vm.open(place.id, place) }, RoundedCornerShape(2.dp), viewport, lifted) {
-        val canvas = viewport != null
-        Box(Modifier.fillMaxWidth()) {
-            val picture = place.picture(thumb = true)
-            val frame = Modifier.padding(9.dp).fillMaxWidth()
-                .then(if (canvas) Modifier.height(192.dp) else Modifier.aspectRatio(1f)).background(Paper)
-            if (picture != null) {
-                Picture(vm, picture, frame, place.name)
-            } else {
-                Box(frame.dashedFrame().clickable(enabled = !busy, onClick = addPhotos), contentAlignment = Alignment.Center) {
-                    Text("+ Add photos", style = Hand, color = Sepia)
-                }
+internal fun DateStamp(text: String, modifier: Modifier = Modifier) {
+    val angle = if (rememberReducedMotion()) 0f else -2f
+    Text(text, modifier.graphicsLayer { rotationZ = angle }
+        .border(1.dp, Tomato, RoundedCornerShape(2.dp)).padding(horizontal = 4.dp, vertical = 2.dp),
+        style = Typewriter, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Tomato, maxLines = 1,
+        overflow = TextOverflow.Ellipsis)
+}
+
+/** The mustard wax seal with our shared average. */
+@Composable
+internal fun Seal(average: Double, size: Dp, modifier: Modifier = Modifier) {
+    Box(modifier.size(size).shadow(2.dp, CircleShape).background(Mustard)
+        .padding(size / 14).border(1.dp, Espresso.copy(alpha = .35f), CircleShape), contentAlignment = Alignment.Center) {
+        Text(average.toString(), color = Espresso, style = Heading, fontSize = (size.value * .36f).sp, maxLines = 1)
+    }
+}
+
+/** Both scores and the seal, read-only so a card can't be rated by accident. The detail sheet changes them. */
+@Composable
+internal fun Scores(ayush: Int?, amrita: Int?, average: Double?, mark: String, modifier: Modifier = Modifier) {
+    Row(modifier.fillMaxWidth().heightIn(min = if (average != null) 34.dp else 20.dp), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (ayush == null && amrita == null) {
+            Text("not rated yet", style = Hand, color = Sepia, maxLines = 1)
+        } else {
+            for ((person, score) in listOf("ayush" to ayush, "amrita" to amrita)) {
+                Text("${if (person == "amrita") "Amrita" else "Ayush"} $mark${score ?: "–"}", style = Small,
+                    fontWeight = FontWeight.Bold, color = inkFor(person), maxLines = 1)
             }
-            Box(Modifier.align(Alignment.TopEnd).padding(13.dp)) { Pin(place, vm, busy) }
+        }
+        Spacer(Modifier.weight(1f))
+        if (average != null) Seal(average, 34.dp)
+    }
+}
+
+/** A visited place: a taped polaroid when there is a photo, otherwise a small keepsake card. */
+@Composable
+internal fun Memory(place: Place, vm: PlacesViewModel, viewport: BoardViewport? = null, lifted: Boolean = false) {
+    val picture = place.picture(thumb = true)
+    val reduced = rememberReducedMotion()
+    val canvas = viewport != null
+    val stamp = listOfNotNull("VISITED", stampDate(place.visitedAt)).joinToString(" · ")
+    Print(place.id, { vm.open(place.id, place) }, RoundedCornerShape(2.dp), viewport, lifted) {
+        if (picture != null) Box(Modifier.fillMaxWidth()) {
+            Picture(vm, picture, Modifier.padding(9.dp).fillMaxWidth()
+                .then(if (canvas) Modifier.height(208.dp) else Modifier.aspectRatio(1f)).background(Paper), place.name)
             for (left in listOf(true, false)) {
                 Spacer(Modifier.align(if (left) Alignment.TopStart else Alignment.BottomEnd)
                     .offset(y = if (left) 9.dp else (-9).dp).size(48.dp, 15.dp)
                     .graphicsLayer { rotationZ = if (reduced) 0f else -33f }
                     .background(Kraft.copy(alpha = .78f)).border(1.dp, CardPaper.copy(alpha = .45f)))
             }
+        } else {
+            Spacer(Modifier.fillMaxWidth().height(6.dp).background(inkFor(place.addedBy)))
         }
-        Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            Text(listOfNotNull("VISITED", stampDate(place.visitedAt)).joinToString(" · "),
-                Modifier.graphicsLayer { rotationZ = if (reduced) 0f else -2f }
-                    .border(1.dp, Tomato, RoundedCornerShape(2.dp)).padding(horizontal = 4.dp, vertical = 2.dp),
-                style = Typewriter, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Tomato)
-            val lines = if (canvas) 1 else Int.MAX_VALUE
-            Text(place.name, style = Heading, maxLines = lines, overflow = TextOverflow.Ellipsis)
-            Text(place.area ?: place.city, style = Small, color = Sepia, maxLines = lines, overflow = TextOverflow.Ellipsis)
-            place.bestDish?.let { Text("♥ $it", style = Hand, color = Tomato, maxLines = lines, overflow = TextOverflow.Ellipsis) }
-            Ratings(place, vm, busy)
+        Column((if (canvas) Modifier.weight(1f) else Modifier).padding(start = 12.dp, end = 12.dp,
+            top = if (picture == null) 10.dp else 0.dp, bottom = 9.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                DateStamp(stamp, Modifier.weight(1f, fill = false))
+                Spacer(Modifier.weight(1f))
+                PinMark(place.pinned)
+            }
+            Text(place.name, style = Heading, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(listOfNotNull(place.area ?: place.city, place.kindLabel).joinToString(" · "), style = Small, color = Sepia,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            place.bestDish?.let { Text("♥ $it", style = Hand, color = Tomato, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+            if (canvas) Spacer(Modifier.weight(1f))
+            Scores(place.ratingAyush, place.ratingAmrita, place.ratingAvg, "♥")
         }
     }
 }
 
+/**
+ * Both ratings with names, for the detail sheets. Your own row is tappable (again on the same mark clears it),
+ * your partner's is only shown.
+ */
 @Composable
-internal fun Ratings(place: Place, vm: PlacesViewModel, busy: Boolean) {
-    val mine = place.rating(vm.amrita)
-    val partner = if (vm.amrita) "Ayush" else "Amrita"
-    val me = if (vm.amrita) "Amrita" else "Ayush"
-    Column {
-        Row(Modifier.fillMaxWidth()) {
-            for (rating in 1..5) {
-                Box(Modifier.weight(1f).height(40.dp).clickable(enabled = !busy, role = Role.Button) {
-                    vm.rate(place, rating)
-                }, contentAlignment = Alignment.Center) {
-                    Icon(if (rating <= (mine ?: 0)) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                        if (mine == rating) "Clear your rating of $rating" else "Rate $rating out of 5",
-                        Modifier.size(21.dp), tint = if (rating <= (mine ?: 0)) Tomato else Sepia)
+internal fun RatingRows(ayush: Int?, amrita: Int?, average: Double?, meAmrita: Boolean, busy: Boolean, stars: Boolean, rate: (Int) -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            for (person in listOf("ayush", "amrita")) {
+                val mine = (person == "amrita") == meAmrita
+                val score = if (person == "amrita") amrita else ayush
+                val name = if (person == "amrita") "Amrita" else "Ayush"
+                Row(Modifier.heightIn(min = 42.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(name, Modifier.width(62.dp), style = handStyleFor(person), color = inkFor(person), maxLines = 1)
+                    if (!mine && score == null) {
+                        Text("waiting on $name", style = Hand, color = Sepia, maxLines = 1)
+                    } else for (value in 1..5) {
+                        val on = value <= (score ?: 0)
+                        val label = when {
+                            !mine -> if (value == 1) "$name rated $score out of 5" else null
+                            value == score -> "Clear your rating of $value"
+                            else -> "Rate $value out of 5"
+                        }
+                        val tap = if (!mine) Modifier else Modifier.clip(CircleShape)
+                            .clickable(enabled = !busy, role = Role.Button) { rate(value) }
+                        Box(tap.size(38.dp, 42.dp), contentAlignment = Alignment.Center) {
+                            Icon(if (stars) Icons.Rounded.Star else if (on) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                                label, Modifier.size(if (mine) 24.dp else 18.dp),
+                                tint = if (!on) (if (stars) Rule else Sepia) else if (stars) Mustard else Tomato)
+                        }
+                    }
                 }
             }
         }
-        val average = place.ratingAvg
-        if (average == null) {
-            val waiting = if (place.rating(!vm.amrita) == null) partner else me
-            Text("waiting on $waiting", Modifier.background(Mustard.copy(alpha = .23f)).padding(5.dp),
-                style = Hand, color = Sepia)
-        } else {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Box(Modifier.size(44.dp).shadow(2.dp, CircleShape).background(Mustard)
-                    .padding(3.dp).border(1.dp, Espresso.copy(alpha = .35f), CircleShape),
-                    contentAlignment = Alignment.Center) {
-                    Text(average.toString(), color = Espresso, style = Heading, fontSize = 16.sp)
-                }
-                Column {
-                    Text("Ayush  ${place.ratingAyush}", style = Small, color = Forest)
-                    Text("Amrita  ${place.ratingAmrita}", style = Small, color = Clay)
-                }
-            }
-        }
+        if (average != null) Seal(average, 54.dp)
     }
 }
 
@@ -231,13 +268,14 @@ internal fun DishCard(dish: OrderAgainItem, vm: PlacesViewModel, pick: Boolean) 
             Picture(vm, it, Modifier.fillMaxWidth().aspectRatio(1.3f), dish.name)
         }
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            Text("♥ LOVED · ${dish.categoryLabel.uppercase()}", style = Typewriter, color = Tomato)
+            Text(listOfNotNull("♥ LOVED", dish.categoryLabel.takeUnless { dish.category == OTHER_CATEGORY }?.uppercase())
+                .joinToString(" · "), style = Typewriter, color = Tomato)
             Text(dish.name, style = Heading)
             dish.note?.let { Text("“$it”", style = handStyleFor(dish.item.addedBy), color = Sepia) }
             Text("${dish.placeName} · ${dish.area ?: dish.city}", style = Small, fontWeight = FontWeight.Bold)
             Text("loved by ${dish.lovedByName}", style = handStyleFor(dish.lovedBy), color = inkFor(dish.lovedBy))
             stampDate(dish.visitedAt)?.let { Text(it, style = Typewriter, color = Sepia) }
-            PaperButton("Maps", { context.openLink(dish.mapsLink()) })
+            PaperButton("Maps ↗", { context.openLink(dish.mapsLink()) })
         }
     }
 }

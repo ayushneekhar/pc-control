@@ -31,7 +31,7 @@ data class PlaceItem(
     @SerialName("updated_at") val updatedAt: Long,
 )
 
-/** A comment on a place or a movie. */
+/** A comment on anything in the scrapbook. */
 @Serializable
 data class Comment(
     val id: Long,
@@ -78,7 +78,14 @@ data class Place(
     @SerialName("cover_url") val coverUrl: String? = null,
     @SerialName("cover_thumb_url") val coverThumbUrl: String? = null,
 ) : BoardCard {
-    override val lattice get() = if (status == PlaceStatus.Wanted) Lattice.Ticket else Lattice.Polaroid
+    override val lattice get() = when {
+        status == PlaceStatus.Wanted -> Lattice.Ticket
+        picture(thumb = true) != null -> Lattice.Polaroid
+        else -> Lattice.Keepsake
+    }
+
+    /** The category worth showing: "Other" says nothing. */
+    val kindLabel get() = categoryLabel.takeUnless { category == OTHER_CATEGORY }
 
     val coverPhoto get() = photos.firstOrNull { it.isCover } ?: photos.firstOrNull()
 
@@ -227,6 +234,7 @@ data class PlacePreview(
 )
 
 internal const val PLACES_PATH = "/pc/api/places"
+internal const val OTHER_CATEGORY = "other"
 
 internal fun encode(text: String) = URLEncoder.encode(text, "UTF-8")
 
@@ -249,10 +257,11 @@ data class PlacesFilters(
     }
 }
 
+/** A photo of a place or an activity. [placeId] and the dish tag only exist for places. */
 @Serializable
 data class PlacePhoto(
     val id: Long,
-    @SerialName("place_id") val placeId: Long,
+    @SerialName("place_id") val placeId: Long = 0,
     @SerialName("uploaded_by") val uploadedBy: String,
     @SerialName("uploaded_by_name") val uploadedByName: String,
     val caption: String? = null,

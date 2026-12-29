@@ -16,7 +16,7 @@ class PlacesBoardTest {
     private fun place(id: Long) = Place(
         id = id, name = "Cafe $id", status = if (id % 2L == 0L) PlaceStatus.Visited else PlaceStatus.Wanted,
         category = "cafe", categoryLabel = "Cafe", city = "Bengaluru", addedBy = "ayush", addedByName = "Ayush",
-        createdAt = 1, updatedAt = 1,
+        createdAt = 1, updatedAt = 1, coverThumbUrl = "/thumb",
     )
 
     @Test
@@ -64,6 +64,25 @@ class PlacesBoardTest {
         assertEquals(layout, boardLayout(cards.map { it.copy(boardY = 1f) }))
         val grown = boardLayout((1L..200L).map(::place))
         layout.forEach { (id, rect) -> assertEquals(rect, grown[id]) }
+    }
+
+    @Test
+    fun visitedPlacesWithoutAPhotoAreSmallKeepsakes() {
+        assertEquals(Lattice.Polaroid, place(2).lattice)
+        assertEquals(Lattice.Keepsake, place(2).copy(coverThumbUrl = null).lattice)
+        assertEquals(Lattice.Ticket, place(1).copy(coverThumbUrl = null).lattice)
+    }
+
+    @Test
+    fun cardsOfDifferentSizesNeverOverlapOnASharedSide() {
+        val cards = (1L..90L).map { if (it % 4L == 0L) place(it).copy(coverThumbUrl = null) else place(it) }
+        val rects = boardLayout(cards).values.toList()
+        assertEquals(90, rects.size)
+        rects.forEachIndexed { i, a -> for (b in rects.drop(i + 1)) assertFalse(a.overlaps(b)) }
+        // Keepsakes work around the polaroids, which stay where they were.
+        val before = boardLayout(cards.filter { it.lattice != Lattice.Keepsake })
+        val after = boardLayout(cards)
+        before.forEach { (id, rect) -> assertEquals(rect, after[id]) }
     }
 
     @Test
@@ -128,6 +147,36 @@ class PlacesBoardTest {
         assertEquals(.4f, fitCamera(rects, 320f, 400f).zoom)
         assertEquals(1f, fitCamera(rects.take(1), 1200f, 800f).zoom)
         assertEquals(BoardCamera(500f, 300f), fitCamera(emptyList(), 1000f, 600f))
+    }
+
+    @Test
+    fun focusingCentersTheNewCardAtAReadableSize() {
+        val rect = BoardRect(4000f, -2500f, 340f, 180f)
+        for (zoom in listOf(.4f, 1f, 1.8f)) {
+            val cam = focusCamera(rect, zoom, 412f, 640f)
+            assertEquals(206f, (rect.x + 170f) * cam.zoom + cam.x, .01f)
+            assertEquals(320f, (rect.y + 90f) * cam.zoom + cam.y, .01f)
+            assertTrue(cam.zoom in .9f..1.1f)
+        }
+        // A narrow board shrinks the card to fit instead of cutting it off.
+        assertEquals((300f - 56f) / 340f, focusCamera(rect, 1f, 300f, 640f).zoom, .001f)
+    }
+
+    @Test
+    fun datesAreStampedOneWay() {
+        assertEquals("29 DEC", stampDate("2026-12-29"))
+        assertEquals("29 DEC 2026", stampDate("2026-12-29", year = true))
+        assertEquals("05 JAN", stampDate("2026-01-05"))
+        assertNull(stampDate(null))
+    }
+
+    @Test
+    fun theOldMoviesFlagStillOpensTheRightChapter() {
+        assertEquals(ScrapbookBoard.PLACES, ScrapbookBoard.saved(null, movies = false))
+        assertEquals(ScrapbookBoard.MOVIES, ScrapbookBoard.saved(null, movies = true))
+        assertEquals(ScrapbookBoard.ACTIVITIES, ScrapbookBoard.saved("activities", movies = true))
+        assertEquals(ScrapbookBoard.MOVIES, ScrapbookBoard.of(" Movies "))
+        assertNull(ScrapbookBoard.of("recipes"))
     }
 
     @Test

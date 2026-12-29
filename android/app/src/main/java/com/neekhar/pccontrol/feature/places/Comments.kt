@@ -16,14 +16,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.time.Instant
 import java.time.ZoneId
-import java.time.format.DateTimeFormatter
-import java.util.Locale
 
 private const val MAX_COMMENT = 1000
-private val shortDate = DateTimeFormatter.ofPattern("d MMM", Locale.ENGLISH)
-private val longDate = DateTimeFormatter.ofPattern("d MMM yyyy", Locale.ENGLISH)
 
-/** "now", "12m", "5h", "yesterday", "3d", then a short date. Times are epoch seconds. */
+/** "now", "12m", "5h", "yesterday", "3d", then a stamped date. Times are epoch seconds. */
 internal fun commentAge(at: Long, now: Long, zone: ZoneId = ZoneId.systemDefault()): String {
     val seconds = (now - at).coerceAtLeast(0)
     val then = Instant.ofEpochSecond(at).atZone(zone).toLocalDate()
@@ -35,7 +31,7 @@ internal fun commentAge(at: Long, now: Long, zone: ZoneId = ZoneId.systemDefault
         days <= 0L || seconds < 6 * 3600 -> "${seconds / 3600}h"
         days == 1L -> "yesterday"
         days < 7L -> "${days}d"
-        else -> then.format(if (then.year == today.year) shortDate else longDate)
+        else -> stampDate(then.toString(), year = then.year != today.year).orEmpty()
     }
 }
 
@@ -73,7 +69,8 @@ internal fun Comments(
             }
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            PaperField(draft, { draft = it.take(MAX_COMMENT) }, Modifier.weight(1f), "Add a comment", !busy)
+            PaperField(draft, { draft = it.take(MAX_COMMENT) }, Modifier.weight(1f), "Add a comment", !busy,
+                style = handStyleFor(if (amrita) "amrita" else "ayush"))
             PaperButton("Post", { post(draft) { draft = "" } }, fill = inkFor(if (amrita) "amrita" else "ayush"),
                 color = CardPaper, enabled = draft.isNotBlank() && !busy)
         }

@@ -36,7 +36,8 @@ Photo = { id, place_id, url ("/pc/api/places/<id>/photos/<photo_id>"), thumb_url
 ```
 A place with photos always has exactly one `is_cover` photo. User photos take precedence over the scraped
 Instagram / Maps thumbnail for `cover_url`; the scraped `thumbnail` is still returned.
-Categories: `cafe restaurant bar dessert street_food activity trip other` (default `other`).
+Categories: `cafe restaurant bar dessert street_food other` (default `other`). Outings moved to
+[Activities](ACTIVITIES_API.md) in v2.39; `activity` and `trip` from older apps are saved as `other`.
 
 ## Endpoints
 - `GET /pc/api/places?status=&added_by=&category=&area=&q=&sort=recent|rating|visited|name` →

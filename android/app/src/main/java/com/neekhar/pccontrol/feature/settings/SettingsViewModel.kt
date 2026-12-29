@@ -303,7 +303,10 @@ class SettingsViewModel(
             try {
                 val isMember = prefs.awaitLoaded().isMemberSession
                 if (isMember) {
-                    testConnectionSuspend()
+                    coroutineScope {
+                        launch { testConnectionSuspend() }
+                        launch { checkForApkUpdateSuspend() }
+                    }
                 } else {
                     coroutineScope {
                         launch { testConnectionSuspend() }
@@ -883,7 +886,7 @@ class SettingsViewModel(
         try {
             val primary = api.getJson<ApkReleaseInfo>(GITHUB_VERSION_URL, timeoutMs = 15_000L)
             val result = (primary as? ApiResult.Success)?.data
-                ?: (api.getJson<ApkReleaseInfo>("/pc/api/apk/version.json", timeoutMs = 15_000L) as? ApiResult.Success)?.data
+                ?: (api.getJson<ApkReleaseInfo>("/pc/api/ota/apk/version.json", timeoutMs = 15_000L) as? ApiResult.Success)?.data
             if (result != null) {
                 _uiState.update {
                     it.copy(latestRelease = result, updateChecking = false, updateError = null)

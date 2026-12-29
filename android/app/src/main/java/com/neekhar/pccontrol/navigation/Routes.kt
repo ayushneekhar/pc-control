@@ -52,8 +52,9 @@ sealed interface PcRoute {
     @Serializable
     data object Expenses : PcRoute
 
+    /** The shared scrapbook. [board] is `places`, `movies` or `activities` (null: the last one open); [item] opens an entry. */
     @Serializable
-    data object Places : PcRoute
+    data class Places(val board: String? = null, val item: Long? = null) : PcRoute
 
     /** Jobs board. [initialProfile] is a known Jobs profile id (`ayush` / `amrita`); [initialJobId] jumps straight to a job detail. */
     @Serializable
@@ -248,7 +249,10 @@ object DeepLinkParser {
             "space" -> PcRoute.Space
             "downloads" -> PcRoute.Downloads
             "expenses", "expense" -> PcRoute.Expenses
-            "places" -> PcRoute.Places
+            "places" -> PcRoute.Places(
+                board = segments.getOrNull(1)?.lowercase() ?: query["board"],
+                item = (segments.getOrNull(2) ?: query["item"])?.toLongOrNull()?.takeIf { it > 0L },
+            )
             "jobs" -> {
                 val seg1 = segments.getOrNull(1)
                 val seg2 = segments.getOrNull(2)

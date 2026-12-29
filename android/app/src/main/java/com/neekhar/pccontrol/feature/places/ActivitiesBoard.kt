@@ -1,0 +1,105 @@
+package com.neekhar.pccontrol.feature.places
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
+import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
+import androidx.compose.foundation.lazy.staggeredgrid.items
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+
+/** "Little Adventures": a blank postcard for every idea, stamped once we've done it. */
+@Composable
+internal fun ActivitiesBoard(state: ActivitiesState, vm: ActivitiesViewModel, chrome: ScrapbookChrome) {
+    val all = remember(state.activities, state.moves) { state.positioned() }
+    val matching = remember(all, state.filters) { all.filter { it.matches(state.filters) } }
+    val visible = remember(matching, state.filters.status) {
+        matching.filter { state.filters.status == null || it.status == state.filters.status }
+    }
+    val card: @Composable (Adventure, BoardViewport?, Boolean) -> Unit = { item, viewport, lifted ->
+        if (item.status == AdventureStatus.Idea) IdeaPostcard(item, vm, state.busy, viewport, lifted)
+        else StampedPostcard(item, vm, viewport, lifted)
+    }
+    val error = state.error ?: state.loadError
+    ScrapbookPage(state.loading && !state.loaded && state.activities.isEmpty(), error, vm::retry,
+        { ActivitiesMasthead(state, vm, matching, chrome) }) {
+        if (chrome.canvas) {
+            BoardCanvas(all, visible, state.filters, vm::move, state.added, vm::addedSeen,
+                { fit -> BoardDock(chrome, !state.busy, vm::add, fit = fit) }) { item, viewport, lifted ->
+                card(item, viewport, lifted)
+            }
+        } else {
+            DottedPaper()
+            key(state.filters) {
+                LazyVerticalStaggeredGrid(
+                    // Postcards are landscape, so a phone gets one column of them.
+                    columns = StaggeredGridCells.Adaptive(300.dp),
+                    modifier = Modifier.widthIn(max = 1000.dp).fillMaxSize(),
+                    contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 80.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalItemSpacing = 12.dp,
+                ) {
+                    items(visible, key = { it.id }) { item -> card(item, null, false) }
+                }
+            }
+            LaunchedEffect(state.added) { if (state.added != null) vm.addedSeen() }
+            BoardDock(chrome, !state.busy, vm::add, Modifier.align(Alignment.BottomCenter).padding(12.dp))
+        }
+        if (visible.isEmpty() && state.loaded && error == null) {
+            val status = state.filters.status
+            val hidden = all.any { status == null || it.status == status }
+            EmptyBoard(if (status == AdventureStatus.Done) "Tap “We did it!” on a postcard to stamp your first one."
+                else "Jot down something you’d like to do together.",
+                if (hidden) ({ vm.filter(ActivitiesFilters(status = status)) }) else null)
+        }
+    }
+}
+
+@Composable
+private fun ActivitiesMasthead(state: ActivitiesState, vm: ActivitiesViewModel, matching: List<Adventure>, chrome: ScrapbookChrome) {
+    val f = state.filters
+    val ideas = matching.count { it.status == AdventureStatus.Idea }
+    Column(Modifier.fillMaxWidth()) {
+        PageTitle(chrome, "Little Adventures", f.query, "Ideas, places or notes") { vm.filter(f.copy(query = it)) }
+        InkTabs(listOf(AdventureStatus.Idea, AdventureStatus.Done, null).map { status ->
+            val count = if (status == AdventureStatus.Idea) ideas else matching.size - ideas
+            InkTab(status?.label ?: "All", count.takeIf { state.loaded && status != null }, 1f, f.status == status) {
+                vm.switchTab(status)
+            }
+        })
+        FilterRow {
+            Shuffle.entries.forEach { shuffle ->
+                item {
+                    PaperButton(shuffle.label, { vm.deal(shuffle) }, fill = if (shuffle == Shuffle.Tonight) Tomato else Mustard,
+                        color = if (shuffle == Shuffle.Tonight) CardPaper else Espresso,
+                        enabled = state.activities.pool(shuffle, f).isNotEmpty(), compact = true)
+                }
+            }
+            people(f.addedBy) { vm.filter(f.copy(addedBy = it)) }
+            item {
+                ChoiceMenu("Kind", f.kind, AdventureKind.entries.choices(), compact = true) { vm.filter(f.copy(kind = it)) }
+            }
+            item {
+                ChoiceMenu("Effort", f.effort, Effort.entries.choices(), compact = true) { vm.filter(f.copy(effort = it)) }
+            }
+            item {
+                ChoiceMenu("Time", f.duration, TimeNeeded.entries.choices(), compact = true) { vm.filter(f.copy(duration = it)) }
+            }
+            item {
+                ChoiceMenu("In or out", f.setting, (Setting.entries - Setting.Either).choices(), compact = true) {
+                    vm.filter(f.copy(setting = it))
+                }
+            }
+            item {
+                ChoiceMenu("Budget", f.budget, Budget.entries.choices(), compact = true) { vm.filter(f.copy(budget = it)) }
+            }
+            if (!chrome.canvas) item {
+                ChoiceMenu("Sort", f.sort, listOf("recent" to "Newest", "rating" to "Top rated",
+                    "done" to "Last done", "title" to "A–Z"), allowAll = false, compact = true) {
+                    vm.filter(f.copy(sort = it ?: "recent"))
+                }
+            }
+        }
+    }
+}

@@ -7,7 +7,6 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
@@ -15,14 +14,10 @@ import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Fullscreen
-import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
@@ -32,9 +27,6 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
@@ -75,6 +67,7 @@ internal class BoardViewport(initial: BoardCamera) {
     var camera by mutableStateOf(initial)
     var lifted by mutableStateOf<Long?>(null)
     var drag by mutableStateOf(Offset.Zero)
+    var pinching by mutableStateOf(false)
     var target: Long? = null
     var animation: Job? = null
 }
@@ -128,6 +121,7 @@ private fun Modifier.boardGestures(
                     break
                 }
                 if (active >= 2) {
+                    viewport.pinching = true
                     transforming = true
                     dragging = false
                     viewport.lifted = null
@@ -154,6 +148,7 @@ private fun Modifier.boardGestures(
         } finally {
             viewport.lifted = null
             viewport.drag = Offset.Zero
+            viewport.pinching = false
         }
     }
 }
@@ -164,7 +159,9 @@ internal fun <T : BoardCard> BoardCanvas(
     visible: List<T>,
     filters: Any, // a new value refits the camera
     move: (Long, PlacePatch) -> Unit,
-    showGrid: () -> Unit,
+    focus: Long?, // a card that was just added: the camera travels to it once, then calls [focused]
+    focused: () -> Unit,
+    dock: @Composable (fit: (() -> Unit)?) -> Unit,
     card: @Composable (item: T, viewport: BoardViewport, lifted: Boolean) -> Unit,
 ) {
     val layout = remember(all) { boardLayout(all) }
@@ -175,10 +172,10 @@ internal fun <T : BoardCard> BoardCanvas(
     BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()) {
         val width = maxWidth.value
         val height = maxHeight.value
-        val usable = (height - 60f).coerceAtLeast(1f)
+        val usable = (height - 66f).coerceAtLeast(1f)
         fun fit() = fitCamera(rects.values, width, usable, if (width < 600) 28f else 64f)
         val viewport = remember(width, height, filters, visible.isEmpty()) { BoardViewport(fit()) }
-        fun glide(to: BoardCamera) {
+        fun glide(to: BoardCamera, millis: Int = 230) {
             viewport.animation?.cancel()
             val from = viewport.camera
             if (reduced) {
@@ -186,13 +183,22 @@ internal fun <T : BoardCard> BoardCanvas(
                 return
             }
             viewport.animation = scope.launch {
-                animate(0f, 1f, animationSpec = tween(230)) { t, _ ->
+                animate(0f, 1f, animationSpec = tween(millis)) { t, _ ->
                     viewport.camera = BoardCamera(
                         from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t,
                         from.zoom + (to.zoom - from.zoom) * t,
                     )
                 }
             }
+        }
+
+        val added = focus?.let(rects::get)
+        LaunchedEffect(viewport, focus, added) {
+            if (added == null) return@LaunchedEffect
+            glide(focusCamera(added, viewport.camera.zoom, width, usable), millis = 550)
+            // Closing the keyboard can resize the board mid-way. That restarts this with the new size.
+            viewport.animation?.join()
+            focused()
         }
 
         // Cull in world space with some overscan. For most frames only the layers and dots change.
@@ -226,47 +232,17 @@ internal fun <T : BoardCard> BoardCanvas(
                 }
             }
         }
-        Row(Modifier.align(Alignment.BottomEnd).padding(12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            if (visible.isNotEmpty()) {
-                Row(Modifier.shadow(5.dp, CircleShape).background(CardPaper), verticalAlignment = Alignment.CenterVertically) {
-                    Row(Modifier.clickable(role = Role.Button) { glide(fit()) }.height(42.dp).padding(horizontal = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Rounded.Fullscreen, null, Modifier.size(18.dp))
-                        Text(" Fit", style = Small, fontWeight = FontWeight.Bold)
-                    }
-                    Spacer(Modifier.width(1.dp).height(18.dp).background(Rule))
-                    ZoomReset(viewport) {
-                        glide(viewport.camera.zoomAt(1f / viewport.camera.zoom, width / 2, usable / 2))
-                    }
-                }
-            }
-            ViewPill(true, Modifier, showGrid)
+        ZoomChip(viewport, Modifier.align(Alignment.TopCenter).padding(top = 12.dp))
+        Box(Modifier.align(Alignment.BottomCenter).padding(12.dp)) {
+            dock(if (visible.isEmpty()) null else ({ glide(fit()) }))
         }
     }
 }
 
+/** The zoom level, only while two fingers are changing it. */
 @Composable
-private fun ZoomReset(viewport: BoardViewport, reset: () -> Unit) {
-    Box(Modifier.clickable(role = Role.Button, onClickLabel = "Reset zoom", onClick = reset)
-        .size(62.dp, 42.dp), contentAlignment = Alignment.Center) {
-        Text("${(viewport.camera.zoom * 100).roundToInt()}%", style = Typewriter)
-    }
-}
-
-@Composable
-internal fun ViewPill(canvas: Boolean, modifier: Modifier, toggle: () -> Unit) {
-    Row(modifier.shadow(5.dp, CircleShape).background(CardPaper).padding(3.dp)) {
-        for (label in listOf("Canvas", "Grid")) Segment(label, (label == "Canvas") == canvas, onClick = toggle)
-    }
-}
-
-/** One side of a paper pill switch. */
-@Composable
-internal fun Segment(label: String, active: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    Box(modifier.clip(CircleShape).background(if (active) Ink else CardPaper)
-        .semantics { selected = active }.clickable(role = Role.Tab) { if (!active) onClick() }
-        .height(36.dp).padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
-        Text(label, style = Small, fontWeight = FontWeight.Bold, color = if (active) Paper else Sepia)
-    }
+private fun ZoomChip(viewport: BoardViewport, modifier: Modifier) {
+    if (!viewport.pinching) return
+    Text("${(viewport.camera.zoom * 100).roundToInt()}%", modifier.shadow(4.dp, CircleShape).background(CardPaper)
+        .padding(horizontal = 12.dp, vertical = 6.dp), style = Typewriter, fontWeight = FontWeight.Bold)
 }

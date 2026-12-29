@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -29,11 +28,23 @@ import androidx.compose.ui.unit.sp
 
 @Composable
 internal fun MovieDetailSheet(movie: Movie, state: MoviesState, vm: MoviesViewModel) {
-    var confirm by remember { mutableStateOf(false) }
     var showCalendar by rememberSaveable { mutableStateOf(false) }
     val busy = state.busy
     val watched = movie.status == MovieStatus.Watched
-    ScrapbookSheet(movie.title, state.error, vm::dismiss, delete = { confirm = true }, canDelete = !busy) {
+    val actions = buildList {
+        add(SheetAction("Edit details & links") { vm.edit(movie) })
+        add(SheetAction(if (movie.pinned) "Unpin" else "Pin to the top") { vm.pin(movie) })
+        if (watched) add(SheetAction("Move back to watchlist", Ask("Move back to watchlist?",
+            "The date and where we watched ${movie.title} are cleared; ratings and best moments stay.", "Move back")) {
+            vm.toggle(movie)
+        })
+        if (movie.boardX != null) add(SheetAction("Reset board position", RESET_POSITION) { vm.resetPosition(movie) })
+        add(SheetAction("Delete title", Ask("Delete ${movie.title}?",
+            "Both ratings, all best moments and comments will be removed from your shared scrapbook.", "Delete")) {
+            vm.delete(movie)
+        })
+    }
+    ScrapbookSheet(movie.title, state.error, vm::dismiss, actions, !busy) {
         Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             Poster(movie.title, movie.poster, vm, Modifier.width(124.dp).aspectRatio(2f / 3f).clip(RoundedCornerShape(4.dp)))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -44,37 +55,31 @@ internal fun MovieDetailSheet(movie: Movie, state: MoviesState, vm: MoviesViewMo
                     Text(if (movie.kind == MovieKind.Film) "Directed by $it" else "Created by $it", style = Small, color = Sepia)
                 }
                 Text("saved by ${movie.addedByName}", style = handStyleFor(movie.addedBy), color = inkFor(movie.addedBy))
-                PinButton(movie.pinned, busy) { vm.pin(movie) }
             }
         }
         Availability(movie, vm, busy)
-        Text(listOfNotNull(movie.status.label, stampDate(movie.watchedAt), movie.whereLabel).joinToString(" · ").uppercase(),
-            style = Typewriter, color = Tomato)
         if (watched) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                DateStamp(listOfNotNull("WATCHED", stampDate(movie.watchedAt, year = true)).joinToString(" · "))
+                Spacer(Modifier.weight(1f))
+                PaperButton("Change date", { showCalendar = true }, enabled = !busy, compact = true)
+            }
             Text("Where we watched", style = Small, color = Sepia)
             WhereChips(state.meta.where, movie.where, !busy) { vm.patch(movie, MovieRequest(where = it)) }
+        } else {
+            BigButton("Watched it!", !busy) { vm.toggle(movie) }
         }
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            PaperButton(if (watched) "Want to watch" else "Watched it!", { vm.toggle(movie) },
-                fill = Forest, color = CardPaper, enabled = !busy)
-            if (watched) PaperButton("Change date", { showCalendar = true }, enabled = !busy)
-            if (movie.boardX != null && movie.boardY != null) {
-                PaperButton("Reset board position", { vm.move(movie.id, PlacePatch(null, null)) }, enabled = !busy)
-            }
-            PaperButton("Edit details & links", { vm.edit(movie) }, enabled = !busy)
+        if (watched || movie.ratingAyush != null || movie.ratingAmrita != null) {
+            RatingRows(movie.ratingAyush, movie.ratingAmrita, movie.ratingAvg, vm.amrita, busy, stars = true) { vm.rate(movie, it) }
         }
-        StarRating(movie, vm, busy)
-        movie.notes?.let { Text(it, style = Hand) }
         MovieLinks(movie)
+        movie.notes?.let { Text(it, style = Hand) }
         MomentsStub(movie, vm, busy)
         Comments(movie.comments, vm.amrita, busy, { body, done -> vm.comment(movie, body, done) }) {
             vm.deleteComment(movie, it)
         }
     }
     if (showCalendar) DateDialog(movie.watchedAt, { showCalendar = false }) { vm.patch(movie, MovieRequest(watchedAt = it)) }
-    if (confirm) ConfirmDelete("Delete ${movie.title}?",
-        "Both ratings, all best moments and comments will be removed from your shared scrapbook.",
-        { confirm = false }, { vm.delete(movie) })
 }
 
 /** Whether it can be played tonight, or a one-tap Seerr request when it can't. */
@@ -102,32 +107,17 @@ private fun Availability(movie: Movie, vm: MoviesViewModel, busy: Boolean) {
 
 /** One venue, or none: tapping the active chip clears it. */
 @Composable
-private fun WhereChips(options: List<PlaceCategory>, value: String?, enabled: Boolean, change: (String) -> Unit) {
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        options.forEach { option ->
-            val active = option.id == value
-            PaperButton(option.label, { change(if (active) "" else option.id) },
-                fill = if (active) Ink else Kraft, color = if (active) Paper else Ink, enabled = enabled)
-        }
-    }
-}
+private fun WhereChips(options: List<PlaceCategory>, value: String?, enabled: Boolean, change: (String) -> Unit) =
+    Chips(options.map { it.id to it.label }, value, enabled) { change(it.orEmpty()) }
 
+/** A wrapping row of choices. Tapping the active one passes null. */
 @Composable
-private fun StarRating(movie: Movie, vm: MoviesViewModel, busy: Boolean) {
-    val mine = movie.rating(vm.amrita)
-    Column {
-        Row(Modifier.fillMaxWidth()) {
-            for (stars in 1..5) {
-                Box(Modifier.weight(1f).height(44.dp).clickable(enabled = !busy, role = Role.Button) { vm.rate(movie, stars) },
-                    contentAlignment = Alignment.Center) {
-                    Icon(Icons.Rounded.Star, if (mine == stars) "Clear your rating of $stars" else "Rate $stars out of 5",
-                        Modifier.size(28.dp), tint = if (stars <= (mine ?: 0)) Mustard else Rule)
-                }
-            }
-        }
-        Row(Modifier.fillMaxWidth().padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-            DualStars(movie, Modifier.weight(1f))
-            movie.ratingAvg?.let { Text("Together ★$it", style = Small, fontWeight = FontWeight.Bold) }
+internal fun Chips(options: List<Pair<String, String>>, value: String?, enabled: Boolean, change: (String?) -> Unit) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        options.forEach { (id, label) ->
+            val active = id == value
+            PaperButton(label, { change(id.takeUnless { active }) },
+                fill = if (active) Ink else Kraft, color = if (active) Paper else Ink, enabled = enabled)
         }
     }
 }
@@ -140,7 +130,7 @@ private fun MovieLinks(movie: Movie) {
         .filter { !it.second.isNullOrBlank() }
     if (links.isEmpty()) return
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        links.forEach { (label, url) -> PaperButton(label, { context.openLink(url.orEmpty()) }, Modifier.weight(1f)) }
+        links.forEach { (label, url) -> PaperButton("$label ↗", { context.openLink(url.orEmpty()) }, Modifier.weight(1f)) }
     }
 }
 
@@ -154,7 +144,7 @@ private fun MomentsStub(movie: Movie, vm: MoviesViewModel, busy: Boolean) {
         .padding(horizontal = 12.dp, vertical = 20.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text("BEST MOMENTS", Modifier.align(Alignment.CenterHorizontally), style = Typewriter,
             fontSize = 16.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
-        Text("SCREEN 02  /  #${movie.id.toString().padStart(4, '0')}  /  ${movie.watchedAt ?: "COMING SOON"}",
+        Text("SCREEN 02  /  #${movie.id.toString().padStart(4, '0')}  /  ${stampDate(movie.watchedAt, year = true) ?: "COMING SOON"}",
             Modifier.align(Alignment.CenterHorizontally), color = Sepia, style = Typewriter)
         Perforation()
         movie.moments.forEach { moment ->
@@ -178,7 +168,8 @@ private fun MomentsStub(movie: Movie, vm: MoviesViewModel, busy: Boolean) {
                     color = if (it == kind) Paper else Ink, enabled = !busy)
             }
         }
-        PaperField(text, { text = it.take(1000) }, Modifier.fillMaxWidth(), kind.hint, !busy, lines = 2)
+        PaperField(text, { text = it.take(1000) }, Modifier.fillMaxWidth(), kind.hint, !busy, lines = 2,
+            style = handStyleFor(if (vm.amrita) "amrita" else "ayush"))
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             if (kind == MomentKind.Memory) Spacer(Modifier.weight(1f))
             else PaperField(time, { time = it.take(40) }, Modifier.weight(1f), "Time, like 01:12:40 (optional)", !busy)
@@ -207,7 +198,7 @@ internal fun MovieEditorSheet(editor: MovieEditor, state: MoviesState, vm: Movie
     ScrapbookSheet(if (editing) "Edit details" else "Add a movie or show", state.error, vm::dismiss, footer = { close ->
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             PaperButton("Cancel", close, enabled = enabled)
-            PaperButton(if (editing) "Save changes" else "Save to scrapbook", vm::save, Modifier.weight(1f),
+            PaperButton(if (state.busy) "Saving…" else if (editing) "Save changes" else "Save to scrapbook", vm::save, Modifier.weight(1f),
                 Forest, CardPaper, enabled && !editor.resolving && !f.title.isNullOrBlank())
         }
     }) {
@@ -226,7 +217,7 @@ internal fun MovieEditorSheet(editor: MovieEditor, state: MoviesState, vm: Movie
         }
         if (f.status == MovieStatus.Watched) {
             WhereChips(state.meta.where, f.where, enabled) { change(f.copy(where = it)) }
-            PaperButton("Watched · ${f.watchedAt ?: "Today"}", { showCalendar = true }, enabled = enabled)
+            PaperButton("Watched · ${stampDate(f.watchedAt, year = true) ?: "Today"}", { showCalendar = true }, enabled = enabled)
         }
         if (editor.resolving) {
             Text("Looking up this title…", style = Hand)

@@ -14,7 +14,7 @@ Light: bg `#F4F4F4`, surface `#FFFFFF`, surfaceRaised `#EBEBEB`, hairline `#E2E2
 Radius: 16 for cards/lists, 12 small, 999 pills. Spacing 4-pt grid; screen side padding 18.
 
 ## Type
-- System font only (Roboto on Android, no custom fonts). The one exception is the Places | Movies scrapbook, a paper world with its own type (`feature/places/Paper.kt`): Fraunces headings, Courier Prime stamps, Caveat for Ayush's handwriting and Gochi Hand for Amrita's. Never use those outside `PaperTheme`. Weights: 400 body, 500 labels/values, 600 titles. Never 700/800.
+- System font only (Roboto on Android, no custom fonts). The one exception is the Places | Movies | Activities scrapbook, a paper world with its own type (`feature/places/Paper.kt`): Fraunces headings, Courier Prime stamps, Caveat for Ayush's handwriting and Gochi Hand for Amrita's. Never use those outside `PaperTheme`. Weights: 400 body, 500 labels/values, 600 titles. Never 700/800.
 - Screen title 30 / 600 / letterSpacing -0.5, left-aligned, under a 12.5 / textDim status line with a 7px dot (e.g. "● hp-pavilion · up 10 days", "● Live · every 2 s", "● Checked 6 s ago").
 - Section label: 12.5 / 500 / textDim, sentence case, sits OUTSIDE the card.
 - Every number uses `fontVariant: ['tabular-nums']`; units are smaller (≈60%) and textDim, e.g. "13" + "%".
@@ -36,7 +36,12 @@ Bottom tabs: Home, Vitals, Services, Root, Settings. Bar bg = bg, hairline top b
 - "Health" tab becomes **Services** (keep `pccontrol://health` working).
 
 ## Screens
-- **Home**: status line + title; stat strip (CPU %, Memory used/total, CPU temp) from the vitals API, tapping opens Vitals; "Cameras" section with a cam wall card (1 big + 2 small JPEG snapshots, refreshed every few seconds while focused, labels bottom-left on a dark chip) + footer "3 live · Last cat seen N min ago" (from catdetect sightings), tap → Cams screen, right label "Replay · Music" opens those tabs; "Open" section = remaining routes as ListRows (Jellyfin, Agent view, …) and a Downloads row when downloads are active.
+- **Home** (v2.39), top to bottom:
+  - Ayush: status line + title; stat strip (CPU, memory, temp; tap → Vitals); anything that needs attention; Cameras (live hero + 2 snapshots, "Replay · Music"); Us; Shortcuts (up to four, monochrome icons, a dim "Edit"); More.
+  - Amrita: "Online" + "Hi, Amrita"; Us; Downloading (only while something is); More.
+  - **Us** = the scrapbook in the native style (no paper, no handwriting): the latest finished entry with its thumbnail, a hairline, then three counts (Places to try, Movies to watch, Activities ideas). Each part opens its own page. The latest row is hidden while there is none.
+  - **More** never repeats a pinned shortcut, a bottom tab or a section already on Home.
 - **Vitals**: big CPU number (44) + sparkline in text colour; 2x2 grid Memory / Swap / GPU / VRAM with thin 4px bars (fill = text colour, warn colour when >85%); Temperatures as a list with tabular values; keep any existing detail (processes etc.) in the same visual language.
 - **Services** (was Health): summary card (status ring + "All 24 running" / "2 problems") then segmented filter All / Media / Cams / Agents (group by unit name), list rows with status dot, friendly name, short subtitle, uptime on the right. Problems sorted first.
 - **Root, Settings, Agent view, Agent rule, Service detail, Cams (Live/Replay/Music)**: same tokens + components; Settings = grouped lists with switches; Root requests = cards with clear Approve (primary) / Deny (subtle) buttons.
+- **Scrapbook** (`feature/places`): three chapters behind paper bookmarks (tap only, so they never fight the canvas) with a page turn between them. The loading bar is only for a chapter's first load. One dock at the bottom holds Add, Fit and Canvas | Grid; the zoom level shows only while pinching. Cards are read-only apart from their one main button; rating, dates and the rest live in the detail sheet, and anything that undoes or deletes sits in its ⋮ menu with a confirmation. Every date goes through `stampDate()` ("29 DEC", "29 DEC 2026").

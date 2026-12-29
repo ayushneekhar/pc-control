@@ -161,6 +161,8 @@ import com.neekhar.pccontrol.feature.expenses.ExpensesScreen
 import com.neekhar.pccontrol.feature.home.HomeScreen
 import com.neekhar.pccontrol.feature.jobs.JobsScreen
 import com.neekhar.pccontrol.feature.jobs.JobsViewModel
+import com.neekhar.pccontrol.feature.places.ActivitiesRepository
+import com.neekhar.pccontrol.feature.places.ActivitiesViewModel
 import com.neekhar.pccontrol.feature.places.MoviesRepository
 import com.neekhar.pccontrol.feature.places.MoviesViewModel
 import com.neekhar.pccontrol.feature.places.PlacesRepository
@@ -226,7 +228,7 @@ class PcScreenRegistry(
     val cams: @Composable (NavHostController, PcRoute.Cams) -> Unit,
     val space: @Composable (NavHostController) -> Unit,
     val downloads: @Composable (NavHostController) -> Unit,
-    val places: @Composable (NavHostController) -> Unit,
+    val places: @Composable (NavHostController, PcRoute.Places) -> Unit,
     val expenses: @Composable (NavHostController) -> Unit,
     val jobs: @Composable (NavHostController, PcRoute.Jobs) -> Unit,
     val agentSettings: @Composable (NavHostController) -> Unit,
@@ -402,6 +404,12 @@ fun PcAppShell(
             MoviesViewModel(MoviesRepository(container.apiClient), authSession.userId.equals("amrita", ignoreCase = true))
         },
     )
+    val activitiesViewModel = rememberLazyViewModel<ActivitiesViewModel>(
+        key = "pc_activities_${authSession.userId}",
+        factory = simpleViewModelFactory {
+            ActivitiesViewModel(ActivitiesRepository(container.apiClient), authSession.userId.equals("amrita", ignoreCase = true))
+        },
+    )
     var pendingInviteInput by remember { mutableStateOf<String?>(null) }
     var showAuthOverlay by remember { mutableStateOf(false) }
     var showPreAuthConnection by remember { mutableStateOf(false) }
@@ -467,6 +475,7 @@ fun PcAppShell(
         jobsViewModel,
         placesViewModel,
         moviesViewModel,
+        activitiesViewModel,
         onOpenExternalUrl,
         authSession,
     ) {
@@ -494,7 +503,7 @@ fun PcAppShell(
                         }
                     },
                     onOpenAgentView = { nav.navigate(PcRoute.AgentView) { launchSingleTop = true } },
-                    onOpenPlaces = { nav.navigate(PcRoute.Places) { launchSingleTop = true } },
+                    onOpenScrapbook = { board, item -> nav.navigate(PcRoute.Places(board, item)) { launchSingleTop = true } },
                     onOpenExpenses = { nav.navigate(PcRoute.Expenses) { launchSingleTop = true } },
                     onOpenSettings = { nav.navigateToTopTab(PcRoute.Settings) },
                     onUnlockKeyring = {
@@ -503,6 +512,7 @@ fun PcAppShell(
                         settingsViewModel.value.unlockKeyringWithBiometricsOrPrompt()
                     },
                     isMember = authSession.isMember,
+                    userId = authSession.userId,
                     displayName = authSession.displayName,
                 )
             },
@@ -636,8 +646,9 @@ fun PcAppShell(
                     canSpace = authSession.capabilities.space,
                 )
             },
-            places = { nav ->
-                PlacesScreen(placesViewModel.value, moviesViewModel.value, onBack = { nav.popBackStack() })
+            places = { nav, route ->
+                PlacesScreen(placesViewModel.value, moviesViewModel.value, activitiesViewModel.value,
+                    onBack = { nav.popBackStack() }, initialBoard = route.board, initialItem = route.item)
             },
             expenses = { nav ->
                 ExpensesScreen(
@@ -809,7 +820,7 @@ fun PcAppShell(
                 val text = payload.text.orEmpty()
                 val subject = payload.subject?.takeUnless { text.contains(it, ignoreCase = true) }
                 placesViewModel.value.add(listOfNotNull(subject, text).joinToString("\n"))
-                navController.navigate(PcRoute.Places) { launchSingleTop = true }
+                navController.navigate(PcRoute.Places("places")) { launchSingleTop = true }
                 onShareConsumed()
             }
             ShareDestination.YOUTUBE -> {
@@ -1255,7 +1266,7 @@ fun AppNavHost(
         composable<PcRoute.Cams> { entry -> screens.cams(navController, entry.toRoute()) }
         composable<PcRoute.Space> { screens.space(navController) }
         composable<PcRoute.Downloads> { screens.downloads(navController) }
-        composable<PcRoute.Places> { screens.places(navController) }
+        composable<PcRoute.Places> { entry -> screens.places(navController, entry.toRoute()) }
         composable<PcRoute.Expenses> { screens.expenses(navController) }
         composable<PcRoute.Jobs> { entry -> screens.jobs(navController, entry.toRoute()) }
         composable<PcRoute.AgentSettings> { screens.agentSettings(navController) }

@@ -64,6 +64,9 @@ data class PlacesState(
     val grouped: Boolean = false,
     val opening: Boolean = false,
     val meta: PlacesMeta? = null,
+    val loaded: Boolean = false,
+    val dishesLoaded: Boolean = false,
+    val added: Long? = null, // just created: the canvas still has to travel to it
     val loading: Boolean = true,
     val loadError: String? = null,
     val selected: Place? = null,
@@ -112,6 +115,10 @@ class PlacesViewModel(
         refresh()
     }
 
+    fun addedSeen() {
+        state = state.copy(added = null)
+    }
+
     fun group() {
         state = state.copy(grouped = !state.grouped)
     }
@@ -140,7 +147,7 @@ class PlacesViewModel(
                 val result = repository.orderAgain()
                 if (!isActive) return@launch
                 state = when (result) {
-                    is ApiResult.Success -> state.copy(dishes = result.data.items, loading = false)
+                    is ApiResult.Success -> state.copy(dishes = result.data.items, dishesLoaded = true, loading = false)
                     is ApiResult.Error -> state.copy(loading = false, loadError = result.message)
                 }
                 return@launch
@@ -149,7 +156,7 @@ class PlacesViewModel(
             if (!isActive) return@launch
             state = when (result) {
                 is ApiResult.Success -> state.copy(
-                    places = result.data.places, meta = result.data.meta, loading = false,
+                    places = result.data.places, meta = result.data.meta, loading = false, loaded = true,
                     selected = result.data.places.find { it.id == state.selected?.id } ?: state.selected,
                 )
                 is ApiResult.Error -> state.copy(loading = false, loadError = result.message)
@@ -246,7 +253,7 @@ class PlacesViewModel(
                     if (id == null) {
                         state = state.copy(
                             filters = PlacesFilters(status = result.place.status),
-                            places = state.places + result.place, orderAgain = false,
+                            places = state.places + result.place, orderAgain = false, added = result.place.id,
                         )
                     }
                 }
@@ -314,6 +321,8 @@ class PlacesViewModel(
     fun deletePhoto(photo: PlacePhoto) {
         write(call = { repository.deletePhoto(photo) })
     }
+
+    fun resetPosition(place: Place) = move(place.id, PlacePatch(null, null))
 
     fun verdict(place: Place, item: PlaceItem) {
         val verdict = nextVerdict(item.verdict)

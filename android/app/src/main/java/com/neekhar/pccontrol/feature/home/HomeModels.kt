@@ -2,6 +2,9 @@ package com.neekhar.pccontrol.feature.home
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 @Serializable
 data class RootdInfo(
@@ -166,6 +169,41 @@ data class CancelSpaceJobResponse(
     val ok: Boolean = false,
     val job: TransferJob? = null,
 )
+
+/** `GET /pc/api/scrapbook/summary`: the Places, Movies and Activities scrapbook at a glance. */
+@Serializable
+data class ScrapbookSummary(
+    val places: ScrapbookCount = ScrapbookCount(),
+    val movies: ScrapbookCount = ScrapbookCount(),
+    val activities: ScrapbookCount = ScrapbookCount(),
+    val latest: ScrapbookLatest? = null,
+)
+
+@Serializable
+data class ScrapbookCount(val wanted: Int = 0, val done: Int = 0)
+
+/** The most recently finished entry on any board. */
+@Serializable
+data class ScrapbookLatest(
+    val board: String,
+    val id: Long,
+    val title: String,
+    val subtitle: String = "",
+    @SerialName("thumb_url") val thumbUrl: String? = null,
+    val date: String? = null,
+    val comment: ScrapbookComment? = null,
+) {
+    /** "Visited · Indiranagar · 29 Dec". */
+    fun caption(): String {
+        val day = date?.let { runCatching { LocalDate.parse(it).format(shortDay) }.getOrNull() }
+        return listOfNotNull(subtitle.takeIf { it.isNotBlank() }, day).joinToString(" · ")
+    }
+}
+
+@Serializable
+data class ScrapbookComment(val body: String, @SerialName("by_name") val byName: String)
+
+private val shortDay = DateTimeFormatter.ofPattern("d MMM", Locale.ENGLISH)
 
 data class CamDefinition(
     val id: String,

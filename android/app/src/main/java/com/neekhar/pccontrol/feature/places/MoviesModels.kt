@@ -217,7 +217,7 @@ private val videoLink = Regex("""youtube\.com/|youtu\.be/|instagram\.com/""", Re
 
 internal fun isMovieLink(text: String) = movieLink.containsMatchIn(text)
 
-private fun changed(new: String?, old: String?) = new.takeUnless { it == old }
+internal fun changed(new: String?, old: String?) = new.takeUnless { it == old }
 private fun changed(new: Int?, old: Int?) = if (new == old) null else new ?: 0
 
 data class MovieEditor(

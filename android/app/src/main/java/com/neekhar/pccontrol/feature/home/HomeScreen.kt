@@ -93,7 +93,6 @@ import com.neekhar.pccontrol.core.ui.PcListCard
 import com.neekhar.pccontrol.core.ui.PcListRow
 import com.neekhar.pccontrol.core.ui.PcMotion
 import com.neekhar.pccontrol.core.ui.PcScaffold
-import com.neekhar.pccontrol.core.ui.PcSectionLabel
 import com.neekhar.pccontrol.core.ui.PcStatItem
 import com.neekhar.pccontrol.core.ui.PcStatStrip
 import com.neekhar.pccontrol.core.ui.PcStatusDot
@@ -130,14 +129,15 @@ fun HomeScreen(
     onOpenSettings: () -> Unit,
     onUnlockKeyring: () -> Unit = onOpenSettings,
     onOpenJobs: () -> Unit = {},
-    onOpenPlaces: () -> Unit = {},
+    onOpenScrapbook: (board: String?, item: Long?) -> Unit = { _, _ -> },
     onOpenExpenses: () -> Unit = {},
     isMember: Boolean = false,
+    userId: String = "",
     displayName: String = "",
     modifier: Modifier = Modifier,
     viewModel: HomeViewModel = viewModel(
-        key = if (isMember) "home_vm_member" else "home_vm_admin",
-        factory = HomeViewModel.factory(api, cache, isMember = isMember),
+        key = "home_vm_${if (isMember) "member" else "admin"}_$userId",
+        factory = HomeViewModel.factory(api, cache, isMember = isMember, userId = userId),
     ),
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -170,7 +170,8 @@ fun HomeScreen(
         onOpenSpace = onOpenSpace,
         onOpenDownloads = onOpenDownloads,
         onOpenJobs = onOpenJobs,
-        onOpenPlaces = onOpenPlaces,
+        onOpenScrapbook = onOpenScrapbook,
+        resolveImage = { api.resolveAuthenticatedImage(it) },
         onOpenExpenses = onOpenExpenses,
         onOpenAgentView = onOpenAgentView,
         onOpenSettings = onOpenSettings,
@@ -199,7 +200,8 @@ fun HomeScreenContent(
     onUnlockKeyring: () -> Unit,
     modifier: Modifier = Modifier,
     onOpenJobs: () -> Unit = {},
-    onOpenPlaces: () -> Unit = {},
+    onOpenScrapbook: (board: String?, item: Long?) -> Unit = { _, _ -> },
+    resolveImage: (String) -> Pair<String, Map<String, String>> = { it to emptyMap() },
     onOpenExpenses: () -> Unit = {},
     okHttpClient: OkHttpClient? = null,
     isResumed: Boolean = false,
@@ -254,7 +256,7 @@ fun HomeScreenContent(
 
     val headerStatusText = when {
         state.isOffline -> "Offline"
-        isMember -> hostTitle.takeIf { it.isNotBlank() && it != homeTitle }
+        isMember -> "Online".takeIf { state.loaded }
         else -> uptimeSubtitle
     }
     val headerStatusTone = if (state.isOffline) PcTone.Bad else PcTone.Ok
@@ -263,7 +265,7 @@ fun HomeScreenContent(
         title = homeTitle,
         statusText = headerStatusText,
         statusTone = headerStatusTone,
-        showStatusDot = state.isOffline || (!isMember && uptimeSubtitle != null),
+        showStatusDot = headerStatusText != null,
         listState = listState,
         applyNavigationBarPadding = false,
         modifier = modifier,
@@ -420,168 +422,101 @@ fun HomeScreenContent(
                     }
                 }
 
-                if (useDesktopBento) {
-                    item(key = "desktop_bento") {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = PcDimens.ScreenPad)
-                                .padding(top = 20.dp),
-                        ) {
-                            val showCamerasBento = !isMember && state.catCamEnabled
-                            if (showCamerasBento) {
-                                PcDesktopTwoColumnRow(
-                                    useTwoColumns = true,
-                                    leftWeight = 1.15f,
-                                    rightWeight = 1f,
-                                    horizontalGap = 20.dp,
-                                    verticalGap = 18.dp,
-                                    left = {
-                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                            ) {
-                                                PcSectionLabel(label = "Cameras", prominent = true)
-                                                Row(
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                                ) {
-                                                    HomeSectionActionButton(
-                                                        label = "Replay",
-                                                        onClick = { onOpenCams("replay") },
-                                                    )
-                                                    HomeSectionActionButton(
-                                                        label = "Music",
-                                                        onClick = { onOpenCams("music") },
-                                                    )
-                                                }
-                                            }
-                                            CamerasMosaicCard(
-                                                baseUrl = state.baseUrl,
-                                                okHttpClient = okHttpClient,
-                                                snapshotsEnabled = snapshotsEnabled,
-                                                heroLiveEnabled = heroLiveEnabled,
-                                                detectState = state.detectState,
-                                                latestSighting = state.latestSighting,
-                                                onClick = { onOpenCams(null) },
-                                            )
-                                        }
-                                    },
-                                    right = {
-                                        HomeRoutes(
-                                            state = state,
-                                            desktopBento = true,
-                                            isMember = isMember,
-                                            onOpenSpace = onOpenSpace,
-                                            onOpenDownloads = onOpenDownloads,
-                                            onOpenJobs = onOpenJobs,
-                                            onOpenPlaces = onOpenPlaces,
-                                            onOpenExpenses = onOpenExpenses,
-                                            onOpenAgentView = onOpenAgentView,
-                                            onOpenCams = onOpenCams,
-                                            onOpenServices = onOpenServices,
-                                            onOpenVitals = onOpenVitals,
-                                            onOpenSettings = onOpenSettings,
-                                        )
-                                    },
-                                )
-                            } else {
-                                HomeRoutes(
-                                    state = state,
-                                    desktopBento = true,
-                                    isMember = isMember,
-                                    onOpenSpace = onOpenSpace,
-                                    onOpenDownloads = onOpenDownloads,
-                                    onOpenJobs = onOpenJobs,
-                                    onOpenPlaces = onOpenPlaces,
-                                    onOpenExpenses = onOpenExpenses,
-                                    onOpenAgentView = onOpenAgentView,
-                                    onOpenCams = onOpenCams,
-                                    onOpenServices = onOpenServices,
-                                    onOpenVitals = onOpenVitals,
-                                    onOpenSettings = onOpenSettings,
-                                )
-                            }
+                val showCameras = !isMember && state.catCamEnabled
+                val cameras: @Composable () -> Unit = {
+                    Column {
+                        HomeSectionHeader("Cameras") {
+                            HomeSectionActionButton("Replay") { onOpenCams("replay") }
+                            HomeSectionActionButton("Music") { onOpenCams("music") }
                         }
-                    }
-                } else {
-                item(key = "routes") {
-                    Box(modifier = Modifier.padding(top = 20.dp)) {
-                        HomeRoutes(
-                            state = state,
-                            isMember = isMember,
-                            onOpenSpace = onOpenSpace,
-                            onOpenDownloads = onOpenDownloads,
-                            onOpenJobs = onOpenJobs,
-                            onOpenPlaces = onOpenPlaces,
-                            onOpenExpenses = onOpenExpenses,
-                            onOpenAgentView = onOpenAgentView,
-                            onOpenCams = onOpenCams,
-                            onOpenServices = onOpenServices,
-                            onOpenVitals = onOpenVitals,
-                            onOpenSettings = onOpenSettings,
+                        CamerasMosaicCard(
+                            baseUrl = state.baseUrl,
+                            okHttpClient = okHttpClient,
+                            snapshotsEnabled = snapshotsEnabled,
+                            heroLiveEnabled = heroLiveEnabled,
+                            detectState = state.detectState,
+                            latestSighting = state.latestSighting,
+                            onClick = { onOpenCams(null) },
                         )
                     }
                 }
+                val us: @Composable () -> Unit = {
+                    Column {
+                        HomeSectionHeader("Us")
+                        ScrapbookCard(state.scrapbook, resolveImage, onOpenScrapbook)
+                    }
+                }
+                val routes: @Composable () -> Unit = {
+                    HomeRoutes(
+                        state = state,
+                        desktopBento = useDesktopBento,
+                        isMember = isMember,
+                        onOpenSpace = onOpenSpace,
+                        onOpenDownloads = onOpenDownloads,
+                        onOpenJobs = onOpenJobs,
+                        onOpenPlaces = { onOpenScrapbook(null, null) },
+                        onOpenExpenses = onOpenExpenses,
+                        onOpenAgentView = onOpenAgentView,
+                        onOpenCams = onOpenCams,
+                        onOpenServices = onOpenServices,
+                        onOpenVitals = onOpenVitals,
+                        onOpenSettings = onOpenSettings,
+                    )
+                }
 
-                // Cameras section: rendered only for admin when Cat Cams are enabled in Settings
-                if (!isMember && state.catCamEnabled) {
-                    item(key = "cameras") {
-                        Column(
-                            modifier = Modifier.padding(horizontal = PcDimens.ScreenPad),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp),
-                            ) {
-                                Text(
-                                    text = "Cameras",
-                                    style = type.sectionLabel,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier
-                                        .align(Alignment.BottomStart)
-                                        .padding(start = 2.dp, bottom = PcDimens.Space2),
-                                )
-                                Row(
-                                    modifier = Modifier.align(Alignment.BottomEnd),
-                                    verticalAlignment = Alignment.Bottom,
-                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                ) {
-                                    HomeSectionActionButton(
-                                        label = "Replay",
-                                        onClick = { onOpenCams("replay") },
-                                    )
-                                    HomeSectionActionButton(
-                                        label = "Music",
-                                        onClick = { onOpenCams("music") },
-                                    )
-                                }
-                            }
-                            CamerasMosaicCard(
-                                baseUrl = state.baseUrl,
-                                okHttpClient = okHttpClient,
-                                snapshotsEnabled = snapshotsEnabled,
-                                heroLiveEnabled = heroLiveEnabled,
-                                detectState = state.detectState,
-                                latestSighting = state.latestSighting,
-                                onClick = { onOpenCams(null) },
+                val section = Modifier.fillMaxWidth().padding(horizontal = PcDimens.ScreenPad)
+                if (useDesktopBento) {
+                    item(key = "desktop_bento") {
+                        Box(section) {
+                            PcDesktopTwoColumnRow(
+                                useTwoColumns = true,
+                                leftWeight = 1.15f,
+                                rightWeight = 1f,
+                                horizontalGap = 20.dp,
+                                verticalGap = 18.dp,
+                                left = {
+                                    Column {
+                                        if (showCameras) cameras()
+                                        us()
+                                    }
+                                },
+                                right = { routes() },
                             )
                         }
                     }
-                }
+                } else {
+                    if (showCameras) item(key = "cameras") { Box(section) { cameras() } }
+                    item(key = "us") { Box(section) { us() } }
+                    item(key = "routes") { Box(section) { routes() } }
                 }
             }
         }
     }
 }
 
+/** A section label with its actions on the right, both sitting on the card below. */
+@Composable
+private fun HomeSectionHeader(label: String, actions: @Composable () -> Unit = {}) {
+    Row(
+        modifier = Modifier.fillMaxWidth().height(48.dp),
+        verticalAlignment = Alignment.Bottom,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(
+            text = label,
+            style = LocalPcType.current.sectionLabel,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f).padding(start = 2.dp, bottom = PcDimens.Space2),
+        )
+        actions()
+    }
+}
+
 @Composable
 private fun HomeSectionActionButton(
     label: String,
+    quiet: Boolean = false,
     onClick: () -> Unit,
 ) {
     val colors = LocalPcColors.current
@@ -612,7 +547,7 @@ private fun HomeSectionActionButton(
         ) {
             Text(
                 text = label,
-                color = colors.accent,
+                color = if (quiet) colors.textDim else colors.accent,
                 style = type.sectionLabel.copy(fontWeight = FontWeight.Medium),
                 maxLines = 1,
             )
@@ -1043,11 +978,13 @@ private data class HomeRoute(
     val title: String,
     val icon: ImageVector,
     val subtitle: String?,
+    val listed: Boolean = true, // false when a tab or a Home section already leads there
     val open: () -> Unit,
 )
 
-private val defaultShortcuts = listOf("downloads", "space", "jobs", "services")
-private val defaultMemberShortcuts = listOf("jobs", "places", "downloads", "settings")
+private val defaultShortcuts = listOf("downloads", "space", "jobs", "expenses")
+
+/** Ayush's shortcuts, then everything that is neither pinned nor one tap away already. Members only get the latter. */
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -1058,8 +995,8 @@ private fun HomeRoutes(
     onOpenSpace: () -> Unit,
     onOpenDownloads: () -> Unit,
     onOpenJobs: () -> Unit,
-    onOpenPlaces: () -> Unit = {},
-    onOpenExpenses: () -> Unit = {},
+    onOpenPlaces: () -> Unit,
+    onOpenExpenses: () -> Unit,
     onOpenAgentView: () -> Unit,
     onOpenCams: (String?) -> Unit,
     onOpenServices: () -> Unit,
@@ -1068,40 +1005,30 @@ private fun HomeRoutes(
 ) {
     val context = LocalContext.current
     val preferences = remember(context) { context.getSharedPreferences("home", Context.MODE_PRIVATE) }
-    val prefKey = if (isMember) "shortcuts_member" else "shortcuts"
-    val fallbackShortcuts = if (isMember) defaultMemberShortcuts else defaultShortcuts
-    var pinned by remember(preferences, prefKey) {
-        mutableStateOf(preferences.getString(prefKey, null)?.split('|') ?: fallbackShortcuts)
+    var pinned by remember(preferences) {
+        mutableStateOf(preferences.getString("shortcuts", null)?.split('|') ?: defaultShortcuts)
     }
     var editing by remember { mutableStateOf(false) }
     val transfers = remember(state.downloads, state.driveJobs) { state.transfersSummary }
+    val downloading = (state.downloads?.total?.downloading ?: 0) > 0
     val routes = buildList<HomeRoute> {
         val downloadStatus = transfers.subtitle ?: if (isMember) "Download status" else "qBittorrent & Drive transfers"
-        add(HomeRoute("places", "Places", Icons.Rounded.LocationOn, "Shared logbook with ratings & dishes", onOpenPlaces))
-        add(HomeRoute("downloads", "Downloads", Icons.Rounded.Download, downloadStatus, onOpenDownloads))
+        add(HomeRoute("downloads", "Downloads", Icons.Rounded.Download, downloadStatus,
+            listed = !isMember || !downloading, open = onOpenDownloads))
         if (!isMember) {
             val diskStatus = state.hddFreeBytes?.let { "${PcFormatters.formatBytes(it, digits = 1)} free" }
-            add(HomeRoute("space", "Space", Icons.Rounded.Storage, diskStatus, onOpenSpace))
+            add(HomeRoute("space", "Space", Icons.Rounded.Storage, diskStatus, open = onOpenSpace))
+            add(HomeRoute("jobs", "Jobs", Icons.Rounded.Work, "SWE roles & tailored CVs", open = onOpenJobs))
+            add(HomeRoute("expenses", "Expenses", Icons.Rounded.ShoppingCart, "Split groceries & log to Cashew", open = onOpenExpenses))
+            add(HomeRoute("capture", "Capture rules", Icons.Rounded.Visibility, "Proxy capture & website rewrites", open = onOpenAgentView))
+            add(HomeRoute("places", "Places", Icons.Rounded.LocationOn, null, listed = false, open = onOpenPlaces))
             if (state.catCamEnabled) {
-                add(HomeRoute("cameras", "Cameras", Icons.Rounded.Videocam, "Live, replay & music") { onOpenCams(null) })
+                add(HomeRoute("cameras", "Cameras", Icons.Rounded.Videocam, null, listed = false) { onOpenCams(null) })
             }
+            add(HomeRoute("vitals", "Vitals", Icons.Rounded.Speed, null, listed = false, open = onOpenVitals))
+            add(HomeRoute("services", "Services", Icons.Rounded.Dns, null, listed = false, open = onOpenServices))
+            add(HomeRoute("settings", "Settings", Icons.Rounded.Settings, null, listed = false, open = onOpenSettings))
         }
-        add(
-            HomeRoute(
-                "jobs",
-                "Jobs",
-                Icons.Rounded.Work,
-                if (isMember) "Law internships & fresher roles" else "SWE roles & tailored CVs",
-                onOpenJobs,
-            ),
-        )
-        if (!isMember) {
-            add(HomeRoute("expenses", "Expenses", Icons.Rounded.ShoppingCart, "Split groceries & log to Cashew", onOpenExpenses))
-            add(HomeRoute("capture", "Capture rules", Icons.Rounded.Visibility, "Proxy capture & website rewrites", onOpenAgentView))
-            add(HomeRoute("vitals", "Vitals", Icons.Rounded.Speed, "CPU, memory & temperatures", onOpenVitals))
-            add(HomeRoute("services", "Services", Icons.Rounded.Dns, "Status & logs", onOpenServices))
-        }
-        add(HomeRoute("settings", "Settings", Icons.Rounded.Settings, null, onOpenSettings))
         state.routes.sortedBy { it.name.lowercase() }.forEach { route ->
             val name = route.name.lowercase().replace(" ", "")
             if (name in setOf("catcams", "agentview", "capturerules", "seerr", "jellyseerr", "downloads", "space", "spacemanager", "jobs", "places") ||
@@ -1119,15 +1046,27 @@ private fun HomeRoutes(
             )
         }
     }.distinctBy { it.id }
-    val shortcuts = pinned.mapNotNull { id -> routes.find { it.id == id } }
+    val shortcuts = if (isMember) emptyList() else pinned.mapNotNull { id -> routes.find { it.id == id } }
+    val more = routes.filter { it.listed && it !in shortcuts }
     val colors = LocalPcColors.current
     val type = LocalPcType.current
-    Column(
-        modifier = if (desktopBento) Modifier.fillMaxWidth() else Modifier.padding(horizontal = PcDimens.ScreenPad),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        PcSectionLabel(label = "Shortcuts", prominent = true) {
-            HomeSectionActionButton("Edit") { editing = true }
+    Column(Modifier.fillMaxWidth()) {
+        if (isMember && downloading) {
+            HomeSectionHeader("Downloading")
+            PcListCard {
+                PcListRow(
+                    title = "Downloads",
+                    icon = Icons.Rounded.Download,
+                    subtitle = transfers.subtitle,
+                    trailing = transfers.trailing,
+                    showChevron = true,
+                    showDivider = false,
+                    onClick = onOpenDownloads,
+                )
+            }
+        }
+        if (!isMember) HomeSectionHeader("Shortcuts") {
+            HomeSectionActionButton("Edit", quiet = true) { editing = true }
         }
         if (desktopBento && shortcuts.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1156,7 +1095,7 @@ private fun HomeRoutes(
                                         Icon(
                                             imageVector = route.icon,
                                             contentDescription = null,
-                                            tint = colors.accent,
+                                            tint = colors.textDim,
                                             modifier = Modifier.size(20.dp),
                                         )
                                     }
@@ -1183,7 +1122,7 @@ private fun HomeRoutes(
                     }
                 }
             }
-        } else {
+        } else if (!isMember) {
             PcListCard {
                 shortcuts.forEachIndexed { index, route ->
                     PcListRow(
@@ -1204,13 +1143,15 @@ private fun HomeRoutes(
                 }
             }
         }
-        PcSectionLabel(label = "All routes", prominent = true, modifier = Modifier.padding(top = 12.dp))
-        PcListCard {
-            routes.forEachIndexed { index, route ->
-                PcListRow(
-                    title = route.title, icon = route.icon, subtitle = route.subtitle,
-                    showDivider = index < routes.lastIndex, onClick = route.open,
-                )
+        if (more.isNotEmpty()) {
+            HomeSectionHeader("More")
+            PcListCard {
+                more.forEachIndexed { index, route ->
+                    PcListRow(
+                        title = route.title, icon = route.icon, subtitle = route.subtitle,
+                        showDivider = index < more.lastIndex, onClick = route.open,
+                    )
+                }
             }
         }
     }
@@ -1243,7 +1184,7 @@ private fun HomeRoutes(
                 modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
                 onClick = {
                     pinned = selected
-                    preferences.edit().putString(prefKey, selected.joinToString("|")).apply()
+                    preferences.edit().putString("shortcuts", selected.joinToString("|")).apply()
                     editing = false
                 },
             )

@@ -112,6 +112,7 @@ import jobs as jobs_mod  # noqa: E402
 import link_preview as link_preview_mod  # noqa: E402
 import mcp_servers as mcp_servers_mod  # noqa: E402
 import places as places_mod  # noqa: E402
+import activities as activities_mod
 import movies as movies_mod  # noqa: E402
 import media_lifecycle as media_lifecycle_mod  # noqa: E402
 import presence as presence_mod  # noqa: E402
@@ -143,6 +144,7 @@ SMS = None
 EXPENSES = None
 PLACES = None
 MOVIES = None
+ACTIVITIES = None
 EVENT_BUS = event_bus_mod.TopicEventBus()
 DOWNLOADS_PUBLISHER = None
 SYNCPLAY_PUBLISHER = None
@@ -198,6 +200,23 @@ def _movies_service():
     if MOVIES is None:
         MOVIES = movies_mod.MoviesService(seerr_fn=lambda: SEERR)
     return MOVIES
+
+
+def _activities_service():
+    global ACTIVITIES
+    if ACTIVITIES is None:
+        ACTIVITIES = activities_mod.ActivitiesService()
+    return ACTIVITIES
+
+
+def _move_outings_to_activities():
+    """One-time move of old Places outings into Activities; retried on the next start if it fails."""
+    try:
+        moved = activities_mod.migrate_from_places(_places_service(), _activities_service())
+        if moved:
+            print(f"activities: moved {len(moved)} places: {', '.join(moved)}", flush=True)
+    except Exception as e:  # a broken logbook must never stop pc-api
+        print(f"activities: move from places failed: {type(e).__name__}: {e}", file=sys.stderr)
 
 
 def _sms_store():
@@ -12998,7 +13017,10 @@ class H(BaseHTTPRequestHandler):
                 )
             photo_ref = places_mod.match_photo_path(path)
             if photo_ref is not None:
-                return self.send_place_photo(*photo_ref, qs)
+                return self.send_logbook_photo(_places_service(), *photo_ref, qs)
+            photo_ref = activities_mod.match_photo_path(path)
+            if photo_ref is not None:
+                return self.send_logbook_photo(_activities_service(), *photo_ref, qs)
             thumb_place_id = places_mod.match_thumbnail_path(path)
             if thumb_place_id is not None:
                 code, res = _places_service().thumbnail_file(thumb_place_id)
@@ -13020,6 +13042,12 @@ class H(BaseHTTPRequestHandler):
             movies_res = _movies_service().route(method, path, None, qs)
             if movies_res is not None:
                 return self.send_json(*movies_res)
+            activities_res = _activities_service().route(method, path, None, qs)
+            if activities_res is not None:
+                return self.send_json(*activities_res)
+            if path == activities_mod.SUMMARY_PATH:
+                return self.send_json(*activities_mod.scrapbook_summary(
+                    _places_service(), _movies_service(), _activities_service()))
             pdf_job_id = jobs_mod.JobsService.match_pdf_path(path)
             if pdf_job_id is not None:
                 return self.send_job_pdf(pdf_job_id, (qs.get("resume_id") or [None])[0], qs)
@@ -13037,7 +13065,10 @@ class H(BaseHTTPRequestHandler):
                     return self.chat_upload_binary(qs)
             upload_place_id = places_mod.match_photos_upload_path(path)
             if upload_place_id is not None:
-                return self.places_photo_upload(upload_place_id)
+                return self.logbook_photo_upload(_places_service(), upload_place_id)
+            upload_activity_id = activities_mod.match_photos_upload_path(path)
+            if upload_activity_id is not None:
+                return self.logbook_photo_upload(_activities_service(), upload_activity_id)
             limit = {
                 "/api/notify": 16 * 1024 * 1024,
                 "/api/crash": 2 * 1024 * 1024,
@@ -13266,6 +13297,9 @@ class H(BaseHTTPRequestHandler):
             movies_res = _movies_service().route("POST", path, b, qs)
             if movies_res is not None:
                 return self.send_json(*movies_res)
+            activities_res = _activities_service().route("POST", path, b, qs)
+            if activities_res is not None:
+                return self.send_json(*activities_res)
             r4 = route_round4_post(path, b, qs)
             if r4 is not None:
                 return self.send_json(*r4)
@@ -13284,6 +13318,9 @@ class H(BaseHTTPRequestHandler):
             movies_res = _movies_service().route(method, path, b, qs)
             if movies_res is not None:
                 return self.send_json(*movies_res)
+            activities_res = _activities_service().route(method, path, b, qs)
+            if activities_res is not None:
+                return self.send_json(*activities_res)
             if method == "PATCH":
                 m = re.fullmatch(r"/api/schedules/([A-Za-z0-9_-]{1,64})", path)
                 if m:
@@ -13299,6 +13336,9 @@ class H(BaseHTTPRequestHandler):
             movies_res = _movies_service().route("DELETE", path, None, qs)
             if movies_res is not None:
                 return self.send_json(*movies_res)
+            activities_res = _activities_service().route("DELETE", path, None, qs)
+            if activities_res is not None:
+                return self.send_json(*activities_res)
             if path == "/api/chat/watch-thread":
                 try:
                     b = self.body(64 * 1024)
@@ -13777,10 +13817,10 @@ class H(BaseHTTPRequestHandler):
         finally:
             mgr.unsubscribe(q)
 
-    def send_place_photo(self, place_id, photo_id, qs):
-        """GET /pc/api/places/<id>/photos/<photo_id>[?thumb=1]: re-encoded WebP, private + immutable per id."""
+    def send_logbook_photo(self, svc, entry_id, photo_id, qs):
+        """GET /pc/api/(places|activities)/<id>/photos/<photo_id>[?thumb=1]: re-encoded WebP, private + immutable per id."""
         thumb = str((qs.get("thumb") or [""])[0]).strip().lower() in ("1", "true", "yes")
-        code, res = _places_service().photo_file(place_id, photo_id, thumb=thumb)
+        code, res = svc.photo_file(entry_id, photo_id, thumb=thumb)
         if code != 200:
             return self.send_json(code, res)
         data, ctype, etag = res
@@ -13795,8 +13835,8 @@ class H(BaseHTTPRequestHandler):
         return self.send_bytes(data, ctype, extra=[("ETag", etag), ("X-Content-Type-Options", "nosniff")],
                                cache_control=cache)
 
-    def places_photo_upload(self, place_id):
-        """POST /pc/api/places/<id>/photos as multipart/form-data (1..10 `file` parts + `caption` / `item_id`)."""
+    def logbook_photo_upload(self, svc, entry_id):
+        """POST /pc/api/(places|activities)/<id>/photos as multipart/form-data (1..10 `file` parts + `caption`)."""
         ctype = self.headers.get("Content-Type") or ""
         raw_cl = self.headers.get("Content-Length")
         try:
@@ -13812,15 +13852,14 @@ class H(BaseHTTPRequestHandler):
         if len(body) != n:
             self.close_connection = True
             return self.send_json(400, {"error": "upload was cut short"})
-        svc = _places_service()
         try:
             parts = places_mod.parse_multipart(ctype, body)
             del body
-            return self.send_json(*svc.upload_photos(place_id, parts))
+            return self.send_json(*svc.upload_photos(entry_id, parts))
         except places_mod.PlacesError as e:
             return self.send_json(e.status, {"error": e.message})
         except sqlite3.Error as e:
-            return self.send_json(500, {"error": f"places database error: {type(e).__name__}"})
+            return self.send_json(500, {"error": f"photo database error: {type(e).__name__}"})
 
     def chat_upload_binary(self, qs):
         """Accept raw binary attachment upload without base64/JSON wrapping overhead."""
@@ -14212,6 +14251,7 @@ def main():
             _expenses_service().start()
         except Exception as e:  # a broken expenses DB must never stop pc-api
             print(f"expenses poller not started: {type(e).__name__}: {e}", file=sys.stderr)
+    _move_outings_to_activities()
     srv = Server(("127.0.0.1", PORT), H)
 
     def _on_shutdown_signal(_signum, _frame):

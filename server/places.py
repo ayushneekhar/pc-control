@@ -64,8 +64,6 @@ CATEGORIES: tuple[tuple[str, str], ...] = (
     ("bar", "Bar"),
     ("dessert", "Dessert"),
     ("street_food", "Street food"),
-    ("activity", "Activity"),
-    ("trip", "Trip"),
     ("other", "Other"),
 )
 CATEGORY_IDS = tuple(c for c, _ in CATEGORIES)
@@ -74,6 +72,8 @@ VERDICTS = ("loved", "good", "meh", "skip")
 SORTS = ("recent", "rating", "visited", "name")
 DEFAULT_CITY = "Bengaluru"
 DEFAULT_CATEGORY = "other"
+# Moved to the Activities scrapbook (activities.py). App builds before v2.39 still send them, so they save as "other".
+RETIRED_CATEGORIES = ("activity", "trip")
 
 MAX_NAME = 120
 MAX_AREA = 80
@@ -194,7 +194,7 @@ PLACE_COLUMNS = (
 BOARD_COLUMNS = frozenset(("board_x", "board_y"))
 BOARD_LIMIT = 50_000.0
 ITEM_COLUMNS = ("name", "verdict", "note")
-PHOTO_COLUMNS = ("caption", "item_id", "position")
+PHOTO_COLUMNS = ("caption", "position")
 
 
 class LogbookStore:
@@ -310,11 +310,104 @@ class LogbookStore:
         return self._delete_child(f"{self.ENTRY}_comments", entry_id, comment_id)
 
 
-class PlacesStore(LogbookStore):
+class PhotoStore(LogbookStore):
+    """A logbook whose entries also carry photos: `<ENTRY>_photos` rows plus private files in `photos_dir`."""
+
+    PHOTO_EXTRA: tuple[str, ...] = ()  # columns only this logbook's photo table has
+    photos_dir: str
+
+    @property
+    def _photos(self) -> str:
+        return f"{self.ENTRY}_photos"
+
+    @property
+    def _key(self) -> str:
+        return f"{self.ENTRY}_id"
+
+    def get_photo(self, entry_id: int, photo_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT * FROM {self._photos} WHERE id=? AND {self._key}=?", (photo_id, entry_id)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def add_photos(self, entry_id: int, photos: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+        """Insert already-written photo files. The first photo on an entry without a cover becomes the cover."""
+        now = self._now()
+        with self.tx() as c:
+            if not self._exists(c, entry_id):
+                return None
+            n, max_pos, covers = c.execute(
+                "SELECT COUNT(*), COALESCE(MAX(position), -1), COALESCE(SUM(is_cover), 0) "
+                f"FROM {self._photos} WHERE {self._key}=?", (entry_id,)
+            ).fetchone()
+            if int(n) + len(photos) > MAX_PHOTOS_PER_PLACE:
+                raise PlacesError(409, f"At most {MAX_PHOTOS_PER_PLACE} photos can be saved here")
+            need_cover = int(covers) == 0
+            ids = []
+            for i, ph in enumerate(photos):
+                row = {
+                    self._key: entry_id, "uploaded_by": ph["uploaded_by"], "caption": ph.get("caption"),
+                    "is_cover": 1 if (need_cover and i == 0) else 0, "position": int(max_pos) + 1 + i,
+                    "width": ph.get("width"), "height": ph.get("height"), "filename": ph["filename"],
+                    "thumb_filename": ph["thumb_filename"], "taken_at": ph.get("taken_at"), "created_at": now,
+                    **{k: ph.get(k) for k in self.PHOTO_EXTRA},
+                }
+                cur = c.execute(
+                    f"INSERT INTO {self._photos} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", list(row.values()))
+                ids.append(int(cur.lastrowid))
+            self._touch(c, entry_id, now)
+            marks = ",".join("?" * len(ids))
+            rows = c.execute(f"SELECT * FROM {self._photos} WHERE id IN ({marks}) ORDER BY position, id", ids).fetchall()
+        return [dict(r) for r in rows]
+
+    def _promote_cover(self, c: sqlite3.Connection, entry_id: int, exclude: int | None = None) -> None:
+        nxt = c.execute(
+            f"SELECT id FROM {self._photos} WHERE {self._key}=? AND id IS NOT ? ORDER BY position, id LIMIT 1",
+            (entry_id, exclude),
+        ).fetchone()
+        if nxt is not None:
+            c.execute(f"UPDATE {self._photos} SET is_cover=(id=?) WHERE {self._key}=?", (int(nxt["id"]), entry_id))
+
+    def update_photo(self, entry_id: int, photo_id: int, fields: dict[str, Any]) -> dict[str, Any] | None:
+        cols = [k for k in (*PHOTO_COLUMNS, *self.PHOTO_EXTRA) if k in fields]
+        with self.tx() as c:
+            row = c.execute(f"SELECT * FROM {self._photos} WHERE id=? AND {self._key}=?", (photo_id, entry_id)).fetchone()
+            if row is None:
+                return None
+            if cols:
+                c.execute(
+                    f"UPDATE {self._photos} SET {', '.join(f'{k}=?' for k in cols)} WHERE id=?",
+                    [fields[k] for k in cols] + [photo_id],
+                )
+            if "is_cover" in fields:
+                if fields["is_cover"]:
+                    c.execute(f"UPDATE {self._photos} SET is_cover=(id=?) WHERE {self._key}=?", (photo_id, entry_id))
+                elif int(row["is_cover"]):
+                    # Un-starring the cover hands it to the next photo; a lone photo stays the cover.
+                    self._promote_cover(c, entry_id, exclude=photo_id)
+            self._touch(c, entry_id, self._now())
+            out = c.execute(f"SELECT * FROM {self._photos} WHERE id=?", (photo_id,)).fetchone()
+        return dict(out)
+
+    def delete_photo(self, entry_id: int, photo_id: int) -> dict[str, Any] | None:
+        with self.tx() as c:
+            row = c.execute(f"SELECT * FROM {self._photos} WHERE id=? AND {self._key}=?", (photo_id, entry_id)).fetchone()
+            if row is None:
+                return None
+            c.execute(f"DELETE FROM {self._photos} WHERE id=?", (photo_id,))
+            if int(row["is_cover"]):
+                self._promote_cover(c, entry_id)
+            self._touch(c, entry_id, self._now())
+        return dict(row)
+
+
+class PlacesStore(PhotoStore):
     SCHEMA = SCHEMA
     MIGRATIONS = MIGRATIONS
     TABLE = "places"
     ENTRY = "place"
+    PHOTO_EXTRA = ("item_id",)
 
     def __init__(
         self,
@@ -447,88 +540,11 @@ class PlacesStore(LogbookStore):
                 c.execute("UPDATE places SET updated_at=? WHERE id=?", (self._now(), place_id))
             return bool(cur.rowcount)
 
-    # ------------------------------------------------------------ photos
-
     def item_belongs(self, place_id: int, item_id: int) -> bool:
         with self._lock:
             return self._conn.execute(
                 "SELECT 1 FROM place_items WHERE id=? AND place_id=?", (item_id, place_id)
             ).fetchone() is not None
-
-    def get_photo(self, place_id: int, photo_id: int) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM place_photos WHERE id=? AND place_id=?", (photo_id, place_id)
-            ).fetchone()
-        return dict(row) if row else None
-
-    def add_photos(self, place_id: int, photos: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
-        """Insert already-written photo files. The first photo on a place without a cover becomes the cover."""
-        now = self._now()
-        with self.tx() as c:
-            if c.execute("SELECT 1 FROM places WHERE id=?", (place_id,)).fetchone() is None:
-                return None
-            n, max_pos, covers = c.execute(
-                "SELECT COUNT(*), COALESCE(MAX(position), -1), COALESCE(SUM(is_cover), 0) "
-                "FROM place_photos WHERE place_id=?", (place_id,)
-            ).fetchone()
-            if int(n) + len(photos) > MAX_PHOTOS_PER_PLACE:
-                raise PlacesError(409, f"A place can hold at most {MAX_PHOTOS_PER_PLACE} photos")
-            need_cover = int(covers) == 0
-            ids = []
-            for i, ph in enumerate(photos):
-                cur = c.execute(
-                    "INSERT INTO place_photos (place_id, uploaded_by, caption, item_id, is_cover, position, width, "
-                    "height, filename, thumb_filename, taken_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (place_id, ph["uploaded_by"], ph.get("caption"), ph.get("item_id"),
-                     1 if (need_cover and i == 0) else 0, int(max_pos) + 1 + i, ph.get("width"), ph.get("height"),
-                     ph["filename"], ph["thumb_filename"], ph.get("taken_at"), now),
-                )
-                ids.append(int(cur.lastrowid))
-            c.execute("UPDATE places SET updated_at=? WHERE id=?", (now, place_id))
-            marks = ",".join("?" * len(ids))
-            rows = c.execute(f"SELECT * FROM place_photos WHERE id IN ({marks}) ORDER BY position, id", ids).fetchall()
-        return [dict(r) for r in rows]
-
-    def _promote_cover(self, c: sqlite3.Connection, place_id: int, exclude: int | None = None) -> None:
-        nxt = c.execute(
-            "SELECT id FROM place_photos WHERE place_id=? AND id IS NOT ? ORDER BY position, id LIMIT 1",
-            (place_id, exclude),
-        ).fetchone()
-        if nxt is not None:
-            c.execute("UPDATE place_photos SET is_cover=(id=?) WHERE place_id=?", (int(nxt["id"]), place_id))
-
-    def update_photo(self, place_id: int, photo_id: int, fields: dict[str, Any]) -> dict[str, Any] | None:
-        cols = [k for k in PHOTO_COLUMNS if k in fields]
-        with self.tx() as c:
-            row = c.execute("SELECT * FROM place_photos WHERE id=? AND place_id=?", (photo_id, place_id)).fetchone()
-            if row is None:
-                return None
-            if cols:
-                c.execute(
-                    f"UPDATE place_photos SET {', '.join(f'{k}=?' for k in cols)} WHERE id=?",
-                    [fields[k] for k in cols] + [photo_id],
-                )
-            if "is_cover" in fields:
-                if fields["is_cover"]:
-                    c.execute("UPDATE place_photos SET is_cover=(id=?) WHERE place_id=?", (photo_id, place_id))
-                elif int(row["is_cover"]):
-                    # Un-starring the cover hands it to the next photo; a lone photo stays the cover.
-                    self._promote_cover(c, place_id, exclude=photo_id)
-            c.execute("UPDATE places SET updated_at=? WHERE id=?", (self._now(), place_id))
-            out = c.execute("SELECT * FROM place_photos WHERE id=?", (photo_id,)).fetchone()
-        return dict(out)
-
-    def delete_photo(self, place_id: int, photo_id: int) -> dict[str, Any] | None:
-        with self.tx() as c:
-            row = c.execute("SELECT * FROM place_photos WHERE id=? AND place_id=?", (photo_id, place_id)).fetchone()
-            if row is None:
-                return None
-            c.execute("DELETE FROM place_photos WHERE id=?", (photo_id,))
-            if int(row["is_cover"]):
-                self._promote_cover(c, place_id)
-            c.execute("UPDATE places SET updated_at=? WHERE id=?", (self._now(), place_id))
-        return dict(row)
 
     def loved_items(self) -> list[dict[str, Any]]:
         """Every `loved` item with its place and the best photo: one tagged with the dish, else the cover."""
@@ -665,7 +681,8 @@ def _clean_category(raw: Any) -> str:
     v = str(raw).strip().lower().replace("-", "_").replace(" ", "_")
     aliases = {"café": "cafe", "coffee": "cafe", "pub": "bar", "brewery": "bar", "desserts": "dessert",
                "bakery": "dessert", "streetfood": "street_food", "street": "street_food", "food": "restaurant",
-               "restaurants": "restaurant", "activities": "activity", "travel": "trip"}
+               "restaurants": "restaurant", "activities": "other", "travel": "other",
+               **dict.fromkeys(RETIRED_CATEGORIES, DEFAULT_CATEGORY)}
     v = aliases.get(v, v)
     if v not in CATEGORY_IDS:
         raise PlacesError(400, f"category must be one of: {', '.join(CATEGORY_IDS)}")
@@ -751,8 +768,8 @@ def present_comment(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def photo_urls(place_id: int, photo_id: int) -> tuple[str, str]:
-    base = f"/pc/api/places/{int(place_id)}/photos/{int(photo_id)}"
+def photo_urls(entry_id: int, photo_id: int, board: str = "places") -> tuple[str, str]:
+    base = f"/pc/api/{board}/{int(entry_id)}/photos/{int(photo_id)}"
     return base, base + "?thumb=1"
 
 
@@ -763,26 +780,32 @@ def _cached_thumb_url(place_id: int, thumb_file: Any) -> str | None:
     return f"/pc/api/places/{int(place_id)}/thumbnail?v={ver}"
 
 
-def present_photo(row: dict[str, Any], item_names: dict[int, str] | None = None) -> dict[str, Any]:
+def present_photo(row: dict[str, Any], board: str = "places", key: str = "place_id") -> dict[str, Any]:
     who = str(row.get("uploaded_by") or "ayush")
-    url, thumb_url = photo_urls(int(row["place_id"]), int(row["id"]))
-    item_id = row.get("item_id")
+    url, thumb_url = photo_urls(int(row[key]), int(row["id"]), board)
     return {
         "id": int(row["id"]),
-        "place_id": int(row["place_id"]),
+        key: int(row[key]),
         "url": url,
         "thumb_url": thumb_url,
         "uploaded_by": who,
         "uploaded_by_name": PEOPLE.get(who, who.title()),
         "caption": row.get("caption"),
-        "item_id": int(item_id) if item_id is not None else None,
-        "item_name": (item_names or {}).get(int(item_id)) if item_id is not None else None,
         "is_cover": bool(row.get("is_cover")),
         "position": int(row.get("position") or 0),
         "width": row.get("width"),
         "height": row.get("height"),
         "taken_at": row.get("taken_at"),
         "created_at": int(row.get("created_at") or 0),
+    }
+
+
+def _present_place_photo(row: dict[str, Any], item_names: dict[int, str]) -> dict[str, Any]:
+    item_id = row.get("item_id")
+    return {
+        **present_photo(row),
+        "item_id": int(item_id) if item_id is not None else None,
+        "item_name": item_names.get(int(item_id)) if item_id is not None else None,
     }
 
 
@@ -794,7 +817,7 @@ def present_place(row: dict[str, Any]) -> dict[str, Any]:
     cat = row.get("category") or DEFAULT_CATEGORY
     items = [present_item(i) for i in row.get("items") or []]
     names = {i["id"]: i["name"] for i in items}
-    photos = [present_photo(ph, names) for ph in row.get("photos") or []]
+    photos = [_present_place_photo(ph, names) for ph in row.get("photos") or []]
     cover = next((ph for ph in photos if ph["is_cover"]), photos[0] if photos else None)
     remote_cover = thumb or row.get("thumbnail_url")
     best = next((i["name"] for i in items if i["verdict"] == "loved"), None)
@@ -1378,20 +1401,22 @@ _CATEGORY_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("bar", ("brewpub", "brewery", "microbrewery", "taproom", "pub", "cocktail", "speakeasy", "lounge",
              "wine bar", "bar")),
     ("street_food", ("street food", "chaat", "food truck", "darshini", "stall", "thattu", "pani puri")),
-    ("trip", ("resort", "homestay", "villa", "getaway", "staycation", "hotel", "glamping", "road trip")),
-    ("activity", ("museum", "trek", "hike", "bowling", "escape room", "pottery", "workshop", "go kart",
-                  "go-kart", "gaming", "arcade", "amusement", "park", "concert", "comedy", "art gallery")),
     ("restaurant", ("restaurant", "dining", "bistro", "kitchen", "eatery", "biryani", "diner", "brasserie",
                     "dhaba", "thali", "trattoria", "pizzeria", "steakhouse", "sushi", "ramen")),
 )
 
 
-def guess_category(*texts: str | None) -> str | None:
+def guess_keyword(table: tuple[tuple[str, tuple[str, ...]], ...], *texts: str | None) -> str | None:
+    """First key of `table` with one of its words in the texts."""
     hay = " ".join(t for t in texts if t).lower()
-    for cat, words in _CATEGORY_KEYWORDS:
+    for cat, words in table:
         if any(re.search(r"(?<![a-z])" + re.escape(w) + r"(?:s|es)?(?![a-z])", hay) for w in words):
             return cat
     return None
+
+
+def guess_category(*texts: str | None) -> str | None:
+    return guess_keyword(_CATEGORY_KEYWORDS, *texts)
 
 
 def _num_pair(a: str, b: str) -> tuple[float, float] | None:
@@ -1663,7 +1688,161 @@ class SharedLogbook:
         return 200, {"ok": True, "deleted": comment_id, self.NOUN: self._entry(entry_id)}
 
 
-class PlacesService(SharedLogbook):
+class PhotoLogbook(SharedLogbook):
+    """A shared logbook with photo uploads: every file is re-encoded, private, and named by us."""
+
+    store: PhotoStore
+
+    def _photo_extra(self, entry_id: int, b: dict[str, Any]) -> dict[str, Any]:
+        """Validated values for the store's `PHOTO_EXTRA` columns present in a request."""
+        return {}
+
+    def _photo_path(self, name: str | None) -> str | None:
+        if not name or not _safe_photo_name(str(name)):
+            return None
+        root = os.path.realpath(self.store.photos_dir)
+        path = os.path.realpath(os.path.join(root, str(name)))
+        if os.path.dirname(path) != root:
+            return None
+        return path
+
+    def _remove_photo_files(self, row: dict[str, Any]) -> None:
+        for key in ("filename", "thumb_filename"):
+            path = self._photo_path(row.get(key))
+            if path:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
+    def _write_private(self, name: str, data: bytes) -> None:
+        root = self.store.photos_dir
+        os.makedirs(root, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(root, 0o700)
+        except OSError:
+            pass
+        path = os.path.join(root, name)
+        tmp = path + ".tmp"
+        try:
+            fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def list_photos(self, entry_id: int):
+        row = self.store.get(entry_id)
+        if row is None:
+            raise PlacesError(404, f"{self.NOUN} not found")
+        return 200, {"photos": self._present(row)["photos"]}
+
+    def upload_photos(self, entry_id: int, parts: list[UploadPart]):
+        """POST /api/<board>/<id>/photos (multipart): 1..10 `file` parts plus an optional `caption`."""
+        actor, _ = self._actor()
+        if self.store.get(entry_id) is None:
+            raise PlacesError(404, f"{self.NOUN} not found")
+        files = [pt for pt in parts if pt.filename is not None or pt.name in ("file", "files", "file[]", "photo", "photos")]
+        files = [pt for pt in files if pt.data or pt.filename]
+        fields = {pt.name: pt.text() for pt in parts if pt not in files}
+        if not files:
+            raise PlacesError(400, "attach at least one photo as a `file` part")
+        if len(files) > MAX_PHOTOS_PER_UPLOAD:
+            raise PlacesError(400, f"at most {MAX_PHOTOS_PER_UPLOAD} photos per upload")
+        caption = _clean_str(fields.get("caption"), "caption", MAX_CAPTION, multiline=True)
+        extra = self._photo_extra(entry_id, fields)
+        processed = []
+        for i, pt in enumerate(files):
+            try:
+                processed.append(process_photo(pt.data))
+            except PlacesError as e:
+                label = pt.filename or f"photo {i + 1}"
+                raise PlacesError(e.status, f"{label}: {e.message}") from None
+        written: list[dict[str, Any]] = []
+        try:
+            for ph in processed:
+                stem = f"{entry_id}-{secrets.token_hex(8)}"
+                full_name, thumb_name = f"{stem}.webp", f"{stem}-t.webp"
+                self._write_private(full_name, ph["full"])
+                written.append({"filename": full_name})
+                self._write_private(thumb_name, ph["thumb"])
+                written[-1]["thumb_filename"] = thumb_name
+                written[-1].update({
+                    "uploaded_by": actor, "caption": caption, **extra,
+                    "width": ph["width"], "height": ph["height"], "taken_at": ph["taken_at"],
+                })
+            rows = self.store.add_photos(entry_id, written)
+        except BaseException as e:
+            for w in written:
+                self._remove_photo_files(w)
+            if isinstance(e, OSError):
+                raise PlacesError(500, "couldn't store the photo") from None
+            raise
+        if rows is None:
+            for w in written:
+                self._remove_photo_files(w)
+            raise PlacesError(404, f"{self.NOUN} not found")
+        entry = self._entry(entry_id)
+        ids = {int(r["id"]) for r in rows}
+        photos = [ph for ph in (entry or {}).get("photos", []) if ph["id"] in ids]
+        return 201, {"ok": True, "photos": photos, self.NOUN: entry}
+
+    def update_photo(self, entry_id: int, photo_id: int, b: dict[str, Any]):
+        self._actor()
+        f: dict[str, Any] = {}
+        if "caption" in b:
+            f["caption"] = _clean_str(b.get("caption"), "caption", MAX_CAPTION, multiline=True)
+        f.update(self._photo_extra(entry_id, b))
+        if "is_cover" in b:
+            f["is_cover"] = _clean_bool(b.get("is_cover"), "is_cover")
+        if "position" in b:
+            pos = b.get("position")
+            if isinstance(pos, bool) or not isinstance(pos, (int, float)) or not float(pos).is_integer() or not 0 <= int(pos) <= 100_000:
+                raise PlacesError(400, "position must be a whole number 0-100000")
+            f["position"] = int(pos)
+        row = self.store.update_photo(entry_id, photo_id, f)
+        if row is None:
+            raise PlacesError(404, "photo not found")
+        entry = self._entry(entry_id)
+        photo = next((ph for ph in (entry or {}).get("photos", []) if ph["id"] == photo_id), None)
+        return 200, {"ok": True, "photo": photo, self.NOUN: entry}
+
+    def delete_photo(self, entry_id: int, photo_id: int):
+        self._actor()
+        row = self.store.delete_photo(entry_id, photo_id)
+        if row is None:
+            raise PlacesError(404, "photo not found")
+        self._remove_photo_files(row)
+        return 200, {"ok": True, "deleted": photo_id, self.NOUN: self._entry(entry_id)}
+
+    def photo_file(self, entry_id: int, photo_id: int, thumb: bool = False) -> tuple[int, Any]:
+        """(200, (bytes, "image/webp", etag)) or (status, {error})."""
+        try:
+            self._actor()
+        except PlacesError as e:
+            return e.status, {"error": e.message}
+        row = self.store.get_photo(entry_id, photo_id)
+        if row is None:
+            return 404, {"error": "photo not found"}
+        name = row.get("thumb_filename" if thumb else "filename")
+        path = self._photo_path(name)
+        if not path or not os.path.isfile(path):
+            return 404, {"error": "photo file is missing"}
+        try:
+            with open(path, "rb") as fh:
+                data = fh.read(MAX_PHOTO_BYTES + 1)
+        except OSError:
+            return 404, {"error": "photo file is missing"}
+        etag = '"' + os.path.splitext(str(name))[0].split("-", 1)[-1] + '"'  # files are immutable per name
+        return 200, (data[:MAX_PHOTO_BYTES], "image/webp", etag)
+
+
+class PlacesService(PhotoLogbook):
     NOUN = "place"
 
     def __init__(
@@ -2017,46 +2196,8 @@ class PlacesService(SharedLogbook):
         place = self.store.get(place_id)
         return 200, {"ok": True, "deleted": item_id, "place": present_place(place) if place else None}
 
-    # ------------------------------------------------------------ photos
-
-    def _photo_path(self, name: str | None) -> str | None:
-        if not name or not _safe_photo_name(str(name)):
-            return None
-        root = os.path.realpath(self.store.photos_dir)
-        path = os.path.realpath(os.path.join(root, str(name)))
-        if os.path.dirname(path) != root:
-            return None
-        return path
-
-    def _remove_photo_files(self, row: dict[str, Any]) -> None:
-        for key in ("filename", "thumb_filename"):
-            path = self._photo_path(row.get(key))
-            if path:
-                try:
-                    os.unlink(path)
-                except OSError:
-                    pass
-
-    def _write_private(self, name: str, data: bytes) -> None:
-        root = self.store.photos_dir
-        os.makedirs(root, mode=0o700, exist_ok=True)
-        try:
-            os.chmod(root, 0o700)
-        except OSError:
-            pass
-        path = os.path.join(root, name)
-        tmp = path + ".tmp"
-        try:
-            fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(data)
-            os.replace(tmp, path)
-        except OSError:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+    def _photo_extra(self, entry_id: int, b: dict[str, Any]) -> dict[str, Any]:
+        return {"item_id": self._clean_item_ref(entry_id, b.get("item_id"))} if "item_id" in b else {}
 
     def _clean_item_ref(self, place_id: int, raw: Any) -> int | None:
         if raw is None or raw == "" or raw == "null":
@@ -2070,113 +2211,6 @@ class PlacesService(SharedLogbook):
         if iid <= 0 or not self.store.item_belongs(place_id, iid):
             raise PlacesError(400, "item_id must be a dish logged at this place")
         return iid
-
-    def list_photos(self, place_id: int):
-        row = self.store.get(place_id)
-        if row is None:
-            raise PlacesError(404, "place not found")
-        return 200, {"photos": present_place(row)["photos"]}
-
-    def upload_photos(self, place_id: int, parts: list[UploadPart]):
-        """POST /api/places/<id>/photos (multipart): 1..10 `file` parts, optional `caption` / `item_id`."""
-        actor, _ = self._actor()
-        if self.store.get(place_id) is None:
-            raise PlacesError(404, "place not found")
-        files = [pt for pt in parts if pt.filename is not None or pt.name in ("file", "files", "file[]", "photo", "photos")]
-        files = [pt for pt in files if pt.data or pt.filename]
-        fields = {pt.name: pt.text() for pt in parts if pt not in files}
-        if not files:
-            raise PlacesError(400, "attach at least one photo as a `file` part")
-        if len(files) > MAX_PHOTOS_PER_UPLOAD:
-            raise PlacesError(400, f"at most {MAX_PHOTOS_PER_UPLOAD} photos per upload")
-        caption = _clean_str(fields.get("caption"), "caption", MAX_CAPTION, multiline=True)
-        item_id = self._clean_item_ref(place_id, fields.get("item_id"))
-        processed = []
-        for i, pt in enumerate(files):
-            try:
-                processed.append(process_photo(pt.data))
-            except PlacesError as e:
-                label = pt.filename or f"photo {i + 1}"
-                raise PlacesError(e.status, f"{label}: {e.message}") from None
-        written: list[dict[str, Any]] = []
-        try:
-            for ph in processed:
-                stem = f"{place_id}-{secrets.token_hex(8)}"
-                full_name, thumb_name = f"{stem}.webp", f"{stem}-t.webp"
-                self._write_private(full_name, ph["full"])
-                written.append({"filename": full_name})
-                self._write_private(thumb_name, ph["thumb"])
-                written[-1]["thumb_filename"] = thumb_name
-                written[-1].update({
-                    "uploaded_by": actor, "caption": caption, "item_id": item_id,
-                    "width": ph["width"], "height": ph["height"], "taken_at": ph["taken_at"],
-                })
-            rows = self.store.add_photos(place_id, written)
-        except BaseException as e:
-            for w in written:
-                self._remove_photo_files(w)
-            if isinstance(e, OSError):
-                raise PlacesError(500, "couldn't store the photo") from None
-            raise
-        if rows is None:
-            for w in written:
-                self._remove_photo_files(w)
-            raise PlacesError(404, "place not found")
-        place = present_place(self.store.get(place_id) or {"id": place_id, "name": "", "status": "want_to_go"})
-        by_id = {ph["id"]: ph for ph in place["photos"]}
-        photos = [by_id.get(int(r["id"])) or present_photo(r) for r in rows]
-        return 201, {"ok": True, "photos": photos, "place": place}
-
-    def update_photo(self, place_id: int, photo_id: int, b: dict[str, Any]):
-        self._actor()
-        f: dict[str, Any] = {}
-        if "caption" in b:
-            f["caption"] = _clean_str(b.get("caption"), "caption", MAX_CAPTION, multiline=True)
-        if "item_id" in b:
-            f["item_id"] = self._clean_item_ref(place_id, b.get("item_id"))
-        if "is_cover" in b:
-            f["is_cover"] = _clean_bool(b.get("is_cover"), "is_cover")
-        if "position" in b:
-            pos = b.get("position")
-            if isinstance(pos, bool) or not isinstance(pos, (int, float)) or not float(pos).is_integer() or not 0 <= int(pos) <= 100_000:
-                raise PlacesError(400, "position must be a whole number 0-100000")
-            f["position"] = int(pos)
-        row = self.store.update_photo(place_id, photo_id, f)
-        if row is None:
-            raise PlacesError(404, "photo not found")
-        place = present_place(self.store.get(place_id) or {})
-        photo = next((ph for ph in place["photos"] if ph["id"] == photo_id), present_photo(row))
-        return 200, {"ok": True, "photo": photo, "place": place}
-
-    def delete_photo(self, place_id: int, photo_id: int):
-        self._actor()
-        row = self.store.delete_photo(place_id, photo_id)
-        if row is None:
-            raise PlacesError(404, "photo not found")
-        self._remove_photo_files(row)
-        place = self.store.get(place_id)
-        return 200, {"ok": True, "deleted": photo_id, "place": present_place(place) if place else None}
-
-    def photo_file(self, place_id: int, photo_id: int, thumb: bool = False) -> tuple[int, Any]:
-        """(200, (bytes, "image/webp", etag)) or (status, {error})."""
-        try:
-            self._actor()
-        except PlacesError as e:
-            return e.status, {"error": e.message}
-        row = self.store.get_photo(place_id, photo_id)
-        if row is None:
-            return 404, {"error": "photo not found"}
-        name = row.get("thumb_filename" if thumb else "filename")
-        path = self._photo_path(name)
-        if not path or not os.path.isfile(path):
-            return 404, {"error": "photo file is missing"}
-        try:
-            with open(path, "rb") as fh:
-                data = fh.read(MAX_PHOTO_BYTES + 1)
-        except OSError:
-            return 404, {"error": "photo file is missing"}
-        etag = '"' + os.path.splitext(str(name))[0].split("-", 1)[-1] + '"'  # files are immutable per name
-        return 200, (data[:MAX_PHOTO_BYTES], "image/webp", etag)
 
     def order_again(self):
         self._actor()

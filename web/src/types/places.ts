@@ -6,8 +6,6 @@ export type PlaceCategory =
   | 'bar'
   | 'dessert'
   | 'street_food'
-  | 'activity'
-  | 'trip'
   | 'other';
 export type ItemVerdict = 'loved' | 'good' | 'meh' | 'skip';
 export type PlaceSort = 'recent' | 'rating' | 'visited' | 'name';
@@ -23,8 +21,6 @@ export const CATEGORIES: { id: PlaceCategory; label: string }[] = [
   { id: 'bar', label: 'Bar' },
   { id: 'dessert', label: 'Dessert' },
   { id: 'street_food', label: 'Street food' },
-  { id: 'activity', label: 'Activity' },
-  { id: 'trip', label: 'Trip' },
   { id: 'other', label: 'Other' },
 ];
 

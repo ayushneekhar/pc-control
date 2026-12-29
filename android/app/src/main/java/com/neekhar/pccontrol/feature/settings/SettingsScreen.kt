@@ -31,7 +31,6 @@ import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Fingerprint
-import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NotificationsActive
@@ -441,16 +440,16 @@ fun SettingsScreen(
                         showDivider = true,
                         onClick = { showThemeSheet = true },
                     )
-                    PcListRow(
-                        icon = Icons.Rounded.Info,
-                        title = "Version",
-                        trailing = if (state.currentVersionName.isNotBlank()) {
-                            "v${state.currentVersionName}"
-                        } else {
-                            "—"
-                        },
-                        showChevron = false,
-                        showDivider = false,
+                    AppUpdatesListRow(
+                        currentVersionName = state.currentVersionName,
+                        currentVersionCode = state.currentVersionCode,
+                        latestRelease = state.latestRelease,
+                        hasNewer = state.hasNewerApk,
+                        checking = state.updateChecking,
+                        error = state.updateError,
+                        apkUpdateState = state.apkUpdateState,
+                        onCheck = viewModel::checkForApkUpdate,
+                        onDownloadInstall = viewModel::installLatestApk,
                     )
                 }
             }

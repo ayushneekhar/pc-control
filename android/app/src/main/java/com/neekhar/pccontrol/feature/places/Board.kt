@@ -15,10 +15,12 @@ enum class BoardTab(val label: String, val status: PlaceStatus?) {
 internal fun tilt(seed: Long, reduced: Boolean): Float =
     if (reduced) 0f else Random(seed).nextFloat() * 4f - 2f
 
-private val stampFormat = DateTimeFormatter.ofPattern("dd MMM", Locale.ENGLISH)
+private val dayStamp = DateTimeFormatter.ofPattern("dd MMM", Locale.ENGLISH)
+private val fullStamp = DateTimeFormatter.ofPattern("dd MMM yyyy", Locale.ENGLISH)
 
-internal fun stampDate(date: String?): String? = date?.let {
-    runCatching { LocalDate.parse(it).format(stampFormat).uppercase(Locale.ENGLISH) }.getOrDefault(it)
+/** How every date in the scrapbook is written: "29 DEC" on cards, "29 DEC 2026" with its [year]. */
+internal fun stampDate(date: String?, year: Boolean = false): String? = date?.let {
+    runCatching { LocalDate.parse(it).format(if (year) fullStamp else dayStamp).uppercase(Locale.ENGLISH) }.getOrDefault(it)
 }
 
 internal fun nextVerdict(current: Verdict?): Verdict? = Verdict.entries.getOrNull((current?.ordinal ?: -1) + 1)

@@ -446,6 +446,7 @@ class ChatInteractiveMixin:
         if tid and hasattr(client, "call_tool"):
             read = self._read_thread_activity(client, tid)
             if read is not None:
+                read = self._drop_orphaned_background_tasks(client, tid, read)
                 th = read.get("thread") if isinstance(read.get("thread"), dict) else {}
                 ptitle = str(th.get("title") or "").strip() or None
                 inputs.extend(self._question_inputs_for(client, tid, read, title=ptitle, is_child=False))

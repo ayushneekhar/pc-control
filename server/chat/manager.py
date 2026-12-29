@@ -139,6 +139,8 @@ class ChatManager(
         self._ext_stream: dict[str, dict[str, Any]] = {}
         # Background work holding a turn open after its reply was already delivered, per engine.
         self._held_background: dict[str, list[dict[str, Any]]] = {}
+        # (thread_id, run_id) -> (latest run when checked, whether that run's commands are orphaned).
+        self._orphaned_runs: dict[tuple[str, str], tuple[str, bool]] = {}
         self._ext_tail_state: dict[str, dict[str, Any]] = {}
         self._ext_tail_stop = threading.Event()
         self._ext_tail_wake = threading.Event()

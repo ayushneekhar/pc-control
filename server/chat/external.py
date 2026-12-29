@@ -766,7 +766,7 @@ class ChatExternalMixin:
                 )
 
         # Inspect thread state from the same t3_thread_read response (zero extra RPC).
-        info = _extract_t3_thread_busy_info(res)
+        info = _extract_t3_thread_busy_info(self._drop_orphaned_background_tasks(client, thread_id, res))
         still_running_this = (
             bool(info.get("busy"))
             and info.get("active_run_id") == active_run_id

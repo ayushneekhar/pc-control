@@ -128,6 +128,69 @@ def _extract_pending_background_tasks(items: list[dict[str, Any]]) -> list[dict[
     return out
 
 
+# T3 returns at most this many `recentRuns` per `t3_thread_read`.
+_T3_MAX_RECENT_RUNS = 50
+
+
+def _older_run_task_ids(res: Any) -> set[str]:
+    """Run ids of pending commands/timers that were started before the thread's current run.
+
+    Subagents are skipped: T3 tracks them as threads of their own, whatever the parent does.
+    """
+    thread = res.get("thread") if isinstance(res, dict) else None
+    tasks = thread.get("pendingBackgroundTasks") if isinstance(thread, dict) else None
+    if not isinstance(tasks, list):
+        return set()
+    current = {thread.get("activeRunId"), thread.get("latestRunId")}
+    return {
+        t["runId"]
+        for t in tasks
+        if isinstance(t, dict)
+        and isinstance(t.get("runId"), str)
+        and t["runId"]
+        and t["runId"] not in current
+        and not t.get("childThreadId")
+        and str(t.get("kind") or "").strip().lower() != "subagent"
+    }
+
+
+def _is_orphaned_run(run_id: str, recent_runs: list[dict[str, Any]]) -> bool:
+    """True when work started by `run_id` can no longer report back to the thread.
+
+    T3 leaves a command `running` forever if the chat moves to another provider instance before it
+    ends. `recent_runs` is newest first; a run pushed out of a full window is too old to wait on.
+    """
+    newer_instances: set[str] = set()
+    for run in recent_runs:
+        instance = str(run.get("providerInstanceId") or "")
+        if run.get("runId") == run_id:
+            return bool(instance) and bool(newer_instances - {instance})
+        if instance:
+            newer_instances.add(instance)
+    return len(recent_runs) >= _T3_MAX_RECENT_RUNS
+
+
+def _without_run_tasks(res: dict[str, Any], run_ids: set[str]) -> dict[str, Any]:
+    """Copy of a `t3_thread_read` payload without the commands/timers started by `run_ids`."""
+    thread = dict(res["thread"])
+    kept = [
+        t
+        for t in thread["pendingBackgroundTasks"]
+        if not (
+            isinstance(t, dict)
+            and t.get("runId") in run_ids
+            and not t.get("childThreadId")
+            and str(t.get("kind") or "").strip().lower() != "subagent"
+        )
+    ]
+    thread["pendingBackgroundTasks"] = kept
+    if "pendingBackgroundTaskCount" in thread:
+        thread["pendingBackgroundTaskCount"] = len(kept)
+    if not kept and thread.get("workState") == "waiting_for_children":
+        thread["workState"] = "idle"
+    return {**res, "thread": thread}
+
+
 # ---------------------------------------------------------------- Pending input (questions & secrets)
 
 _TERMINAL_RUN_STATUSES = {"completed", "failed", "cancelled", "interrupted", "rolled_back", "superseded"}

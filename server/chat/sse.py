@@ -12,10 +12,14 @@ from typing import Any
 from .constants import VALID_ENGINES
 from .media import _clip, _public_message
 from .pending import (
+    _T3_MAX_RECENT_RUNS,
     _background_wait_reason,
     _busy_emit_sig,
     _extract_pending_background_tasks,
     _extract_t3_thread_busy_info,
+    _is_orphaned_run,
+    _older_run_task_ids,
+    _without_run_tasks,
 )
 from .state import _filter_user_queued_items, _is_internal_prompt_text
 
@@ -196,6 +200,37 @@ class ChatSseMixin:
     def _local_running_locked(self) -> bool:
         return self._in_flight > 0 or bool(self._queue) or self.store.has_pending()
 
+    def _drop_orphaned_background_tasks(self, client: Any, thread_id: str, res: Any) -> Any:
+        """Remove commands T3 still lists as running although their provider session is gone.
+
+        Costs one extra read per new run while such a task is listed; an orphan stays an orphan.
+        """
+        candidates = _older_run_task_ids(res)
+        if not candidates:
+            return res
+        latest = str(res["thread"].get("latestRunId") or "")
+        with self._lock:
+            known = {rid: self._orphaned_runs.get((thread_id, rid)) for rid in candidates}
+        unknown = {rid for rid, hit in known.items() if hit is None or not (hit[1] or hit[0] == latest)}
+        if unknown:
+            try:
+                runs_res = client.call_tool(
+                    "t3_thread_read",
+                    {"threadId": thread_id, "view": "activity", "limit": 1, "runLimit": _T3_MAX_RECENT_RUNS},
+                )
+            except Exception:
+                runs_res = None
+            raw = runs_res.get("recentRuns") if isinstance(runs_res, dict) else None
+            if isinstance(raw, list):
+                runs = [r for r in raw if isinstance(r, dict)]
+                with self._lock:
+                    for rid in unknown:
+                        known[rid] = self._orphaned_runs[(thread_id, rid)] = (latest, _is_orphaned_run(rid, runs))
+                    while len(self._orphaned_runs) > 128:
+                        self._orphaned_runs.pop(next(iter(self._orphaned_runs)))
+        orphaned = {rid for rid, hit in known.items() if hit is not None and hit[1]}
+        return _without_run_tasks(res, orphaned) if orphaned else res
+
     def _resolve_waiting_info(self, engine: str, thread_id: str, info: dict[str, Any]) -> dict[str, Any]:
         """Report an answered turn as `waiting_for_children`, even while T3 keeps its run active."""
         run_id = info.get("active_run_id")
@@ -306,7 +341,7 @@ class ChatSseMixin:
                     "t3_thread_read",
                     {"threadId": tid, "view": "activity", "limit": 1},
                 )
-                info = _extract_t3_thread_busy_info(res)
+                info = _extract_t3_thread_busy_info(self._drop_orphaned_background_tasks(client, tid, res))
                 active_rid = info.get("active_run_id")
                 if (
                     info.get("busy")

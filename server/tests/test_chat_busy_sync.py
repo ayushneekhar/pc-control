@@ -962,3 +962,147 @@ def test_background_wait_reason_distinguishes_agents_commands_and_timers():
     # An agent or command that merely mentions a schedule is not a timer.
     assert info({**agent, "description": "Schedule"})["background_tasks"][0]["kind"] == "subagent"
     assert info({**cmd, "description": "python3 schedule.py"})["background_tasks"][0]["kind"] == "command"
+
+
+def _orphan_env(tmp_path, *, tasks, runs, active_run=None):
+    """Manager on a thread whose latest run is `runs[0]`, with `tasks` still listed as pending."""
+    tid = "mcp:orphan-1"
+    state = {"tasks": tasks, "runs": runs, "active": active_run}
+
+    def read(args):
+        return {
+            "thread": {
+                "status": "waiting" if state["tasks"] else "completed",
+                "activeRunId": state["active"],
+                "latestRunId": state["runs"][0]["runId"],
+                "pendingBackgroundTasks": list(state["tasks"]),
+            },
+            "recentRuns": state["runs"][: min(args.get("runLimit", 1), 50)],
+            "items": [],
+        }
+
+    client = FakeBusyT3Client(read)
+    mgr = chat_mod.ChatManager(
+        store=chat_mod.ChatHistoryStore(str(tmp_path / "hist.jsonl")),
+        engine_fn=lambda: "gemini",
+        gemini_adapter=chat_mod.T3GeminiAdapter(
+            client=client,
+            thread_file=_write_thread_file(tmp_path / "gemini-thread.json", tid),
+            settings_file=str(tmp_path / "none.json"),
+        ),
+        last_channel_file=str(tmp_path / "last-channel.json"),
+        delivery_state_file=str(tmp_path / "delivery.json"),
+        t3_busy_cache_ttl=0.0,
+    )
+    return mgr, client, state, tid
+
+
+def _run(n, instance):
+    return {
+        "runId": f"run-{n}",
+        "ordinal": n,
+        "status": "completed",
+        "providerInstanceId": instance,
+        "completedAt": "2026-12-29T09:20:05.429Z",
+    }
+
+
+def _command(n):
+    return {"taskId": f"call_{n}", "runId": f"run-{n}", "kind": "command", "description": "Ran command"}
+
+
+def test_command_orphaned_by_provider_handoff_clears_when_turn_completes(tmp_path):
+    """29 Dec incident: a run-33 command never closed after the chat moved to another instance at
+    run 40, so every later turn ended in `Waiting on background command`."""
+    runs = [_run(n, "antigravity-7" if n >= 40 else "antigravity") for n in range(45, 0, -1)]
+    mgr, client, state, tid = _orphan_env(tmp_path, tasks=[_command(33)], runs=runs, active_run="run-45")
+    try:
+        _, live = mgr.handle_get_messages({})
+        assert live["running"] is True
+        assert live["background_tasks"] == []
+
+        sub = mgr.subscribe()
+        try:
+            state["active"] = None
+            mgr._on_t3_thread_settled("gemini", tid, "run-45", "completed")
+            events = []
+            while not sub.empty():
+                events.append(sub.get_nowait())
+            states = [p for name, p in events if name == "state"]
+            assert states, events
+            assert states[-1]["running"] is False
+            assert states[-1]["busy_kind"] is None
+            assert states[-1]["background_tasks"] == []
+        finally:
+            mgr.unsubscribe(sub)
+
+        _, res = mgr.handle_get_messages({})
+        assert res["running"] is False
+        assert res["busy_kind"] is None
+        assert res["background_tasks"] == []
+        assert mgr.scan_pending_inputs(force=True)["backgroundTasks"] == []
+
+        # The verdict is remembered: a second probe costs only its own read.
+        before = client.read_calls
+        mgr._probe_t3_thread_busy("gemini", force=True)
+        assert client.read_calls == before + 1
+    finally:
+        mgr.stop()
+
+
+def test_command_from_run_beyond_recent_window_is_orphaned(tmp_path):
+    runs = [_run(n, "antigravity-7" if n >= 40 else "antigravity") for n in range(98, 0, -1)]
+    mgr, _, _, _ = _orphan_env(tmp_path, tasks=[_command(33)], runs=runs)
+    try:
+        _, res = mgr.handle_get_messages({})
+        assert res["running"] is False
+        assert res["background_tasks"] == []
+    finally:
+        mgr.stop()
+
+
+def test_live_background_work_is_kept_next_to_an_orphan(tmp_path):
+    """Same-session commands and delegated agents keep showing, whichever run started them."""
+    runs = [_run(n, "antigravity-7" if n >= 3 else "antigravity") for n in range(6, 0, -1)]
+    agent = {
+        "taskId": "node:delegated-task:1",
+        "runId": "run-1",
+        "kind": "subagent",
+        "description": "Long agent",
+        "childThreadId": "thread:delegated-task:1",
+    }
+    mgr, _, state, _ = _orphan_env(
+        tmp_path, tasks=[_command(2), _command(4), _command(6), agent], runs=runs
+    )
+    try:
+        _, res = mgr.handle_get_messages({})
+        assert res["busy_kind"] == "waiting_for_children"
+        assert [t["task_id"] for t in res["background_tasks"]] == ["call_4", "call_6", "node:delegated-task:1"]
+
+        # The chat then leaves the instance that run 4 and 6 used.
+        state["runs"] = [_run(7, "antigravity")] + runs
+        _, res = mgr.handle_get_messages({})
+        assert [t["task_id"] for t in res["background_tasks"]] == ["node:delegated-task:1"]
+    finally:
+        mgr.stop()
+
+
+def test_background_command_is_kept_when_runs_cannot_be_read(tmp_path):
+    runs = [_run(2, "antigravity-7"), _run(1, "antigravity")]
+    mgr, client, _, _ = _orphan_env(tmp_path, tasks=[_command(1)], runs=runs)
+    real = client.call_tool
+
+    def flaky(name, args=None):
+        if (args or {}).get("runLimit"):
+            raise RuntimeError("t3 unavailable")
+        return real(name, args)
+
+    client.call_tool = flaky
+    try:
+        _, res = mgr.handle_get_messages({})
+        assert [t["task_id"] for t in res["background_tasks"]] == ["call_1"]
+        client.call_tool = real
+        _, res = mgr.handle_get_messages({})
+        assert res["background_tasks"] == []
+    finally:
+        mgr.stop()

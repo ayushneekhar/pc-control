@@ -93,7 +93,7 @@ class WatchWebStaticTests(unittest.TestCase):
         self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
         # The shell is served with the Watch link-preview card in place of its <title>.
         self.assertEqual(body, pcapi.inject_link_preview(self.index_html, "watch", "https://api.neekhar.dev"))
-        self.assertIn(b'content="https://api.neekhar.dev/pc/watch/og-watch.png"', body)
+        self.assertIn(b'content="https://api.neekhar.dev/pc/watch/og-watch.jpg"', body)
 
         # HEAD returns headers and empty body
         h_status, h_hdrs, h_body = self._raw_request("HEAD", "/pc/watch/", headers=pub_hdrs)

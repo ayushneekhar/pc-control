@@ -1,5 +1,5 @@
 """pc-api route classification (API-only routes hidden server-side, overridable via routes.json)."""
-import atexit, io, json, os, shutil, struct, sys, tempfile, threading, time, unittest, urllib.error, urllib.parse, urllib.request
+import atexit, contextlib, io, json, os, shutil, struct, sys, tempfile, threading, time, unittest, urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
@@ -1787,6 +1787,12 @@ class AgentUsageAndSettingsHttpTests(unittest.TestCase):
         code, res = mgr.update({"claude": {"model": "claude-sonnet-5-5", "effort": "max"}})
         self.assertEqual(code, 200)
         self.assertEqual(res["claude"]["model"], "claude-sonnet-5-5")
+        self.assertIs(res["t3_configure_ok"], True)
+        self.assertIsNone(res["t3_configure_error"])
+        with open(claude_tf, encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(saved["instance_id"], "claudeAgent")
+        self.assertEqual(saved["configured_selection"], calls[0][1]["modelSelection"])
         self.assertEqual(calls, [
             (
                 "t3_thread_configure",
@@ -1795,7 +1801,7 @@ class AgentUsageAndSettingsHttpTests(unittest.TestCase):
                     "modelSelection": {
                         "instanceId": "claudeAgent",
                         "model": "claude-sonnet-5-5",
-                        "options": [{"id": "effort", "value": "max"}],
+                        "options": {"effort": "max"},
                     },
                 },
             )
@@ -1807,8 +1813,15 @@ class AgentUsageAndSettingsHttpTests(unittest.TestCase):
                 raise RuntimeError("T3 unreachable")
 
         mgr.t3_client = FailingT3Cfg()
-        code2, res2 = mgr.update({"claude": {"model": "claude-opus-5-5", "effort": "medium"}})
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code2, res2 = mgr.update({"claude": {"model": "claude-opus-5-5", "effort": "medium"}})
         self.assertEqual(code2, 200)
+        self.assertIs(res2["t3_configure_ok"], False)
+        self.assertIn("claude: T3 unreachable", res2["t3_configure_error"])
+        self.assertIn("t3_thread_configure failed (claude, thr-claude-live)", err.getvalue())
+        with open(claude_tf, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), saved)  # not recorded, so the next send retries
         self.assertEqual(res2["claude"]["model"], "claude-opus-5-5")
 
     def test_reset_endpoint(self):
@@ -2944,7 +2957,7 @@ class KiroSettingsAndAlertsTests(unittest.TestCase):
             self.assertEqual(t3_calls[0][1]["modelSelection"]["model"], "claude-opus-5.5")
             self.assertEqual(
                 t3_calls[0][1]["modelSelection"]["options"],
-                [{"id": "reasoningEffort", "value": "high"}, {"id": "mode", "value": "spec"}],
+                {"reasoningEffort": "high", "mode": "spec"},
             )
 
     def test_usage_alert_watcher_evaluates_kiro_monthly_credits(self):
@@ -3129,10 +3142,7 @@ class CodexPcApiTests(unittest.TestCase):
             self.assertEqual(t3_calls[0][1]["modelSelection"]["instanceId"], "codex-2")
             self.assertEqual(
                 t3_calls[0][1]["modelSelection"]["options"],
-                [
-                    {"id": "reasoningEffort", "value": "persistent"},
-                    {"id": "serviceTier", "value": "priority"},
-                ],
+                {"reasoningEffort": "persistent", "serviceTier": "priority"},
             )
 
     def test_usage_alert_watcher_evaluates_codex_five_hour_and_weekly(self):

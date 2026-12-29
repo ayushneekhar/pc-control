@@ -3852,7 +3852,11 @@ class AgentSettingsManager:
         return None
 
     def _configure_t3_thread(self, engine):
-        """Best-effort: apply updated model/effort settings to an active T3 Code thread."""
+        """Best-effort: apply updated model/effort settings to an active T3 Code thread.
+
+        Returns None on success, False if there is no thread to configure, else the error text.
+        A failure is retried by the chat adapter before the next send on that thread.
+        """
         if engine == "claude":
             tf = self._claude_thread_file()
             is_default_path = self.claude_path is None
@@ -3889,9 +3893,18 @@ class AgentSettingsManager:
                 "t3_thread_configure",
                 {"threadId": thread_id, "modelSelection": model_sel},
             )
-            return True
-        except Exception:
-            return False
+        except Exception as e:
+            print(
+                f"agent settings: t3_thread_configure failed ({engine}, {thread_id}): {type(e).__name__}: {e}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return clip(str(e) or type(e).__name__, 240)
+        try:
+            chat_mod.record_configured_selection(engine, thread_id, model_sel, thread_file=tf)
+        except OSError as e:
+            print(f"agent settings: thread state write failed ({engine}): {e}", file=sys.stderr, flush=True)
+        return None
 
     def _claude_file(self):
         return os.path.expanduser(self.claude_path if self.claude_path is not None else CLAUDE_AGENT_SETTINGS)
@@ -4210,14 +4223,15 @@ class AgentSettingsManager:
                     cur["weekly_pct"] = int(u_upd["weekly_pct"])
                 _write_json_atomic(u_path, cur)
 
+        results = {}
         if c_upd is not None and ("model" in c_upd or "effort" in c_upd):
-            self._configure_t3_thread("claude")
+            results["claude"] = self._configure_t3_thread("claude")
         if g_upd is not None and ("model" in g_upd or "thought_level" in g_upd or "instance_id" in g_upd):
-            self._configure_t3_thread("gemini")
+            results["gemini"] = self._configure_t3_thread("gemini")
         if k_upd is not None and (
             "model" in k_upd or "reasoning_effort" in k_upd or "mode" in k_upd or "instance_id" in k_upd
         ):
-            self._configure_t3_thread("kiro")
+            results["kiro"] = self._configure_t3_thread("kiro")
         if x_upd is not None and (
             "model" in x_upd
             or "reasoning_effort" in x_upd
@@ -4225,9 +4239,15 @@ class AgentSettingsManager:
             or "service_tier" in x_upd
             or "instance_id" in x_upd
         ):
-            self._configure_t3_thread("codex")
+            results["codex"] = self._configure_t3_thread("codex")
 
-        return 200, self.get()
+        payload = self.get()
+        attempted = {eng: err for eng, err in results.items() if err is not False}
+        if attempted:
+            errors = [f"{eng}: {err}" for eng, err in attempted.items() if err is not None]
+            payload["t3_configure_ok"] = not errors
+            payload["t3_configure_error"] = "; ".join(errors) or None
+        return 200, payload
 
 
 def agent_reset(script=None, run_fn=None, timeout=10):

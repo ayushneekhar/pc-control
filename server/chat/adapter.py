@@ -58,6 +58,7 @@ from .state import (
     build_gemini_model_selection,
     build_kiro_model_selection,
     read_engine_thread_state,
+    record_configured_selection,
     write_engine_thread_state,
 )
 
@@ -173,6 +174,37 @@ class T3ThreadAdapter:
     def _model_selection(self) -> dict[str, Any]:
         raise NotImplementedError
 
+    def _sync_model_selection(self, thread_id: str, state: dict[str, Any]) -> None:
+        """Best-effort: apply the desired modelSelection before a send if T3 has not accepted it yet.
+
+        T3 refuses a provider switch while a turn is active, so a settings change can fail when it is
+        made; retrying here keeps it from being silently ignored on later turns.
+        """
+        try:
+            desired = self._model_selection()
+            if state.get("configured_selection") == desired:
+                return
+            self.client.call_tool("t3_thread_configure", {"threadId": thread_id, "modelSelection": desired})
+        except Exception as exc:
+            print(
+                f"chat t3_thread_configure failed ({self.engine_key}, {thread_id}): {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return
+        state["instance_id"] = desired.get("instanceId")
+        state["configured_selection"] = desired
+        try:
+            record_configured_selection(
+                self.engine_key,
+                thread_id,
+                desired,
+                threads_file=self.threads_file,
+                thread_file=self.thread_file,
+            )
+        except OSError as exc:
+            print(f"chat thread state write failed ({self.engine_key}): {exc}", file=sys.stderr, flush=True)
+
     def _apply_bootstrap(self, text: str) -> str:
         if not self.bootstrap_prompt:
             return text
@@ -211,6 +243,7 @@ class T3ThreadAdapter:
                 "project_id": project_id,
                 "title": self.thread_title,
                 "instance_id": model_sel.get("instanceId"),
+                "configured_selection": model_sel,
                 "needs_bootstrap": bool(self.bootstrap_prompt),
             }
         )
@@ -1936,6 +1969,8 @@ class T3ThreadAdapter:
                         elif isinstance(head_thread.get("itemCount"), int):
                             start_pos = int(head_thread["itemCount"]) - 1
 
+                    self._sync_model_selection(thread_id, state)
+
                     apply_boot = fresh or needs_bootstrap
                     if t3_attachments and not apply_boot:
                         att_args: dict[str, Any] = {
@@ -2077,6 +2112,7 @@ class T3ThreadAdapter:
                         "project_id": project_id,
                         "title": self.thread_title,
                         "instance_id": model_sel.get("instanceId"),
+                        "configured_selection": model_sel,
                     }
                 )
                 try:

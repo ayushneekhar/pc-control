@@ -270,6 +270,29 @@ def read_active_thread_id(engine: str, *, threads_file: str | None = None) -> st
     return tid.strip() if isinstance(tid, str) and tid.strip() else None
 
 
+def record_configured_selection(
+    engine: str,
+    thread_id: str,
+    model_selection: dict[str, Any],
+    *,
+    threads_file: str | None = None,
+    thread_file: str | None = None,
+) -> None:
+    """Remember the modelSelection T3 last accepted for this engine's active thread.
+
+    No-op if the active thread was rotated meanwhile. `thread_file` targets a single-engine state file.
+    """
+    store_path = thread_file or (threads_file if threads_file is not None else CHAT_THREADS_FILE)
+    with _THREADS_FILE_LOCK:
+        data = _read_json_dict(store_path)
+        entry = data if thread_file else data.get(engine)
+        if not isinstance(entry, dict) or str(entry.get("thread_id") or "").strip() != thread_id:
+            return
+        entry["instance_id"] = model_selection.get("instanceId")
+        entry["configured_selection"] = copy.deepcopy(model_selection)
+        _write_json_dict_atomic(store_path, data)
+
+
 def _xml_attr(value: Any) -> str:
     return str(value).replace('"', "&quot;")
 
@@ -533,7 +556,7 @@ def build_gemini_model_selection(settings_file: str = GEMINI_SETTINGS_FILE) -> d
     return {
         "instanceId": instance_id,
         "model": model,
-        "options": [{"id": "thought_level", "value": thought_level}],
+        "options": {"thought_level": thought_level},
     }
 
 
@@ -554,7 +577,7 @@ def build_claude_model_selection(settings_file: str = CLAUDE_SETTINGS_FILE) -> d
         "model": model,
     }
     if effort:
-        sel["options"] = [{"id": "effort", "value": effort}]
+        sel["options"] = {"effort": effort}
     return sel
 
 
@@ -583,13 +606,13 @@ def build_kiro_model_selection(settings_file: str = KIRO_SETTINGS_FILE) -> dict[
         "instanceId": instance_id,
         "model": model,
     }
-    options: list[dict[str, str]] = []
+    options: dict[str, str] = {}
     model_low = model.lower()
     if reasoning_effort and model_low not in KIRO_EFFORT_UNSUPPORTED_MODELS:
         if not (model_low.startswith("claude-") and reasoning_effort == "none"):
-            options.append({"id": "reasoningEffort", "value": reasoning_effort})
+            options["reasoningEffort"] = reasoning_effort
     if mode:
-        options.append({"id": "mode", "value": mode})
+        options["mode"] = mode
     if options:
         sel["options"] = options
     return sel
@@ -624,13 +647,13 @@ def build_codex_model_selection(settings_file: str = CODEX_SETTINGS_FILE) -> dic
         "instanceId": instance_id,
         "model": model,
     }
-    options: list[dict[str, str]] = []
+    options: dict[str, str] = {}
     if reasoning_effort:
-        options.append({"id": "reasoningEffort", "value": reasoning_effort})
+        options["reasoningEffort"] = reasoning_effort
     if service_tier and service_tier != "default":
-        options.append({"id": "serviceTier", "value": service_tier})
+        options["serviceTier"] = service_tier
     elif fast_mode:
-        options.append({"id": "serviceTier", "value": "priority"})
+        options["serviceTier"] = "priority"
     if options:
         sel["options"] = options
     return sel

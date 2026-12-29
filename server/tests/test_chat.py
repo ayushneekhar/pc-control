@@ -1,6 +1,8 @@
 """Unit and HTTP tests for server/chat.py and /pc/api/chat/* scope isolation."""
 
 import base64
+import contextlib
+import io
 import json
 import os
 import queue
@@ -1244,7 +1246,7 @@ class T3ClaudeAndActivityProgressTests(unittest.TestCase):
                 {
                     "instanceId": "claudeAgent",
                     "model": "claude-sonnet-5-5",
-                    "options": [{"id": "effort", "value": "ultrathink"}],
+                    "options": {"effort": "ultrathink"},
                 },
             )
 
@@ -1335,7 +1337,7 @@ class T3ClaudeAndActivityProgressTests(unittest.TestCase):
                 {
                     "instanceId": "claudeAgent",
                     "model": "claude-sonnet-5-5",
-                    "options": [{"id": "effort", "value": "xhigh"}],
+                    "options": {"effort": "xhigh"},
                 },
             )
             self.assertIn("PC Control Chat", launch_call["message"])
@@ -1379,6 +1381,76 @@ class T3ClaudeAndActivityProgressTests(unittest.TestCase):
             self.assertTrue(fresh_call.get("freshContext"))
             self.assertIn("PC Control Chat", fresh_call["message"])
             self.assertIn("new topic", fresh_call["message"])
+
+    def test_send_syncs_changed_model_selection_and_retries_after_busy_refusal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            threads = os.path.join(tmp, "chat-threads.json")
+            cfg = os.path.join(tmp, "gemini.json")
+
+            def write_cfg(instance):
+                with open(cfg, "w", encoding="utf-8") as f:
+                    json.dump({"instance_id": instance, "model": "gemini-4-neon", "thought_level": "high"}, f)
+
+            with open(threads, "w", encoding="utf-8") as f:
+                json.dump({"gemini": {"thread_id": "thr-g", "instance_id": "antigravity"}, "kiro": {"thread_id": "k"}}, f)
+            write_cfg("antigravity")
+            calls = []
+            busy = [False]
+
+            class FakeT3:
+                def call_tool(self, name, args=None):
+                    args = args or {}
+                    calls.append((name, args))
+                    if name == "t3_thread_configure" and busy[0]:
+                        raise RuntimeError("Thread thr-g has an active turn.")
+                    if name == "t3_thread_send":
+                        return {"runId": "run-1"}
+                    if name == "t3_thread_wait":
+                        return {"status": "completed", "runId": args.get("runId")}
+                    if name == "t3_thread_read" and args.get("view") == "messages":
+                        return {"items": [{"itemId": "i", "type": "assistant_message", "runId": "run-1", "text": "ok"}]}
+                    return {}
+
+            adapter = chat_mod.T3GeminiAdapter(
+                client=FakeT3(), threads_file=threads, settings_file=cfg, workdir=tmp, poll_wait_ms=50, retry_delay=0.0
+            )
+
+            def send():
+                calls.clear()
+                self.assertEqual(adapter.send("hi"), "ok")
+                names = [n for n, _ in calls]
+                self.assertIn("t3_thread_send", names)
+                if "t3_thread_configure" not in names:
+                    return None
+                self.assertLess(names.index("t3_thread_configure"), names.index("t3_thread_send"))
+                return next(a for n, a in calls if n == "t3_thread_configure")
+
+            def saved():
+                return json.loads(Path(threads).read_text(encoding="utf-8"))
+
+            # Unknown prior selection: configured once, then skipped while unchanged.
+            self.assertEqual(send()["modelSelection"]["options"], {"thought_level": "high"})
+            self.assertIsNone(send())
+
+            # Account switch refused by a busy thread: logged, message still sent, state untouched.
+            write_cfg("antigravity-7")
+            busy[0] = True
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertIsNotNone(send())
+            self.assertIn("active turn", err.getvalue())
+            self.assertEqual(saved()["gemini"]["instance_id"], "antigravity")
+
+            # Next send retries, succeeds, and records it without disturbing other engines.
+            busy[0] = False
+            self.assertEqual(send()["modelSelection"]["instanceId"], "antigravity-7")
+            self.assertEqual(saved()["gemini"]["instance_id"], "antigravity-7")
+            self.assertEqual(saved()["kiro"], {"thread_id": "k"})
+            self.assertIsNone(send())
+
+            # A thread rotated meanwhile must not inherit the old thread's selection.
+            chat_mod.record_configured_selection("gemini", "thr-old", {"instanceId": "x"}, threads_file=threads)
+            self.assertEqual(saved()["gemini"]["instance_id"], "antigravity-7")
 
     def test_format_t3_activity_item_all_types(self):
         # Ignored types
@@ -5055,7 +5127,7 @@ class KiroChatSupportTests(unittest.TestCase):
             sel = chat_mod.build_kiro_model_selection(cfg_path)
             self.assertEqual(sel["instanceId"], "kiro")
             self.assertEqual(sel["model"], "default")
-            self.assertEqual(sel["options"], [{"id": "mode", "value": "vibe"}])
+            self.assertEqual(sel["options"], {"mode": "vibe"})
 
             # Effort-capable Claude model includes reasoningEffort and mode
             with open(cfg_path, "w", encoding="utf-8") as f:
@@ -5073,7 +5145,7 @@ class KiroChatSupportTests(unittest.TestCase):
             self.assertEqual(sel2["model"], "claude-opus-5.5")
             self.assertEqual(
                 sel2["options"],
-                [{"id": "reasoningEffort", "value": "xhigh"}, {"id": "mode", "value": "spec"}],
+                {"reasoningEffort": "xhigh", "mode": "spec"},
             )
 
             # Claude model with effort='none' omits reasoningEffort (Claude starts at low)
@@ -5088,7 +5160,7 @@ class KiroChatSupportTests(unittest.TestCase):
                     f,
                 )
             sel3 = chat_mod.build_kiro_model_selection(cfg_path)
-            self.assertEqual(sel3["options"], [{"id": "mode", "value": "plan"}])
+            self.assertEqual(sel3["options"], {"mode": "plan"})
 
             # GPT 5.6 model accepts effort='none'
             with open(cfg_path, "w", encoding="utf-8") as f:
@@ -5104,7 +5176,7 @@ class KiroChatSupportTests(unittest.TestCase):
             sel4 = chat_mod.build_kiro_model_selection(cfg_path)
             self.assertEqual(
                 sel4["options"],
-                [{"id": "reasoningEffort", "value": "none"}, {"id": "mode", "value": "vibe"}],
+                {"reasoningEffort": "none", "mode": "vibe"},
             )
 
     def test_chat_manager_dispatches_kiro_and_peeks_kiro_thread(self):
@@ -5197,10 +5269,7 @@ class CodexChatTests(unittest.TestCase):
             self.assertEqual(sel1["model"], "gpt-6.3-astra")
             self.assertEqual(
                 sel1["options"],
-                [
-                    {"id": "reasoningEffort", "value": "persistent"},
-                    {"id": "serviceTier", "value": "priority"},
-                ],
+                {"reasoningEffort": "persistent", "serviceTier": "priority"},
             )
 
             # Standard service_tier omits serviceTier option
@@ -5216,7 +5285,7 @@ class CodexChatTests(unittest.TestCase):
                     f,
                 )
             sel2 = chat_mod.build_codex_model_selection(cfg_path)
-            self.assertEqual(sel2["options"], [{"id": "reasoningEffort", "value": "high"}])
+            self.assertEqual(sel2["options"], {"reasoningEffort": "high"})
 
     def test_chat_manager_dispatches_codex_and_peeks_codex_thread(self):
         with tempfile.TemporaryDirectory() as tmp:

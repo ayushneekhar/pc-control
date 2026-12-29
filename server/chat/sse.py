@@ -10,8 +10,13 @@ import time
 from typing import Any
 
 from .constants import VALID_ENGINES
-from .media import _clip
-from .pending import _busy_emit_sig, _extract_t3_thread_busy_info
+from .media import _clip, _public_message
+from .pending import (
+    _background_wait_reason,
+    _busy_emit_sig,
+    _extract_pending_background_tasks,
+    _extract_t3_thread_busy_info,
+)
 from .state import _filter_user_queued_items, _is_internal_prompt_text
 
 class ChatSseMixin:
@@ -423,6 +428,8 @@ class ChatSseMixin:
             prev_cached = self._t3_busy_cache.get(eng)
             self._ext_progress.pop(eng, None)
             self._ext_stream.pop(eng, None)
+            if not local_running:
+                self._held_background.pop(eng, None)
             if local_running:
                 self._t3_busy_cache.pop(eng, None)
                 return
@@ -549,6 +556,12 @@ class ChatSseMixin:
             else:
                 probed_bg = self._probe_t3_thread_busy(cur_engine, emit_on_change=False)
                 background_tasks = list(probed_bg.get("background_tasks") or [])
+        with self._lock:
+            held = [dict(t) for t in self._held_background.get(cur_engine) or []]
+        if running and held:
+            background_tasks = background_tasks or held
+            busy_kind = "waiting_for_children"
+            busy_reason = _background_wait_reason(background_tasks)
         with self._pending_lock:
             pending_inputs = [dict(x) for x in self._pending_inputs]
             queued_runs = _filter_user_queued_items(list(self._last_queue_items))
@@ -566,6 +579,39 @@ class ChatSseMixin:
             "queued_ids": queued_ids,
             "queuedRuns": queued_runs,
         }
+
+    def _set_held_background(self, engine: str, raw_tasks: list[dict[str, Any]]) -> None:
+        """Mark (or clear, with `[]`) an answered turn as only waiting on background work."""
+        tasks = _extract_pending_background_tasks(raw_tasks)
+        with self._lock:
+            if tasks == (self._held_background.get(engine) or []):
+                return
+            if tasks:
+                self._held_background[engine] = tasks
+            else:
+                self._held_background.pop(engine, None)
+        self.emit_state_change(engine)
+
+    def _revise_delivered_message(self, engine: str, msg_id: str, text: str) -> None:
+        """Replace the text of a reply that was delivered before T3 finalized it."""
+        clean, attachments = self._prepare_assistant_media(text, streaming=False)
+        prev = self.store.get_by_id(msg_id)
+        if not clean or prev is None or prev.get("text") == clean:
+            return
+        fields: dict[str, Any] = {"text": clean}
+        if attachments:
+            fields["attachments"] = attachments
+        updated = self.store.update(msg_id, **fields)
+        if updated is not None:
+            self._emit(
+                "message",
+                {
+                    "message": _public_message(updated),
+                    "running": self.is_running(),
+                    "engine": engine,
+                    "ts": int(self.clock()),
+                },
+            )
 
     def snapshot_state(self) -> dict[str, Any]:
         cur_engine = self._current_engine()

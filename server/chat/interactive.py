@@ -452,6 +452,9 @@ class ChatInteractiveMixin:
                 inputs.extend(self._secret_inputs_for(tid, read, title=ptitle, is_child=False))
                 raw_bg = th.get("pendingBackgroundTasks") if isinstance(th.get("pendingBackgroundTasks"), list) else []
                 bg_tasks = self._enrich_background_tasks(client, _extract_pending_background_tasks(raw_bg))
+                if not bg_tasks:
+                    with self._lock:
+                        bg_tasks = [dict(t) for t in self._held_background.get(eng) or []]
                 for task in bg_tasks:
                     ctid = task.get("thread_id")
                     if not isinstance(ctid, str) or not ctid:

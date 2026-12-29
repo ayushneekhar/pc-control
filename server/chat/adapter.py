@@ -46,10 +46,12 @@ from .delivery import (
     T3RunCoordinator,
     _ActiveSendSession,
     _is_t3_assistant_message_finalized,
+    _QuietTextTracker,
     _t3_item_all_message_ids,
     _t3_item_message_id,
 )
 from .media import _append_attachment_paths
+from .pending import _held_background_items
 from .state import (
     _read_json_dict,
     _write_json_dict_atomic,
@@ -630,6 +632,10 @@ class T3ThreadAdapter:
         return_after = after_pos
         page_cursor = after_pos
         hit_in_progress = False
+        held_items: list[dict[str, Any]] = []
+        quiet: _QuietTextTracker | None = None
+        if stream_state is not None and on_assistant_message is not None:
+            quiet = stream_state.setdefault("quiet", _QuietTextTracker())
         for _ in range(5):
             if stop_event is not None and stop_event.is_set():
                 return return_after
@@ -705,6 +711,30 @@ class T3ThreadAdapter:
                         if isinstance(raw_id, str) and raw_id.strip()
                         else (primary_mid or (f"pos:{pos}" if isinstance(pos, int) else "assistant:0"))
                     )
+                    if quiet is not None and on_assistant_message is not None:
+                        if aid in quiet.early:
+                            final = is_finalized_asst or not allow_finalize_assistant
+                            if quiet.should_revise(aid, item, final=final):
+                                on_assistant_message(
+                                    {
+                                        "thread_id": thread_id,
+                                        "message_id": primary_mid,
+                                        "all_message_ids": all_mids,
+                                        "item_id": aid,
+                                        "text": self._read_full_item_text(thread_id, item).strip(),
+                                        "revision": True,
+                                    }
+                                )
+                                quiet.early[aid] = str(item.get("text") or "")
+                                if change_counter is not None:
+                                    change_counter[0] += 1
+                            continue
+                        if not is_finalized_asst:
+                            cur_text = str(item.get("text") or "")
+                            if quiet.is_quiet(aid, cur_text) and held_items and allow_finalize_assistant:
+                                # Finished text on a turn held open by a timer / background task.
+                                is_finalized_asst = True
+                                quiet.early[aid] = cur_text
                     if is_finalized_asst and on_assistant_message is not None and allow_finalize_assistant:
                         already_sent = seen_finalized_messages is not None and any(
                             m in seen_finalized_messages for m in all_mids
@@ -731,6 +761,9 @@ class T3ThreadAdapter:
                                         "position": pos if isinstance(pos, int) else None,
                                         "text": full_text,
                                         "push_fcm": True,
+                                        "held_tasks": _held_background_items(held_items)
+                                        if quiet is not None and aid in quiet.early
+                                        else [],
                                     }
                                 )
                                 if seen_finalized_messages is not None:
@@ -738,6 +771,8 @@ class T3ThreadAdapter:
                                 if change_counter is not None:
                                     change_counter[0] += 1
                             except Exception as exc:
+                                if quiet is not None:
+                                    quiet.early.pop(aid, None)
                                 print(
                                     f"chat mid-turn assistant callback error: {type(exc).__name__}: {exc}",
                                     file=sys.stderr,
@@ -789,6 +824,9 @@ class T3ThreadAdapter:
                                                 flush=True,
                                             )
                     continue
+
+                if is_in_progress and item_type not in ("user_message", "checkpoint", "reasoning"):
+                    held_items.append(item)
 
                 raw_id = item.get("itemId")
                 item_id = str(raw_id) if isinstance(raw_id, str) and raw_id else (
@@ -879,6 +917,8 @@ class T3ThreadAdapter:
             if not has_more or next_cursor <= page_cursor:
                 break
             page_cursor = next_cursor
+        if quiet is not None and stream_state is not None:
+            stream_state["held"] = bool(quiet.early and held_items)
         return return_after
 
     @staticmethod
@@ -1515,6 +1555,9 @@ class T3ThreadAdapter:
                             with poll_lock:
                                 if new_pos > shared_state["activity_pos"]:
                                     shared_state["activity_pos"] = new_pos
+                                if stream_state is not None and stream_state.get("held"):
+                                    # Answered and only waiting on a timer / background task: not a stall.
+                                    _extend_deadline_locked()
                                 if advanced:
                                     _extend_deadline_locked()
                                     cur_delay = base_delay

@@ -160,13 +160,7 @@ fun LiveStreamingActivityCard(
     val steps = progress?.steps.orEmpty()
     val latestStep = steps.lastOrNull()
     val currentStep = when {
-        steps.isEmpty() && backgroundTasks.isNotEmpty() -> {
-            if (backgroundTasks.size == 1) {
-                "Waiting on background agent"
-            } else {
-                "Waiting on ${backgroundTasks.size} background agents"
-            }
-        }
+        steps.isEmpty() && backgroundTasks.isNotEmpty() -> ChatLogic.backgroundWaitLabel(backgroundTasks)
         steps.isEmpty() && !busyReason.isNullOrBlank() -> busyReason
         else -> ChatLogic.currentProgressStepText(progress)
     }
@@ -368,7 +362,7 @@ fun LiveStreamingActivityCard(
             }
         }
 
-        // Background agents stay listed while the main agent is also streaming its own steps.
+        // Background tasks stay listed while the main agent is also streaming its own steps.
         if (backgroundTasks.isNotEmpty()) {
             Column(
                 modifier = Modifier
@@ -396,7 +390,7 @@ fun LiveStreamingActivityCard(
                                         .clickable {
                                             onPeekT3Thread.invoke(
                                                 T3ThreadPeekTarget(
-                                                    label = task.title.ifBlank { "Background agent" },
+                                                    label = ChatLogic.backgroundTaskTitle(task),
                                                     url = task.link.orEmpty(),
                                                     threadId = tid,
                                                 ),
@@ -414,7 +408,7 @@ fun LiveStreamingActivityCard(
                             modifier = Modifier.weight(1f),
                         ) {
                             Text(
-                                text = task.title.ifBlank { "Background agent" },
+                                text = ChatLogic.backgroundTaskTitle(task),
                                 color = colors.text,
                                 style = TextStyle(
                                     fontFamily = type.body.fontFamily,

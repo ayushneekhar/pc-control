@@ -137,6 +137,8 @@ class ChatManager(
         self._ext_idle_probe_interval = max(0.05, float(external_idle_probe_interval))
         self._ext_progress: dict[str, dict[str, Any]] = {}
         self._ext_stream: dict[str, dict[str, Any]] = {}
+        # Background work holding a turn open after its reply was already delivered, per engine.
+        self._held_background: dict[str, list[dict[str, Any]]] = {}
         self._ext_tail_state: dict[str, dict[str, Any]] = {}
         self._ext_tail_stop = threading.Event()
         self._ext_tail_wake = threading.Event()

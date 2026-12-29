@@ -2072,6 +2072,42 @@ object ChatLogic {
         return "+${if (delta == 0) "0s" else formatProgressDuration(delta.toDouble())}"
     }
 
+    /** Work-log header while the chat only waits on [tasks] (kept in step with the server's `_waiting_label`). */
+    fun backgroundWaitLabel(tasks: List<ChatBackgroundTask>): String {
+        val kind = tasks.map { it.kind }.distinct().singleOrNull()
+        if (tasks.size > 1) {
+            val noun = when (kind) {
+                ChatBackgroundTaskKinds.SUBAGENT -> "background agents"
+                ChatBackgroundTaskKinds.TIMER -> "scheduled timers"
+                else -> "background tasks"
+            }
+            return "Waiting on ${tasks.size} $noun"
+        }
+        return when (kind) {
+            ChatBackgroundTaskKinds.SUBAGENT -> "Waiting on background agent"
+            ChatBackgroundTaskKinds.COMMAND -> "Waiting on background command"
+            ChatBackgroundTaskKinds.TIMER -> "Waiting on scheduled timer"
+            else -> "Waiting on background task"
+        }
+    }
+
+    /** Row title for a background task, falling back to a name for its kind. */
+    fun backgroundTaskTitle(task: ChatBackgroundTask): String = task.title.ifBlank {
+        when (task.kind) {
+            ChatBackgroundTaskKinds.SUBAGENT -> "Background agent"
+            ChatBackgroundTaskKinds.COMMAND -> "Background command"
+            ChatBackgroundTaskKinds.TIMER -> "Scheduled timer"
+            else -> "Background task"
+        }
+    }
+
+    /**
+     * Whether the live cursor may show. While the chat only waits on background work no reply is
+     * being written, so a message still marked streaming must not keep a blinking dot.
+     */
+    fun showStreamingCursor(msg: ChatMessage, busyKind: String?): Boolean =
+        msg.isStreaming && busyKind != ChatBusyKinds.WAITING_FOR_CHILDREN
+
     /**
      * Dim subtitle for a background agent row: its latest live step, or a status fallback.
      * The model badge is rendered separately, so it is not repeated here.

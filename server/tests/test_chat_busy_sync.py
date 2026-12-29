@@ -299,7 +299,7 @@ def test_busy_since_extracts_iso_timestamps_and_persists_across_reopens(tmp_path
         payload["thread"]["pendingBackgroundTasks"].pop()
         payload["thread"]["updatedAt"] = "2026-12-07T21:03:00.000Z"
         _, res2 = mgr.handle_get_messages({})
-        assert res2["busy_reason"] == "Waiting on background task…"
+        assert res2["busy_reason"] == "Waiting on background agent…"
         assert abs(res2["busy_since"] - expected) < 0.001
 
         snap = mgr.snapshot_state()
@@ -926,3 +926,30 @@ def test_handle_send_mode_steer_when_idle_falls_back_to_normal_send(tmp_path):
         assert send_modes == ["queue"]
     finally:
         mgr.stop()
+
+
+def test_background_wait_reason_distinguishes_agents_commands_and_timers():
+    def info(*tasks):
+        return chat_mod._extract_t3_thread_busy_info({"thread": {"pendingBackgroundTasks": list(tasks)}})
+
+    cmd = {"taskId": "c1", "kind": "command", "description": "Ran command"}
+    agent = {"taskId": "a1", "kind": "subagent", "childThreadId": "t1"}
+    wakeup = {"taskId": "claude-scheduled-wakeup", "kind": "background_task", "description": "Scheduled wakeup"}
+    cron = {"taskId": "claude-session-cron:1", "kind": "command", "description": "Scheduled job (0 9 * * *)"}
+    agy_timer = {"taskId": "x", "kind": "command", "description": "Run schedule"}
+
+    got = info(cmd)
+    assert got["reason"] == "Waiting on background command…"
+    assert (got["background_tasks"][0]["kind"], got["background_tasks"][0]["title"]) == ("command", "Background command")
+    assert info({**cmd, "description": "pytest -q"})["reason"] == "Waiting on background command · pytest -q"
+    assert info(cmd, {**cmd, "taskId": "c2"})["reason"] == "Waiting on 2 background tasks…"
+    assert info(agent)["reason"] == "Waiting on background agent…"
+    assert info(agent, {**agent, "taskId": "a2"})["reason"] == "Waiting on 2 background agents…"
+    assert info(agent, cmd)["reason"] == "Waiting on 2 background tasks…"
+    for timer in (wakeup, agy_timer):
+        assert info(timer)["reason"] == "Waiting on scheduled timer…"
+        assert info(timer)["background_tasks"][0]["kind"] == "timer"
+    assert info(cron)["background_tasks"][0]["kind"] == "timer"
+    # An agent or command that merely mentions a schedule is not a timer.
+    assert info({**agent, "description": "Schedule"})["background_tasks"][0]["kind"] == "subagent"
+    assert info({**cmd, "description": "python3 schedule.py"})["background_tasks"][0]["kind"] == "command"

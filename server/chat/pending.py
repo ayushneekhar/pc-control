@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from .activity import _extract_epoch_seconds
@@ -9,6 +10,77 @@ from .constants import _HTTP_URL_RE, _T3_IN_PROGRESS_STATUSES
 from .media import _clip
 
 # ---------------------------------------------------------------- T3 Run Event Watcher
+
+
+_TIMER_TASK_RE = re.compile(
+    r"^(?:run schedule|schedule|scheduled? (?:wakeup|job|timer|task)\b.*|timer|wait timer)$", re.IGNORECASE
+)
+_TIMER_KINDS = {"timer", "schedule", "scheduled_task", "scheduled_wakeup", "wakeup", "cron"}
+_COMMAND_KINDS = {"command", "background_command", "command_execution", "shell"}
+_GENERIC_TASK_TITLES = {"ran command", "run command", "run_command", "run schedule", "schedule", "scheduled wakeup"}
+_DEFAULT_TASK_TITLES = {
+    "subagent": "Background agent",
+    "command": "Background command",
+    "timer": "Scheduled timer",
+}
+
+
+def _background_task_kind(raw_kind: Any, title: str, task_id: str | None, thread_id: str | None) -> str | None:
+    """Normalize a T3 background task kind to `subagent`, `command`, `timer`, or the raw kind.
+
+    T3 has no timer kind: scheduled wakeups arrive as `background_task` or `command`, so they are
+    recognized by task id or title.
+    """
+    kind = str(raw_kind or "").strip().lower()
+    if kind == "subagent":
+        return kind
+    tid = task_id or ""
+    if (
+        kind in _TIMER_KINDS
+        or tid == "claude-scheduled-wakeup"
+        or tid.startswith("claude-session-cron:")
+        or _TIMER_TASK_RE.match(title.strip())
+    ):
+        return "timer"
+    if kind in _COMMAND_KINDS:
+        return "command"
+    if not kind and thread_id:
+        return "subagent"
+    return kind or None
+
+
+def _waiting_label(kinds: list[str | None], count: int) -> str:
+    """`Waiting on …` header for `count` tasks (kept in step with ChatLogic.backgroundWaitLabel)."""
+    known = set(kinds) if len(kinds) == count else set(kinds) | {None}
+    only = next(iter(known)) if len(known) == 1 else None
+    if count > 1:
+        noun = {"subagent": "background agents", "timer": "scheduled timers"}.get(only or "", "background tasks")
+        return f"Waiting on {count} {noun}"
+    noun = {
+        "subagent": "background agent",
+        "command": "background command",
+        "timer": "scheduled timer",
+    }.get(only or "", "background task")
+    return f"Waiting on {noun}"
+
+
+def _held_background_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert still-running activity items into pendingBackgroundTasks-shaped entries."""
+    out: list[dict[str, Any]] = []
+    for it in items:
+        itype = str(it.get("type") or "").strip().lower()
+        title = str(it.get("title") or "").strip()
+        if itype == "command_execution":
+            title = _first_line(it.get("text")).removeprefix("$ ").strip() or title
+        out.append(
+            {
+                "taskId": it.get("itemId"),
+                "kind": {"command_execution": "command", "subagent": "subagent"}.get(itype, "background_task"),
+                "description": title,
+                "childThreadId": it.get("childThreadId"),
+            }
+        )
+    return out
 
 
 def _extract_pending_background_tasks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -26,10 +98,10 @@ def _extract_pending_background_tasks(items: list[dict[str, Any]]) -> list[dict[
             or ""
         )
         title = _clip(str(raw_title).strip(), 120) if raw_title else ""
-        kind = str(item.get("kind") or item.get("type") or "").strip().lower() or None
         thread_id = str(
             item.get("childThreadId") or item.get("threadId") or item.get("thread_id") or ""
         ).strip() or None
+        kind = _background_task_kind(item.get("kind") or item.get("type"), title, task_id, thread_id)
         link = str(item.get("link") or item.get("url") or "").strip() or None
         model = str(item.get("model") or "").strip() or None
         started_at = None
@@ -40,10 +112,12 @@ def _extract_pending_background_tasks(items: list[dict[str, Any]]) -> list[dict[
                 break
         if not title and not task_id and not thread_id:
             continue
+        if title.lower() in _GENERIC_TASK_TITLES:
+            title = ""
         out.append(
             {
                 "task_id": task_id,
-                "title": title or ("Background agent" if kind == "subagent" else "Background task"),
+                "title": title or _DEFAULT_TASK_TITLES.get(kind or "", "Background task"),
                 "kind": kind,
                 "thread_id": thread_id,
                 "link": link,
@@ -269,6 +343,18 @@ def _busy_emit_sig(info: dict[str, Any] | None) -> tuple[Any, ...]:
     return (True, info.get("busy_kind"), info.get("reason"), task_sig)
 
 
+def _background_wait_reason(tasks: list[dict[str, Any]], count: int | None = None) -> str:
+    total = max(1, len(tasks) if count is None else count)
+    label = _waiting_label([t.get("kind") for t in tasks], total)
+    default_titles = {*_DEFAULT_TASK_TITLES.values(), "Background task"}
+    named = [t for t in tasks if t.get("title") and t["title"] not in default_titles]
+    if not named:
+        return f"{label}…"
+    if total == 1 and named[0].get("kind") == "subagent":
+        return f"Waiting on {named[0]['title']}"
+    return f"{label} · {named[0]['title']}"
+
+
 def _extract_t3_thread_busy_info(res: Any) -> dict[str, Any]:
     """Parse a `t3_thread_read` payload into external T3 busy state, reason, and start epoch."""
     if not isinstance(res, dict):
@@ -362,21 +448,7 @@ def _extract_t3_thread_busy_info(res: Any) -> dict[str, Any]:
     elif pending_bg_count > 0 or raw_work_state == "waiting_for_children":
         busy_kind = "waiting_for_children"
         bg_tasks_out = bg_tasks
-        named_titles = [
-            t["title"]
-            for t in bg_tasks
-            if t.get("title") and t["title"] not in ("Background agent", "Background task")
-        ]
-        if len(named_titles) == 1 and pending_bg_count <= 1:
-            reason = f"Waiting on {named_titles[0]}"
-        elif len(named_titles) >= 1 and pending_bg_count > 1:
-            reason = f"Waiting on {pending_bg_count} background agents · {named_titles[0]}"
-        else:
-            reason = (
-                "Waiting on background task…"
-                if pending_bg_count <= 1
-                else f"Waiting on {pending_bg_count} background tasks…"
-            )
+        reason = _background_wait_reason(bg_tasks, pending_bg_count)
         task_starts = [
             ts
             for item in pending_bg_items

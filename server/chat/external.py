@@ -30,6 +30,7 @@ from .constants import (
 )
 from .delivery import (
     _is_t3_assistant_message_finalized,
+    _QuietTextTracker,
     _t3_item_all_message_ids,
     _t3_item_message_id,
 )
@@ -43,6 +44,7 @@ from .media import (
 from .pending import (
     _busy_emit_sig,
     _extract_t3_thread_busy_info,
+    _held_background_items,
     _is_watched_t3_thread_active,
 )
 from .state import (
@@ -382,11 +384,15 @@ class ChatExternalMixin:
                 "last_delta_text": "",
                 "last_raw_delta_text": "",
                 "media_cache": {},
+                "quiet": _QuietTextTracker(),
+                "delivered_id_by_key": {},
             }
             with self._lock:
                 self._ext_tail_state[engine] = st
 
         hit_in_progress = False
+        held_items: list[dict[str, Any]] = []
+        quiet: _QuietTextTracker = st["quiet"]
         cur_after = st["after_pos"]
         page_cursor = cur_after
         steps_changed = False
@@ -480,6 +486,24 @@ class ChatExternalMixin:
                         if isinstance(raw_id, str) and raw_id.strip()
                         else (primary_mid or (f"pos:{pos}" if isinstance(pos, int) else "assistant:0"))
                     )
+                    if aid in quiet.early:
+                        if quiet.should_revise(aid, item, final=is_finalized_asst):
+                            new_text = (
+                                adapter._read_full_item_text(thread_id, item).strip()
+                                if hasattr(adapter, "_read_full_item_text")
+                                else str(item.get("text") or "").strip()
+                            )
+                            bubble_id = st["delivered_id_by_key"].get(aid)
+                            if bubble_id:
+                                self._revise_delivered_message(engine, bubble_id, new_text)
+                            quiet.early[aid] = str(item.get("text") or "")
+                        continue
+                    settled_early = False
+                    if not is_finalized_asst:
+                        cur_text = str(item.get("text") or "")
+                        if quiet.is_quiet(aid, cur_text) and held_items:
+                            # Finished text on a turn held open by a timer / background task.
+                            is_finalized_asst = settled_early = True
                     if is_finalized_asst:
                         if any(m in st["seen_finalized_messages"] for m in all_mids):
                             continue
@@ -542,7 +566,7 @@ class ChatExternalMixin:
                                 self._ext_stream.pop(engine, None)
                             self._ext_progress[engine] = dict(fresh_prog)
 
-                        self._append_and_push_standalone(
+                        saved, _ = self._append_and_push_standalone(
                             engine=engine,
                             text=full_text,
                             progress=bubble_progress,
@@ -556,6 +580,10 @@ class ChatExternalMixin:
                             sse_progress=fresh_prog,
                             include_sse_progress=True,
                         )
+                        if settled_early:
+                            quiet.early[aid] = str(item.get("text") or "")
+                            st["delivered_id_by_key"][aid] = str(saved["id"])
+                            self._set_held_background(engine, _held_background_items(held_items))
                         continue
 
                     # Non-finalized external assistant_message: stream delta without prematurely committing!
@@ -570,6 +598,7 @@ class ChatExternalMixin:
                             prev_d = st["last_delta_text"] if same_key else ""
                             if same_key and display_text == prev_d:
                                 continue
+                            self._set_held_background(engine, [])
                             pair = st["stream_id_by_key"].get(aid)
                             if pair is None:
                                 sid = self._new_id()
@@ -610,6 +639,9 @@ class ChatExternalMixin:
                                 payload_d["htmlRenders"] = renders_snap
                             self._emit("delta", payload_d)
                     continue
+
+                if is_in_progress and item_type not in ("checkpoint", "reasoning"):
+                    held_items.append(item)
 
                 raw_id = item.get("itemId")
                 step_id = str(raw_id) if isinstance(raw_id, str) and raw_id else (
@@ -707,6 +739,7 @@ class ChatExternalMixin:
         st["after_pos"] = cur_after
 
         if steps_changed:
+            self._set_held_background(engine, [])
             snap_prog = {
                 "engine": engine,
                 "started": float(st["phase_started_ts"]),
@@ -745,6 +778,7 @@ class ChatExternalMixin:
             with self._lock:
                 self._ext_progress.pop(engine, None)
                 self._ext_stream.pop(engine, None)
+                self._held_background.pop(engine, None)
                 if self._ext_tail_state.get(engine) is st:
                     self._ext_tail_state.pop(engine, None)
                 old_c = self._t3_busy_cache.get(engine)
@@ -1044,6 +1078,7 @@ class ChatExternalMixin:
                     return False
 
                 # Filter to assistant_messages that have NOT already been delivered (e.g. live mid-turn).
+                early_revisions: list[tuple[list[str], str]] = []
                 undelivered_indexed: list[tuple[int, dict[str, Any], list[str], str]] = []
                 for idx, item in enumerate(run_msgs.assistant_items):
                     it_text = str(item.get("text") or "").strip()
@@ -1056,8 +1091,23 @@ class ChatExternalMixin:
                         else ([str(item["message_id"]).strip()] if item.get("message_id") else [])
                     )
                     if all_mids and self.delivery_store.has_any_message(tid, all_mids):
+                        early_revisions.append((all_mids, it_text))
                         continue
                     undelivered_indexed.append((idx, item, all_mids, it_text))
+
+                # A reply delivered before T3 finalized it may have grown since the tailer last polled.
+                with self._lock:
+                    tail_st = self._ext_tail_state.get(engine) or {}
+                    early_ids = (
+                        dict(tail_st.get("delivered_id_by_key") or {})
+                        if tail_st.get("thread_id") == tid and tail_st.get("run_id") == rid
+                        else {}
+                    )
+                for mids, new_text in early_revisions:
+                    for m in mids:
+                        if m in early_ids:
+                            self._revise_delivered_message(engine, early_ids[m], new_text)
+                            break
 
                 if not undelivered_indexed:
                     self.delivery_store.record_consumed(

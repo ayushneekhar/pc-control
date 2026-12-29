@@ -193,6 +193,45 @@ class ChatPendingInputTest {
     }
 
     @Test
+    fun backgroundWaitLabelNamesTheKindOfWork() {
+        val agent = ChatBackgroundTask(kind = "subagent")
+        val command = ChatBackgroundTask(kind = "command")
+        val timer = ChatBackgroundTask(kind = "timer")
+        assertEquals("Waiting on background agent", ChatLogic.backgroundWaitLabel(listOf(agent)))
+        assertEquals("Waiting on 2 background agents", ChatLogic.backgroundWaitLabel(listOf(agent, agent)))
+        assertEquals("Waiting on background command", ChatLogic.backgroundWaitLabel(listOf(command)))
+        assertEquals("Waiting on 2 background tasks", ChatLogic.backgroundWaitLabel(listOf(command, command)))
+        assertEquals("Waiting on scheduled timer", ChatLogic.backgroundWaitLabel(listOf(timer)))
+        assertEquals("Waiting on 3 background tasks", ChatLogic.backgroundWaitLabel(listOf(agent, command, timer)))
+        assertEquals("Waiting on background task", ChatLogic.backgroundWaitLabel(listOf(ChatBackgroundTask())))
+        assertEquals("Background command", ChatLogic.backgroundTaskTitle(command))
+        assertEquals("pytest", ChatLogic.backgroundTaskTitle(command.copy(title = "pytest")))
+    }
+
+    @Test
+    fun finishedReplyNeverShowsStreamingCursorWhileWaiting() {
+        val done = ChatMessage(id = "a1", role = ChatRoles.ASSISTANT, text = "Timer set.", createdAt = 1.0, status = ChatStatuses.DONE)
+        val streaming = done.copy(status = ChatStatuses.STREAMING)
+        assertTrue(ChatLogic.showStreamingCursor(streaming, ChatBusyKinds.RUNNING))
+        assertFalse(ChatLogic.showStreamingCursor(streaming, ChatBusyKinds.WAITING_FOR_CHILDREN))
+        assertFalse(ChatLogic.showStreamingCursor(done, ChatBusyKinds.RUNNING))
+
+        // A late live snapshot must not reopen the completed reply.
+        val next = ChatReducer.onSseEvent(
+            ChatUiState(messages = listOf(done), running = true),
+            ChatSseEvent.Snapshot(
+                engine = ChatEngines.GEMINI,
+                running = true,
+                progress = null,
+                queuedIds = emptyList(),
+                ts = 1L,
+                streaming = streaming,
+            ),
+        )
+        assertEquals(ChatStatuses.DONE, next.messages.single().status)
+    }
+
+    @Test
     fun backgroundTaskSubtitlePrefersLiveStepAndFlagsNeedsInput() {
         assertEquals("$ ls", ChatLogic.backgroundTaskSubtitle(ChatBackgroundTask(latestStep = "$ ls\nmore")))
         assertEquals("Needs your input", ChatLogic.backgroundTaskSubtitle(ChatBackgroundTask(status = "needs_input", latestStep = "$ ls")))

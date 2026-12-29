@@ -260,6 +260,13 @@ object ChatBusyKinds {
     const val WAITING_FOR_INPUT = "waiting_for_input"
 }
 
+/** Values of [ChatBackgroundTask.kind] with their own wording; any other kind is a generic task. */
+object ChatBackgroundTaskKinds {
+    const val SUBAGENT = "subagent"
+    const val COMMAND = "command"
+    const val TIMER = "timer"
+}
+
 @Immutable
 @Serializable
 data class ChatBackgroundTask(

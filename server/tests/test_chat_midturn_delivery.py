@@ -14,6 +14,8 @@ SERVER_DIR = Path(__file__).resolve().parents[1]
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
+import pytest  # noqa: E402
+
 import chat as chat_mod  # noqa: E402
 
 
@@ -934,4 +936,149 @@ def test_queue_action_cancel_suppresses_cancelled_error_and_removes_queued_messa
         assert msgs == []
     finally:
         unblock_cancel.set()
+        mgr.stop()
+
+
+def _held_turn_items(run_id: str, reply: dict, *, timer_status: str = "running") -> list[dict]:
+    return [
+        {
+            "position": 101,
+            "itemId": "timer-1",
+            "runId": run_id,
+            "type": "dynamic_tool",
+            "status": timer_status,
+            "title": "Run schedule",
+            "text": '{"toolName":"Run schedule","input":{"DurationSeconds":1200}}',
+        },
+        {
+            "position": 102,
+            "itemId": "reply-1",
+            "messageId": "msg-reply-1",
+            "runId": run_id,
+            "type": "assistant_message",
+            **reply,
+        },
+    ]
+
+
+@pytest.mark.parametrize("with_timer", [True, False])
+def test_reply_held_open_by_timer_is_delivered_and_revised(tmp_path, monkeypatch, with_timer):
+    """T3 keeps the finished reply `running` while a timer holds the turn open: deliver it once quiet
+    (one bubble, one push), show the timer instead, and apply later text to the same bubble."""
+    monkeypatch.setattr(chat_mod, "ASSISTANT_QUIET_S", 0.3)
+    tid = "mcp:held-1"
+    run_id = f"run:thread:{tid}:ordinal:3"
+    reply = {"status": "running", "text": "Timer set."}
+    settle = threading.Event()
+
+    def handler(name, args):
+        if name == "t3_thread_read" and args.get("limit") == 1:
+            return {"thread": {"status": "idle", "latestRunId": "run:old"}, "items": [{"position": 100}]}
+        if name == "t3_thread_send":
+            return {"threadId": tid, "runId": run_id, "status": "running"}
+        if name == "t3_thread_wait":
+            if settle.wait(timeout=0.1):
+                return {"runId": run_id, "status": "completed", "run": {"runId": run_id, "status": "completed"}}
+            return {"runId": run_id, "timedOut": True, "status": "running"}
+        if name == "t3_thread_read":
+            items = _held_turn_items(run_id, dict(reply), timer_status="completed" if settle.is_set() else "running")
+            if not with_timer:
+                items = items[1:]
+            after = args.get("afterPosition", -1)
+            return {"thread": {"status": "running"}, "items": [i for i in items if i["position"] > after]}
+        return {}
+
+    notify = _FakeNotify()
+    mgr = chat_mod.ChatManager(
+        store=chat_mod.ChatHistoryStore(str(tmp_path / "hist.jsonl")),
+        engine_fn=lambda: "gemini",
+        gemini_adapter=chat_mod.T3GeminiAdapter(
+            client=_FakeStreamT3Client(handler),
+            thread_file=_write_thread_file(tmp_path / "t.json", tid),
+            settings_file=str(tmp_path / "none.json"),
+            poll_wait_ms=500,
+            activity_poll_interval_s=0.05,
+            continuation_grace_s=0.0,
+        ),
+        notify=notify,
+        last_channel_file=str(tmp_path / "last-channel.json"),
+        delivery_state_file=str(tmp_path / "delivery.json"),
+    )
+
+    def replies():
+        return [m for m in mgr.store.get_messages(limit=20)[0] if m["role"] == "assistant"]
+
+    try:
+        assert mgr.handle_send({"text": "set a timer", "client_id": "c-held"})[0] == 202
+        if not with_timer:
+            # Nothing holds the turn open: a pause is just a slow model, so keep streaming.
+            assert _wait_for(lambda: (mgr.snapshot_state()["streaming"] or {}).get("text") == "Timer set.")
+            time.sleep(0.8)
+            assert replies() == []
+            assert mgr.snapshot_state()["streaming"]["text"] == "Timer set."
+        else:
+            assert _wait_for(lambda: len(replies()) == 1)
+            assert _wait_for(lambda: mgr.snapshot_state()["busy_kind"] == "waiting_for_children")
+            snap = mgr.snapshot_state()
+            assert snap["running"] is True and snap["streaming"] is None
+            assert snap["busy_reason"] == "Waiting on scheduled timer…"
+            assert [t["kind"] for t in snap["background_tasks"]] == ["timer"]
+            first_id = replies()[0]["id"]
+            reply["text"] = "Timer set. One more thing."
+            assert _wait_for(lambda: replies()[0]["text"] == "Timer set. One more thing.")
+            assert replies()[0]["id"] == first_id
+        reply.update(status="completed", text="Timer set. All done.")
+        settle.set()
+        assert mgr.wait_idle(timeout=5.0)
+        assert [(m["text"], m["status"]) for m in replies()] == [("Timer set. All done.", "done")]
+        assert len(notify.calls) == 1
+        assert mgr.snapshot_state()["streaming"] is None
+        assert mgr._held_background == {}
+    finally:
+        settle.set()
+        mgr.stop()
+
+
+def test_external_reply_held_open_by_timer_is_delivered_and_revised(tmp_path, monkeypatch):
+    monkeypatch.setattr(chat_mod, "ASSISTANT_QUIET_S", 0.05)
+    tid = "mcp:held-ext"
+    run_id = f"run:thread:{tid}:ordinal:4"
+    reply = {"status": "running", "text": "Checking later."}
+
+    def handler(name, args):
+        return {
+            "thread": {"status": "running", "activeRunId": run_id, "latestRunId": run_id},
+            "items": _held_turn_items(run_id, dict(reply)) if args.get("limit") != 1 else [],
+        }
+
+    client = _FakeStreamT3Client(handler)
+    adapter = chat_mod.T3GeminiAdapter(
+        client=client,
+        thread_file=_write_thread_file(tmp_path / "t.json", tid),
+        settings_file=str(tmp_path / "none.json"),
+    )
+    mgr = chat_mod.ChatManager(
+        store=chat_mod.ChatHistoryStore(str(tmp_path / "hist.jsonl")),
+        engine_fn=lambda: "gemini",
+        gemini_adapter=adapter,
+        last_channel_file=str(tmp_path / "last-channel.json"),
+        delivery_state_file=str(tmp_path / "delivery.json"),
+        t3_busy_cache_ttl=0.0,
+    )
+
+    def tail():
+        assert mgr._tail_external_activity_once("gemini", adapter, client, tid, run_id) is True
+        return [m for m in mgr.store.get_messages(limit=20)[0] if m["role"] == "assistant"]
+
+    try:
+        assert tail() == []
+        assert mgr._snapshot_ext_stream("gemini")["text"] == "Checking later."
+        time.sleep(0.08)
+        assert [m["text"] for m in tail()] == ["Checking later."]
+        snap = mgr.snapshot_state()
+        assert snap["streaming"] is None
+        assert snap["busy_reason"] == "Waiting on scheduled timer…"
+        reply.update(status="completed", text="Checking later. Bye.")
+        assert [m["text"] for m in tail()] == ["Checking later. Bye."]
+    finally:
         mgr.stop()

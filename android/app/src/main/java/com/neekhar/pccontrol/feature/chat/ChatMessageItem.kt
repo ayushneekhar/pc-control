@@ -221,6 +221,7 @@ fun ChatMessageItem(
     onPlanFeedback: ((ChatMessage) -> Unit)? = null,
     searchQuery: String = "",
     isActiveSearchMatch: Boolean = false,
+    showStreamingCursor: Boolean = msg.isStreaming,
     busyReason: String? = null,
     busySince: Double? = null,
     backgroundTasks: List<ChatBackgroundTask> = emptyList(),
@@ -805,7 +806,7 @@ fun ChatMessageItem(
 
                         if (revealState.wasEverStreaming) {
                             PcAnimatedVisibility(
-                                visible = msg.isStreaming,
+                                visible = showStreamingCursor,
                                 enter = fadeIn(tween(durationMillis = PcMotion.FadeFast, easing = PcMotion.EaseOut)),
                                 exit = fadeOut(tween(durationMillis = 180, easing = PcMotion.EaseIn)),
                                 label = "streamingCursorVisibility",
@@ -824,7 +825,7 @@ fun ChatMessageItem(
                                 )
                             }
                         }
-                    } else if (msg.isStreaming && msg.htmlRenders.isNotEmpty()) {
+                    } else if (showStreamingCursor && msg.htmlRenders.isNotEmpty()) {
                         StreamingCursorIndicator()
                     }
                 }

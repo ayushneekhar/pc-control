@@ -277,6 +277,10 @@ object ChatReducer {
         return messages.filter { it.isUser && it.queued }.mapTo(LinkedHashSet()) { it.id }
     }
 
+    /** True when [id] is already a finished message, which a late streaming snapshot must not reopen. */
+    private fun isCompleted(messages: List<ChatMessage>, id: String): Boolean =
+        messages.any { it.id == id && it.status == ChatStatuses.DONE && !it.pushSeeded }
+
     private fun stripStaleStreaming(messages: List<ChatMessage>, keepId: String? = null): List<ChatMessage> {
         if (messages.none { it.isStreaming && it.id != keepId }) return messages
         return messages.filterNot { it.isStreaming && it.id != keepId }
@@ -370,7 +374,7 @@ object ChatReducer {
         } else {
             ChatLogic.mergeChatMessages(state.messages, response.messages)
         }
-        val withStreaming = if (response.running && response.streaming != null) {
+        val withStreaming = if (response.running && response.streaming != null && !isCompleted(baseMerged, response.streaming.id)) {
             val streamMsg = response.streaming.copy(
                 status = ChatStatuses.STREAMING,
                 progress = ChatLogic.mergeProgress(state.activeProgress, response.progress),
@@ -721,7 +725,7 @@ object ChatReducer {
             } else {
                 null
             }
-            val baseMsgs = if (event.running && event.streaming != null) {
+            val baseMsgs = if (event.running && event.streaming != null && !isCompleted(state.messages, event.streaming.id)) {
                 val streamMsg = event.streaming.copy(
                     status = ChatStatuses.STREAMING,
                     progress = mergedProgress,
@@ -890,6 +894,12 @@ object ChatReducer {
                     state.copy(
                         engine = nextEngine,
                         running = event.running,
+                        // New text means the agent is writing again, not waiting on background work.
+                        busyKind = if (state.busyKind == ChatBusyKinds.WAITING_FOR_CHILDREN) {
+                            ChatBusyKinds.RUNNING
+                        } else {
+                            state.busyKind
+                        },
                         messages = nextMessages,
                         lastSseEventId = nextEvId,
                     )

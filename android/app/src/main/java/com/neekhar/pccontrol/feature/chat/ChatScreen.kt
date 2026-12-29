@@ -1030,6 +1030,7 @@ fun ChatScreen(
                                         onPlanFeedback = viewModel::givePlanFeedback,
                                         searchQuery = activeSearchQuery,
                                         isActiveSearchMatch = state.searchActive && state.activeSearchMessageId == item.id,
+                                        showStreamingCursor = ChatLogic.showStreamingCursor(item, state.busyKind),
                                         busyReason = if (item.isPending) state.busyReason else null,
                                         busySince = if (item.isPending) state.busySince else null,
                                         backgroundTasks = if (item.isPending) state.backgroundTasks else emptyList(),

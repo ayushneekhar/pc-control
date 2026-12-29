@@ -225,7 +225,10 @@ class ChatWorkerMixin:
             with progress_lock:
                 return [dict(r) for r in html_renders]
 
-        def _publish_delta(text_val: str, *, force_emit: bool = False) -> None:
+        delivered_ids: set[str] = set()
+        delivered_id_by_key: dict[str, str] = {}
+
+        def _publish_delta(text_val: str, *, item_key: str | None = None, force_emit: bool = False) -> None:
             nonlocal stream_created_at, last_delta_text
             renders_snap = _snapshot_html_renders()
             if job_finished.is_set() or job.get("stopped"):
@@ -242,6 +245,10 @@ class ChatWorkerMixin:
             if not display_text and not (force_emit and renders_snap):
                 return
             with delta_lock:
+                if item_key != stream_item_key:
+                    # The bubble was delivered while this text was being prepared: publishing now
+                    # would open a phantom streaming bubble under the next message id.
+                    return
                 cur_sid = stream_msg_id
                 cur_key = stream_item_key
                 if stream_created_at <= 0.0:
@@ -264,7 +271,7 @@ class ChatWorkerMixin:
             if renders_snap:
                 stream_snap["htmlRenders"] = renders_snap
             with self._lock:
-                if job_finished.is_set() or job.get("stopped"):
+                if job_finished.is_set() or job.get("stopped") or cur_sid in delivered_ids:
                     return
                 self._active_stream = stream_snap
             payload: dict[str, Any] = {
@@ -308,12 +315,14 @@ class ChatWorkerMixin:
             if changed:
                 with delta_lock:
                     cur_txt = pending_delta_text or last_delta_text
-                _publish_delta(cur_txt, force_emit=True)
+                    cur_item_key = stream_item_key
+                _publish_delta(cur_txt, item_key=cur_item_key, force_emit=True)
 
         def on_delta(full_text: str, *, item_key: str | None = None) -> None:
             nonlocal last_delta_publish, pending_delta_text, stream_msg_id, stream_item_key, stream_created_at, last_delta_text
             if job_finished.is_set() or job.get("stopped") or not full_text:
                 return
+            self._set_held_background(engine, [])
             now_mono = time.monotonic()
             should_publish = False
             with delta_lock:
@@ -349,16 +358,18 @@ class ChatWorkerMixin:
                         with delta_lock:
                             delta_timer[0] = None
                             txt = pending_delta_text
+                            txt_key = stream_item_key
                             last_delta_publish = time.monotonic()
                         if txt:
-                            _publish_delta(txt)
+                            _publish_delta(txt, item_key=txt_key)
 
                     t = threading.Timer(delay_s, _deferred_delta)
                     t.daemon = True
                     delta_timer[0] = t
                     t.start()
+                cur_item_key = stream_item_key
             if should_publish:
-                _publish_delta(full_text)
+                _publish_delta(full_text, item_key=cur_item_key)
 
         def _serialize_step(s: dict[str, Any], *, finalize: bool = False, is_error_turn: bool = False) -> dict[str, Any]:
             out_s: dict[str, Any] = {
@@ -432,6 +443,7 @@ class ChatWorkerMixin:
             cleaned = _truncate_inline(step_text, MAX_PROGRESS_STEP_LEN)
             if not cleaned:
                 return
+            self._set_held_background(engine, [])
             now_mono = time.monotonic()
             now_epoch = float(self.clock())
             should_publish = False
@@ -700,6 +712,12 @@ class ChatWorkerMixin:
                 else ([str(info["message_id"]).strip()] if info.get("message_id") else [])
             )
             push_fcm = bool(info.get("push_fcm", True))
+            if info.get("revision"):
+                for k in (info.get("item_id"), *all_mids):
+                    if k in delivered_id_by_key:
+                        self._revise_delivered_message(engine, delivered_id_by_key[k], raw_txt)
+                        return True
+                return False
 
             if tid and all_mids:
                 with self._delivery_lock:
@@ -732,6 +750,8 @@ class ChatWorkerMixin:
                     last_delta_text = ""
                     pending_delta_text = ""
                     last_delta_publish = 0.0
+                for k in lookup_keys:
+                    delivered_id_by_key[k] = bubble_id
 
             with progress_lock:
                 if flush_timer[0] is not None:
@@ -785,6 +805,7 @@ class ChatWorkerMixin:
                 "steps": [],
             }
             with self._lock:
+                delivered_ids.add(bubble_id)
                 if self._active_stream is not None and self._active_stream.get("id") == bubble_id:
                     self._active_stream = None
                 if not job_finished.is_set() and not job.get("stopped"):
@@ -802,6 +823,7 @@ class ChatWorkerMixin:
                     "ts": int(now_ts),
                 },
             )
+            self._set_held_background(engine, info.get("held_tasks") or [])
             if push_fcm:
                 push_preview = clean_txt or _attachment_summary(bubble_atts)
                 self._push_reply(
@@ -952,6 +974,7 @@ class ChatWorkerMixin:
             with self._lock:
                 self._active_progress = None
                 self._active_stream = None
+                self._held_background.pop(engine, None)
                 self._t3_busy_cache.pop(engine, None)
                 job["t3_queued_run_id"] = None
                 job["awaiting_t3_dispatch"] = False

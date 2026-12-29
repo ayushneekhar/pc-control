@@ -66,6 +66,41 @@ def _is_t3_assistant_message_finalized(
     return False
 
 
+# How long an unfinalized reply must stay unchanged, with background work still open, before it
+# counts as finished.
+ASSISTANT_QUIET_S = 6.0
+
+
+class _QuietTextTracker:
+    """Detects replies whose text is finished although T3 still reports the item as running.
+
+    Antigravity keeps a turn (and its last assistant_message) open while a timer or background
+    command it started is still live. Such a reply is delivered once its text goes quiet; `early`
+    remembers what was delivered so later text revises the same bubble instead of being dropped.
+    """
+
+    def __init__(self) -> None:
+        self._seen: dict[str, tuple[str, float]] = {}
+        self.early: dict[str, str] = {}
+
+    def is_quiet(self, key: str, text: str) -> bool:
+        now = time.monotonic()
+        prev = self._seen.get(key)
+        if prev is None or prev[0] != text:
+            self._seen[key] = (text, now)
+            return False
+        return bool(text.strip()) and now - prev[1] >= ASSISTANT_QUIET_S
+
+    def should_revise(self, key: str, item: dict[str, Any], *, final: bool) -> bool:
+        """True when an early-delivered item has new text that is itself final or quiet."""
+        text = str(item.get("text") or "")
+        if not text.strip():
+            return False
+        quiet = self.is_quiet(key, text)
+        changed = self.early.get(key) != text or (final and bool(item.get("textTruncated")))
+        return changed and (final or quiet)
+
+
 def _bounded_append_unique(
     items: collections.deque[str] | list[str],
     seen: set[str],

@@ -2,6 +2,7 @@ package com.neekhar.pccontrol.feature.places
 
 import android.content.Context
 import android.net.Uri
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.neekhar.pccontrol.core.network.ApiResult
@@ -12,10 +13,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
+import java.time.LocalDate
 
 /** The idea a [Shuffle] came up with. */
+@Immutable
 data class Dealt(val shuffle: Shuffle, val idea: Adventure)
 
+@Immutable
 data class ActivitiesState(
     val filters: ActivitiesFilters = ActivitiesFilters(),
     val activities: List<Adventure> = emptyList(),
@@ -37,7 +41,8 @@ data class ActivitiesState(
     }
 
     fun replace(card: Adventure): ActivitiesState = copy(
-        activities = activities.map { if (it.id == card.id) card else it },
+        activities = activities.replacingCard(card, adventureOrder(filters.sort)),
+        dealt = dealt?.let { if (it.idea.id == card.id) it.copy(idea = card) else it },
         selected = if (selected?.id == card.id) card else selected,
     )
 }
@@ -53,7 +58,7 @@ class ActivitiesViewModel(
         get() = mutable.value
         set(value) { mutable.value = value }
 
-    private var listJob: Job? = null
+    private val reads = BoardRefresh()
     private var detailJob: Job? = null
     private var resolveJob: Job? = null
 
@@ -70,27 +75,40 @@ class ActivitiesViewModel(
 
     fun filter(filters: ActivitiesFilters) {
         val resort = filters.sort != state.filters.sort
-        state = state.copy(filters = filters, error = null)
-        if (resort) refresh()
+        val tabChanged = filters.status != state.filters.status
+        state = state.copy(
+            filters = filters, error = null,
+            activities = if (resort) state.activities.sortedWith(adventureOrder(filters.sort)) else state.activities,
+        )
+        if (resort || tabChanged) refresh()
     }
 
     fun retry() {
         state = state.copy(error = null)
+        reads.invalidate()
         refresh()
     }
 
     fun refresh() {
-        listJob?.cancel()
-        if (state.busy) return // Every write schedules a fresh query.
+        if (!reads.request(state.busy)) return
+        val sort = state.filters.sort
         state = state.copy(loading = true, loadError = null)
-        listJob = viewModelScope.launch {
-            val result = repository.list(state.filters.sort)
+        reads.job = viewModelScope.launch {
+            val result = repository.list(sort)
             if (!isActive) return@launch
             state = when (result) {
-                is ApiResult.Success -> state.copy(
-                    activities = result.data.activities, loading = false, loaded = true,
-                    selected = result.data.activities.find { it.id == state.selected?.id } ?: state.selected,
-                )
+                is ApiResult.Success -> {
+                    reads.loaded()
+                    val rows = if (sort == state.filters.sort) result.data.activities
+                        else result.data.activities.sortedWith(adventureOrder(state.filters.sort))
+                    state.copy(
+                        activities = rows, loading = false, loaded = true,
+                        dealt = state.dealt?.let { deal ->
+                            rows.find { it.id == deal.idea.id }?.let { deal.copy(idea = it) }
+                        },
+                        selected = state.selected?.let { selected -> rows.find { it.id == selected.id } },
+                    )
+                }
                 is ApiResult.Error -> state.copy(loading = false, loadError = result.message)
             }
         }
@@ -113,8 +131,20 @@ class ActivitiesViewModel(
         if (state.busy) return
         resolveJob?.cancel()
         detailJob?.cancel()
-        state = state.copy(selected = card, dealt = null, editor = null, opening = card == null, error = null)
+        val cached = state.activities.find { it.id == id } ?: card
+        state = state.copy(selected = cached, dealt = null, editor = null, opening = cached == null, error = null)
+        if (cached != null) {
+            refresh()
+            return
+        }
         detailJob = viewModelScope.launch {
+            // A cold deep link often arrives alongside the initial board load.
+            reads.job?.join()
+            val fromList = state.activities.find { it.id == id }
+            if (fromList != null) {
+                state = state.copy(selected = fromList, opening = false)
+                return@launch
+            }
             val result = repository.get(id)
             if (!isActive) return@launch
             state = when (result) {
@@ -128,7 +158,7 @@ class ActivitiesViewModel(
         resolveJob?.cancel()
         detailJob?.cancel()
         state = if (state.editor != null) state.copy(editor = null, error = null)
-        else state.copy(selected = null, error = null)
+        else state.copy(selected = null, opening = false, error = null)
     }
 
     // ------------------------------------------------------------ editor
@@ -179,8 +209,11 @@ class ActivitiesViewModel(
                 if (state.editor === editor) {
                     val card = result.activity
                     state = state.copy(editor = null)
-                    if (id == null) state = state.copy(filters = ActivitiesFilters(status = card.status),
-                        activities = state.activities + card, added = card.id)
+                    if (id == null) {
+                        val filters = ActivitiesFilters(status = card.status)
+                        state = state.copy(filters = filters,
+                            activities = state.activities.sortedWith(adventureOrder(filters.sort)), added = card.id)
+                    }
                 }
             },
         )
@@ -212,7 +245,13 @@ class ActivitiesViewModel(
     fun doAgain(card: Adventure, answer: Boolean?) =
         write(optimistic = card.copy(doAgain = answer), call = { repository.patch(card.id, doAgainBody(answer)) })
 
-    fun patch(card: Adventure, request: ActivityRequest) = write(call = { repository.patch(card.id, request) })
+    fun patch(card: Adventure, request: ActivityRequest) = write(
+        optimistic = request.status?.let { status ->
+            if (status == AdventureStatus.Idea) card.copy(status = status, doneAt = null, doAgain = null)
+            else card.copy(status = status, doneAt = request.doneAt ?: card.doneAt ?: LocalDate.now().toString())
+        },
+        call = { repository.patch(card.id, request) },
+    )
 
     fun toggle(card: Adventure) = patch(card, ActivityRequest(
         status = if (card.status == AdventureStatus.Done) AdventureStatus.Idea else AdventureStatus.Done))
@@ -224,10 +263,14 @@ class ActivitiesViewModel(
 
     fun comment(card: Adventure, body: String, done: () -> Unit) {
         if (body.isBlank()) return
-        write(call = { repository.addComment(card.id, body.trim()) }, success = { done() })
+        write(optimistic = card.copy(comments = card.comments + pendingComment(body, amrita)),
+            call = { repository.addComment(card.id, body.trim()) }, success = { done() })
     }
 
-    fun deleteComment(card: Adventure, comment: Comment) = write(call = { repository.deleteComment(card.id, comment.id) })
+    fun deleteComment(card: Adventure, comment: Comment) = write(
+        optimistic = card.copy(comments = card.comments.filterNot { it.id == comment.id }),
+        call = { repository.deleteComment(card.id, comment.id) },
+    )
 
     fun upload(context: Context, id: Long, uris: List<Uri>) {
         if (uris.isEmpty()) return
@@ -247,9 +290,11 @@ class ActivitiesViewModel(
 
     fun delete(card: Adventure) {
         mutate(call = { repository.delete(card.id) }) { result ->
+            val remaining = state.activities.filterNot { it.id == result.deleted }
             state = state.copy(
                 selected = state.selected?.takeUnless { it.id == result.deleted },
-                activities = state.activities.filterNot { it.id == result.deleted },
+                activities = remaining, moves = state.moves - result.deleted,
+                dealt = state.dealt?.takeUnless { it.idea.id == result.deleted },
             )
         }
     }
@@ -271,19 +316,21 @@ class ActivitiesViewModel(
         success: (T) -> Unit,
     ) {
         if (state.busy) return
-        listJob?.cancel()
+        reads.pause()
         detailJob?.cancel()
-        val previous = state.selected?.takeIf { it.id == optimistic?.id }
-            ?: state.activities.find { it.id == optimistic?.id }
-        state = (optimistic?.let(state::replace) ?: state).copy(busy = true, opening = false, error = null)
+        val previous = optimistic?.let { card ->
+            state.selected?.takeIf { it.id == card.id } ?: state.activities.find { it.id == card.id }
+        }
+        state = (optimistic?.let(state::replace) ?: state).copy(busy = true, opening = false, loading = false, error = null)
         viewModelScope.launch {
-            when (val result = call()) {
+            when (val result = runBoardWrite(call)) {
                 is ApiResult.Error -> state = (previous?.let(state::replace) ?: state).copy(error = result.message)
                 is ApiResult.Success -> success(result.data)
             }
             finished()
             state = state.copy(busy = false)
-            if (state.moves.isEmpty()) refresh() else saveNextMove()
+            if (state.moves.isNotEmpty()) saveNextMove()
+            else if (reads.pending || !state.loaded) refresh()
         }
     }
 }

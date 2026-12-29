@@ -26,6 +26,7 @@ import threading
 import time
 import unicodedata
 import urllib.parse
+from concurrent.futures import Future
 from typing import Any, Callable
 
 import places as _p
@@ -90,6 +91,8 @@ CREATE TABLE IF NOT EXISTS movies (
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_movies_latest
+  ON movies(status, COALESCE(watched_at, '') DESC, updated_at DESC, id DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_movies_tmdb ON movies(tmdb_id, media_type) WHERE tmdb_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS movie_moments (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -128,6 +131,7 @@ class MoviesStore(_p.LogbookStore):
     SCHEMA = SCHEMA
     TABLE = "movies"
     ENTRY = "movie"
+    CHILDREN = (("moments", "id"), ("comments", "id"))
 
     def __init__(self, db_path: str | None = None, clock: Callable[[], float] = time.time) -> None:
         super().__init__(db_path or default_db_path(), clock)
@@ -136,23 +140,13 @@ class MoviesStore(_p.LogbookStore):
     def posters_dir(self) -> str:
         return os.path.join(os.path.dirname(os.path.abspath(self.path)), "movies-posters")
 
-    def _load(self, conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
-        out = [dict(r) for r in rows]
-        ids = [int(r["id"]) for r in out]
-        moments = self._children(conn, "movie_moments", ids)
-        comments = self._children(conn, "movie_comments", ids)
-        for r in out:
-            r["moments"], r["comments"] = moments[int(r["id"])], comments[int(r["id"])]
-        return out
-
-    def list_all(self) -> list[dict[str, Any]]:
-        with self._lock:
-            return self._load(self._conn, self._conn.execute("SELECT * FROM movies").fetchall())
-
     def get(self, movie_id: int) -> dict[str, Any] | None:
+        return next(iter(self._entries(movie_id)), None)
+
+    def saved_titles(self) -> dict[tuple[str, int], int]:
         with self._lock:
-            rows = self._load(self._conn, self._conn.execute("SELECT * FROM movies WHERE id=?", (movie_id,)).fetchall())
-        return rows[0] if rows else None
+            return {(r["media_type"], r["tmdb_id"]): r["id"] for r in self._conn.execute(
+                "SELECT media_type, tmdb_id, id FROM movies WHERE tmdb_id IS NOT NULL")}
 
     @staticmethod
     def _duplicate(conn: sqlite3.Connection, f: dict[str, Any], exclude: int = 0) -> int | None:
@@ -551,6 +545,8 @@ class MoviesService(_p.SharedLogbook):
         )
         self._seerr_fn = seerr_fn
         self.statuses = SeerrStatuses(seerr_fn)
+        self._poster_lock = threading.Lock()
+        self._pending_posters: dict[str, Future] = {}
 
     @property
     def store(self) -> MoviesStore:  # type: ignore[override]
@@ -635,18 +631,17 @@ class MoviesService(_p.SharedLogbook):
         snap = self.statuses.snapshot()
         everything = [present_movie(r, self.statuses.of(r, snap)) for r in self.store.list_all()]
 
-        def match(p: dict[str, Any], skip: str = "") -> bool:
-            if any(v and k != skip and p[k] != v for k, v in want.items()):
-                return False
-            if genre and skip != "genre" and genre not in (g.casefold() for g in p["genres"]):
-                return False
-            if not query:
-                return True
+        def matches_search(p: dict[str, Any]) -> bool:
             hay = [p["title"], p["director_or_creator"] or "", p["notes"] or "", str(p["year"] or ""), *p["genres"],
                    *(x["text"] for x in p["moments"]), *(x["body"] for x in p["comments"])]
             return query in " ".join(hay).lower()
 
-        movies = [p for p in everything if match(p)]
+        candidates = [p for p in everything if matches_search(p)] if query else everything
+
+        by_genre_candidates = candidates
+        if genre:
+            candidates = [p for p in candidates if genre in (g.casefold() for g in p["genres"])]
+        movies = _p._matching(candidates, want)
         movies.sort(key=lambda p: (p["created_at"], p["id"]), reverse=True)
         if sort == "title":
             movies.sort(key=lambda p: p["title"].casefold())
@@ -659,16 +654,14 @@ class MoviesService(_p.SharedLogbook):
         movies.sort(key=lambda p: not p["pinned"])
 
         def facet(key: str, options: tuple[tuple[str, str], ...]) -> list[dict[str, Any]]:
-            rows = [p for p in everything if match(p, key)]
-            return [{"id": k, "label": label, "count": sum(p[key] == k for p in rows)} for k, label in options]
+            return _p._facet(_p._matching(candidates, want, key) if want[key] else movies, key, options)
 
         by_genre: dict[str, int] = {}
-        for p in everything:
-            if match(p, "genre"):
-                for g in p["genres"]:
-                    by_genre[g] = by_genre.get(g, 0) + 1
-        by_status = [p for p in everything if match(p, "status")]
-        by_person = [p for p in everything if match(p, "added_by")]
+        for p in _p._matching(by_genre_candidates, want) if genre else movies:
+            for g in p["genres"]:
+                by_genre[g] = by_genre.get(g, 0) + 1
+        by_status = _p._matching(candidates, want, "status") if want["status"] else movies
+        by_person = _p._matching(candidates, want, "added_by") if want["added_by"] else movies
         meta = {
             "genres": [{"id": g, "label": g, "count": n}
                        for g, n in sorted(by_genre.items(), key=lambda e: (-e[1], e[0].casefold()))],
@@ -748,7 +741,7 @@ class MoviesService(_p.SharedLogbook):
 
     def update_movie(self, movie_id: int, b: dict[str, Any]):
         actor, is_admin = self._actor()
-        current = self.store.get(movie_id)
+        current = self.store.parent(movie_id)
         row = self.store.update(movie_id, self._movie_fields(b, current, actor, is_admin)) if current else None
         if row is None:
             raise PlacesError(404, "movie not found")
@@ -816,7 +809,7 @@ class MoviesService(_p.SharedLogbook):
         code, res = self._seerr_call("search", query, with_collections=False)
         if code != 200:
             return None
-        saved = {(r["media_type"], r["tmdb_id"]): int(r["id"]) for r in self.store.list_all() if r.get("tmdb_id")}
+        saved = self.store.saved_titles()
         out = []
         for x in res.get("results") or []:
             kind = x.get("mediaType")
@@ -1031,6 +1024,25 @@ class MoviesService(_p.SharedLogbook):
             return 400, {"error": "not a TMDB poster"}
         root = self.store.posters_dir
         file = os.path.join(root, hashlib.sha256(f"{size}{path}".encode()).hexdigest()[:32])
+        # Duplicate requests for a cold poster share the same download, even if the disk is full.
+        with self._poster_lock:
+            pending = self._pending_posters.get(file)
+            if pending is None:
+                self._pending_posters[file] = future = Future()
+        if pending is not None:
+            return pending.result()
+        try:
+            result = self._fetch_poster(path, size, root, file)
+            future.set_result(result)
+            return result
+        except BaseException as exc:
+            future.set_exception(exc)
+            raise
+        finally:
+            with self._poster_lock:
+                del self._pending_posters[file]
+
+    def _fetch_poster(self, path: str, size: str, root: str, file: str) -> tuple[int, Any]:
         try:
             with open(file, "rb") as fh:
                 data = fh.read(_p.MAX_THUMB_BYTES + 1)

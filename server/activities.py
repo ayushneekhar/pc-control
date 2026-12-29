@@ -19,6 +19,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from movies import poster_proxy_url
 import places as _p
 from places import PEOPLE, PlacesError
 
@@ -77,6 +78,8 @@ CREATE TABLE IF NOT EXISTS activities (
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_activities_latest
+  ON activities(status, COALESCE(done_at, '') DESC, updated_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_activities_status ON activities(status, updated_at);
 CREATE TABLE IF NOT EXISTS activity_photos (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -93,6 +96,7 @@ CREATE TABLE IF NOT EXISTS activity_photos (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_activity_photos_activity ON activity_photos(activity_id, position, id);
+CREATE INDEX IF NOT EXISTS idx_activity_photos_cover ON activity_photos(activity_id, is_cover DESC, position, id);
 CREATE TABLE IF NOT EXISTS activity_comments (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   activity_id INTEGER NOT NULL REFERENCES activities(id) ON DELETE CASCADE,
@@ -118,30 +122,15 @@ class ActivitiesStore(_p.PhotoStore):
     SCHEMA = SCHEMA
     TABLE = "activities"
     ENTRY = "activity"
+    CHILDREN = (("photos", "position, id"), ("comments", "id"))
 
     def __init__(self, db_path: str | None = None, clock: Callable[[], float] = time.time,
                  photos_dir: str | None = None) -> None:
         super().__init__(db_path or default_db_path(), clock)
         self.photos_dir = photos_dir or default_photos_dir(self.path)
 
-    def _load(self, conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
-        out = [dict(r) for r in rows]
-        ids = [int(r["id"]) for r in out]
-        photos = self._children(conn, "activity_photos", ids, "position, id")
-        comments = self._children(conn, "activity_comments", ids)
-        for r in out:
-            r["photos"], r["comments"] = photos[int(r["id"])], comments[int(r["id"])]
-        return out
-
-    def list_all(self) -> list[dict[str, Any]]:
-        with self._lock:
-            return self._load(self._conn, self._conn.execute("SELECT * FROM activities").fetchall())
-
     def get(self, activity_id: int) -> dict[str, Any] | None:
-        with self._lock:
-            rows = self._load(
-                self._conn, self._conn.execute("SELECT * FROM activities WHERE id=?", (activity_id,)).fetchall())
-        return rows[0] if rows else None
+        return next(iter(self._entries(activity_id)), None)
 
     def create(self, fields: dict[str, Any]) -> dict[str, Any]:
         now = self._now()
@@ -171,7 +160,7 @@ class ActivitiesStore(_p.PhotoStore):
 
     def delete(self, activity_id: int) -> dict[str, Any] | None:
         with self.tx() as c:
-            rows = self._load(c, c.execute("SELECT * FROM activities WHERE id=?", (activity_id,)).fetchall())
+            rows = self._entries(activity_id)
             if not rows:
                 return None
             c.execute("DELETE FROM activities WHERE id=?", (activity_id,))
@@ -397,14 +386,14 @@ class ActivitiesService(_p.PhotoLogbook):
         sort = choice("sort", SORTS) or "recent"
         everything = [present_activity(r) for r in self.store.list_all()]
 
-        def match(p: dict[str, Any], skip: str = "") -> bool:
-            if any(v and k != skip and p[k] != v for k, v in want.items()):
-                return False
+        def matches_search(p: dict[str, Any]) -> bool:
             hay = [p["title"], p["venue"] or "", p["area"] or "", p["notes"] or "", p["kind_label"],
                    *(ph["caption"] or "" for ph in p["photos"]), *(c["body"] for c in p["comments"])]
-            return not query or query in " ".join(hay).lower()
+            return query in " ".join(hay).lower()
 
-        found = [p for p in everything if match(p)]
+        candidates = [p for p in everything if matches_search(p)] if query else everything
+
+        found = _p._matching(candidates, want)
         found.sort(key=lambda p: (p["created_at"], p["id"]), reverse=True)
         if sort == "title":
             found.sort(key=lambda p: p["title"].casefold())
@@ -415,11 +404,10 @@ class ActivitiesService(_p.PhotoLogbook):
         found.sort(key=lambda p: not p["pinned"])
 
         def facet(key: str, options: tuple[tuple[str, str], ...]) -> list[dict[str, Any]]:
-            rows = [p for p in everything if match(p, key)]
-            return [{"id": k, "label": label, "count": sum(p[key] == k for p in rows)} for k, label in options]
+            return _p._facet(_p._matching(candidates, want, key) if want[key] else found, key, options)
 
-        by_status = [p for p in everything if match(p, "status")]
-        by_person = [p for p in everything if match(p, "added_by")]
+        by_status = _p._matching(candidates, want, "status") if want["status"] else found
+        by_person = _p._matching(candidates, want, "added_by") if want["added_by"] else found
         meta = {
             "kinds": facet("kind", KINDS),
             "efforts": facet("effort", EFFORTS),
@@ -498,7 +486,7 @@ class ActivitiesService(_p.PhotoLogbook):
 
     def update_activity(self, activity_id: int, b: dict[str, Any]):
         actor, is_admin = self._actor()
-        current = self.store.get(activity_id)
+        current = self.store.parent(activity_id)
         row = self.store.update(activity_id, self._activity_fields(b, current, actor, is_admin)) if current else None
         if row is None:
             raise PlacesError(404, "activity not found")
@@ -637,6 +625,31 @@ def migrate_from_places(places: _p.PlacesService, svc: ActivitiesService) -> lis
 # ---------------------------------------------------------------- all three boards at a glance
 
 
+def _board_summary(store: _p.LogbookStore, done: str, date: str) -> sqlite3.Row:
+    """One snapshot per board. Only the latest card's cover and last comment are needed."""
+    table, key = store.TABLE, f"{store.ENTRY}_id"
+    if table == "movies":
+        fields = "title, year, poster_url"
+        cover = "NULL"
+    else:
+        fields = "name, area, thumb_file, thumbnail_url" if table == "places" else "title, area"
+        cover = (f"(SELECT id FROM {store.ENTRY}_photos WHERE {key}=latest.id "
+                 "ORDER BY is_cover DESC, position, id LIMIT 1)")
+    with store._lock:
+        return store._conn.execute(f"""
+            SELECT counts.*, latest.*, {cover} AS cover_id, c.body, c.added_by AS commenter
+            FROM (SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE status=?) AS finished FROM {table}) counts
+            LEFT JOIN (
+                SELECT id, {date} AS day, updated_at, added_by, {fields}
+                FROM {table} WHERE status=?
+                ORDER BY COALESCE({date}, '') DESC, updated_at DESC, id DESC LIMIT 1
+            ) latest ON 1
+            LEFT JOIN {store.ENTRY}_comments c ON c.id = (
+                SELECT id FROM {store.ENTRY}_comments WHERE {key}=latest.id ORDER BY id DESC LIMIT 1
+            )
+        """, (done, done)).fetchone()
+
+
 def scrapbook_summary(places: _p.PlacesService, movies: Any, svc: ActivitiesService) -> tuple[int, dict[str, Any]]:
     """`{places, movies, activities: {wanted, done}, latest}`; `latest` is the newest finished memory, or None."""
     boards = (
@@ -644,43 +657,41 @@ def scrapbook_summary(places: _p.PlacesService, movies: Any, svc: ActivitiesServ
         ("movies", movies, "watched", "watched_at", "Watched"),
         ("activities", svc, "done", "done_at", "Did it"),
     )
-    out: dict[str, Any] = {}
-    newest: tuple[tuple[str, int], str, Any, int, str] | None = None
+    out: dict[str, Any] = {"latest": None}
+    newest: tuple[str, int] | None = None
     try:
         svc._actor()
         for board, service, done, date, verb in boards:
-            store = service.store
-            with store._lock:
-                total, finished = store._conn.execute(
-                    f"SELECT COUNT(*), COALESCE(SUM(status=?), 0) FROM {store.TABLE}", (done,)).fetchone()
-                row = store._conn.execute(
-                    f"SELECT id, {date} AS day, updated_at FROM {store.TABLE} WHERE status=? "
-                    f"ORDER BY COALESCE({date}, '') DESC, updated_at DESC, id DESC LIMIT 1", (done,)).fetchone()
-            out[board] = {"wanted": int(total) - int(finished), "done": int(finished)}
-            if row is not None:
-                key = (str(row["day"] or ""), int(row["updated_at"]))
-                if newest is None or key > newest[0]:
-                    newest = (key, board, service, int(row["id"]), verb)
-        entry = newest[2]._entry(newest[3]) if newest else None
+            row = _board_summary(service.store, done, date)
+            out[board] = {"wanted": row["total"] - row["finished"], "done": row["finished"]}
+            if row["id"] is None:
+                continue
+            key = (row["day"] or "", row["updated_at"])
+            if newest is not None and key <= newest:
+                continue
+            newest = key
+            thumb = None
+            if board == "movies":
+                thumb = poster_proxy_url(row["poster_url"])
+                where = str(row["year"]) if row["year"] else None
+            else:
+                where = row["area"]
+                if row["cover_id"]:
+                    thumb = _p.photo_urls(row["id"], row["cover_id"], board)[1]
+                elif board == "places":
+                    thumb = _p._cached_thumb_url(row["id"], row["thumb_file"]) or row["thumbnail_url"]
+            who, commenter = row["added_by"], row["commenter"]
+            out["latest"] = {
+                "board": board, "id": row["id"],
+                "title": row["name"] if board == "places" else row["title"],
+                "subtitle": " · ".join(x for x in (verb, where) if x),
+                "thumb_url": thumb, "by": who, "by_name": PEOPLE.get(who, who.title()),
+                "at": row["updated_at"], "date": row["day"] or None,
+                "comment": {"body": row["body"], "by_name": PEOPLE.get(commenter, commenter.title())}
+                if commenter else None,
+            }
     except PlacesError as e:
         return e.status, {"error": e.message}
     except sqlite3.Error as e:
         return 500, {"error": f"scrapbook database error: {type(e).__name__}"}
-    out["latest"] = None
-    if newest and entry:
-        (day, _), board, _, _, verb = newest
-        where = entry.get("area") if board != "movies" else (str(entry["year"]) if entry.get("year") else None)
-        last = entry["comments"][-1] if entry["comments"] else None
-        out["latest"] = {
-            "board": board,
-            "id": entry["id"],
-            "title": entry["name"] if board == "places" else entry["title"],
-            "subtitle": " · ".join(x for x in (verb, where) if x),
-            "thumb_url": entry["poster"] if board == "movies" else entry["cover_thumb_url"],
-            "by": entry["added_by"],
-            "by_name": entry["added_by_name"],
-            "at": entry["updated_at"],
-            "date": day or None,
-            "comment": {"body": last["body"], "by_name": last["added_by_name"]} if last else None,
-        }
     return 200, out

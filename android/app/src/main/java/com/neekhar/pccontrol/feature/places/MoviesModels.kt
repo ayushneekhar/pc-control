@@ -1,5 +1,6 @@
 package com.neekhar.pccontrol.feature.places
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.random.Random
@@ -26,6 +27,7 @@ enum class MomentKind(val label: String, val hint: String) {
 }
 
 @Serializable
+@Immutable
 data class MovieMoment(
     val id: Long,
     val kind: MomentKind,
@@ -37,6 +39,7 @@ data class MovieMoment(
 )
 
 @Serializable
+@Immutable
 data class Movie(
     override val id: Long,
     val title: String,
@@ -95,23 +98,28 @@ internal fun runtimeText(minutes: Int?): String? = when {
 }
 
 @Serializable
+@Immutable
 data class MoviesResponse(val movies: List<Movie>, val meta: MoviesMeta)
 
 @Serializable
+@Immutable
 data class MoviesMeta(
     val genres: List<PlaceCategory> = emptyList(),
     @SerialName("where_watched") val where: List<PlaceCategory> = emptyList(),
 )
 
 @Serializable
+@Immutable
 data class MovieResponse(val movie: Movie, val duplicate: Boolean = false)
 
 @Serializable
+@Immutable
 data class DeleteMovieResponse(val deleted: Long)
 
 // Create, partial update and resolver suggestion share one shape. Null fields are omitted by PcApiClient;
 // an empty string (or 0 for a number) clears a field.
 @Serializable
+@Immutable
 data class MovieRequest(
     val title: String? = null,
     val status: MovieStatus? = null,
@@ -133,6 +141,7 @@ data class MovieRequest(
 )
 
 @Serializable
+@Immutable
 data class MomentRequest(
     val kind: MomentKind,
     val text: String,
@@ -141,6 +150,7 @@ data class MomentRequest(
 
 /** One TMDB search result. [movieId] is set when it is already in the scrapbook. */
 @Serializable
+@Immutable
 data class MovieHit(
     @SerialName("tmdb_id") val tmdbId: Long,
     @SerialName("media_type") val kind: MovieKind,
@@ -152,9 +162,11 @@ data class MovieHit(
 )
 
 @Serializable
+@Immutable
 data class MovieSearchResponse(val results: List<MovieHit>, val warnings: List<String> = emptyList())
 
 @Serializable
+@Immutable
 data class ResolveMovieRequest(
     val url: String? = null,
     @SerialName("tmdb_id") val tmdbId: Long? = null,
@@ -162,6 +174,7 @@ data class ResolveMovieRequest(
 )
 
 @Serializable
+@Immutable
 data class ResolveMovieResponse(
     val matched: Boolean,
     val suggestion: MovieRequest,
@@ -174,6 +187,7 @@ data class ResolveMovieResponse(
 
 private const val SHORT_FILM_MINUTES = 120
 
+@Immutable
 data class MoviesFilters(
     val status: MovieStatus? = MovieStatus.Wanted, // null shows both
     val addedBy: String? = null,
@@ -220,6 +234,7 @@ internal fun isMovieLink(text: String) = movieLink.containsMatchIn(text)
 internal fun changed(new: String?, old: String?) = new.takeUnless { it == old }
 private fun changed(new: Int?, old: Int?) = if (new == old) null else new ?: 0
 
+@Immutable
 data class MovieEditor(
     val original: Movie? = null,
     val input: String = "",
@@ -303,4 +318,25 @@ data class MovieEditor(
             notes = changed(f.notes, old.notes),
         )
     }
+}
+
+internal fun movieOrder(sort: String): Comparator<Movie> {
+    val pinned = compareByDescending<Movie> { it.pinned }
+    return when (sort) {
+        "title" -> pinned.thenBy { it.title.lowercase() }
+        "rating" -> pinned.thenByDescending { ratingScore(it.ratingAyush, it.ratingAmrita) }
+        "watched" -> pinned.thenByDescending { it.watchedAt.orEmpty() }
+        "runtime" -> pinned.thenBy { it.runtime ?: Int.MAX_VALUE }
+        else -> pinned
+    }.thenByDescending { it.createdAt }.thenByDescending { it.id }
+}
+
+internal fun MoviesMeta.forMovies(rows: List<Movie>): MoviesMeta {
+    val genres = rows.flatMap { it.genres }.groupingBy { it }.eachCount()
+    val venues = rows.groupingBy { it.where }.eachCount()
+    return copy(
+        genres = genres.map { (name, count) -> PlaceCategory(name, name, count) }
+            .sortedWith(compareByDescending<PlaceCategory> { it.count }.thenBy { it.id.lowercase() }),
+        where = where.map { it.copy(count = venues[it.id] ?: 0) },
+    )
 }

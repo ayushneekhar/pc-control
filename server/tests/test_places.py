@@ -1249,6 +1249,17 @@ class PhotoServiceTests(_Base):
         self.assertEqual(res["photos"][0]["uploaded_by"], "amrita")
         self.assertEqual(res["photos"][0]["position"], 2)
 
+    def test_photo_list_matches_detail_without_loading_comments_or_other_dishes(self):
+        self.upload(make_image(), item_id=str(self.dish))
+        self.upload(make_image())
+        expected = self.svc.get_place(self.pid)[1]["place"]["photos"]
+        statements = []
+        self.store._conn.set_trace_callback(statements.append)
+        self.addCleanup(self.store._conn.set_trace_callback, None)
+        self.assertEqual(self.svc.list_photos(self.pid)[1]["photos"], expected)
+        self.assertEqual(len(statements), 2)
+        self.assertNotIn("place_comments", " ".join(statements))
+
     def test_user_photo_beats_scraped_thumbnail(self):
         img = "https://scontent.cdninstagram.com/v/c.jpg"
         self.web.add_bytes(img, JPEG, "image/jpeg")

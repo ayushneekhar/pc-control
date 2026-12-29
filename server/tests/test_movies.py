@@ -445,7 +445,8 @@ class ResolveTests(_Base):
 
     def test_search_marks_what_is_saved_and_hides_collections(self):
         m = self.add(tmdb_id=666277)
-        code, res = self.call("GET", "/search", q=" past  lives ")
+        with mock.patch.object(self.store, "list_all", side_effect=AssertionError):
+            code, res = self.call("GET", "/search", q=" past  lives ")
         self.assertEqual(self.seerr.searches, ["past lives"])
         hit, = res["results"]
         self.assertEqual((hit["movie_id"], hit["title"], hit["year"], hit["media_type"]), (m["id"], "Past Lives", 2023, "movie"))
@@ -562,6 +563,32 @@ class PosterTests(_Base):
         self.assertEqual(len(self.web.calls), 1)
         name, = os.listdir(self.store.posters_dir)
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.store.posters_dir, name)).st_mode), 0o600)
+
+    def test_concurrent_poster_misses_share_download(self):
+        self.web.add_bytes(self.URL, tp.JPEG, "image/jpeg")
+        waiting = threading.Event()
+        started = threading.Event()
+
+        class ObservedFuture(movies.Future):
+            def result(self, *args, **kwargs):
+                waiting.set()
+                return super().result(*args, **kwargs)
+
+        def fetch(*args, **kwargs):
+            started.set()
+            self.assertTrue(waiting.wait(3))
+            return original(*args, **kwargs)
+
+        original = self.svc.fetcher.fetch
+        results = []
+        with mock.patch.object(movies, "Future", ObservedFuture), mock.patch.object(self.svc.fetcher, "fetch", fetch):
+            worker = threading.Thread(target=lambda: results.append(self.get(path="/abcd1234.jpg")))
+            worker.start()
+            self.assertTrue(started.wait(3))
+            results.append(self.get(path="/abcd1234.jpg"))
+            worker.join(3)
+        self.assertEqual(results, [(200, (tp.JPEG, "image/jpeg"))] * 2)
+        self.assertEqual(len(self.web.calls), 1)
 
     def test_only_tmdb_files_in_known_sizes(self):
         for qs in ({}, {"path": ""}, {"path": "abcd1234.jpg"}, {"path": "/../../etc/passwd"}, {"path": "/a/b.jpg"},

@@ -306,6 +306,40 @@ class SummaryTests(_Base):
         zero = {"wanted": 0, "done": 0}
         self.assertEqual(self.summary(), {"places": zero, "movies": zero, "activities": zero, "latest": None})
 
+    def test_lists_and_summary_have_bounded_query_counts(self):
+        for i in range(12):
+            self.places.create_place({"name": str(i), "items": ["Fries"]})
+            self.movies.create_movie({"title": str(i), "status": "watched", "poster_url": "/poster123.jpg"})
+            self.add(str(i))
+        for service, count in ((self.places, 4), (self.movies, 3), (self.svc, 3)):
+            store = service.store
+            queries = []
+            store._conn.set_trace_callback(queries.append)
+            self.addCleanup(store._conn.set_trace_callback, None)
+            self.assertEqual(len(store.list_all()), 12)
+            self.assertEqual(len(queries), count)
+            self.assertFalse(any(" IN (" in sql for sql in queries))
+        statements = []
+        for service in (self.places, self.movies, self.svc):
+            service.store._conn.set_trace_callback(statements.append)
+        with mock.patch.object(self.movies.statuses, "snapshot", side_effect=AssertionError):
+            latest = self.summary()["latest"]
+        self.assertEqual(len(statements), 3)
+        self.assertEqual(latest["title"], "11")
+        self.assertEqual(latest["thumb_url"], movies.poster_proxy_url("/poster123.jpg"))
+
+    def test_summary_uses_current_cover_and_last_comment(self):
+        _, res = self.places.create_place({"name": "Toit", "status": "visited"})
+        pid = res["place"]["id"]
+        photos = self.places.store.add_photos(pid, [
+            {"filename": str(i), "thumb_filename": str(i), "uploaded_by": "ayush"} for i in range(2)])
+        self.places.store.update_photo(pid, photos[1]["id"], {"is_cover": True})
+        self.places.store.add_comment(pid, "first", "ayush")
+        self.places.store.add_comment(pid, "second", "amrita")
+        latest = self.summary()["latest"]
+        self.assertEqual(latest["thumb_url"], places.photo_urls(pid, photos[1]["id"])[1])
+        self.assertEqual(latest["comment"], {"body": "second", "by_name": "Amrita"})
+
     def test_counts_and_latest_across_boards(self):
         self.places.create_place({"name": "Toit", "status": "visited", "visited_at": "2026-03-01", "area": "Indiranagar"})
         self.places.create_place({"name": "Glen's"})

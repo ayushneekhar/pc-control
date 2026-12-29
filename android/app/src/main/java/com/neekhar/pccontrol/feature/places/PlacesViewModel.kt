@@ -2,19 +2,25 @@ package com.neekhar.pccontrol.feature.places
 
 import android.content.Context
 import android.net.Uri
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.neekhar.pccontrol.core.network.ApiResult
 import com.neekhar.pccontrol.core.platform.ShareIntentParser
 import com.neekhar.pccontrol.core.platform.SharedTarget
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
+import java.time.LocalDate
 
+@Immutable
 data class PlaceEditor(
     val original: Place? = null,
     val input: String = "",
@@ -54,6 +60,7 @@ data class PlaceEditor(
     }
 }
 
+@Immutable
 data class PlacesState(
     val filters: PlacesFilters = PlacesFilters(),
     val places: List<Place> = emptyList(),
@@ -79,10 +86,34 @@ data class PlacesState(
         moves[place.id]?.let { place.copy(boardX = it.boardX, boardY = it.boardY) } ?: place
     }
 
-    fun replace(place: Place): PlacesState = copy(
-        places = places.map { if (it.id == place.id) place else it },
-        selected = if (selected?.id == place.id) place else selected,
-    )
+    fun replace(place: Place): PlacesState {
+        val previous = places.find { it.id == place.id }
+        val rows = places.replacingCard(place, placeOrder(filters.sort))
+        val updatedMeta = when {
+            meta == null -> null
+            previous == null || previous.area != place.area || previous.city != place.city ||
+                previous.category != place.category || previous.addedBy != place.addedBy -> meta.forPlaces(rows)
+            previous.status == place.status && previous.pinned == place.pinned &&
+                previous.photos.size == place.photos.size -> meta
+            else -> {
+                val visits = when {
+                    place.status == previous.status -> 0
+                    place.status == PlaceStatus.Visited -> 1
+                    else -> -1
+                }
+                meta.copy(counts = meta.counts.copy(
+                    visited = meta.counts.visited + visits, wantToGo = meta.counts.wantToGo - visits,
+                    pinned = meta.counts.pinned + place.pinned.compareTo(previous.pinned),
+                    photos = meta.counts.photos + place.photos.size - previous.photos.size,
+                ))
+            }
+        }
+        return copy(
+            places = rows, meta = updatedMeta,
+            selected = if (selected?.id == place.id) place else selected,
+            dishes = if (orderAgain) rows.lovedDishes() else dishes, dishesLoaded = orderAgain && loaded,
+        )
+    }
 }
 
 class PlacesViewModel(
@@ -95,7 +126,7 @@ class PlacesViewModel(
         get() = mutable.value
         set(value) { mutable.value = value }
 
-    private var listJob: Job? = null
+    private val reads = BoardRefresh()
     private var detailJob: Job? = null
     private var resolveJob: Job? = null
 
@@ -105,11 +136,13 @@ class PlacesViewModel(
     override fun image(path: String) = repository.image(path)
 
     fun switchTab(tab: BoardTab) {
+        val again = tab == BoardTab.Again
+        val sort = if (tab == BoardTab.Visited) "visited" else "recent"
         state = state.copy(
-            orderAgain = tab == BoardTab.Again,
-            filters = state.filters.copy(
-                status = tab.status, sort = if (tab == BoardTab.Visited) "visited" else "recent",
-            ),
+            orderAgain = again, filters = state.filters.copy(status = tab.status, sort = sort),
+            places = if (sort == state.filters.sort) state.places else state.places.sortedWith(placeOrder(sort)),
+            dishes = if (again && !state.dishesLoaded) state.places.lovedDishes() else state.dishes,
+            dishesLoaded = state.dishesLoaded || (again && state.loaded),
             error = null, shuffleOrder = emptyList(),
         )
         refresh()
@@ -129,36 +162,40 @@ class PlacesViewModel(
 
     fun filter(filters: PlacesFilters) {
         val resort = filters.sort != state.filters.sort
-        state = state.copy(filters = filters, error = null)
-        if (resort && !state.orderAgain) refresh()
+        val tabChanged = filters.status != state.filters.status
+        state = state.copy(
+            filters = filters, error = null,
+            places = if (resort) state.places.sortedWith(placeOrder(filters.sort)) else state.places,
+        )
+        if (resort || tabChanged) refresh()
     }
 
     fun retry() {
         state = state.copy(error = null)
+        reads.invalidate()
         refresh()
     }
 
     fun refresh() {
-        listJob?.cancel()
-        if (state.busy) return // Every write schedules a fresh query with the latest filters.
+        if (!reads.request(state.busy)) return
+        val sort = state.filters.sort
         state = state.copy(loading = true, loadError = null)
-        listJob = viewModelScope.launch {
-            if (state.orderAgain) {
-                val result = repository.orderAgain()
-                if (!isActive) return@launch
-                state = when (result) {
-                    is ApiResult.Success -> state.copy(dishes = result.data.items, dishesLoaded = true, loading = false)
-                    is ApiResult.Error -> state.copy(loading = false, loadError = result.message)
-                }
-                return@launch
-            }
-            val result = repository.list(PlacesFilters(status = null, sort = state.filters.sort))
+        reads.job = viewModelScope.launch {
+            val result = repository.list(PlacesFilters(status = null, sort = sort))
             if (!isActive) return@launch
             state = when (result) {
-                is ApiResult.Success -> state.copy(
-                    places = result.data.places, meta = result.data.meta, loading = false, loaded = true,
-                    selected = result.data.places.find { it.id == state.selected?.id } ?: state.selected,
-                )
+                is ApiResult.Success -> {
+                    reads.loaded()
+                    val rows = if (sort == state.filters.sort) result.data.places
+                        else result.data.places.sortedWith(placeOrder(state.filters.sort))
+                    state.copy(
+                        places = rows, loading = false, loaded = true,
+                        meta = result.data.meta,
+                        dishes = if (state.orderAgain) rows.lovedDishes() else emptyList(),
+                        dishesLoaded = state.orderAgain,
+                        selected = state.selected?.let { selected -> rows.find { it.id == selected.id } },
+                    )
+                }
                 is ApiResult.Error -> state.copy(loading = false, loadError = result.message)
             }
         }
@@ -167,8 +204,20 @@ class PlacesViewModel(
     fun open(id: Long, place: Place? = null) {
         if (state.busy) return
         detailJob?.cancel()
-        state = state.copy(selected = place, opening = place == null, error = null)
+        val cached = state.places.find { it.id == id } ?: place
+        state = state.copy(selected = cached, opening = cached == null, error = null)
+        if (cached != null) {
+            refresh()
+            return
+        }
         detailJob = viewModelScope.launch {
+            // A cold deep link often arrives alongside the initial board load.
+            reads.job?.join()
+            val fromList = state.places.find { it.id == id }
+            if (fromList != null) {
+                state = state.copy(selected = fromList, opening = false)
+                return@launch
+            }
             val result = repository.get(id)
             if (!isActive) return@launch
             state = when (result) {
@@ -182,7 +231,7 @@ class PlacesViewModel(
         resolveJob?.cancel()
         detailJob?.cancel()
         state = if (state.editor != null) state.copy(editor = null, error = null)
-        else state.copy(selected = null, error = null)
+        else state.copy(selected = null, opening = false, error = null)
     }
 
     fun add(text: String = "") {
@@ -253,7 +302,7 @@ class PlacesViewModel(
                     if (id == null) {
                         state = state.copy(
                             filters = PlacesFilters(status = result.place.status),
-                            places = state.places + result.place, orderAgain = false, added = result.place.id,
+                            places = state.places.sortedWith(placeOrder("recent")), orderAgain = false, added = result.place.id,
                         )
                     }
                 }
@@ -281,7 +330,9 @@ class PlacesViewModel(
 
     fun toggle(place: Place) {
         val next = if (place.status == PlaceStatus.Visited) PlaceStatus.Wanted else PlaceStatus.Visited
-        write(call = { repository.patch(place.id, PlaceRequest(status = next)) })
+        write(optimistic = place.copy(status = next,
+            visitedAt = if (next == PlaceStatus.Visited) LocalDate.now().toString() else null),
+            call = { repository.patch(place.id, PlaceRequest(status = next)) })
     }
 
     fun addItem(place: Place, name: String, done: () -> Unit) {
@@ -291,12 +342,14 @@ class PlacesViewModel(
 
     fun comment(place: Place, body: String, done: () -> Unit) {
         if (body.isBlank()) return
-        write(call = { repository.addComment(place.id, body.trim()) }, success = { done() })
+        write(optimistic = place.copy(comments = place.comments + pendingComment(body, amrita)),
+            call = { repository.addComment(place.id, body.trim()) }, success = { done() })
     }
 
-    fun deleteComment(place: Place, comment: Comment) {
-        write(call = { repository.deleteComment(place.id, comment.id) })
-    }
+    fun deleteComment(place: Place, comment: Comment) = write(
+        optimistic = place.copy(comments = place.comments.filterNot { it.id == comment.id }),
+        call = { repository.deleteComment(place.id, comment.id) },
+    )
 
     fun pin(place: Place) {
         write(optimistic = place.copy(pinned = !place.pinned),
@@ -326,7 +379,9 @@ class PlacesViewModel(
 
     fun verdict(place: Place, item: PlaceItem) {
         val verdict = nextVerdict(item.verdict)
-        write(call = {
+        val items = place.items.map { if (it.id == item.id) it.copy(verdict = verdict) else it }
+        val optimistic = place.copy(items = items, bestDish = items.firstOrNull { it.verdict == Verdict.Loved }?.name)
+        write(optimistic = optimistic, call = {
             if (verdict == null) repository.clearVerdict(place.id, item.id)
             else repository.patchItem(place.id, item.id, PlaceItemRequest(verdict = verdict))
         })
@@ -338,9 +393,12 @@ class PlacesViewModel(
 
     fun delete(place: Place) {
         mutate(call = { repository.delete(place.id) }) { result ->
+            val remaining = state.places.filterNot { it.id == result.deleted }
             state = state.copy(
                 selected = state.selected?.takeUnless { it.id == result.deleted },
-                places = state.places.filterNot { it.id == result.deleted },
+                places = remaining, moves = state.moves - result.deleted,
+                meta = state.meta?.forPlaces(remaining),
+                dishes = state.dishes.filterNot { it.placeId == result.deleted },
             )
         }
     }
@@ -362,19 +420,63 @@ class PlacesViewModel(
         success: (T) -> Unit,
     ) {
         if (state.busy) return
-        listJob?.cancel()
+        reads.pause()
         detailJob?.cancel()
-        val previous = state.selected?.takeIf { it.id == optimistic?.id }
-            ?: state.places.find { it.id == optimistic?.id }
-        state = (optimistic?.let(state::replace) ?: state).copy(busy = true, opening = false, error = null)
+        val previous = optimistic?.let { card ->
+            state.selected?.takeIf { it.id == card.id } ?: state.places.find { it.id == card.id }
+        }
+        state = (optimistic?.let(state::replace) ?: state).copy(busy = true, opening = false, loading = false, error = null)
         viewModelScope.launch {
-            when (val result = call()) {
+            when (val result = runBoardWrite(call)) {
                 is ApiResult.Error -> state = (previous?.let(state::replace) ?: state).copy(error = result.message)
                 is ApiResult.Success -> success(result.data)
             }
             finished()
             state = state.copy(busy = false)
-            if (state.moves.isEmpty()) refresh() else saveNextMove()
+            if (state.moves.isNotEmpty()) saveNextMove()
+            else if (reads.pending || !state.loaded) refresh()
         }
+    }
+}
+
+// Decode responses off Main. Both transport errors and exceptions must reach the rollback path.
+internal suspend fun <T> runBoardWrite(call: suspend () -> ApiResult<T>): ApiResult<T> =
+    withContext(Dispatchers.Default) {
+        try {
+            call()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            ApiResult.Error(0, e.message ?: "Couldn’t save changes.", cause = e)
+        }
+    }
+
+/** Main-thread only. Each ViewModel owns one complete board, independent of its local filters. */
+internal class BoardRefresh {
+    var job: Job? = null
+    var pending = false
+        private set
+    private var lastSuccess: Long? = null
+    private val freshnessNanos = 30_000_000_000L
+
+    fun request(busy: Boolean): Boolean {
+        if (job?.isActive == true) return false
+        if (lastSuccess?.let { System.nanoTime() - it < freshnessNanos } == true) return false
+        pending = busy
+        return !busy
+    }
+
+    fun loaded() {
+        lastSuccess = System.nanoTime()
+    }
+
+    fun invalidate() {
+        lastSuccess = null
+    }
+
+    fun pause() {
+        if (job?.isActive == true) pending = true
+        job?.cancel()
+        job = null
     }
 }

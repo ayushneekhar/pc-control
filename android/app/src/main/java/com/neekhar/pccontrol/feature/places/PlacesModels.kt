@@ -1,5 +1,6 @@
 package com.neekhar.pccontrol.feature.places
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import java.net.URLEncoder
@@ -19,6 +20,7 @@ enum class Verdict(val label: String) {
 }
 
 @Serializable
+@Immutable
 data class PlaceItem(
     val id: Long,
     val name: String,
@@ -33,6 +35,7 @@ data class PlaceItem(
 
 /** A comment on anything in the scrapbook. */
 @Serializable
+@Immutable
 data class Comment(
     val id: Long,
     val body: String,
@@ -42,9 +45,11 @@ data class Comment(
 )
 
 @Serializable
+@Immutable
 data class CommentRequest(val body: String)
 
 @Serializable
+@Immutable
 data class Place(
     override val id: Long,
     val name: String,
@@ -110,9 +115,11 @@ data class Place(
 }
 
 @Serializable
+@Immutable
 data class PlacesResponse(val places: List<Place>, val meta: PlacesMeta)
 
 @Serializable
+@Immutable
 data class PlacesMeta(
     val areas: List<String>,
     val cities: List<String>,
@@ -122,12 +129,15 @@ data class PlacesMeta(
 )
 
 @Serializable
+@Immutable
 data class PlaceCategory(val id: String, val label: String, val count: Int = 0)
 
 @Serializable
+@Immutable
 data class PlacePerson(val id: String, val name: String)
 
 @Serializable
+@Immutable
 data class PlaceCounts(
     val all: Int,
     @SerialName("want_to_go") val wantToGo: Int,
@@ -140,6 +150,7 @@ data class PlaceCounts(
 )
 
 @Serializable
+@Immutable
 data class PlaceResponse(
     val place: Place,
     val ok: Boolean = true,
@@ -150,10 +161,12 @@ data class PlaceResponse(
 )
 
 @Serializable
+@Immutable
 data class DeletePlaceResponse(val ok: Boolean, val deleted: Long)
 
 // Both fields are required, including for a reset. Ordinary edits never include them.
 @Serializable
+@Immutable
 data class PlacePatch(
     @SerialName("board_x") val boardX: Float?,
     @SerialName("board_y") val boardY: Float?,
@@ -167,6 +180,7 @@ data class PlacePatch(
 // Shared by create and partial updates. Null fields are omitted by PcApiClient.
 // Empty strings clear optional text fields without updating unrelated fields.
 @Serializable
+@Immutable
 data class PlaceRequest(
     val name: String? = null,
     val status: PlaceStatus? = null,
@@ -189,15 +203,19 @@ data class PlaceRequest(
 )
 
 @Serializable
+@Immutable
 data class PlaceItemRequest(val name: String? = null, val verdict: Verdict? = null, val note: String? = null)
 
 @Serializable
+@Immutable
 data class RateRequest(val rating: Int?, val who: String? = null)
 
 @Serializable
+@Immutable
 data class ResolveUrlRequest(val url: String)
 
 @Serializable
+@Immutable
 data class ResolveUrlResponse(
     val ok: Boolean,
     val source: String,
@@ -210,6 +228,7 @@ data class ResolveUrlResponse(
 )
 
 @Serializable
+@Immutable
 data class PlaceSuggestion(
     val name: String? = null,
     val area: String? = null,
@@ -224,6 +243,7 @@ data class PlaceSuggestion(
 )
 
 @Serializable
+@Immutable
 data class PlacePreview(
     val title: String? = null,
     val description: String? = null,
@@ -238,6 +258,7 @@ internal const val OTHER_CATEGORY = "other"
 
 internal fun encode(text: String) = URLEncoder.encode(text, "UTF-8")
 
+@Immutable
 data class PlacesFilters(
     val status: PlaceStatus? = PlaceStatus.Wanted,
     val addedBy: String? = null,
@@ -259,6 +280,7 @@ data class PlacesFilters(
 
 /** A photo of a place or an activity. [placeId] and the dish tag only exist for places. */
 @Serializable
+@Immutable
 data class PlacePhoto(
     val id: Long,
     @SerialName("place_id") val placeId: Long = 0,
@@ -278,9 +300,11 @@ data class PlacePhoto(
 )
 
 @Serializable
+@Immutable
 data class OrderAgainResponse(val count: Int, val items: List<OrderAgainItem>)
 
 @Serializable
+@Immutable
 data class OrderAgainItem(
     val key: String,
     @SerialName("item_id") val itemId: Long,
@@ -309,4 +333,87 @@ data class OrderAgainItem(
 ) {
     fun mapsLink(): String = mapsUrl ?: "https://www.google.com/maps/search/?api=1&query=" +
         encode(listOfNotNull(placeName, area, city).joinToString(", "))
+}
+
+// The server returns complete cards on list and write. Keep its pin and tie-break rules locally.
+internal fun ratingScore(ayush: Int?, amrita: Int?): Double = when {
+    ayush == null -> amrita?.toDouble() ?: -1.0
+    amrita == null -> ayush.toDouble()
+    else -> (ayush + amrita) / 2.0
+}
+
+internal fun placeOrder(sort: String): Comparator<Place> {
+    val pinned = compareByDescending<Place> { it.pinned }
+    return when (sort) {
+        "name" -> pinned.thenBy { it.name.lowercase() }
+        "rating" -> pinned.thenByDescending { ratingScore(it.ratingAyush, it.ratingAmrita) }.thenByDescending { it.updatedAt }
+        "visited" -> pinned.thenByDescending { it.visitedAt.orEmpty() }.thenByDescending { it.updatedAt }
+        else -> pinned.thenByDescending { it.createdAt }
+    }.thenByDescending { it.id }
+}
+
+internal fun <T : BoardCard> List<T>.replacingCard(card: T, order: Comparator<T>): List<T> {
+    val index = indexOfFirst { it.id == card.id }
+    if (index >= 0 && get(index) == card) return this
+    val rows = toMutableList()
+    if (index >= 0 && order.compare(rows[index], card) == 0) {
+        rows[index] = card
+    } else {
+        if (index >= 0) rows.removeAt(index)
+        rows.add(rows.binarySearch(card, order).inv(), card)
+    }
+    return rows
+}
+
+// Only one write is in flight on each board. Server-assigned comment IDs are positive.
+internal fun pendingComment(body: String, amrita: Boolean) = Comment(
+    id = -1L, body = body.trim(), addedBy = if (amrita) "amrita" else "ayush",
+    addedByName = if (amrita) "Amrita" else "Ayush", createdAt = System.currentTimeMillis() / 1000,
+)
+
+/** Same projection as order-again, so a verdict or photo change is visible without another GET. */
+internal fun List<Place>.lovedDishes(): List<OrderAgainItem> = filter { place ->
+    place.items.any { it.verdict == Verdict.Loved }
+}.sortedWith(
+    compareByDescending<Place> { it.visitedAt.orEmpty() }.thenByDescending { it.id },
+).flatMap { place ->
+    val tagged = place.photos.filter { it.itemId != null }.groupBy { it.itemId }
+    val cover = place.photos.firstOrNull { it.isCover }
+    val fallback = place.thumbnail ?: place.thumbnailUrl
+    place.items.mapNotNull { item ->
+        if (item.verdict != Verdict.Loved) return@mapNotNull null
+        val choices = tagged[item.id].orEmpty()
+        val dish = choices.firstOrNull { it.isCover } ?: choices.firstOrNull()
+        val photo = dish ?: cover
+        OrderAgainItem(
+            key = "${place.id}:${item.id}", itemId = item.id, name = item.name, note = item.note,
+            lovedBy = item.addedBy, lovedByName = item.addedByName, item = item,
+            placeId = place.id, placeName = place.name, area = place.area, city = place.city,
+            category = place.category, categoryLabel = place.categoryLabel, status = place.status,
+            visitedAt = place.visitedAt, mapsUrl = place.mapsUrl, instagramUrl = place.instagramUrl,
+            ratingAyush = place.ratingAyush, ratingAmrita = place.ratingAmrita, ratingAvg = place.ratingAvg,
+            photoId = photo?.id, photoUrl = photo?.url ?: fallback, photoThumbUrl = photo?.thumbUrl ?: fallback,
+            photoSource = when {
+                dish != null -> "dish"
+                cover != null -> "cover"
+                fallback != null -> "thumbnail"
+                else -> null
+            },
+        )
+    }
+}
+
+internal fun PlacesMeta.forPlaces(rows: List<Place>): PlacesMeta {
+    val areasByName = rows.mapNotNull { it.area }.groupBy { it.lowercase() }
+    val areas = areasByName.entries.sortedWith(compareByDescending<Map.Entry<String, List<String>>> { it.value.size }
+        .thenBy { it.key }).map { it.value.first() }
+    val byCategory = rows.groupingBy { it.category }.eachCount()
+    val visited = rows.count { it.status == PlaceStatus.Visited }
+    val ayush = rows.count { it.addedBy == "ayush" }
+    return copy(
+        areas = areas, cities = rows.map { it.city }.distinct().sorted(),
+        categories = categories.map { it.copy(count = byCategory[it.id] ?: 0) },
+        counts = PlaceCounts(rows.size, rows.size - visited, visited, ayush, rows.size - ayush,
+            rows.size, rows.count { it.pinned }, rows.sumOf { it.photos.size }),
+    )
 }

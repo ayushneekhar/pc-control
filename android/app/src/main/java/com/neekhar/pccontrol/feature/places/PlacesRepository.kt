@@ -3,6 +3,8 @@ package com.neekhar.pccontrol.feature.places
 import android.content.Context
 import android.net.Uri
 import com.neekhar.pccontrol.core.network.PcApiClient
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -22,10 +24,13 @@ internal val clearVerdictBody = buildJsonObject { put("verdict", JsonNull) }
 internal fun PlacePatch.body() = Json.encodeToJsonElement(this).jsonObject
 
 class PlacesRepository(private val api: PcApiClient) {
-    suspend fun list(filters: PlacesFilters) =
+    suspend fun list(filters: PlacesFilters) = withContext(Dispatchers.Default) {
         api.getJson<PlacesResponse>(filters.path(), retryOnTransportError = true)
+    }
 
-    suspend fun get(id: Long) = api.getJson<PlaceResponse>("$PLACES_PATH/$id")
+    suspend fun get(id: Long) = withContext(Dispatchers.Default) {
+        api.getJson<PlaceResponse>("$PLACES_PATH/$id")
+    }
 
     suspend fun create(body: PlaceRequest) =
         api.postJson<PlaceRequest, PlaceResponse>(PLACES_PATH, body, timeoutMs = 25_000L)
@@ -62,8 +67,9 @@ class PlacesRepository(private val api: PcApiClient) {
     suspend fun resolve(text: String) =
         api.postJson<ResolveUrlRequest, ResolveUrlResponse>("$PLACES_PATH/resolve-url", ResolveUrlRequest(text))
 
-    suspend fun orderAgain() =
+    suspend fun orderAgain() = withContext(Dispatchers.Default) {
         api.getJson<OrderAgainResponse>("$PLACES_PATH/order-again", retryOnTransportError = true)
+    }
 
     suspend fun upload(context: Context, id: Long, uris: List<Uri>, progress: (String) -> Unit) =
         withPhotoBatch(context, uris, progress) { body ->

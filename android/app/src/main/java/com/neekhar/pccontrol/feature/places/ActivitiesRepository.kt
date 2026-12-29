@@ -3,6 +3,8 @@ package com.neekhar.pccontrol.feature.places
 import android.content.Context
 import android.net.Uri
 import com.neekhar.pccontrol.core.network.PcApiClient
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -12,10 +14,13 @@ import kotlinx.serialization.json.put
 internal fun doAgainBody(answer: Boolean?) = buildJsonObject { put("do_again", JsonPrimitive(answer)) }
 
 class ActivitiesRepository(private val api: PcApiClient) {
-    suspend fun list(sort: String) =
+    suspend fun list(sort: String) = withContext(Dispatchers.Default) {
         api.getJson<ActivitiesResponse>("$ACTIVITIES_PATH?sort=${encode(sort)}", retryOnTransportError = true)
+    }
 
-    suspend fun get(id: Long) = api.getJson<ActivityResponse>("$ACTIVITIES_PATH/$id")
+    suspend fun get(id: Long) = withContext(Dispatchers.Default) {
+        api.getJson<ActivityResponse>("$ACTIVITIES_PATH/$id")
+    }
 
     suspend fun create(body: ActivityRequest) = api.postJson<ActivityRequest, ActivityResponse>(ACTIVITIES_PATH, body)
 

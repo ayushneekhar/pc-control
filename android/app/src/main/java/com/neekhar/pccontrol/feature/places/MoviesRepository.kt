@@ -1,13 +1,18 @@
 package com.neekhar.pccontrol.feature.places
 
 import com.neekhar.pccontrol.core.network.PcApiClient
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 
 class MoviesRepository(private val api: PcApiClient) {
-    suspend fun list(sort: String) =
+    suspend fun list(sort: String) = withContext(Dispatchers.Default) {
         api.getJson<MoviesResponse>("$MOVIES_PATH?sort=${encode(sort)}", retryOnTransportError = true)
+    }
 
-    suspend fun get(id: Long) = api.getJson<MovieResponse>("$MOVIES_PATH/$id")
+    suspend fun get(id: Long) = withContext(Dispatchers.Default) {
+        api.getJson<MovieResponse>("$MOVIES_PATH/$id")
+    }
 
     suspend fun create(body: MovieRequest) = api.postJson<MovieRequest, MovieResponse>(MOVIES_PATH, body)
 
@@ -31,8 +36,9 @@ class MoviesRepository(private val api: PcApiClient) {
     suspend fun deleteComment(id: Long, commentId: Long) =
         api.deleteJson<MovieResponse>("$MOVIES_PATH/$id/comments/$commentId")
 
-    suspend fun search(query: String) =
+    suspend fun search(query: String) = withContext(Dispatchers.Default) {
         api.getJson<MovieSearchResponse>("$MOVIES_PATH/search?q=${encode(query.trim())}")
+    }
 
     suspend fun resolve(body: ResolveMovieRequest) =
         api.postJson<ResolveMovieRequest, ResolveMovieResponse>("$MOVIES_PATH/resolve", body, timeoutMs = 25_000L)

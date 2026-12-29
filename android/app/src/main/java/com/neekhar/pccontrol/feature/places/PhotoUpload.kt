@@ -2,13 +2,17 @@ package com.neekhar.pccontrol.feature.places
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.ColorSpace
 import android.graphics.ImageDecoder
 import android.media.ExifInterface
 import android.net.Uri
 import com.neekhar.pccontrol.core.network.ApiResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
@@ -19,6 +23,9 @@ import kotlin.math.roundToInt
 internal const val MAX_PHOTOS = 10
 private const val MAX_BATCH_BYTES = 40_000_000L
 private const val MAX_EDGE = 1920
+
+// The Places and Activities pickers can both be active. Only hold one decoded photo across them.
+private val photoDecoder = Mutex()
 
 internal fun photoDimensions(width: Int, height: Int): Pair<Int, Int> {
     val scale = minOf(1.0, MAX_EDGE.toDouble() / maxOf(width, height))
@@ -42,7 +49,8 @@ internal suspend fun <T> withPhotoBatch(
             progress("Preparing photo ${index + 1} of ${uris.size}…")
             val file = File.createTempFile("places-", ".jpg", context.cacheDir)
             files.add(file)
-            compressPhoto(context, uri, file)
+            photoDecoder.withLock { compressPhoto(context, uri, file) }
+            ensureActive()
             form.addFormDataPart("file", "photo-${index + 1}.jpg", file.asRequestBody("image/jpeg".toMediaType()))
         }
         val body = form.build()
@@ -59,22 +67,34 @@ internal suspend fun <T> withPhotoBatch(
     }
 }
 
-private fun compressPhoto(context: Context, uri: Uri, file: File) {
+private suspend fun compressPhoto(context: Context, uri: Uri, file: File) {
     val resolver = context.contentResolver
     val source = ImageDecoder.createSource(resolver, uri)
     val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-        val (width, height) = photoDimensions(info.size.width, info.size.height)
-        decoder.setTargetSize(width, height)
+        val sourceWidth = info.size.width
+        val sourceHeight = info.size.height
+        val (width, height) = photoDimensions(sourceWidth, sourceHeight)
+        // ImageDecoder applies EXIF orientation and samples during decode. Its sample-size
+        // and target-size setters override each other, so use one, never a second bitmap.
+        val sample = maxOf(sourceWidth, sourceHeight) / MAX_EDGE
+        if (sample > 1 && width * sample == sourceWidth && height * sample == sourceHeight) {
+            decoder.setTargetSampleSize(sample)
+        } else {
+            decoder.setTargetSize(width, height)
+        }
         decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+        decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
     }
     try {
-        for (quality in listOf(88, 76, 60)) {
+        for (quality in intArrayOf(88, 76, 60)) {
+            currentCoroutineContext().ensureActive()
             file.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.JPEG, quality, it)) }
             if (file.length() < MAX_BATCH_BYTES / MAX_PHOTOS - 4096) break
         }
     } finally {
         bitmap.recycle()
     }
+    currentCoroutineContext().ensureActive()
     // Retain only the original capture time for the server's taken_at field, never GPS.
     runCatching {
         val original = resolver.openInputStream(uri)?.use { ExifInterface(it) } ?: return

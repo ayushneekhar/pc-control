@@ -23,10 +23,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import coil3.compose.AsyncImage
+import coil3.network.NetworkHeaders
+import coil3.network.httpHeaders
+import coil3.request.ImageRequest
+import coil3.size.Scale
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 
@@ -36,6 +44,46 @@ internal class PhotoActions(
     val patch: (PlacePhoto, JsonObject) -> Unit,
     val delete: (PlacePhoto) -> Unit,
 )
+
+private enum class PhotoSize { Thumb, Preview, Full }
+
+@Composable
+private fun FilmPhoto(
+    images: ImageSource,
+    path: String,
+    size: PhotoSize,
+    modifier: Modifier,
+    description: String?,
+) {
+    val context = LocalContext.current
+    val (url, headers) = images.image(path) ?: return
+    val config = LocalConfiguration.current
+    val thumb = size == PhotoSize.Thumb
+    val width = with(LocalDensity.current) { (if (thumb) 54 else config.screenWidthDp).dp.roundToPx() }.coerceAtLeast(1)
+    val height = with(LocalDensity.current) {
+        when (size) {
+            PhotoSize.Thumb -> 54.dp
+            PhotoSize.Preview -> 244.dp
+            PhotoSize.Full -> config.screenHeightDp.dp
+        }.roundToPx()
+    }.coerceAtLeast(1)
+    // The resolved URL includes the origin and ?thumb=1. Preview and lightbox share the encoded
+    // file on disk but need separate decoded bitmaps. Never put auth headers into cache keys.
+    val request = remember(context, url, headers, width, height, thumb) {
+        ImageRequest.Builder(context)
+            .data(url)
+            .size(width, height)
+            .scale(if (thumb) Scale.FILL else Scale.FIT)
+            .memoryCacheKey("$url#${width}x$height:$thumb")
+            .diskCacheKey(url)
+            .httpHeaders(NetworkHeaders.Builder().apply {
+                headers.forEach { (name, value) -> set(name, value) }
+            }.build())
+            .build()
+    }
+    AsyncImage(model = request, contentDescription = description, modifier = modifier,
+        contentScale = if (thumb) ContentScale.Crop else ContentScale.Fit)
+}
 
 /** An entry's photos, or a quiet row to add the first. [dishes] is null where photos can't be tagged with one. */
 @Composable
@@ -65,12 +113,12 @@ internal fun Filmstrip(
     Column(Modifier.background(CardPaper).padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         HorizontalPager(pager, key = { photos[it].id }, modifier = Modifier.fillMaxWidth().height(244.dp)) { page ->
             val frame = photos[page]
-            Picture(images, frame.url, Modifier.fillMaxSize().background(Espresso).clickable { open(frame.id) },
-                frame.caption ?: "Open photo ${page + 1}", ContentScale.Fit)
+            FilmPhoto(images, frame.url, PhotoSize.Preview, Modifier.fillMaxSize().background(Espresso).clickable { open(frame.id) },
+                frame.caption ?: "Open photo ${page + 1}")
         }
         LazyRow(state = strip, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             itemsIndexed(photos, key = { _, frame -> frame.id }) { position, frame ->
-                Picture(images, frame.thumbUrl, Modifier.size(54.dp)
+                FilmPhoto(images, frame.thumbUrl, PhotoSize.Thumb, Modifier.size(54.dp)
                     .border(2.dp, if (position == index) Tomato else Color.Transparent)
                     .padding(3.dp).clickable { scope.launch { pager.scrollToPage(position) } },
                     "Show photo ${position + 1}")
@@ -127,7 +175,7 @@ internal fun Lightbox(photos: List<PlacePhoto>, index: Int, images: ImageSource,
         Box(Modifier.fillMaxSize().background(Color.Black)) {
             HorizontalPager(pager, modifier = Modifier.fillMaxSize()) { page ->
                 val frame = photos[page]
-                Picture(images, frame.url, Modifier.fillMaxSize(), frame.caption ?: frame.itemName, ContentScale.Fit)
+                FilmPhoto(images, frame.url, PhotoSize.Full, Modifier.fillMaxSize(), frame.caption ?: frame.itemName)
             }
             Column(Modifier.fillMaxSize().safeDrawingPadding().padding(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {

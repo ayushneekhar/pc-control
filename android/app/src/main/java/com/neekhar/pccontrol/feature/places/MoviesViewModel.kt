@@ -1,5 +1,6 @@
 package com.neekhar.pccontrol.feature.places
 
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.neekhar.pccontrol.core.network.ApiResult
@@ -9,7 +10,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.time.LocalDate
 
+@Immutable
 data class MoviesState(
     val filters: MoviesFilters = MoviesFilters(),
     val movies: List<Movie> = emptyList(),
@@ -31,10 +34,16 @@ data class MoviesState(
         moves[movie.id]?.let { movie.copy(boardX = it.boardX, boardY = it.boardY) } ?: movie
     }
 
-    fun replace(movie: Movie): MoviesState = copy(
-        movies = movies.map { if (it.id == movie.id) movie else it },
-        selected = if (selected?.id == movie.id) movie else selected,
-    )
+    fun replace(movie: Movie): MoviesState {
+        val previous = movies.find { it.id == movie.id }
+        val rows = movies.replacingCard(movie, movieOrder(filters.sort))
+        val facetsChanged = previous == null || previous.genres != movie.genres || previous.where != movie.where
+        return copy(
+            movies = rows, meta = if (facetsChanged) meta.forMovies(rows) else meta,
+            selected = if (selected?.id == movie.id) movie else selected,
+            tonight = if (tonight?.id == movie.id) movie else tonight,
+        )
+    }
 }
 
 /** The Movies half of the scrapbook. Reads and writes follow the same rules as [PlacesViewModel]. */
@@ -48,7 +57,7 @@ class MoviesViewModel(
         get() = mutable.value
         set(value) { mutable.value = value }
 
-    private var listJob: Job? = null
+    private val reads = BoardRefresh()
     private var detailJob: Job? = null
     private var lookupJob: Job? = null
 
@@ -62,27 +71,39 @@ class MoviesViewModel(
 
     fun filter(filters: MoviesFilters) {
         val resort = filters.sort != state.filters.sort
-        state = state.copy(filters = filters, error = null)
-        if (resort) refresh()
+        val tabChanged = filters.status != state.filters.status
+        state = state.copy(
+            filters = filters, error = null,
+            movies = if (resort) state.movies.sortedWith(movieOrder(filters.sort)) else state.movies,
+        )
+        if (resort || tabChanged) refresh()
     }
 
     fun retry() {
         state = state.copy(error = null)
+        reads.invalidate()
         refresh()
     }
 
     fun refresh() {
-        listJob?.cancel()
-        if (state.busy) return // Every write schedules a fresh query.
+        if (!reads.request(state.busy)) return
+        val sort = state.filters.sort
         state = state.copy(loading = true, loadError = null)
-        listJob = viewModelScope.launch {
-            val result = repository.list(state.filters.sort)
+        reads.job = viewModelScope.launch {
+            val result = repository.list(sort)
             if (!isActive) return@launch
             state = when (result) {
-                is ApiResult.Success -> state.copy(
-                    movies = result.data.movies, meta = result.data.meta, loading = false, loaded = true,
-                    selected = result.data.movies.find { it.id == state.selected?.id } ?: state.selected,
-                )
+                is ApiResult.Success -> {
+                    reads.loaded()
+                    val rows = if (sort == state.filters.sort) result.data.movies
+                        else result.data.movies.sortedWith(movieOrder(state.filters.sort))
+                    state.copy(
+                        movies = rows, loading = false, loaded = true,
+                        meta = result.data.meta,
+                        tonight = state.tonight?.let { pick -> rows.find { it.id == pick.id } },
+                        selected = state.selected?.let { selected -> rows.find { it.id == selected.id } },
+                    )
+                }
                 is ApiResult.Error -> state.copy(loading = false, loadError = result.message)
             }
         }
@@ -104,8 +125,20 @@ class MoviesViewModel(
         if (state.busy) return
         lookupJob?.cancel()
         detailJob?.cancel()
-        state = state.copy(selected = movie, tonight = null, editor = null, opening = movie == null, error = null)
+        val cached = state.movies.find { it.id == id } ?: movie
+        state = state.copy(selected = cached, tonight = null, editor = null, opening = cached == null, error = null)
+        if (cached != null) {
+            refresh()
+            return
+        }
         detailJob = viewModelScope.launch {
+            // A cold deep link often arrives alongside the initial board load.
+            reads.job?.join()
+            val fromList = state.movies.find { it.id == id }
+            if (fromList != null) {
+                state = state.copy(selected = fromList, opening = false)
+                return@launch
+            }
             val result = repository.get(id)
             if (!isActive) return@launch
             state = when (result) {
@@ -119,7 +152,7 @@ class MoviesViewModel(
         lookupJob?.cancel()
         detailJob?.cancel()
         state = if (state.editor != null) state.copy(editor = null, error = null)
-        else state.copy(selected = null, error = null)
+        else state.copy(selected = null, opening = false, error = null)
     }
 
     // ------------------------------------------------------------ editor
@@ -202,7 +235,8 @@ class MoviesViewModel(
                     if (result.duplicate) {
                         state = state.copy(selected = movie, error = "Already in your scrapbook, so here it is.")
                     } else if (id == null) {
-                        state = state.copy(filters = MoviesFilters(status = movie.status), movies = state.movies + movie,
+                        val filters = MoviesFilters(status = movie.status)
+                        state = state.copy(filters = filters, movies = state.movies.sortedWith(movieOrder(filters.sort)),
                             added = movie.id)
                     }
                 }
@@ -231,7 +265,13 @@ class MoviesViewModel(
         write(optimistic = movie.withRating(amrita, next), call = { repository.patch(movie.id, MovieRequest(rating = next ?: 0)) })
     }
 
-    fun patch(movie: Movie, request: MovieRequest) = write(call = { repository.patch(movie.id, request) })
+    fun patch(movie: Movie, request: MovieRequest) = write(
+        optimistic = request.status?.let { status ->
+            if (status == MovieStatus.Wanted) movie.copy(status = status, watchedAt = null, where = null, whereLabel = null)
+            else movie.copy(status = status, watchedAt = request.watchedAt ?: movie.watchedAt ?: LocalDate.now().toString())
+        },
+        call = { repository.patch(movie.id, request) },
+    )
 
     fun toggle(movie: Movie) =
         patch(movie, MovieRequest(status = if (movie.status == MovieStatus.Watched) MovieStatus.Wanted else MovieStatus.Watched))
@@ -254,16 +294,23 @@ class MoviesViewModel(
 
     fun comment(movie: Movie, body: String, done: () -> Unit) {
         if (body.isBlank()) return
-        write(call = { repository.addComment(movie.id, body.trim()) }, success = { done() })
+        write(optimistic = movie.copy(comments = movie.comments + pendingComment(body, amrita)),
+            call = { repository.addComment(movie.id, body.trim()) }, success = { done() })
     }
 
-    fun deleteComment(movie: Movie, comment: Comment) = write(call = { repository.deleteComment(movie.id, comment.id) })
+    fun deleteComment(movie: Movie, comment: Comment) = write(
+        optimistic = movie.copy(comments = movie.comments.filterNot { it.id == comment.id }),
+        call = { repository.deleteComment(movie.id, comment.id) },
+    )
 
     fun delete(movie: Movie) {
         mutate(call = { repository.delete(movie.id) }) { result ->
+            val remaining = state.movies.filterNot { it.id == result.deleted }
             state = state.copy(
                 selected = state.selected?.takeUnless { it.id == result.deleted },
-                movies = state.movies.filterNot { it.id == result.deleted },
+                movies = remaining, moves = state.moves - result.deleted,
+                meta = state.meta.forMovies(remaining),
+                tonight = state.tonight?.takeUnless { it.id == result.deleted },
             )
         }
     }
@@ -285,19 +332,21 @@ class MoviesViewModel(
         success: (T) -> Unit,
     ) {
         if (state.busy) return
-        listJob?.cancel()
+        reads.pause()
         detailJob?.cancel()
-        val previous = state.selected?.takeIf { it.id == optimistic?.id }
-            ?: state.movies.find { it.id == optimistic?.id }
-        state = (optimistic?.let(state::replace) ?: state).copy(busy = true, opening = false, error = null)
+        val previous = optimistic?.let { card ->
+            state.selected?.takeIf { it.id == card.id } ?: state.movies.find { it.id == card.id }
+        }
+        state = (optimistic?.let(state::replace) ?: state).copy(busy = true, opening = false, loading = false, error = null)
         viewModelScope.launch {
-            when (val result = call()) {
+            when (val result = runBoardWrite(call)) {
                 is ApiResult.Error -> state = (previous?.let(state::replace) ?: state).copy(error = result.message)
                 is ApiResult.Success -> success(result.data)
             }
             finished()
             state = state.copy(busy = false)
-            if (state.moves.isEmpty()) refresh() else saveNextMove()
+            if (state.moves.isNotEmpty()) saveNextMove()
+            else if (reads.pending || !state.loaded) refresh()
         }
     }
 }

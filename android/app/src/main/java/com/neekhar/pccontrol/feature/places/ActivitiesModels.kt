@@ -1,5 +1,6 @@
 package com.neekhar.pccontrol.feature.places
 
+import androidx.compose.runtime.Immutable
 import com.neekhar.pccontrol.core.platform.ShareIntentParser
 import com.neekhar.pccontrol.core.platform.SharedTarget
 import kotlinx.serialization.SerialName
@@ -63,6 +64,7 @@ enum class Budget(override val wire: String, override val label: String) : Facet
 internal fun List<Facet>.choices() = map { it.wire to it.label }
 
 @Serializable
+@Immutable
 data class Adventure(
     override val id: Long,
     val title: String,
@@ -124,17 +126,21 @@ data class Adventure(
 }
 
 @Serializable
+@Immutable
 data class ActivitiesResponse(val activities: List<Adventure>)
 
 @Serializable
+@Immutable
 data class ActivityResponse(val activity: Adventure)
 
 @Serializable
+@Immutable
 data class DeleteActivityResponse(val deleted: Long)
 
 // Create, partial update and resolver suggestion share one shape. Null fields are omitted by PcApiClient; an empty
 // string clears a text, the duration or the budget.
 @Serializable
+@Immutable
 data class ActivityRequest(
     val title: String? = null,
     val status: AdventureStatus? = null,
@@ -154,11 +160,13 @@ data class ActivityRequest(
 )
 
 @Serializable
+@Immutable
 data class ResolveActivityResponse(
     val suggestion: ActivityRequest,
     val warnings: List<String> = emptyList(),
 )
 
+@Immutable
 data class ActivitiesFilters(
     val status: AdventureStatus? = AdventureStatus.Idea, // null shows both
     val addedBy: String? = null,
@@ -218,6 +226,7 @@ private val blankIdea = ActivityRequest(
     status = AdventureStatus.Idea, kind = AdventureKind.Out.wire, effort = Effort.Easy.wire, setting = Setting.Either.wire,
 )
 
+@Immutable
 data class ActivityEditor(
     val original: Adventure? = null,
     val input: String = "",
@@ -277,4 +286,14 @@ data class ActivityEditor(
             area = idea.area, mapsUrl = idea.mapsUrl, linkUrl = idea.linkUrl, notes = idea.notes, doneAt = idea.doneAt,
         ))
     }
+}
+
+internal fun adventureOrder(sort: String): Comparator<Adventure> {
+    val pinned = compareByDescending<Adventure> { it.pinned }
+    return when (sort) {
+        "title" -> pinned.thenBy { it.title.lowercase() }
+        "rating" -> pinned.thenByDescending { ratingScore(it.ratingAyush, it.ratingAmrita) }
+        "done" -> pinned.thenByDescending { it.doneAt.orEmpty() }
+        else -> pinned
+    }.thenByDescending { it.createdAt }.thenByDescending { it.id }
 }

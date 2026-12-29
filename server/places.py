@@ -43,6 +43,7 @@ import ssl
 import threading
 import time
 import urllib.parse
+from collections import Counter
 from contextlib import contextmanager
 from typing import Any, Callable, Iterator
 
@@ -139,6 +140,7 @@ CREATE TABLE IF NOT EXISTS places (
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_places_status ON places(status, updated_at);
+CREATE INDEX IF NOT EXISTS idx_places_latest ON places(status, COALESCE(visited_at, '') DESC, updated_at DESC, id DESC);
 CREATE TABLE IF NOT EXISTS place_items (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   place_id INTEGER NOT NULL REFERENCES places(id) ON DELETE CASCADE,
@@ -151,6 +153,7 @@ CREATE TABLE IF NOT EXISTS place_items (
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_place_items_place ON place_items(place_id, position, id);
+CREATE INDEX IF NOT EXISTS idx_place_items_loved ON place_items(place_id, position, id) WHERE verdict='loved';
 CREATE TABLE IF NOT EXISTS place_photos (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   place_id INTEGER NOT NULL REFERENCES places(id) ON DELETE CASCADE,
@@ -168,6 +171,9 @@ CREATE TABLE IF NOT EXISTS place_photos (
 );
 CREATE INDEX IF NOT EXISTS idx_place_photos_place ON place_photos(place_id, position, id);
 CREATE INDEX IF NOT EXISTS idx_place_photos_item ON place_photos(item_id);
+CREATE INDEX IF NOT EXISTS idx_place_photos_cover ON place_photos(place_id, is_cover DESC, position, id);
+CREATE INDEX IF NOT EXISTS idx_place_photos_dish ON place_photos(item_id, is_cover DESC, position, id)
+  WHERE item_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS place_comments (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   place_id INTEGER NOT NULL REFERENCES places(id) ON DELETE CASCADE,
@@ -207,6 +213,7 @@ class LogbookStore:
     MIGRATIONS: tuple[tuple[str, str, str], ...] = ()
     TABLE = ""    # the main table; its child tables are `<ENTRY>_comments` etc. with an `<ENTRY>_id` column
     ENTRY = ""
+    CHILDREN: tuple[tuple[str, str], ...] = ()  # suffix, order within an entry
 
     def __init__(self, path: str, clock: Callable[[], float] = time.time) -> None:
         self.path = path
@@ -251,17 +258,34 @@ class LogbookStore:
         with self._lock:
             self._conn.close()
 
-    def _children(self, conn: sqlite3.Connection, table: str, ids: list[int],
-                  order: str = "id") -> dict[int, list[dict[str, Any]]]:
-        """Rows of a child table grouped by parent id, in `order`."""
-        out: dict[int, list[dict[str, Any]]] = {i: [] for i in ids}
-        if not ids:
-            return out
+    def parent(self, entry_id: int) -> dict[str, Any] | None:
+        """Validation and thumbnail reads only need the parent, never its nested collections."""
+        with self._lock:
+            row = self._conn.execute(f"SELECT * FROM {self.TABLE} WHERE id=?", (entry_id,)).fetchone()
+        return dict(row) if row else None
+
+    def _entries(self, entry_id: int | None = None) -> list[dict[str, Any]]:
+        """Stream each table once. A full board needs neither an IN list nor a join product."""
         key = f"{self.ENTRY}_id"
-        marks = ",".join("?" * len(ids))
-        for r in conn.execute(f"SELECT * FROM {table} WHERE {key} IN ({marks}) ORDER BY {key}, {order}", ids).fetchall():
-            out[int(r[key])].append(dict(r))
-        return out
+        args = () if entry_id is None else (entry_id,)
+        with self._lock:
+            where = " WHERE id=?" if args else ""
+            rows = {r["id"]: dict(r) for r in self._conn.execute(f"SELECT * FROM {self.TABLE}{where}", args)}
+            if not rows:
+                return []
+            where = f" WHERE {key}=?" if args else ""
+            for suffix, order in self.CHILDREN:
+                for row in rows.values():
+                    row[suffix] = []
+                sql = f"SELECT * FROM {self.ENTRY}_{suffix}{where} ORDER BY {key}, {order}"
+                for child in self._conn.execute(sql, args):
+                    parent = rows.get(child[key])
+                    if parent is not None:
+                        parent[suffix].append(dict(child))
+        return list(rows.values())
+
+    def list_all(self) -> list[dict[str, Any]]:
+        return self._entries()
 
     def _exists(self, conn: sqlite3.Connection, entry_id: int) -> bool:
         return conn.execute(f"SELECT 1 FROM {self.TABLE} WHERE id=?", (entry_id,)).fetchone() is not None
@@ -323,6 +347,19 @@ class PhotoStore(LogbookStore):
     @property
     def _key(self) -> str:
         return f"{self.ENTRY}_id"
+
+    def photo_rows(self, entry_id: int) -> list[dict[str, Any]] | None:
+        with self._lock:
+            if not self._exists(self._conn, entry_id):
+                return None
+            # Resolve dish names in the same query, without reading comments or unrelated dishes.
+            columns, join = "ph.*", ""
+            if "item_id" in self.PHOTO_EXTRA:
+                columns += ", i.name AS item_name"
+                join = "LEFT JOIN place_items i ON i.id=ph.item_id AND i.place_id=ph.place_id"
+            return [dict(r) for r in self._conn.execute(
+                f"SELECT {columns} FROM {self._photos} ph {join} WHERE ph.{self._key}=? ORDER BY ph.position, ph.id",
+                (entry_id,))]
 
     def get_photo(self, entry_id: int, photo_id: int) -> dict[str, Any] | None:
         with self._lock:
@@ -407,6 +444,7 @@ class PlacesStore(PhotoStore):
     MIGRATIONS = MIGRATIONS
     TABLE = "places"
     ENTRY = "place"
+    CHILDREN = (("items", "position, id"), ("photos", "position, id"), ("comments", "id"))
     PHOTO_EXTRA = ("item_id",)
 
     def __init__(
@@ -424,35 +462,8 @@ class PlacesStore(PhotoStore):
 
     # ------------------------------------------------------------ places
 
-    def _items_for(self, conn: sqlite3.Connection, ids: list[int]) -> dict[int, list[dict[str, Any]]]:
-        return self._children(conn, "place_items", ids, "position, id")
-
-    def _photos_for(self, conn: sqlite3.Connection, ids: list[int]) -> dict[int, list[dict[str, Any]]]:
-        return self._children(conn, "place_photos", ids, "position, id")
-
-    def list_all(self) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = [dict(r) for r in self._conn.execute("SELECT * FROM places").fetchall()]
-            ids = [int(r["id"]) for r in rows]
-            items = self._items_for(self._conn, ids)
-            photos = self._photos_for(self._conn, ids)
-            comments = self._children(self._conn, "place_comments", ids)
-        for r in rows:
-            r["comments"] = comments.get(int(r["id"]), [])
-            r["items"] = items.get(int(r["id"]), [])
-            r["photos"] = photos.get(int(r["id"]), [])
-        return rows
-
     def get(self, place_id: int) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._conn.execute("SELECT * FROM places WHERE id=?", (place_id,)).fetchone()
-            if row is None:
-                return None
-            out = dict(row)
-            out["items"] = self._items_for(self._conn, [place_id]).get(place_id, [])
-            out["photos"] = self._photos_for(self._conn, [place_id]).get(place_id, [])
-            out["comments"] = self._children(self._conn, "place_comments", [place_id])[place_id]
-        return out
+        return next(iter(self._entries(place_id)), None)
 
     def create(self, fields: dict[str, Any], items: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         now = self._now()
@@ -491,7 +502,8 @@ class PlacesStore(PhotoStore):
             if row is None:
                 return None
             out = dict(row)
-            out["photos"] = self._photos_for(c, [place_id]).get(place_id, [])
+            out["photos"] = [dict(r) for r in c.execute(
+                "SELECT * FROM place_photos WHERE place_id=? ORDER BY position, id", (place_id,))]
             c.execute("DELETE FROM places WHERE id=?", (place_id,))
         return out
 
@@ -898,6 +910,19 @@ def present_loved(row: dict[str, Any]) -> dict[str, Any]:
         "photo_thumb_url": photo_thumb,
         "photo_source": source,
     }
+
+
+def _matching(rows: list[dict[str, Any]], want: dict[str, str], skip: str = "") -> list[dict[str, Any]]:
+    """A facet counts matches ignoring its own filter. Reuse the result for inactive filters."""
+    active = [(k, v) for k, v in want.items() if v and k != skip]
+    if not active:
+        return rows.copy()  # sorted in place by the caller
+    return [p for p in rows if all(p[k] == v for k, v in active)]
+
+
+def _facet(rows: list[dict[str, Any]], key: str, options: tuple[tuple[str, str], ...]) -> list[dict[str, Any]]:
+    counts = Counter(row[key] for row in rows)
+    return [{"id": k, "label": label, "count": counts[k]} for k, label in options]
 
 
 def _sort_score(p: dict[str, Any]) -> float:
@@ -1737,15 +1762,19 @@ class PhotoLogbook(SharedLogbook):
             raise
 
     def list_photos(self, entry_id: int):
-        row = self.store.get(entry_id)
-        if row is None:
+        rows = self.store.photo_rows(entry_id)
+        if rows is None:
             raise PlacesError(404, f"{self.NOUN} not found")
-        return 200, {"photos": self._present(row)["photos"]}
+        photos = [present_photo(row, self.store.TABLE, self.store._key) for row in rows]
+        if "item_id" in self.store.PHOTO_EXTRA:
+            for photo, row in zip(photos, rows):
+                photo.update(item_id=row["item_id"], item_name=row["item_name"])
+        return 200, {"photos": photos}
 
     def upload_photos(self, entry_id: int, parts: list[UploadPart]):
         """POST /api/<board>/<id>/photos (multipart): 1..10 `file` parts plus an optional `caption`."""
         actor, _ = self._actor()
-        if self.store.get(entry_id) is None:
+        if self.store.parent(entry_id) is None:
             raise PlacesError(404, f"{self.NOUN} not found")
         files = [pt for pt in parts if pt.filename is not None or pt.name in ("file", "files", "file[]", "photo", "photos")]
         files = [pt for pt in files if pt.data or pt.filename]
@@ -1986,14 +2015,8 @@ class PlacesService(PhotoLogbook):
 
         everything = [present_place(r) for r in self.store.list_all()]
 
-        def match(p: dict[str, Any], *, skip: str = "") -> bool:
-            if status and skip != "status" and p["status"] != status:
-                return False
-            if added_by and skip != "added_by" and p["added_by"] != added_by:
-                return False
-            if category and skip != "category" and p["category"] != category:
-                return False
-            if area and skip != "area" and (p.get("area") or "").lower() != area:
+        def matches_search(p: dict[str, Any]) -> bool:
+            if area and (p.get("area") or "").lower() != area:
                 return False
             if query:
                 hay = " ".join(
@@ -2005,7 +2028,10 @@ class PlacesService(PhotoLogbook):
                     return False
             return True
 
-        places = [p for p in everything if match(p)]
+        candidates = [p for p in everything if matches_search(p)] if query or area else everything
+        want = {"status": status, "added_by": added_by, "category": category}
+
+        places = _matching(candidates, want)
         if sort == "name":
             places.sort(key=lambda p: (p["name"].lower(), -p["id"]))
         elif sort == "rating":
@@ -2016,9 +2042,9 @@ class PlacesService(PhotoLogbook):
             places.sort(key=lambda p: (p["created_at"], p["id"]), reverse=True)
         places.sort(key=lambda p: not p["pinned"])  # stable: pinned places float to the top of any sort
 
-        by_status = [p for p in everything if match(p, skip="status")]
-        by_person = [p for p in everything if match(p, skip="added_by")]
-        by_cat = [p for p in everything if match(p, skip="category")]
+        by_status = _matching(candidates, want, "status") if status else places
+        by_person = _matching(candidates, want, "added_by") if added_by else places
+        by_cat = _matching(candidates, want, "category") if category else places
         area_counts: dict[str, list[Any]] = {}
         for p in everything:
             a = (p.get("area") or "").strip()
@@ -2030,10 +2056,7 @@ class PlacesService(PhotoLogbook):
         meta = {
             "areas": areas,
             "cities": cities,
-            "categories": [
-                {"id": cid, "label": label, "count": sum(1 for p in by_cat if p["category"] == cid)}
-                for cid, label in CATEGORIES
-            ],
+            "categories": _facet(by_cat, "category", CATEGORIES),
             "people": [{"id": k, "name": v} for k, v in PEOPLE.items()],
             "counts": {
                 "all": len(by_status),
@@ -2139,7 +2162,7 @@ class PlacesService(PhotoLogbook):
 
     def update_place(self, place_id: int, b: dict[str, Any]):
         actor, is_admin = self._actor()
-        current = self.store.get(place_id)
+        current = self.store.parent(place_id)
         if current is None:
             raise PlacesError(404, "place not found")
         fields = self._place_fields(b, current, actor, is_admin)
@@ -2281,7 +2304,7 @@ class PlacesService(PhotoLogbook):
 
     def thumbnail_file(self, place_id: int) -> tuple[int, Any]:
         """(200, (bytes, content_type)) or (status, {error})."""
-        row = self.store.get(place_id)
+        row = self.store.parent(place_id)
         if row is None:
             return 404, {"error": "place not found"}
         path = self._thumb_path(row.get("thumb_file"))

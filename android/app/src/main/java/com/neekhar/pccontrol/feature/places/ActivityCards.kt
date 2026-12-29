@@ -140,7 +140,7 @@ internal fun StampedPostcard(card: Adventure, vm: ActivitiesViewModel, viewport:
                 Text(card.title, style = Heading, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 LatestWords(card)
                 if (canvas) Spacer(Modifier.weight(1f))
-                Scores(card.ratingAyush, card.ratingAmrita, card.ratingAvg, "♥")
+                Scores(card.ratingAyush, card.ratingAmrita, card.ratingAvg, "♥", vm.amrita)
             }
         } else {
             Column((if (canvas) Modifier.fillMaxSize() else Modifier.height(card.lattice.height.dp)).airmailEdge()
@@ -158,7 +158,7 @@ internal fun StampedPostcard(card: Adventure, vm: ActivitiesViewModel, viewport:
                         Postmark(card, Modifier.align(Alignment.BottomStart))
                     }
                 }
-                Scores(card.ratingAyush, card.ratingAmrita, card.ratingAvg, "♥")
+                Scores(card.ratingAyush, card.ratingAmrita, card.ratingAvg, "♥", vm.amrita)
             }
         }
     }

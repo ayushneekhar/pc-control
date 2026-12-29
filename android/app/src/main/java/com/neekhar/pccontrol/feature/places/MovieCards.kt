@@ -122,7 +122,7 @@ internal fun MoviePrint(movie: Movie, vm: MoviesViewModel, viewport: BoardViewpo
             DateStamp(listOfNotNull("WATCHED", stampDate(movie.watchedAt), movie.whereLabel?.uppercase()).joinToString(" · "))
             Text(movie.title, style = Heading, maxLines = lines, overflow = TextOverflow.Ellipsis)
             if (movie.facts.isNotEmpty()) Text(movie.facts, style = Small, color = Sepia, maxLines = lines)
-            Scores(movie.ratingAyush, movie.ratingAmrita, null, "★")
+            Scores(movie.ratingAyush, movie.ratingAmrita, null, "★", vm.amrita)
             movie.bestMoment?.let {
                 Text("“${it.text}”", style = handStyleFor(it.addedBy), color = inkFor(it.addedBy),
                     maxLines = if (canvas) 1 else 3, overflow = TextOverflow.Ellipsis)

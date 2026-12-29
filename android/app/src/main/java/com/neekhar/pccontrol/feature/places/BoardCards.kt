@@ -166,21 +166,35 @@ internal fun Seal(average: Double, size: Dp, modifier: Modifier = Modifier) {
     }
 }
 
-/** Both scores and the seal, read-only so a card can't be rated by accident. The detail sheet changes them. */
+/** Both scores and the seal, read-only so a card can't be rated by accident. Partner's score stays hidden until you rate. */
 @Composable
-internal fun Scores(ayush: Int?, amrita: Int?, average: Double?, mark: String, modifier: Modifier = Modifier) {
-    Row(modifier.fillMaxWidth().heightIn(min = if (average != null) 34.dp else 20.dp), verticalAlignment = Alignment.CenterVertically,
+internal fun Scores(
+    ayush: Int?,
+    amrita: Int?,
+    average: Double?,
+    mark: String,
+    meAmrita: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val revealed = (if (meAmrita) amrita else ayush) != null
+    Row(modifier.fillMaxWidth().heightIn(min = if (average != null && revealed) 34.dp else 20.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         if (ayush == null && amrita == null) {
             Text("not rated yet", style = Hand, color = Sepia, maxLines = 1)
         } else {
             for ((person, score) in listOf("ayush" to ayush, "amrita" to amrita)) {
-                Text("${if (person == "amrita") "Amrita" else "Ayush"} $mark${score ?: "–"}", style = Small,
-                    fontWeight = FontWeight.Bold, color = inkFor(person), maxLines = 1)
+                val isMine = (person == "amrita") == meAmrita
+                val label = if (person == "amrita") "Amrita" else "Ayush"
+                val shown = when {
+                    score == null -> "$label $mark–"
+                    !isMine && !revealed -> "$label rated"
+                    else -> "$label $mark$score"
+                }
+                Text(shown, style = Small, fontWeight = FontWeight.Bold, color = inkFor(person), maxLines = 1)
             }
         }
         Spacer(Modifier.weight(1f))
-        if (average != null) Seal(average, 34.dp)
+        if (average != null && revealed) Seal(average, 34.dp)
     }
 }
 
@@ -216,7 +230,7 @@ internal fun Memory(place: Place, vm: PlacesViewModel, viewport: BoardViewport? 
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             place.bestDish?.let { Text("♥ $it", style = Hand, color = Tomato, maxLines = 1, overflow = TextOverflow.Ellipsis) }
             if (canvas) Spacer(Modifier.weight(1f))
-            Scores(place.ratingAyush, place.ratingAmrita, place.ratingAvg, "♥")
+            Scores(place.ratingAyush, place.ratingAmrita, place.ratingAvg, "♥", vm.amrita)
         }
     }
 }
@@ -227,6 +241,7 @@ internal fun Memory(place: Place, vm: PlacesViewModel, viewport: BoardViewport? 
  */
 @Composable
 internal fun RatingRows(ayush: Int?, amrita: Int?, average: Double?, meAmrita: Boolean, busy: Boolean, stars: Boolean, rate: (Int) -> Unit) {
+    val revealed = (if (meAmrita) amrita else ayush) != null
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             for (person in listOf("ayush", "amrita")) {
@@ -237,6 +252,8 @@ internal fun RatingRows(ayush: Int?, amrita: Int?, average: Double?, meAmrita: B
                     Text(name, Modifier.width(62.dp), style = handStyleFor(person), color = inkFor(person), maxLines = 1)
                     if (!mine && score == null) {
                         Text("waiting on $name", style = Hand, color = Sepia, maxLines = 1)
+                    } else if (!mine && !revealed) {
+                        Text("rated · rate to reveal", style = Hand, color = Sepia, maxLines = 1)
                     } else for (value in 1..5) {
                         val on = value <= (score ?: 0)
                         val label = when {

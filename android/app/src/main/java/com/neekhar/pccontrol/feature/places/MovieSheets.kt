@@ -23,15 +23,21 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+
+// Poster decode bounds for the sheets, matching the size each is drawn at.
+private val SheetPoster = DpSize(124.dp, 186.dp)
+private val PreviewPoster = DpSize(82.dp, 123.dp)
+private val HitPoster = DpSize(34.dp, 51.dp)
 
 @Composable
 internal fun MovieDetailSheet(movie: Movie, state: MoviesState, vm: MoviesViewModel) {
     var showCalendar by rememberSaveable { mutableStateOf(false) }
     val busy = state.busy
     val watched = movie.status == MovieStatus.Watched
-    val actions = buildList {
+    val actions = remember(movie, vm) { buildList {
         add(SheetAction("Edit details & links") { vm.edit(movie) })
         add(SheetAction(if (movie.pinned) "Unpin" else "Pin to the top") { vm.pin(movie) })
         if (watched) add(SheetAction("Move back to watchlist", Ask("Move back to watchlist?",
@@ -43,13 +49,16 @@ internal fun MovieDetailSheet(movie: Movie, state: MoviesState, vm: MoviesViewMo
             "Both ratings, all best moments and comments will be removed from your shared scrapbook.", "Delete")) {
             vm.delete(movie)
         })
+    } }
+    val summary = remember(movie.kind, movie.year, movie.runtime) {
+        listOf(movie.kind.label, movie.facts).filter { it.isNotEmpty() }.joinToString(" · ")
     }
     ScrapbookSheet(movie.title, state.error, vm::dismiss, actions, !busy) {
         Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-            Poster(movie.title, movie.poster, vm, Modifier.width(124.dp).aspectRatio(2f / 3f).clip(RoundedCornerShape(4.dp)))
+            Poster(movie.title, movie.poster, vm, Modifier.width(124.dp).aspectRatio(2f / 3f).clip(RoundedCornerShape(4.dp)),
+                SheetPoster)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(listOf(movie.kind.label, movie.facts).filter { it.isNotEmpty() }.joinToString(" · "), style = Small,
-                    fontWeight = FontWeight.Bold)
+                Text(summary, style = Small, fontWeight = FontWeight.Bold)
                 if (movie.genres.isNotEmpty()) Text(movie.genres.joinToString(", "), style = Small, color = Sepia)
                 movie.director?.let {
                     Text(if (movie.kind == MovieKind.Film) "Directed by $it" else "Created by $it", style = Small, color = Sepia)
@@ -108,7 +117,7 @@ private fun Availability(movie: Movie, vm: MoviesViewModel, busy: Boolean) {
 /** One venue, or none: tapping the active chip clears it. */
 @Composable
 private fun WhereChips(options: List<PlaceCategory>, value: String?, enabled: Boolean, change: (String) -> Unit) =
-    Chips(options.map { it.id to it.label }, value, enabled) { change(it.orEmpty()) }
+    Chips(remember(options) { options.map { it.id to it.label } }, value, enabled) { change(it.orEmpty()) }
 
 /** A wrapping row of choices. Tapping the active one passes null. */
 @Composable
@@ -136,19 +145,18 @@ private fun MovieLinks(movie: Movie) {
 
 @Composable
 private fun MomentsStub(movie: Movie, vm: MoviesViewModel, busy: Boolean) {
-    var kind by rememberSaveable { mutableStateOf(MomentKind.Quote) }
-    var text by rememberSaveable { mutableStateOf("") }
-    var time by rememberSaveable { mutableStateOf("") }
     var deleting by remember { mutableStateOf<MovieMoment?>(null) }
+    val header = remember(movie.id, movie.watchedAt) {
+        "SCREEN 02  /  #${movie.id.toString().padStart(4, '0')}  /  ${stampDate(movie.watchedAt, year = true) ?: "COMING SOON"}"
+    }
     Column(Modifier.fillMaxWidth().shadow(3.dp, TornEdge).background(CardPaper)
         .padding(horizontal = 12.dp, vertical = 20.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text("BEST MOMENTS", Modifier.align(Alignment.CenterHorizontally), style = Typewriter,
             fontSize = 16.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
-        Text("SCREEN 02  /  #${movie.id.toString().padStart(4, '0')}  /  ${stampDate(movie.watchedAt, year = true) ?: "COMING SOON"}",
-            Modifier.align(Alignment.CenterHorizontally), color = Sepia, style = Typewriter)
+        Text(header, Modifier.align(Alignment.CenterHorizontally), color = Sepia, style = Typewriter)
         Perforation()
         movie.moments.forEach { moment ->
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            key(moment.id) { Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text(listOfNotNull(moment.kind.label.uppercase(), moment.timestamp).joinToString(" · "),
                         style = Typewriter, fontWeight = FontWeight.Bold, color = Tomato)
@@ -159,9 +167,24 @@ private fun MomentsStub(movie: Movie, vm: MoviesViewModel, busy: Boolean) {
                 IconButton(onClick = { deleting = moment }, enabled = !busy, modifier = Modifier.size(38.dp)) {
                     Icon(Icons.Rounded.Delete, "Delete ${moment.kind.label.lowercase()}", Modifier.size(18.dp), tint = Sepia)
                 }
-            }
+            } }
         }
         if (movie.moments.isNotEmpty()) Perforation()
+        MomentComposer(vm.amrita, busy) { request, done -> vm.addMoment(movie, request, done) }
+    }
+    deleting?.let { moment ->
+        ConfirmDelete("Delete this ${moment.kind.label.lowercase()}?", "“${moment.text.take(120)}”",
+            { deleting = null }, { vm.deleteMoment(movie, moment) })
+    }
+}
+
+/** The new-moment form. Its drafts live here, so typing recomposes only the form rather than the moments above it. */
+@Composable
+private fun MomentComposer(amrita: Boolean, busy: Boolean, add: (MomentRequest, done: () -> Unit) -> Unit) {
+    var kind by rememberSaveable { mutableStateOf(MomentKind.Quote) }
+    var text by rememberSaveable { mutableStateOf("") }
+    var time by rememberSaveable { mutableStateOf("") }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             MomentKind.entries.forEach {
                 PaperButton(it.label, { kind = it }, fill = if (it == kind) Ink else Kraft,
@@ -169,22 +192,18 @@ private fun MomentsStub(movie: Movie, vm: MoviesViewModel, busy: Boolean) {
             }
         }
         PaperField(text, { text = it.take(1000) }, Modifier.fillMaxWidth(), kind.hint, !busy, lines = 2,
-            style = handStyleFor(if (vm.amrita) "amrita" else "ayush"))
+            style = handStyleFor(if (amrita) "amrita" else "ayush"))
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             if (kind == MomentKind.Memory) Spacer(Modifier.weight(1f))
             else PaperField(time, { time = it.take(40) }, Modifier.weight(1f), "Time, like 01:12:40 (optional)", !busy)
             PaperButton("Add", {
                 val at = time.trim().takeIf { it.isNotEmpty() && kind != MomentKind.Memory }
-                vm.addMoment(movie, MomentRequest(kind, text.trim(), at)) {
+                add(MomentRequest(kind, text.trim(), at)) {
                     text = ""
                     time = ""
                 }
             }, fill = Ink, color = Paper, enabled = text.isNotBlank() && !busy)
         }
-    }
-    deleting?.let { moment ->
-        ConfirmDelete("Delete this ${moment.kind.label.lowercase()}?", "“${moment.text.take(120)}”",
-            { deleting = null }, { vm.deleteMoment(movie, moment) })
     }
 }
 
@@ -194,7 +213,13 @@ internal fun MovieEditorSheet(editor: MovieEditor, state: MoviesState, vm: Movie
     val editing = editor.original != null
     val enabled = !state.busy
     var showCalendar by rememberSaveable { mutableStateOf(false) }
-    fun change(fields: MovieRequest) = vm.change(editor.copy(fields = fields))
+    // Callbacks read the latest editor through one State instead of capturing it, so they keep their identity across
+    // keystrokes and only the Field being typed in recomposes.
+    val latest = rememberUpdatedState(editor)
+    val change: ((MovieRequest) -> MovieRequest) -> Unit = remember(vm) {
+        { edit -> latest.value.let { vm.change(it.copy(fields = edit(it.fields))) } }
+    }
+    val watchedLabel = remember(f.watchedAt) { "Watched · ${stampDate(f.watchedAt, year = true) ?: "Today"}" }
     ScrapbookSheet(if (editing) "Edit details" else "Add a movie or show", state.error, vm::dismiss, footer = { close ->
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             PaperButton("Cancel", close, enabled = enabled)
@@ -211,13 +236,13 @@ internal fun MovieEditorSheet(editor: MovieEditor, state: MoviesState, vm: Movie
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             MovieStatus.entries.forEach { status ->
                 val active = status == f.status
-                PaperButton(status.label, { change(f.copy(status = status)) }, Modifier.weight(1f),
+                PaperButton(status.label, { change { it.copy(status = status) } }, Modifier.weight(1f),
                     if (active) Ink else Kraft, if (active) Paper else Ink, enabled)
             }
         }
         if (f.status == MovieStatus.Watched) {
-            WhereChips(state.meta.where, f.where, enabled) { change(f.copy(where = it)) }
-            PaperButton("Watched · ${stampDate(f.watchedAt, year = true) ?: "Today"}", { showCalendar = true }, enabled = enabled)
+            WhereChips(state.meta.where, f.where, enabled) { v -> change { it.copy(where = v) } }
+            PaperButton(watchedLabel, { showCalendar = true }, enabled = enabled)
         }
         if (editor.resolving) {
             Text("Looking up this title…", style = Hand)
@@ -225,27 +250,31 @@ internal fun MovieEditorSheet(editor: MovieEditor, state: MoviesState, vm: Movie
             if (editor.matched) Preview(editor, vm)
             else editor.hint?.let { Text(it, style = Small, maxLines = 3, overflow = TextOverflow.Ellipsis, color = Sepia) }
             if (editing || editor.hasLink || editor.matched) {
-                Field("Title", f.title, enabled) { change(f.copy(title = it)) }
+                Field("Title", f.title, enabled) { v -> change { it.copy(title = v) } }
             }
             if (f.tmdbId == null && !editing) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 MovieKind.entries.forEach { kind ->
-                    PaperButton(kind.label, { change(f.copy(kind = kind)) }, fill = if (kind == f.kind) Ink else Kraft,
+                    PaperButton(kind.label, { change { it.copy(kind = kind) } }, fill = if (kind == f.kind) Ink else Kraft,
                         color = if (kind == f.kind) Paper else Ink, enabled = enabled)
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Box(Modifier.weight(1f)) { NumberField("Year", f.year, 4, enabled) { change(f.copy(year = it)) } }
-                Box(Modifier.weight(1f)) { NumberField("Runtime (minutes)", f.runtime, 4, enabled) { change(f.copy(runtime = it)) } }
+                Box(Modifier.weight(1f)) { NumberField("Year", f.year, 4, enabled) { v -> change { it.copy(year = v) } } }
+                Box(Modifier.weight(1f)) {
+                    NumberField("Runtime (minutes)", f.runtime, 4, enabled) { v -> change { it.copy(runtime = v) } }
+                }
             }
-            Field("Genres, separated by commas", editor.genres, enabled) { vm.change(editor.copy(genres = it)) }
-            Field(if (f.kind == MovieKind.Show) "Creator" else "Director", f.director, enabled) { change(f.copy(director = it)) }
-            Field("Trailer or Reel link", f.trailerUrl, enabled) { change(f.copy(trailerUrl = it)) }
-            Field("IMDb link", f.imdbUrl, enabled) { change(f.copy(imdbUrl = it)) }
-            Field("Letterboxd link", f.letterboxdUrl, enabled) { change(f.copy(letterboxdUrl = it)) }
-            Field("Notes", f.notes, enabled, lines = 3) { change(f.copy(notes = it)) }
+            Field("Genres, separated by commas", editor.genres, enabled) { vm.change(latest.value.copy(genres = it)) }
+            Field(if (f.kind == MovieKind.Show) "Creator" else "Director", f.director, enabled) { v ->
+                change { it.copy(director = v) }
+            }
+            Field("Trailer or Reel link", f.trailerUrl, enabled) { v -> change { it.copy(trailerUrl = v) } }
+            Field("IMDb link", f.imdbUrl, enabled) { v -> change { it.copy(imdbUrl = v) } }
+            Field("Letterboxd link", f.letterboxdUrl, enabled) { v -> change { it.copy(letterboxdUrl = v) } }
+            Field("Notes", f.notes, enabled, lines = 3) { v -> change { it.copy(notes = v) } }
         }
     }
-    if (showCalendar) DateDialog(f.watchedAt, { showCalendar = false }) { change(f.copy(watchedAt = it)) }
+    if (showCalendar) DateDialog(f.watchedAt, { showCalendar = false }) { v -> change { it.copy(watchedAt = v) } }
 }
 
 @Composable
@@ -257,7 +286,8 @@ private fun NumberField(label: String, value: Int?, digits: Int, enabled: Boolea
 private fun Preview(editor: MovieEditor, vm: MoviesViewModel) {
     val f = editor.fields
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Poster(f.title.orEmpty(), editor.poster, vm, Modifier.width(82.dp).aspectRatio(2f / 3f).clip(RoundedCornerShape(4.dp)))
+        Poster(f.title.orEmpty(), editor.poster, vm, Modifier.width(82.dp).aspectRatio(2f / 3f).clip(RoundedCornerShape(4.dp)),
+            PreviewPoster)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Text(f.title.orEmpty(), style = Heading, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Text(listOfNotNull(f.kind?.label, f.year?.toString(), runtimeText(f.runtime)).joinToString(" · "),
@@ -278,7 +308,7 @@ private fun Suggestions(results: List<MovieHit>, vm: MoviesViewModel, enabled: B
                 .padding(horizontal = 10.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Box(Modifier.size(34.dp, 51.dp).clip(RoundedCornerShape(3.dp)).background(Kraft)) {
-                    hit.poster?.let { Picture(vm, it, Modifier.fillMaxSize()) }
+                    hit.poster?.let { CardPicture(vm, it, HitPoster, Modifier.fillMaxSize()) }
                 }
                 Column(Modifier.weight(1f)) {
                     Text(hit.title, style = Small, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,

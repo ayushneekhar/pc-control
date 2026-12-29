@@ -29,15 +29,17 @@ internal fun MoviesBoard(state: MoviesState, vm: MoviesViewModel, chrome: Scrapb
             }
         } else {
             DottedPaper()
-            key(state.filters) {
-                LazyVerticalStaggeredGrid(
-                    columns = StaggeredGridCells.Adaptive(156.dp),
-                    modifier = Modifier.widthIn(max = 1000.dp).fillMaxSize(),
-                    contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 80.dp),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    verticalItemSpacing = 16.dp,
-                ) {
-                    items(visible, key = { it.id }) { movie -> card(movie, null, false) }
+            LazyVerticalStaggeredGrid(
+                columns = StaggeredGridCells.Adaptive(156.dp),
+                modifier = Modifier.widthIn(max = 1000.dp).fillMaxSize(),
+                state = rememberBoardGrid(state.filters),
+                contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 80.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalItemSpacing = 16.dp,
+            ) {
+                items(visible, key = { it.id },
+                    contentType = { if (it.status == MovieStatus.Wanted) MOVIE_TICKET else MOVIE_PRINT }) { movie ->
+                    card(movie, null, false)
                 }
             }
             LaunchedEffect(state.added) { if (state.added != null) vm.addedSeen() }
@@ -53,35 +55,46 @@ internal fun MoviesBoard(state: MoviesState, vm: MoviesViewModel, chrome: Scrapb
     }
 }
 
+// Lazy content types, so tickets reuse tickets and posters reuse posters on scroll.
+private const val MOVIE_TICKET = "movie-ticket"
+private const val MOVIE_PRINT = "movie-print"
+
+private val MovieTabs = listOf(MovieStatus.Wanted to 1.5f, MovieStatus.Watched to 1.2f, null to .7f)
+private val MovieSorts = listOf("recent" to "Newest", "rating" to "Top rated", "watched" to "Last watched",
+    "runtime" to "Shortest", "title" to "A–Z")
+
 @Composable
 private fun MoviesMasthead(state: MoviesState, vm: MoviesViewModel, matching: List<Movie>, chrome: ScrapbookChrome) {
     val f = state.filters
-    val wanted = matching.count { it.status == MovieStatus.Wanted }
-    Column(Modifier.fillMaxWidth()) {
-        InkTabs(listOf(MovieStatus.Wanted to 1.5f, MovieStatus.Watched to 1.2f, null to .7f).map { (status, weight) ->
+    val wanted = remember(matching) { matching.count { it.status == MovieStatus.Wanted } }
+    val tabs = remember(vm, wanted, matching.size, state.loaded, f.status) {
+        MovieTabs.map { (status, weight) ->
             val count = if (status == MovieStatus.Wanted) wanted else matching.size - wanted
             InkTab(status?.label ?: "All", count.takeIf { state.loaded && status != null }, weight, f.status == status) {
                 vm.switchTab(status)
             }
-        })
+        }
+    }
+    val genres = remember(state.meta.genres) { state.meta.genres.map { it.id to it.label } }
+    Column(Modifier.fillMaxWidth()) {
+        InkTabs(tabs)
         FilterRow {
-            item {
+            item(key = "tonight") {
                 PaperButton("Pick tonight", vm::pickTonight, fill = Tomato, color = CardPaper, enabled = wanted > 0, compact = true)
             }
             people(f.addedBy) { vm.filter(f.copy(addedBy = it)) }
-            item { TogglePill("On Jellyfin", f.onJellyfin) { vm.filter(f.copy(onJellyfin = !f.onJellyfin)) } }
-            item { TogglePill("< 2h", f.short) { vm.filter(f.copy(short = !f.short)) } }
-            item {
-                ChoiceMenu("Genre", f.genre, state.meta.genres.map { it.id to it.label }, compact = true) { vm.filter(f.copy(genre = it)) }
+            item(key = "jellyfin") { TogglePill("On Jellyfin", f.onJellyfin) { vm.filter(f.copy(onJellyfin = !f.onJellyfin)) } }
+            item(key = "short") { TogglePill("< 2h", f.short) { vm.filter(f.copy(short = !f.short)) } }
+            item(key = "genre") {
+                ChoiceMenu("Genre", f.genre, genres, compact = true) { vm.filter(f.copy(genre = it)) }
             }
-            MovieKind.entries.forEach { kind ->
-                item {
+            for (kind in MovieKind.entries) {
+                item(key = "kind:${kind.name}") {
                     TogglePill(kind.label, f.kind == kind) { vm.filter(f.copy(kind = kind.takeUnless { f.kind == it })) }
                 }
             }
-            if (!chrome.canvas) item {
-                ChoiceMenu("Sort", f.sort, listOf("recent" to "Newest", "rating" to "Top rated",
-                    "watched" to "Last watched", "runtime" to "Shortest", "title" to "A–Z"), allowAll = false, compact = true) {
+            if (!chrome.canvas) item(key = "sort") {
+                ChoiceMenu("Sort", f.sort, MovieSorts, allowAll = false, compact = true) {
                     vm.filter(f.copy(sort = it ?: "recent"))
                 }
             }

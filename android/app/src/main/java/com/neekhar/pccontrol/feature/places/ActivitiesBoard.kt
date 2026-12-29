@@ -31,17 +31,16 @@ internal fun ActivitiesBoard(state: ActivitiesState, vm: ActivitiesViewModel, ch
             }
         } else {
             DottedPaper()
-            key(state.filters) {
-                LazyVerticalStaggeredGrid(
-                    // Postcards are landscape, so a phone gets one column of them.
-                    columns = StaggeredGridCells.Adaptive(300.dp),
-                    modifier = Modifier.widthIn(max = 1000.dp).fillMaxSize(),
-                    contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 80.dp),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    verticalItemSpacing = 12.dp,
-                ) {
-                    items(visible, key = { it.id }) { item -> card(item, null, false) }
-                }
+            LazyVerticalStaggeredGrid(
+                // Postcards are landscape, so a phone gets one column of them.
+                columns = StaggeredGridCells.Adaptive(300.dp),
+                modifier = Modifier.widthIn(max = 1000.dp).fillMaxSize(),
+                state = rememberBoardGrid(state.filters),
+                contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 80.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalItemSpacing = 12.dp,
+            ) {
+                items(visible, key = { it.id }, contentType = { it.postcardType() }) { item -> card(item, null, false) }
             }
             LaunchedEffect(state.added) { if (state.added != null) vm.addedSeen() }
             BoardDock(chrome, !state.busy, vm::add, Modifier.align(Alignment.BottomCenter).padding(12.dp))
@@ -56,46 +55,69 @@ internal fun ActivitiesBoard(state: ActivitiesState, vm: ActivitiesViewModel, ch
     }
 }
 
+/** Ideas, photo postcards and stamped blanks are laid out differently, so each reuses only its own kind. */
+private fun Adventure.postcardType() = when {
+    status == AdventureStatus.Idea -> "postcard-idea"
+    cover != null -> "postcard-photo"
+    else -> "postcard-stamped"
+}
+
+private val AdventureTabs = listOf(AdventureStatus.Idea, AdventureStatus.Done, null)
+private val ActivitySorts = listOf("recent" to "Newest", "rating" to "Top rated", "done" to "Last done", "title" to "A–Z")
+
+// The facet menus never change, so their choices are built once.
+private val KindChoices by lazy { AdventureKind.entries.choices() }
+private val EffortChoices by lazy { Effort.entries.choices() }
+private val TimeChoices by lazy { TimeNeeded.entries.choices() }
+private val SettingChoices by lazy { (Setting.entries - Setting.Either).choices() }
+private val BudgetChoices by lazy { Budget.entries.choices() }
+
 @Composable
 private fun ActivitiesMasthead(state: ActivitiesState, vm: ActivitiesViewModel, matching: List<Adventure>, chrome: ScrapbookChrome) {
     val f = state.filters
-    val ideas = matching.count { it.status == AdventureStatus.Idea }
-    Column(Modifier.fillMaxWidth()) {
-        InkTabs(listOf(AdventureStatus.Idea, AdventureStatus.Done, null).map { status ->
+    val ideas = remember(matching) { matching.count { it.status == AdventureStatus.Idea } }
+    val tabs = remember(vm, ideas, matching.size, state.loaded, f.status) {
+        AdventureTabs.map { status ->
             val count = if (status == AdventureStatus.Idea) ideas else matching.size - ideas
             InkTab(status?.label ?: "All", count.takeIf { state.loaded && status != null }, 1f, f.status == status) {
                 vm.switchTab(status)
             }
-        })
+        }
+    }
+    // Which shuffles have anything to deal, worked out once per list or filter change rather than per recomposition.
+    val dealable = remember(state.activities, f) {
+        Shuffle.entries.associateWith { state.activities.pool(it, f).isNotEmpty() }
+    }
+    Column(Modifier.fillMaxWidth()) {
+        InkTabs(tabs)
         FilterRow {
-            Shuffle.entries.forEach { shuffle ->
-                item {
+            for (shuffle in Shuffle.entries) {
+                item(key = "deal:${shuffle.name}") {
                     PaperButton(shuffle.label, { vm.deal(shuffle) }, fill = if (shuffle == Shuffle.Tonight) Tomato else Mustard,
                         color = if (shuffle == Shuffle.Tonight) CardPaper else Espresso,
-                        enabled = state.activities.pool(shuffle, f).isNotEmpty(), compact = true)
+                        enabled = dealable[shuffle] == true, compact = true)
                 }
             }
             people(f.addedBy) { vm.filter(f.copy(addedBy = it)) }
-            item {
-                ChoiceMenu("Kind", f.kind, AdventureKind.entries.choices(), compact = true) { vm.filter(f.copy(kind = it)) }
+            item(key = "kind") {
+                ChoiceMenu("Kind", f.kind, KindChoices, compact = true) { vm.filter(f.copy(kind = it)) }
             }
-            item {
-                ChoiceMenu("Effort", f.effort, Effort.entries.choices(), compact = true) { vm.filter(f.copy(effort = it)) }
+            item(key = "effort") {
+                ChoiceMenu("Effort", f.effort, EffortChoices, compact = true) { vm.filter(f.copy(effort = it)) }
             }
-            item {
-                ChoiceMenu("Time", f.duration, TimeNeeded.entries.choices(), compact = true) { vm.filter(f.copy(duration = it)) }
+            item(key = "time") {
+                ChoiceMenu("Time", f.duration, TimeChoices, compact = true) { vm.filter(f.copy(duration = it)) }
             }
-            item {
-                ChoiceMenu("In or out", f.setting, (Setting.entries - Setting.Either).choices(), compact = true) {
+            item(key = "setting") {
+                ChoiceMenu("In or out", f.setting, SettingChoices, compact = true) {
                     vm.filter(f.copy(setting = it))
                 }
             }
-            item {
-                ChoiceMenu("Budget", f.budget, Budget.entries.choices(), compact = true) { vm.filter(f.copy(budget = it)) }
+            item(key = "budget") {
+                ChoiceMenu("Budget", f.budget, BudgetChoices, compact = true) { vm.filter(f.copy(budget = it)) }
             }
-            if (!chrome.canvas) item {
-                ChoiceMenu("Sort", f.sort, listOf("recent" to "Newest", "rating" to "Top rated",
-                    "done" to "Last done", "title" to "A–Z"), allowAll = false, compact = true) {
+            if (!chrome.canvas) item(key = "sort") {
+                ChoiceMenu("Sort", f.sort, ActivitySorts, allowAll = false, compact = true) {
                     vm.filter(f.copy(sort = it ?: "recent"))
                 }
             }

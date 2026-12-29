@@ -46,15 +46,22 @@ fun PlacesScreen(
     var canvas by rememberSaveable { mutableStateOf(true) }
     var target by rememberSaveable { mutableStateOf<Long?>(null) }
 
+    // Rebuilt only when the open chapter's filters change, so loading, busy or list updates leave the bar alone.
     val heading = when (board) {
-        ScrapbookBoard.PLACES -> ChapterHeading("Table for Two", state.filters.query,
-            if (state.orderAgain) "Dishes, places or notes" else "Places, dishes or notes") {
-            viewModel.filter(state.filters.copy(query = it))
+        ScrapbookBoard.PLACES -> remember(viewModel, state.filters, state.orderAgain) {
+            ChapterHeading("Table for Two", state.filters.query,
+                if (state.orderAgain) "Dishes, places or notes" else "Places, dishes or notes") {
+                viewModel.filter(state.filters.copy(query = it))
+            }
         }
-        ScrapbookBoard.MOVIES -> ChapterHeading("Seats for Two", movieState.filters.query,
-            "Titles, people, quotes or notes") { movies.filter(movieState.filters.copy(query = it)) }
-        ScrapbookBoard.ACTIVITIES -> ChapterHeading("Little Adventures", activityState.filters.query,
-            "Ideas, places or notes") { activities.filter(activityState.filters.copy(query = it)) }
+        ScrapbookBoard.MOVIES -> remember(movies, movieState.filters) {
+            ChapterHeading("Seats for Two", movieState.filters.query,
+                "Titles, people, quotes or notes") { movies.filter(movieState.filters.copy(query = it)) }
+        }
+        ScrapbookBoard.ACTIVITIES -> remember(activities, activityState.filters) {
+            ChapterHeading("Little Adventures", activityState.filters.query,
+                "Ideas, places or notes") { activities.filter(activityState.filters.copy(query = it)) }
+        }
     }
     fun closeSearch() {
         searching = false
@@ -108,7 +115,8 @@ fun PlacesScreen(
     }
     BackHandler(searching) { closeSearch() }
 
-    val chrome = ScrapbookChrome(canvas) { canvas = it }
+    // A new chrome per recomposition would stop every board from skipping.
+    val chrome = remember(canvas) { ScrapbookChrome(canvas) { canvas = it } }
     PaperTheme(dark) {
         Column(Modifier.fillMaxSize().paperGrain()) {
             ScrapbookBar(board, ::show, heading, onBack, searching, { if (it) searching = true else closeSearch() },
@@ -141,7 +149,12 @@ fun PlacesScreen(
                 when {
                     editor != null -> MovieEditorSheet(editor, movieState, movies)
                     selected != null -> key(selected.id) { MovieDetailSheet(selected, movieState, movies) }
-                    tonight != null -> TonightTicket(tonight, movieState.movies.tonightPool(movieState.filters).size, movies)
+                    tonight != null -> {
+                        val pool = remember(movieState.movies, movieState.filters) {
+                            movieState.movies.tonightPool(movieState.filters).size
+                        }
+                        TonightTicket(tonight, pool, movies)
+                    }
                 }
             }
             ScrapbookBoard.ACTIVITIES -> {
@@ -181,7 +194,8 @@ private fun PlacesBoard(state: PlacesState, vm: PlacesViewModel, chrome: Scrapbo
             }
         } else {
             DottedPaper()
-            key(state.orderAgain, state.filters) { PlaceGrid(visible, menu, state, vm) }
+            PlaceGrid(visible, menu, state.orderAgain, state.grouped, state.shuffleOrder.isNotEmpty(), state.busy,
+                rememberBoardGrid(state.orderAgain to state.filters), vm)
             LaunchedEffect(state.added) { if (state.added != null) vm.addedSeen() }
             BoardDock(chrome, !state.busy, { vm.add() }, Modifier.align(Alignment.BottomCenter).padding(12.dp),
                 views = !state.orderAgain)
@@ -203,49 +217,84 @@ private fun PlaceCard(place: Place, vm: PlacesViewModel, busy: Boolean, viewport
     if (place.status == PlaceStatus.Wanted) Ticket(place, vm, busy, viewport, lifted) else Memory(place, vm, viewport, lifted)
 }
 
+/**
+ * The grid state of a board in grid view. It jumps back to the top whenever [filters] change (a search keystroke,
+ * a chip, a tab) without rebuilding the grid, so cards already composed are reused rather than thrown away.
+ */
+@Composable
+internal fun rememberBoardGrid(filters: Any): LazyStaggeredGridState {
+    val grid = rememberLazyStaggeredGridState()
+    val seen = remember { FiltersSeen(filters) }
+    // Before this frame's measure, so the filtered list is laid out from the top rather than kept at the old item.
+    SideEffect {
+        if (seen.filters != filters) {
+            seen.filters = filters
+            grid.requestScrollToItem(0)
+        }
+    }
+    return grid
+}
+
+private class FiltersSeen(var filters: Any)
+
+// Lazy content types: cards of one kind reuse each other's compositions on scroll.
+private const val SECTION = "section"
+private const val SHUFFLE = "shuffle"
+private const val DISH = "dish"
+private const val PLACE_TICKET = "ticket"
+private const val PLACE_MEMORY = "memory"
+
 @Composable
 private fun PlaceGrid(
     visible: List<Place>,
     menu: List<OrderAgainItem>,
-    state: PlacesState,
+    orderAgain: Boolean,
+    grouped: Boolean,
+    shuffled: Boolean,
+    busy: Boolean,
+    grid: LazyStaggeredGridState,
     vm: PlacesViewModel,
 ) {
     val full = StaggeredGridItemSpan.FullLine
-    val places = remember(visible, state.grouped) { visible.sections(state.grouped) { it.area } }
-    val dishes = remember(menu, state.grouped) { menu.sections(state.grouped) { it.area } }
+    val places = remember(visible, grouped) { visible.sections(grouped) { it.area } }
+    val dishes = remember(menu, grouped) { menu.sections(grouped) { it.area } }
+    val picked = if (shuffled) menu.firstOrNull() else null
     LazyVerticalStaggeredGrid(
         columns = StaggeredGridCells.Adaptive(156.dp),
         modifier = Modifier.widthIn(max = 1000.dp).fillMaxSize(),
+        state = grid,
         contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 80.dp),
         horizontalArrangement = Arrangement.spacedBy(14.dp),
         verticalItemSpacing = 16.dp,
     ) {
-        if (state.orderAgain) {
+        if (orderAgain) {
             if (menu.isNotEmpty()) {
-                item(key = "shuffle", span = full) {
+                item(key = SHUFFLE, contentType = SHUFFLE, span = full) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text("What should we eat?", Modifier.weight(1f), style = Heading)
                             PaperButton("Shuffle", vm::shuffle, fill = Tomato, color = CardPaper, enabled = menu.size > 1)
                         }
-                        if (state.shuffleOrder.isNotEmpty()) {
-                            val pickDish = menu.first()
-                            Text("How about the ${pickDish.name} at ${pickDish.placeName}?",
-                                style = handStyleFor(pickDish.lovedBy), color = inkFor(pickDish.lovedBy))
+                        if (picked != null) {
+                            Text("How about the ${picked.name} at ${picked.placeName}?",
+                                style = handStyleFor(picked.lovedBy), color = inkFor(picked.lovedBy))
                         }
                     }
                 }
             }
-            dishes.forEach { (area, rows) ->
-                if (area != null) item(span = full) { Section(area, rows.size) }
-                items(rows, key = { it.key }) { dish ->
-                    DishCard(dish, vm, state.shuffleOrder.isNotEmpty() && dish == menu.first())
+            dishes.forEachIndexed { index, (area, rows) ->
+                if (area != null) item(key = "$SECTION:$index", contentType = SECTION, span = full) { Section(area, rows.size) }
+                items(rows, key = { it.key }, contentType = { DISH }) { dish ->
+                    DishCard(dish, vm, picked != null && dish.key == picked.key)
                 }
             }
         } else {
-            places.forEach { (area, rows) ->
-                if (area != null) item(span = full) { Section(area, rows.size) }
-                items(rows, key = { it.id }) { place -> PlaceCard(place, vm, state.busy) }
+            places.forEachIndexed { index, (area, rows) ->
+                if (area != null) item(key = "$SECTION:$index", contentType = SECTION, span = full) { Section(area, rows.size) }
+                items(rows, key = { it.id },
+                    contentType = { if (it.status == PlaceStatus.Wanted) PLACE_TICKET else PLACE_MEMORY }) { place ->
+                    PlaceCard(place, vm, busy)
+                }
             }
         }
     }
@@ -260,11 +309,14 @@ private fun Section(area: String, count: Int) {
 }
 
 @Composable
+private val PlaceSorts = listOf("recent" to "Newest", "rating" to "Top rated", "visited" to "Last visited", "name" to "A–Z")
+
+@Composable
 private fun PlacesMasthead(state: PlacesState, vm: PlacesViewModel, matching: List<Place>, chrome: ScrapbookChrome) {
     val f = state.filters
-    val wanted = matching.count { it.status == PlaceStatus.Wanted }
-    Column(Modifier.fillMaxWidth()) {
-        InkTabs(BoardTab.entries.map { tab ->
+    val wanted = remember(matching) { matching.count { it.status == PlaceStatus.Wanted } }
+    val tabs = remember(vm, wanted, matching.size, state.loaded, state.orderAgain, f.status) {
+        BoardTab.entries.map { tab ->
             val active = if (state.orderAgain) tab == BoardTab.Again else tab != BoardTab.Again && tab.status == f.status
             val (count, weight) = when (tab) {
                 BoardTab.Wanted -> wanted to 1.35f
@@ -273,28 +325,32 @@ private fun PlacesMasthead(state: PlacesState, vm: PlacesViewModel, matching: Li
                 BoardTab.Again -> null to 1.2f
             }
             InkTab(tab.label, count.takeIf { state.loaded }, weight, active) { vm.switchTab(tab) }
-        })
+        }
+    }
+    val categories = remember(state.meta) { state.meta.categoryChoices() }
+    val areas = remember(state.meta) { state.meta?.areas.orEmpty().map { it to it } }
+    Column(Modifier.fillMaxWidth()) {
+        InkTabs(tabs)
         FilterRow {
             people(f.addedBy) { vm.filter(f.copy(addedBy = it)) }
             if (!state.orderAgain) {
-                item {
-                    ChoiceMenu("Category", f.category, state.meta.categoryChoices(), compact = true) {
+                item(key = "category") {
+                    ChoiceMenu("Category", f.category, categories, compact = true) {
                         vm.filter(f.copy(category = it))
                     }
                 }
-                item {
-                    ChoiceMenu("Area", f.area, state.meta?.areas.orEmpty().map { it to it }, compact = true) {
+                item(key = "area") {
+                    ChoiceMenu("Area", f.area, areas, compact = true) {
                         vm.filter(f.copy(area = it))
                     }
                 }
-                if (!chrome.canvas) item {
-                    ChoiceMenu("Sort", f.sort, listOf("recent" to "Newest", "rating" to "Top rated",
-                        "visited" to "Last visited", "name" to "A–Z"), allowAll = false, compact = true) {
+                if (!chrome.canvas) item(key = "sort") {
+                    ChoiceMenu("Sort", f.sort, PlaceSorts, allowAll = false, compact = true) {
                         vm.filter(f.copy(sort = it ?: "recent"))
                     }
                 }
             }
-            if (!chrome.canvas || state.orderAgain) item { TogglePill("Neighbourhood", state.grouped, vm::group) }
+            if (!chrome.canvas || state.orderAgain) item(key = "grouped") { TogglePill("Neighbourhood", state.grouped, vm::group) }
         }
     }
 }

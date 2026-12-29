@@ -21,6 +21,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -28,13 +29,22 @@ import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 
 private const val POSTER_RATIO = 2f / 3f
 
-/** The poster, over a title card that shows while it loads or when there is none. */
+// Poster decode bounds: the widest grid column, a canvas ticket stub and poster at 1x, and the dealt card.
+internal val PosterGrid = DpSize(320.dp, 480.dp)
+private val PosterStub = DpSize(66.dp, 99.dp)
+private val PosterCanvas = DpSize(198.dp, 297.dp)
+private val PosterDealt = DpSize(168.dp, 252.dp)
+
+/**
+ * The poster, over a title card that shows while it loads or when there is none. It is decoded at most [bound],
+ * so pass the largest size it is drawn at.
+ */
 @Composable
-internal fun Poster(title: String, path: String?, vm: MoviesViewModel, modifier: Modifier) {
+internal fun Poster(title: String, path: String?, vm: MoviesViewModel, modifier: Modifier, bound: DpSize = PosterGrid) {
     Box(modifier.background(Kraft), contentAlignment = Alignment.Center) {
         Text(title, Modifier.padding(8.dp), style = Heading, fontSize = 15.sp, lineHeight = 18.sp, color = Sepia,
             textAlign = TextAlign.Center, maxLines = 4, overflow = TextOverflow.Ellipsis)
-        if (path != null) Picture(vm, path, Modifier.fillMaxSize(), "$title poster")
+        if (path != null) CardPicture(vm, path, bound, Modifier.fillMaxSize(), "$title poster")
     }
 }
 
@@ -51,8 +61,10 @@ internal fun MovieTicket(movie: Movie, vm: MoviesViewModel, busy: Boolean, viewp
     val radius = with(LocalDensity.current) { 7.dp.toPx() }
     var bodyHeight by remember { mutableIntStateOf(0) }
     val shape = remember(bodyHeight, radius) { ticketShape(bodyHeight + radius, radius) }
+    val admission = remember(movie.kind) { "ADMIT TWO · ${movie.kind.label.uppercase()}" }
+    val facts = remember(movie.year, movie.runtime) { movie.facts }
     val admit: @Composable () -> Unit = {
-        Text("ADMIT TWO · ${movie.kind.label.uppercase()}", color = ink, maxLines = 1, overflow = TextOverflow.Ellipsis,
+        Text(admission, color = ink, maxLines = 1, overflow = TextOverflow.Ellipsis,
             style = Typewriter, fontWeight = FontWeight.Bold, fontSize = 11.sp)
     }
     val watched: @Composable (Modifier) -> Unit = {
@@ -67,11 +79,12 @@ internal fun MovieTicket(movie: Movie, vm: MoviesViewModel, busy: Boolean, viewp
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         admit()
                         Text(movie.title, style = Heading, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(movie.facts.ifEmpty { movie.genres.joinToString(", ") }, style = Small, color = Sepia,
+                        val summary = remember(facts, movie.genres) { facts.ifEmpty { movie.genres.joinToString(", ") } }
+                        Text(summary, style = Small, color = Sepia,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text("saved by ${movie.addedByName}", style = handStyleFor(movie.addedBy), color = ink, maxLines = 1)
                     }
-                    Poster(movie.title, movie.poster, vm, Modifier.size(66.dp, 99.dp).clip(RoundedCornerShape(3.dp)))
+                    Poster(movie.title, movie.poster, vm, Modifier.size(66.dp, 99.dp).clip(RoundedCornerShape(3.dp)), PosterStub)
                 }
             }
             Perforation()
@@ -93,8 +106,11 @@ internal fun MovieTicket(movie: Movie, vm: MoviesViewModel, busy: Boolean, viewp
             Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 admit()
                 Text(movie.title, style = Heading)
-                if (movie.facts.isNotEmpty()) Text(movie.facts, style = Small, color = Sepia)
-                if (movie.genres.isNotEmpty()) Text(movie.genres.take(3).joinToString(", "), style = Small, color = Sepia)
+                if (facts.isNotEmpty()) Text(facts, style = Small, color = Sepia)
+                if (movie.genres.isNotEmpty()) {
+                    val genres = remember(movie.genres) { movie.genres.take(3).joinToString(", ") }
+                    Text(genres, style = Small, color = Sepia)
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("saved by ${movie.addedByName}", Modifier.weight(1f), style = handStyleFor(movie.addedBy), color = ink)
                     PinMark(movie.pinned)
@@ -107,23 +123,29 @@ internal fun MovieTicket(movie: Movie, vm: MoviesViewModel, busy: Boolean, viewp
 
 @Composable
 internal fun MoviePrint(movie: Movie, vm: MoviesViewModel, viewport: BoardViewport? = null, lifted: Boolean = false) {
+    val stamp = remember(movie.watchedAt, movie.whereLabel) {
+        listOfNotNull("WATCHED", stampDate(movie.watchedAt), movie.whereLabel?.uppercase()).joinToString(" · ")
+    }
+    val kind = remember(movie.kind) { movie.kind.label.uppercase() }
+    val facts = remember(movie.year, movie.runtime) { movie.facts }
     Print(movie.id, { vm.open(movie.id, movie) }, RoundedCornerShape(2.dp), viewport, lifted) {
         val canvas = viewport != null
         Box(Modifier.padding(9.dp)) {
             Poster(movie.title, movie.poster, vm, Modifier.fillMaxWidth()
-                .then(if (canvas) Modifier.height(280.dp) else Modifier.aspectRatio(POSTER_RATIO)))
-            Tag(movie.kind.label.uppercase(), Ink, Modifier.align(Alignment.TopStart).padding(6.dp))
+                .then(if (canvas) Modifier.height(280.dp) else Modifier.aspectRatio(POSTER_RATIO)),
+                if (canvas) PosterCanvas else PosterGrid)
+            Tag(kind, Ink, Modifier.align(Alignment.TopStart).padding(6.dp))
             PinMark(movie.pinned, Modifier.align(Alignment.TopEnd).padding(4.dp))
             movie.ratingAvg?.let { Seal(it, 44.dp, Modifier.align(Alignment.BottomEnd).padding(5.dp)) }
             if (movie.onJellyfin) Tag("On Jellyfin", Forest, Modifier.align(Alignment.BottomStart).padding(6.dp))
         }
         Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             val lines = if (canvas) 1 else Int.MAX_VALUE
-            DateStamp(listOfNotNull("WATCHED", stampDate(movie.watchedAt), movie.whereLabel?.uppercase()).joinToString(" · "))
+            DateStamp(stamp)
             Text(movie.title, style = Heading, maxLines = lines, overflow = TextOverflow.Ellipsis)
-            if (movie.facts.isNotEmpty()) Text(movie.facts, style = Small, color = Sepia, maxLines = lines)
+            if (facts.isNotEmpty()) Text(facts, style = Small, color = Sepia, maxLines = lines)
             Scores(movie.ratingAyush, movie.ratingAmrita, null, "★", vm.amrita)
-            movie.bestMoment?.let {
+            remember(movie.moments) { movie.bestMoment }?.let {
                 Text("“${it.text}”", style = handStyleFor(it.addedBy), color = inkFor(it.addedBy),
                     maxLines = if (canvas) 1 else 3, overflow = TextOverflow.Ellipsis)
             }
@@ -135,7 +157,8 @@ internal fun MoviePrint(movie: Movie, vm: MoviesViewModel, viewport: BoardViewpo
 @Composable
 internal fun TonightTicket(movie: Movie, pool: Int, vm: MoviesViewModel) {
     DealtCard(movie.id, "TONIGHT’S FEATURE", pool, vm::pickTonight, { vm.open(movie.id, movie) }, vm::closeTonight) {
-        Poster(movie.title, movie.poster, vm, Modifier.width(168.dp).aspectRatio(POSTER_RATIO).clip(RoundedCornerShape(4.dp)))
+        Poster(movie.title, movie.poster, vm, Modifier.width(168.dp).aspectRatio(POSTER_RATIO).clip(RoundedCornerShape(4.dp)),
+            PosterDealt)
         Text(movie.title, style = Heading, textAlign = TextAlign.Center)
         if (movie.facts.isNotEmpty()) Text(movie.facts, style = Small, color = Sepia)
         Text("saved by ${movie.addedByName}", style = handStyleFor(movie.addedBy), color = inkFor(movie.addedBy))

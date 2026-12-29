@@ -308,7 +308,6 @@ private fun Section(area: String, count: Int) {
     }
 }
 
-@Composable
 private val PlaceSorts = listOf("recent" to "Newest", "rating" to "Top rated", "visited" to "Last visited", "name" to "A–Z")
 
 @Composable

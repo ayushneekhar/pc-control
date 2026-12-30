@@ -14,6 +14,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -46,11 +48,15 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
@@ -60,7 +66,8 @@ import com.neekhar.pccontrol.core.ui.rememberReducedMotion
 enum class ScrapbookBoard(val id: String, val label: String) {
     PLACES("places", "Places"),
     MOVIES("movies", "Movies"),
-    ACTIVITIES("activities", "Activities");
+    ACTIVITIES("activities", "Activities"),
+    TRIPS("trips", "Trips");
 
     companion object {
         fun of(id: String?): ScrapbookBoard? = entries.find { it.id.equals(id?.trim(), ignoreCase = true) }
@@ -208,16 +215,47 @@ internal fun ScrapbookBar(
     }
 }
 
-/** The three folder tabs, standing on the hairline where the desk meets the page. */
+private val TabGap = 4.dp
+private val TabInset = 14.dp
+private val MinTab = 76.dp
+
+/**
+ * The folder tabs, standing on the hairline where the desk meets the page. They share the width while they fit and
+ * scroll sideways once they don't, so no label is ever squeezed; the open one is kept in view.
+ */
 @Composable
 private fun FolderTabs(board: ScrapbookBoard, open: (ScrapbookBoard) -> Unit) {
     val rule = Rule
+    val scroll = rememberScrollState()
+    // Left edge and width of each tab in the scrolling row, in px.
+    val spans = remember { mutableMapOf<ScrapbookBoard, Pair<Int, Int>>() }
+    val inset = with(LocalDensity.current) { TabInset.roundToPx() }
     // Its own layer, so the tabs can animate without redrawing the desk and the paper behind the page.
-    Row(Modifier.fillMaxWidth().height(40.dp).graphicsLayer().drawBehind {
+    BoxWithConstraints(Modifier.fillMaxWidth().height(40.dp).graphicsLayer().drawBehind {
         val line = 1.dp.toPx()
         drawRect(rule, Offset(0f, size.height - line), Size(size.width, line))
-    }.padding(horizontal = 14.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        ScrapbookBoard.entries.forEach { FolderTab(it, it == board) { open(it) } }
+    }) {
+        val count = ScrapbookBoard.entries.size
+        val share = maxOf(MinTab, (maxWidth - TabInset * 2 - TabGap * (count - 1)) / count)
+        Row(Modifier.fillMaxHeight().horizontalScroll(scroll).padding(horizontal = TabInset),
+            horizontalArrangement = Arrangement.spacedBy(TabGap)) {
+            ScrapbookBoard.entries.forEach { tab ->
+                FolderTab(tab, tab == board, share, Modifier.onGloballyPositioned {
+                    spans[tab] = it.positionInParent().x.toInt() to it.size.width
+                }) { open(tab) }
+            }
+        }
+    }
+    LaunchedEffect(board) {
+        val (left, width) = spans[board] ?: return@LaunchedEffect
+        val view = scroll.viewportSize
+        val target = when {
+            left - inset < scroll.value -> left - inset
+            // The row's padding may or may not be part of [left]; leave room for it either way.
+            left + width + 2 * inset > scroll.value + view -> left + width + 2 * inset - view
+            else -> return@LaunchedEffect
+        }
+        scroll.animateScrollTo(target.coerceIn(0, scroll.maxValue))
     }
 }
 
@@ -226,13 +264,13 @@ private fun FolderTabs(board: ScrapbookBoard, open: (ScrapbookBoard) -> Unit) {
  * and no line at its foot. The others sit a little lower, behind that line.
  */
 @Composable
-private fun RowScope.FolderTab(board: ScrapbookBoard, active: Boolean, open: () -> Unit) {
+private fun FolderTab(board: ScrapbookBoard, active: Boolean, minWidth: Dp, modifier: Modifier, open: () -> Unit) {
     val lift by animateFloatAsState(if (active) 1f else 0f, if (rememberReducedMotion()) snap() else tween(TURN_MS),
         label = "Folder tab")
     val paper = Paper
     val rule = Rule
     // On top of its neighbours, so that both flared corners show.
-    Box(Modifier.weight(1f).fillMaxHeight().zIndex(if (active) 1f else 0f).semantics { selected = active }
+    Box(modifier.widthIn(min = minWidth).fillMaxHeight().zIndex(if (active) 1f else 0f).semantics { selected = active }
         .clickable(interactionSource = null, indication = null, role = Role.Tab) { if (!active) open() }
         .drawWithCache {
             val line = 1.dp.toPx()
@@ -258,7 +296,7 @@ private fun RowScope.FolderTab(board: ScrapbookBoard, active: Boolean, open: () 
                 drawPath(edge, rule, alpha = lift, style = stroke)
             }
         }, contentAlignment = Alignment.Center) {
-        Text(board.label, Modifier.graphicsLayer { translationY = 2.dp.toPx() * (1f - lift) }, style = Heading,
+        Text(board.label, Modifier.padding(horizontal = 14.dp).graphicsLayer { translationY = 2.dp.toPx() * (1f - lift) }, style = Heading,
             fontSize = 15.sp, lineHeight = 19.sp, maxLines = 1,
             fontWeight = if (active) FontWeight.Bold else FontWeight.Normal, color = if (active) Ink else Sepia)
     }

@@ -1,21 +1,23 @@
 // "Table for Two": Ayush & Amrita's shared places logbook as a warm paper scrapbook board.
 // The whole theme is scoped under `.places-board-root`; the rest of PC Control keeps its dark ops look.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, Heart, Map as MapIcon, Moon, Search, Sun } from 'lucide-react';
+import { ChevronDown, ChevronUp, Heart, Map as MapIcon, Moon, Plane, Search, Sun } from 'lucide-react';
 import { placeAverage, placesApi } from '../lib/placesApi';
 import { boardLayout, groupByArea, pinnedFirst } from '../lib/placesBoard';
 import { isPlacesPath, placeIdFromPath, placesUrl } from '../lib/placesRoute';
 import type { WhoAmIResponse } from '../types/api';
 import { PEOPLE, type LovedDish, type PersonId, type Place, type PlaceSort } from '../types/places';
 import { BoardCanvas, ViewToggle, type BoardView } from '../components/places/Canvas';
-import { CardSkeleton, PolaroidCard, TicketCard, type UploadState } from '../components/places/Cards';
+import { CardSkeleton, PolaroidCard, TicketCard, prefersReducedMotion, type UploadState } from '../components/places/Cards';
 import { BoardDefs, CoffeeCups, errText, meFromWhoami, useBoardFonts, withRating } from '../components/places/ink';
 import { OrderAgain } from '../components/places/OrderAgain';
+import { TripsBoard } from '../components/places/Trips';
+import { tripsApi } from '../lib/tripsApi';
 import { QuickAdd } from '../components/places/QuickAdd';
 import { PlaceSpread } from '../components/places/Spread';
 import '../styles/places.css';
 
-type BoardTab = 'want_to_go' | 'visited' | 'all' | 'order_again';
+type BoardTab = 'want_to_go' | 'visited' | 'all' | 'order_again' | 'trips';
 type PersonFilter = PersonId | 'all';
 
 const GROUP_KEY = 'tft-group-by-area';
@@ -108,13 +110,16 @@ export default function PlacesPage({
   const [focusId, setFocusId] = useState<number | null>(null);
   const moveSeq = useRef(new Map<number, number>());
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const tabsRef = useRef<HTMLElement | null>(null);
+  const [tripCount, setTripCount] = useState<number | null>(null);
+  const trips = tab === 'trips';
 
   useEffect(() => writePref(GROUP_KEY, grouped ? '1' : '0'), [grouped]);
   useEffect(() => writePref(VIEW_KEY, view), [view]);
   useEffect(() => writePref(THEME_KEY, dark ? 'dark' : 'light'), [dark]);
   useEffect(() => writePref(COLLAPSE_KEY, collapsed ? '1' : '0'), [collapsed]);
 
-  const isCanvas = view === 'canvas' && tab !== 'order_again';
+  const isCanvas = view === 'canvas' && tab !== 'order_again' && tab !== 'trips';
   const headerHidden = collapsed && !captureBusy;
 
   // The canvas fills the viewport below whatever sits above the board (account bar, offline banner).
@@ -174,6 +179,22 @@ export default function PlacesPage({
       document.removeEventListener('visibilitychange', refresh);
     };
   }, [load]);
+
+  // The Trips tab shows its count before it is first opened.
+  useEffect(() => {
+    const req = new AbortController();
+    tripsApi
+      .list(req.signal)
+      .then((r) => setTripCount(r.trips.length))
+      .catch(() => undefined);
+    return () => req.abort();
+  }, []);
+
+  // Keep the open folder tab in view when the strip is wider than the screen.
+  useEffect(() => {
+    const on = tabsRef.current?.querySelector<HTMLElement>('.tft-tab.is-on');
+    on?.scrollIntoView?.({ block: 'nearest', inline: 'nearest', behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
+  }, [tab]);
 
   useEffect(() => {
     const onPop = () => {
@@ -403,11 +424,12 @@ export default function PlacesPage({
       <TicketCard key={p.id} place={p} onOpen={openPlace} onWent={markVisited} />
     );
 
-  const tabs: [BoardTab, string, number][] = [
+  const tabs: [BoardTab, string, number | null][] = [
     ['want_to_go', 'Want to go', counts.want_to_go],
     ['visited', 'Visited', counts.visited],
     ['all', 'All', counts.all],
     ['order_again', 'Order Again', counts.loved],
+    ['trips', 'Trips', tripCount],
   ];
 
   const changeTab = (id: BoardTab) => {
@@ -481,7 +503,9 @@ export default function PlacesPage({
       : `${counts.ayush + counts.amrita} places · ${places.filter((p) => p.status === 'visited').length} visited · ${counts.loved} dishes loved`;
 
   let content: React.ReactNode;
-  if (tab === 'order_again') {
+  if (trips) {
+    content = <TripsBoard me={me} isAdmin={isAdmin} person={person} query={query} onNotify={onNotify} onCount={setTripCount} />;
+  } else if (tab === 'order_again') {
     content = (
       <OrderAgain
         dishes={visibleDishes}
@@ -562,7 +586,7 @@ export default function PlacesPage({
               </div>
             </header>
 
-            <QuickAdd
+            {!trips && <QuickAdd
               me={me}
               isAdmin={isAdmin}
               areas={areas}
@@ -574,10 +598,10 @@ export default function PlacesPage({
                 if (tab !== 'all' && tab !== p.status) setTab(p.status);
                 if (view === 'canvas') setFocusId(p.id);
               }}
-            />
+            />}
           </div>
 
-          <nav className="tft-tabs" role="tablist" aria-label="Board">
+          <nav ref={tabsRef} className="tft-tabs" role="tablist" aria-label="Board">
             {tabs.map(([id, label, n]) => (
               <button
                 key={id}
@@ -588,8 +612,9 @@ export default function PlacesPage({
                 onClick={() => changeTab(id)}
               >
                 {id === 'order_again' && <Heart size={13} fill="currentColor" aria-hidden className="tft-tab-heart" />}
+                {id === 'trips' && <Plane size={13} aria-hidden className="tft-tab-glyph" />}
                 <span className="tft-tab-label">{label}</span>
-                <span className="tft-tab-count">{n}</span>
+                {n != null && <span className="tft-tab-count">{n}</span>}
               </button>
             ))}
           </nav>
@@ -613,15 +638,15 @@ export default function PlacesPage({
             </div>
             <label className="tft-search">
               <Search size={15} aria-hidden />
-              <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="search places, dishes, notes" aria-label="Search" type="search" />
+              <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={trips ? 'search trips, tickets, notes' : 'search places, dishes, notes'} aria-label="Search" type="search" />
             </label>
             <span className="tft-grow" />
-            {!isCanvas && (
+            {!isCanvas && !trips && (
               <button type="button" className={`tft-pill tft-pill-toggle ${grouped ? 'is-on' : ''}`} aria-pressed={grouped} onClick={() => setGrouped((g) => !g)} title="Group by neighbourhood">
                 <MapIcon size={14} /> Neighbourhood
               </button>
             )}
-            {!isCanvas && tab !== 'order_again' && (
+            {!isCanvas && tab !== 'order_again' && !trips && (
               <select className="tft-sort" value={sort} onChange={(e) => setSort(e.target.value as PlaceSort)} aria-label="Sort">
                 <option value="recent">Newest</option>
                 <option value="rating">Top rated</option>
@@ -643,7 +668,7 @@ export default function PlacesPage({
         {content}
       </div>
 
-      {!isCanvas && tab !== 'order_again' && <ViewToggle view="grid" onView={setView} className="tft-view-float" />}
+      {!isCanvas && tab !== 'order_again' && !trips && <ViewToggle view="grid" onView={setView} className="tft-view-float" />}
 
       {openPlaceObj && (
         <PlaceSpread

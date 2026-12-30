@@ -116,6 +116,7 @@ import link_preview as link_preview_mod  # noqa: E402
 import mcp_servers as mcp_servers_mod  # noqa: E402
 import places as places_mod  # noqa: E402
 import activities as activities_mod
+import trips as trips_mod
 import movies as movies_mod  # noqa: E402
 import media_lifecycle as media_lifecycle_mod  # noqa: E402
 import presence as presence_mod  # noqa: E402
@@ -148,6 +149,7 @@ EXPENSES = None
 PLACES = None
 MOVIES = None
 ACTIVITIES = None
+TRIPS = None
 EVENT_BUS = event_bus_mod.TopicEventBus()
 DOWNLOADS_PUBLISHER = None
 SYNCPLAY_PUBLISHER = None
@@ -210,6 +212,21 @@ def _activities_service():
     if ACTIVITIES is None:
         ACTIVITIES = activities_mod.ActivitiesService()
     return ACTIVITIES
+
+
+def _trips_service():
+    global TRIPS
+    if TRIPS is None:
+        TRIPS = trips_mod.TripsService()
+    return TRIPS
+
+
+def _ensure_trips_schema():
+    """Create the Trips tables in places.db at start-up (schema only, never any rows)."""
+    try:
+        _trips_service().store
+    except Exception as e:  # a broken logbook must never stop pc-api
+        print(f"trips: schema setup failed: {type(e).__name__}: {e}", file=sys.stderr)
 
 
 def _move_outings_to_activities():
@@ -13086,6 +13103,12 @@ class H(BaseHTTPRequestHandler):
             photo_ref = activities_mod.match_photo_path(path)
             if photo_ref is not None:
                 return self.send_logbook_photo(_activities_service(), *photo_ref, qs)
+            photo_ref = trips_mod.match_photo_path(path)
+            if photo_ref is not None:
+                return self.send_logbook_photo(_trips_service(), *photo_ref, qs)
+            ticket_ref = trips_mod.match_ticket_file_path(path)
+            if ticket_ref is not None:
+                return self.send_ticket_file(*ticket_ref)
             thumb_place_id = places_mod.match_thumbnail_path(path)
             if thumb_place_id is not None:
                 code, res = _places_service().thumbnail_file(thumb_place_id)
@@ -13110,6 +13133,9 @@ class H(BaseHTTPRequestHandler):
             activities_res = _activities_service().route(method, path, None, qs)
             if activities_res is not None:
                 return self.send_json(*activities_res)
+            trips_res = _trips_service().route(method, path, None, qs)
+            if trips_res is not None:
+                return self.send_json(*trips_res)
             if path == activities_mod.SUMMARY_PATH:
                 return self.send_json(*activities_mod.scrapbook_summary(
                     _places_service(), _movies_service(), _activities_service()))
@@ -13134,6 +13160,12 @@ class H(BaseHTTPRequestHandler):
             upload_activity_id = activities_mod.match_photos_upload_path(path)
             if upload_activity_id is not None:
                 return self.logbook_photo_upload(_activities_service(), upload_activity_id)
+            upload_trip_id = trips_mod.match_photos_upload_path(path)
+            if upload_trip_id is not None:
+                return self.logbook_photo_upload(_trips_service(), upload_trip_id)
+            ticket_ref = trips_mod.match_ticket_file_path(path)
+            if ticket_ref is not None:
+                return self.ticket_file_upload(*ticket_ref)
             limit = {
                 "/api/notify": 16 * 1024 * 1024,
                 "/api/crash": 2 * 1024 * 1024,
@@ -13365,6 +13397,9 @@ class H(BaseHTTPRequestHandler):
             activities_res = _activities_service().route("POST", path, b, qs)
             if activities_res is not None:
                 return self.send_json(*activities_res)
+            trips_res = _trips_service().route("POST", path, b, qs)
+            if trips_res is not None:
+                return self.send_json(*trips_res)
             r4 = route_round4_post(path, b, qs)
             if r4 is not None:
                 return self.send_json(*r4)
@@ -13386,6 +13421,9 @@ class H(BaseHTTPRequestHandler):
             activities_res = _activities_service().route(method, path, b, qs)
             if activities_res is not None:
                 return self.send_json(*activities_res)
+            trips_res = _trips_service().route(method, path, b, qs)
+            if trips_res is not None:
+                return self.send_json(*trips_res)
             if method == "PATCH":
                 m = re.fullmatch(r"/api/schedules/([A-Za-z0-9_-]{1,64})", path)
                 if m:
@@ -13404,6 +13442,9 @@ class H(BaseHTTPRequestHandler):
             activities_res = _activities_service().route("DELETE", path, None, qs)
             if activities_res is not None:
                 return self.send_json(*activities_res)
+            trips_res = _trips_service().route("DELETE", path, None, qs)
+            if trips_res is not None:
+                return self.send_json(*trips_res)
             if path == "/api/chat/watch-thread":
                 try:
                     b = self.body(64 * 1024)
@@ -13926,6 +13967,50 @@ class H(BaseHTTPRequestHandler):
         except sqlite3.Error as e:
             return self.send_json(500, {"error": f"photo database error: {type(e).__name__}"})
 
+    def send_ticket_file(self, trip_id, ticket_id):
+        """GET /pc/api/trips/<id>/tickets/<ticket>/file: the attached PDF or image, private and sandboxed."""
+        code, res = _trips_service().ticket_file(trip_id, ticket_id)
+        if code != 200:
+            return self.send_json(code, res)
+        data, ctype, name, etag = res
+        cache = "private, max-age=86400"
+        if _etag_matches(self.headers.get("If-None-Match") or "", etag):
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        return self.send_bytes(data, ctype, extra=[
+            ("ETag", etag), ("X-Content-Type-Options", "nosniff"),
+            ("Content-Disposition", trips_mod.content_disposition(name)),
+            ("Content-Security-Policy", "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'"),
+        ], cache_control=cache)
+
+    def ticket_file_upload(self, trip_id, ticket_id):
+        """POST /pc/api/trips/<id>/tickets/<ticket>/file as multipart/form-data (one `file` part, PDF or image)."""
+        ctype = self.headers.get("Content-Type") or ""
+        raw_cl = self.headers.get("Content-Length")
+        try:
+            n = int(raw_cl) if raw_cl is not None else -1
+        except ValueError:
+            n = -1
+        if n < 0:
+            return self.send_json(411, {"error": "Content-Length is required"})
+        if n > trips_mod.MAX_FILE_UPLOAD_BODY:
+            self.close_connection = True
+            return self.send_json(413, {"error": "attachment is too large (15 MB at most)"})
+        body = self.rfile.read(n) if n else b""
+        if len(body) != n:
+            self.close_connection = True
+            return self.send_json(400, {"error": "upload was cut short"})
+        try:
+            parts = places_mod.parse_multipart(ctype, body)
+        except places_mod.PlacesError as e:
+            return self.send_json(e.status, {"error": e.message})
+        del body
+        return self.send_json(*_trips_service().upload_ticket_file(trip_id, ticket_id, parts))
+
     def chat_upload_binary(self, qs):
         """Accept raw binary attachment upload without base64/JSON wrapping overhead."""
         raw_cl = self.headers.get("Content-Length")
@@ -14317,6 +14402,7 @@ def main():
         except Exception as e:  # a broken expenses DB must never stop pc-api
             print(f"expenses poller not started: {type(e).__name__}: {e}", file=sys.stderr)
     _move_outings_to_activities()
+    _ensure_trips_schema()
     srv = Server(("127.0.0.1", PORT), H)
 
     def _on_shutdown_signal(_signum, _frame):

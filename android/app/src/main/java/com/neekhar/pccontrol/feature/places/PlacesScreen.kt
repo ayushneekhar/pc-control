@@ -20,7 +20,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
 
 /**
- * The shared scrapbook: Places, Movies and Activities, a page turn apart. [initialBoard] and [initialItem] come from
+ * The shared scrapbook: Places, Movies, Activities and Trips, a page turn apart. [initialBoard] and [initialItem] come from
  * Home or a deep link; without them the last open chapter returns.
  */
 @Composable
@@ -28,6 +28,7 @@ fun PlacesScreen(
     viewModel: PlacesViewModel,
     movies: MoviesViewModel,
     activities: ActivitiesViewModel,
+    trips: TripsViewModel,
     onBack: () -> Unit,
     initialBoard: String? = null,
     initialItem: Long? = null,
@@ -35,6 +36,7 @@ fun PlacesScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val movieState by movies.uiState.collectAsStateWithLifecycle()
     val activityState by activities.uiState.collectAsStateWithLifecycle()
+    val tripState by trips.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current.applicationContext
     val prefs = remember(context) { context.getSharedPreferences("places", Context.MODE_PRIVATE) }
     var dark by remember { mutableStateOf(prefs.getBoolean("dark", false)) }
@@ -62,6 +64,10 @@ fun PlacesScreen(
             ChapterHeading("Little Adventures", activityState.filters.query,
                 "Ideas, places or notes") { activities.filter(activityState.filters.copy(query = it)) }
         }
+        ScrapbookBoard.TRIPS -> remember(trips, tripState.filters) {
+            ChapterHeading("Away Together", tripState.filters.query,
+                "Trips, tickets or notes") { trips.filter(tripState.filters.copy(query = it)) }
+        }
     }
     fun closeSearch() {
         searching = false
@@ -77,11 +83,16 @@ fun PlacesScreen(
         ScrapbookBoard.PLACES -> viewModel.refresh()
         ScrapbookBoard.MOVIES -> movies.refresh()
         ScrapbookBoard.ACTIVITIES -> activities.refresh()
+        ScrapbookBoard.TRIPS -> trips.refresh()
     }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(MAX_PHOTOS)) { uris ->
         target?.let {
-            if (board == ScrapbookBoard.ACTIVITIES) activities.upload(context, it, uris) else viewModel.upload(context, it, uris)
+            when (board) {
+                ScrapbookBoard.ACTIVITIES -> activities.upload(context, it, uris)
+                ScrapbookBoard.TRIPS -> trips.upload(context, it, uris)
+                else -> viewModel.upload(context, it, uris)
+            }
         }
         target = null
     }
@@ -92,16 +103,17 @@ fun PlacesScreen(
     // Sharing a link to the app opens the place editor, whichever chapter was open last.
     val sharing = state.editor != null
     LaunchedEffect(sharing) { if (sharing) show(ScrapbookBoard.PLACES) }
-    LifecycleResumeEffect(viewModel, movies, activities, board) {
+    LifecycleResumeEffect(viewModel, movies, activities, trips, board) {
         refresh(board)
         onPauseOrDispose { }
     }
     // Fetch the other chapters too, so that turning to one shows it filled in.
-    LaunchedEffect(viewModel, movies, activities) {
+    LaunchedEffect(viewModel, movies, activities, trips) {
         delay(600)
         if (!viewModel.uiState.value.loaded && board != ScrapbookBoard.PLACES) viewModel.refresh()
         if (!movies.uiState.value.loaded && board != ScrapbookBoard.MOVIES) movies.refresh()
         if (!activities.uiState.value.loaded && board != ScrapbookBoard.ACTIVITIES) activities.refresh()
+        if (!trips.uiState.value.loaded && board != ScrapbookBoard.TRIPS) trips.refresh()
     }
     var opened by rememberSaveable(initialBoard, initialItem) { mutableStateOf(initialItem == null) }
     LaunchedEffect(opened) {
@@ -111,6 +123,7 @@ fun PlacesScreen(
             ScrapbookBoard.PLACES -> viewModel.open(initialItem)
             ScrapbookBoard.MOVIES -> movies.open(initialItem)
             ScrapbookBoard.ACTIVITIES -> activities.open(initialItem)
+            ScrapbookBoard.TRIPS -> trips.open(initialItem)
         }
     }
     BackHandler(searching) { closeSearch() }
@@ -130,6 +143,7 @@ fun PlacesScreen(
                     ScrapbookBoard.PLACES -> PlacesBoard(state, viewModel, chrome)
                     ScrapbookBoard.MOVIES -> MoviesBoard(movieState, movies, chrome)
                     ScrapbookBoard.ACTIVITIES -> ActivitiesBoard(activityState, activities, chrome)
+                    ScrapbookBoard.TRIPS -> TripsBoard(tripState, trips, chrome)
                 }
             }
         }
@@ -167,6 +181,16 @@ fun PlacesScreen(
                         AdventureSheet(selected, activityState, activities) { pick(selected.id) }
                     }
                     dealt != null -> DealtPostcard(dealt, activityState, activities)
+                }
+            }
+            ScrapbookBoard.TRIPS -> {
+                val editor = tripState.editor
+                val ticket = tripState.ticket
+                val selected = tripState.selected
+                when {
+                    editor != null -> TripEditorSheet(editor, tripState, trips)
+                    ticket != null -> TicketEditorSheet(ticket, tripState, trips)
+                    selected != null -> key(selected.id) { TripSheet(selected, tripState, trips) { pick(selected.id) } }
                 }
             }
         }

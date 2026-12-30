@@ -413,15 +413,32 @@
 
 /* ---------------------------------------------------------------- tabs + toolbar */
 
+/* Folder tabs scroll sideways instead of squeezing: every label keeps its size however many chapters there are. */
 .places-board-root .tft-tabs {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  display: flex;
+  flex-wrap: nowrap;
   gap: 4px;
   width: 100%;
   /* Room for the raised active tab's top border and corners: the strip never clips vertically. */
-  padding: 3px 0 0;
-  overflow: visible;
-  border-bottom: 2px solid var(--kraft-deep);
+  padding: 3px 2px 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x proximity;
+  scroll-padding-inline: 12px;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  /* Drawn inside the strip (a border would sit outside the scroll clip and cut the open tab's foot). */
+  box-shadow: inset 0 -2px 0 var(--kraft-deep);
+}
+
+.places-board-root .tft-tabs::-webkit-scrollbar { display: none; }
+
+.places-board-root .tft-tabs > .tft-tab {
+  flex: 1 0 auto;
+  min-width: max-content;
+  margin-bottom: 0;
+  scroll-snap-align: start;
 }
 
 .places-board-root .tft-tab {
@@ -464,6 +481,7 @@
 }
 
 .places-board-root .tft-tab-order_again { color: var(--tomato); }
+.places-board-root .tft-tab-trips .tft-tab-glyph { font-size: 14px; line-height: 1; }
 .places-board-root .tft-tab-order_again.is-on { color: var(--tomato); }
 
 .places-board-root .tft-tab-count {
@@ -2636,17 +2654,16 @@
 }
 
 @media (max-width: 480px) {
-  .places-board-root .tft-tab-count { display: none; }
   .places-board-root .tft-tabs { gap: 3px; }
-  .places-board-root .tft-tab { font-size: 13px; padding: 0 4px; gap: 4px; }
-  .places-board-root .tft-tab-heart { display: none; }
+  .places-board-root .tft-tab { font-size: 13.5px; padding: 0 10px; gap: 5px; }
+  .places-board-root .tft-tab-count { min-width: 18px; height: 18px; padding: 0 5px; font-size: 10.5px; }
   .places-board-root .tft-canvas-hud .tft-view-toggle button { padding: 0 7px; font-size: 12px; }
   .places-board-root .tft-canvas-hud .tft-view-toggle svg,
   .places-board-root .tft-hud-fit svg { display: none; }
 }
 
 @media (max-width: 360px) {
-  .places-board-root .tft-tab { font-size: 12.5px; padding: 0 2px; }
+  .places-board-root .tft-tab { font-size: 13px; padding: 0 8px; }
 }
 
 @media (max-width: 420px) {
@@ -2689,4 +2706,194 @@
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* ---------------------------------------------------------------- trips ("Away Together") */
+
+.places-board-root .tft-trips { display: flex; flex-direction: column; gap: 18px; padding-top: 18px; }
+
+.places-board-root .tft-trip-add {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+  padding: 14px;
+  border: 1.5px dashed var(--line-strong);
+  border-radius: 12px;
+  background: var(--pill-bg);
+}
+.places-board-root .tft-trip-add-title { flex: 1 1 240px; min-width: 0; font: 600 17px/1.2 var(--tft-serif); }
+.places-board-root .tft-trip-add-date { display: flex; flex-direction: column; gap: 3px; font: 700 10.5px/1 var(--tft-mono); color: var(--sepia); letter-spacing: 0.08em; }
+.places-board-root .tft-trip-add-date .tft-field { width: 150px; }
+.places-board-root .tft-trip-filter { flex-wrap: wrap; }
+.places-board-root .tft-pill-count { margin-left: 4px; font: 700 11px/1 var(--tft-mono); opacity: 0.7; }
+
+.places-board-root .tft-trip-grid-board {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
+  gap: 28px 24px;
+  padding-bottom: 40px;
+}
+
+/* A boarding pass: photo stub on top, perforated edge, typewritten details below. */
+.places-board-root .tft-trip-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 10px;
+  background: var(--card);
+  box-shadow: var(--shadow-card);
+  transform: rotate(var(--tilt, 0deg));
+  transition: transform 0.18s ease, box-shadow 0.18s ease;
+}
+.places-board-root .tft-trip-card:hover { transform: rotate(0deg) translateY(-3px); }
+.places-board-root .tft-trip-card.is-hidden { outline: 2px dashed var(--mustard); outline-offset: 3px; }
+.places-board-root .tft-trip-hit { position: absolute; inset: 0; z-index: 2; border: 0; background: transparent; cursor: pointer; }
+.places-board-root .tft-trip-hit:focus-visible { outline: 2px solid var(--ink); outline-offset: -4px; border-radius: 10px; }
+.places-board-root .tft-trip-cover { position: relative; height: 150px; background: var(--kraft); }
+.places-board-root .tft-trip-cover-img,
+.places-board-root .tft-trip-cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.places-board-root .tft-trip-cover-blank {
+  display: grid;
+  place-items: center;
+  height: 100%;
+  font-size: 46px;
+  color: var(--sepia);
+  opacity: 0.55;
+  background-image: repeating-linear-gradient(135deg, transparent 0 14px, var(--hover) 14px 15px);
+}
+.places-board-root .tft-trip-stamp {
+  position: absolute;
+  right: 12px;
+  top: 12px;
+  padding: 4px 9px;
+  border: 2px solid currentColor;
+  border-radius: 4px;
+  background: var(--card);
+  font: 700 11px/1 var(--tft-mono);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  transform: rotate(4deg);
+  color: var(--sepia);
+}
+.places-board-root .tft-trip-stamp.is-upcoming { color: var(--ayush); }
+.places-board-root .tft-trip-stamp.is-completed { color: var(--tomato); }
+.places-board-root .tft-trip-pin { position: absolute; left: 12px; top: 12px; color: var(--tomato); }
+.places-board-root .tft-trip-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 14px 16px 14px;
+  border-top: 2px dashed var(--line-strong);
+}
+.places-board-root .tft-trip-kicker { display: flex; justify-content: space-between; margin: 0; font: 700 10px/1 var(--tft-mono); letter-spacing: 0.14em; color: var(--sepia); }
+.places-board-root .tft-trip-title { margin: 2px 0 0; font: 700 22px/1.15 var(--tft-serif); color: var(--ink); }
+.places-board-root .tft-trip-dest { margin: 0; font-size: 13.5px; color: var(--sepia); }
+.places-board-root .tft-trip-facts { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 4px; font: 400 12.5px/1.3 var(--tft-mono); color: var(--ink); }
+.places-board-root .tft-trip-facts span { display: inline-flex; align-items: center; gap: 4px; }
+.places-board-root .tft-trip-dates { font-weight: 700; }
+.places-board-root .tft-trip-secret { color: var(--mustard); font-weight: 700; }
+.places-board-root .tft-trip-by { display: flex; justify-content: space-between; align-items: baseline; margin: 6px 0 0; font-size: 17px; }
+.places-board-root .tft-trip-score { font: 700 12px/1 var(--tft-mono); color: var(--tomato); }
+.places-board-root .tft-trip-empty { margin: 0; color: var(--sepia); font-size: 14px; }
+
+/* The trip sheet reuses the spread's frame but scrolls as one column. */
+.places-board-root .tft-spread.tft-trip-sheet { width: min(760px, 100%); }
+.places-board-root .tft-trip-sheet-body {
+  flex: 1;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  padding: 18px 26px 32px;
+}
+.places-board-root .tft-trip-section { display: flex; flex-direction: column; gap: 10px; }
+.places-board-root .tft-trip-section-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.places-board-root .tft-trip-section-head .tft-label { margin: 0; }
+.places-board-root .tft-trip-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
+.places-board-root .tft-trip-grid label { display: flex; flex-direction: column; gap: 4px; }
+.places-board-root .tft-trip-grid .tft-label { margin: 0; }
+.places-board-root .tft-trip-stay-link { align-self: flex-start; }
+
+.places-board-root .tft-trip-surprise {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 12px 14px;
+  border: 1.5px dashed var(--line-strong);
+  border-radius: 12px;
+  background: transparent;
+  color: var(--sepia);
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+}
+.places-board-root .tft-trip-surprise span { display: flex; flex-direction: column; gap: 2px; }
+.places-board-root .tft-trip-surprise strong { font: 700 14.5px/1.2 var(--tft-sans); color: var(--ink); }
+.places-board-root .tft-trip-surprise small { font-size: 12.5px; }
+.places-board-root .tft-trip-surprise.is-on { border-style: solid; border-color: var(--mustard); color: var(--mustard); background: rgba(217, 155, 38, 0.1); }
+
+.places-board-root .tft-wallet-total { font: 700 12px/1 var(--tft-mono); color: var(--sepia); }
+.places-board-root .tft-wallet-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.places-board-root .tft-wallet-ticket {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--card);
+  box-shadow: var(--shadow-card);
+  border-left: 4px solid var(--kraft-deep);
+}
+.places-board-root .tft-wallet-ticket.is-train { border-left-color: var(--ayush); }
+.places-board-root .tft-wallet-ticket.is-flight { border-left-color: var(--tomato); }
+.places-board-root .tft-wallet-ticket.is-stay { border-left-color: var(--mustard); }
+.places-board-root .tft-wallet-ticket.is-bus { border-left-color: var(--amrita); }
+.places-board-root .tft-wallet-glyph { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 999px; background: var(--kraft); font-size: 20px; }
+.places-board-root .tft-wallet-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 0; border: 0; background: none; color: inherit; text-align: left; cursor: pointer; font: inherit; }
+.places-board-root .tft-wallet-type { font: 700 10px/1 var(--tft-mono); letter-spacing: 0.14em; text-transform: uppercase; color: var(--sepia); }
+.places-board-root .tft-wallet-title { font: 700 16px/1.25 var(--tft-serif); overflow-wrap: anywhere; }
+.places-board-root .tft-wallet-pnr { font: 700 13px/1.2 var(--tft-mono); letter-spacing: 0.06em; }
+.places-board-root .tft-wallet-meta { font: 400 12.5px/1.3 var(--tft-mono); color: var(--sepia); }
+.places-board-root .tft-wallet-notes { font-size: 17px; line-height: 1.15; }
+.places-board-root .tft-wallet-tools { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
+
+.places-board-root .tft-ticket-form { display: flex; flex-direction: column; gap: 10px; padding: 14px; border-radius: 12px; background: var(--pill-bg); border: 1.5px dashed var(--line-strong); }
+.places-board-root .tft-ticket-types { display: flex; flex-wrap: wrap; gap: 6px; }
+.places-board-root .tft-ticket-form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+.places-board-root .tft-ticket-form-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.places-board-root .tft-ticket-file { position: relative; display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-radius: 10px; border: 1px dashed var(--line-strong); color: var(--sepia); font-size: 13.5px; cursor: pointer; }
+.places-board-root .tft-ticket-file input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+
+.places-board-root .tft-trip-photos { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 10px; }
+.places-board-root .tft-trip-photo { position: relative; margin: 0; aspect-ratio: 1; overflow: hidden; border-radius: 6px; background: var(--kraft); box-shadow: var(--shadow-card); }
+.places-board-root .tft-trip-photo.is-cover { outline: 2px solid var(--mustard); outline-offset: 2px; }
+.places-board-root .tft-trip-photo-open { display: block; width: 100%; height: 100%; padding: 0; border: 0; background: none; cursor: zoom-in; }
+.places-board-root .tft-trip-photo-open img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.places-board-root .tft-trip-photo-tools { position: absolute; right: 4px; bottom: 4px; display: flex; gap: 2px; padding: 2px; border-radius: 999px; background: var(--hud-bg); }
+
+.places-board-root .tft-trip-comments { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.places-board-root .tft-trip-comments li { display: flex; align-items: baseline; gap: 8px; font-size: 19px; }
+.places-board-root .tft-trip-comment-by { font-size: 12px; color: var(--sepia); white-space: nowrap; }
+.places-board-root .tft-trip-comment-form { display: flex; gap: 8px; }
+.places-board-root .tft-trip-comment-form .tft-field { flex: 1; min-width: 0; }
+.places-board-root .tft-trip-danger { display: flex; justify-content: flex-end; padding-top: 8px; border-top: 1.5px dashed var(--line); }
+
+@media (max-width: 767px) {
+  .places-board-root .tft-trips { padding-top: 12px; }
+  .places-board-root .tft-trip-sheet-body { padding: 16px 16px calc(28px + env(safe-area-inset-bottom, 0px)); }
+  .places-board-root .tft-trip-add-date { flex: 1 1 130px; }
+  .places-board-root .tft-trip-add-date .tft-field { width: 100%; }
+  .places-board-root .tft-wallet-ticket { grid-template-columns: 36px minmax(0, 1fr); }
+  .places-board-root .tft-wallet-glyph { width: 36px; height: 36px; font-size: 17px; }
+  .places-board-root .tft-wallet-tools { grid-column: 1 / -1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .places-board-root .tft-trip-card,
+  .places-board-root .tft-trip-card:hover { transform: none; transition: none; }
 }

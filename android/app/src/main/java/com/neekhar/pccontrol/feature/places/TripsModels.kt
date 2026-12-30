@@ -1,0 +1,286 @@
+package com.neekhar.pccontrol.feature.places
+
+import androidx.compose.runtime.Immutable
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+internal const val TRIPS_PATH = "/pc/api/trips"
+
+@Serializable
+enum class TripStatus(val wire: String, val label: String) {
+    @SerialName("planned") Planned("planned", "Planned"),
+    @SerialName("upcoming") Upcoming("upcoming", "Upcoming"),
+    @SerialName("completed") Completed("completed", "Completed"),
+}
+
+@Serializable
+enum class TicketType(override val wire: String, override val label: String, val glyph: String) : Facet {
+    @SerialName("train") Train("train", "Train", "🚆"),
+    @SerialName("flight") Flight("flight", "Flight", "✈"),
+    @SerialName("stay") Stay("stay", "Stay", "🛏"),
+    @SerialName("bus") Bus("bus", "Bus", "🚌"),
+    @SerialName("activity") Activity("activity", "Activity", "🎟"),
+    @SerialName("other") Other("other", "Other", "✦"),
+}
+
+/** A ticket's attachment, served only to people who can see its trip. */
+@Serializable
+@Immutable
+data class TicketFile(
+    val url: String,
+    val name: String,
+    val mime: String? = null,
+    val size: Long = 0,
+) {
+    val isPdf get() = mime == "application/pdf"
+}
+
+@Serializable
+@Immutable
+data class Ticket(
+    val id: Long,
+    @SerialName("trip_id") val tripId: Long,
+    val type: TicketType = TicketType.Other,
+    val title: String,
+    val confirmation: String? = null,
+    /** `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM`. */
+    @SerialName("starts_at") val startsAt: String? = null,
+    val price: Double? = null,
+    val notes: String? = null,
+    val file: TicketFile? = null,
+    @SerialName("added_by") val addedBy: String,
+    @SerialName("added_by_name") val addedByName: String,
+    @SerialName("created_at") val createdAt: Long,
+    @SerialName("updated_at") val updatedAt: Long,
+) {
+    /** "20 DEC · 06:15 · ₹1,250". */
+    val facts get() = listOfNotNull(ticketWhen(startsAt), price?.let(::rupees)).joinToString(" · ")
+}
+
+@Serializable
+@Immutable
+data class Trip(
+    override val id: Long,
+    val title: String,
+    val destination: String? = null,
+    val status: TripStatus = TripStatus.Planned,
+    @SerialName("start_date") val startDate: String? = null,
+    @SerialName("end_date") val endDate: String? = null,
+    @SerialName("stay_name") val stayName: String? = null,
+    @SerialName("stay_url") val stayUrl: String? = null,
+    @SerialName("stay_confirmation") val stayConfirmation: String? = null,
+    val notes: String? = null,
+    @SerialName("rating_ayush") val ratingAyush: Int? = null,
+    @SerialName("rating_amrita") val ratingAmrita: Int? = null,
+    @SerialName("rating_avg") val ratingAvg: Double? = null,
+    /** A surprise. Only an admin ever receives a trip with this set. */
+    @SerialName("hidden_from_partner") val hiddenFromPartner: Boolean = false,
+    override val pinned: Boolean = false,
+    @SerialName("board_x") override val boardX: Float? = null,
+    @SerialName("board_y") override val boardY: Float? = null,
+    @SerialName("added_by") val addedBy: String,
+    @SerialName("added_by_name") val addedByName: String,
+    @SerialName("created_at") val createdAt: Long,
+    @SerialName("updated_at") val updatedAt: Long,
+    val photos: List<PlacePhoto> = emptyList(),
+    val comments: List<Comment> = emptyList(),
+    val tickets: List<Ticket> = emptyList(),
+    @SerialName("tickets_total") val ticketsTotal: Double = 0.0,
+) : BoardCard {
+    // Trips are only shown as a grid, so this is never laid out on the canvas.
+    override val lattice get() = Lattice.Postcard
+
+    val cover get() = photos.firstOrNull { it.isCover } ?: photos.firstOrNull()
+
+    val dates get() = tripDates(startDate, endDate)
+
+    fun rating(amrita: Boolean) = if (amrita) ratingAmrita else ratingAyush
+
+    fun withRating(amrita: Boolean, hearts: Int?): Trip {
+        val other = rating(!amrita)
+        val average = if (hearts != null && other != null) (hearts + other) / 2.0 else null
+        return if (amrita) copy(ratingAmrita = hearts, ratingAvg = average)
+        else copy(ratingAyush = hearts, ratingAvg = average)
+    }
+}
+
+@Serializable
+@Immutable
+data class TripsResponse(val trips: List<Trip>)
+
+@Serializable
+@Immutable
+data class TripResponse(val trip: Trip)
+
+@Serializable
+@Immutable
+data class DeleteTripResponse(val deleted: Long)
+
+// Null fields are omitted by PcApiClient, so an empty string is what clears a text or a date.
+@Serializable
+@Immutable
+data class TripRequest(
+    val title: String? = null,
+    val destination: String? = null,
+    val status: TripStatus? = null,
+    @SerialName("start_date") val startDate: String? = null,
+    @SerialName("end_date") val endDate: String? = null,
+    @SerialName("stay_name") val stayName: String? = null,
+    @SerialName("stay_url") val stayUrl: String? = null,
+    @SerialName("stay_confirmation") val stayConfirmation: String? = null,
+    val notes: String? = null,
+    val rating: Int? = null,
+    @SerialName("hidden_from_partner") val hiddenFromPartner: Boolean? = null,
+    val pinned: Boolean? = null,
+)
+
+/** The price travels as text so that an empty string can clear it. */
+@Serializable
+@Immutable
+data class TicketRequest(
+    val type: String? = null,
+    val title: String? = null,
+    val confirmation: String? = null,
+    @SerialName("starts_at") val startsAt: String? = null,
+    val price: String? = null,
+    val notes: String? = null,
+)
+
+@Immutable
+data class TripsFilters(
+    val status: TripStatus? = null, // null shows every trip
+    val addedBy: String? = null,
+    val query: String = "",
+)
+
+// Everything except the status tab, so the tab counts use the same filters.
+internal fun Trip.matches(filters: TripsFilters): Boolean {
+    if (filters.addedBy != null && addedBy != filters.addedBy) return false
+    val query = filters.query.trim().take(120)
+    if (query.isEmpty()) return true
+    val fields = listOf(title, destination.orEmpty(), notes.orEmpty(), stayName.orEmpty()) +
+        tickets.flatMap { listOf(it.title, it.notes.orEmpty()) } + comments.map { it.body }
+    return fields.joinToString(" ").contains(query, ignoreCase = true)
+}
+
+/** Pinned first; then coming trips soonest first, then undated plans, then past trips newest first. */
+internal val tripOrder: Comparator<Trip> = compareByDescending<Trip> { it.pinned }
+    .thenBy { it.status == TripStatus.Completed }
+    .thenBy { it.startDate == null }
+    .thenComparator { a, b ->
+        val x = a.startDate.orEmpty()
+        val y = b.startDate.orEmpty()
+        if (a.status == TripStatus.Completed) y.compareTo(x) else x.compareTo(y)
+    }
+    .thenByDescending { it.createdAt }
+    .thenByDescending { it.id }
+
+@Immutable
+data class TripEditor(
+    val original: Trip? = null,
+    val fields: TripRequest = TripRequest(status = TripStatus.Planned),
+) {
+    // Do not overwrite a partner's concurrent changes to fields we didn't touch.
+    fun request(): TripRequest {
+        val f = fields.copy(title = fields.title?.trim())
+        val old = original ?: return f
+        return TripRequest(
+            title = changed(f.title, old.title),
+            destination = changed(f.destination, old.destination),
+            status = f.status.takeUnless { it == old.status },
+            startDate = changed(f.startDate, old.startDate),
+            endDate = changed(f.endDate, old.endDate),
+            stayName = changed(f.stayName, old.stayName),
+            stayUrl = changed(f.stayUrl, old.stayUrl),
+            stayConfirmation = changed(f.stayConfirmation, old.stayConfirmation),
+            notes = changed(f.notes, old.notes),
+            hiddenFromPartner = f.hiddenFromPartner?.takeUnless { it == old.hiddenFromPartner },
+        )
+    }
+
+    /** The end can't come before the start. */
+    val datesValid: Boolean get() {
+        val start = fields.startDate?.takeIf { it.isNotBlank() } ?: return true
+        val end = fields.endDate?.takeIf { it.isNotBlank() } ?: return true
+        return end >= start
+    }
+
+    companion object {
+        fun of(trip: Trip) = TripEditor(original = trip, fields = TripRequest(
+            title = trip.title, destination = trip.destination, status = trip.status, startDate = trip.startDate,
+            endDate = trip.endDate, stayName = trip.stayName, stayUrl = trip.stayUrl,
+            stayConfirmation = trip.stayConfirmation, notes = trip.notes, hiddenFromPartner = trip.hiddenFromPartner,
+        ))
+    }
+}
+
+@Immutable
+data class TicketEditor(
+    val tripId: Long,
+    val original: Ticket? = null,
+    val fields: TicketRequest = TicketRequest(type = TicketType.Train.wire),
+) {
+    fun request(): TicketRequest {
+        val f = fields.copy(title = fields.title?.trim(), price = fields.price?.trim()?.removePrefix("₹")?.replace(",", "")?.trim())
+        val old = original ?: return f.copy(
+            confirmation = f.confirmation?.takeIf { it.isNotBlank() }, startsAt = f.startsAt?.takeIf { it.isNotBlank() },
+            price = f.price?.takeIf { it.isNotBlank() }, notes = f.notes?.takeIf { it.isNotBlank() },
+        )
+        return TicketRequest(
+            type = changed(f.type, old.type.wire),
+            title = changed(f.title, old.title),
+            confirmation = changed(f.confirmation, old.confirmation),
+            startsAt = changed(f.startsAt, old.startsAt),
+            price = changed(f.price, old.price?.let(::plainPrice)),
+            notes = changed(f.notes, old.notes),
+        )
+    }
+
+    /** A price the server will take: empty, or a plain non-negative number. */
+    val priceValid: Boolean get() {
+        val text = fields.price?.trim()?.takeIf { it.isNotEmpty() } ?: return true
+        val value = text.removePrefix("₹").replace(",", "").trim().toDoubleOrNull() ?: return false
+        return value >= 0
+    }
+
+    companion object {
+        fun of(ticket: Ticket) = TicketEditor(ticket.tripId, ticket, TicketRequest(
+            type = ticket.type.wire, title = ticket.title, confirmation = ticket.confirmation, startsAt = ticket.startsAt,
+            price = ticket.price?.let(::plainPrice), notes = ticket.notes,
+        ))
+    }
+}
+
+/** 1250.0 → "1250", 1250.5 → "1250.5". */
+internal fun plainPrice(value: Double): String =
+    if (value % 1.0 == 0.0) value.toLong().toString() else value.toString()
+
+private val indian = java.text.NumberFormat.getNumberInstance(Locale("en", "IN")).apply { maximumFractionDigits = 2 }
+
+internal fun rupees(value: Double): String = "₹" + indian.format(value)
+
+private val dayMonth = DateTimeFormatter.ofPattern("d MMM", Locale.ENGLISH)
+private val dayMonthYear = DateTimeFormatter.ofPattern("d MMM yyyy", Locale.ENGLISH)
+
+/** "20 – 24 DEC", "28 DEC – 2 JAN 2027", or one day; the year only when it isn't this year. */
+internal fun tripDates(start: String?, end: String?, today: LocalDate = LocalDate.now()): String {
+    val a = start?.let { runCatching { LocalDate.parse(it.take(10)) }.getOrNull() }
+    val b = end?.let { runCatching { LocalDate.parse(it.take(10)) }.getOrNull() }
+    fun fmt(d: LocalDate, year: Boolean) =
+        d.format(if (year && d.year != today.year) dayMonthYear else dayMonth).uppercase(Locale.ENGLISH)
+    if (a == null) return b?.let { fmt(it, true) }.orEmpty()
+    if (b == null || a == b) return fmt(a, true)
+    if (a.year == b.year && a.month == b.month) return "${a.dayOfMonth} – ${fmt(b, true)}"
+    return "${fmt(a, a.year != b.year)} – ${fmt(b, true)}"
+}
+
+/** "2026-12-20T06:15" → "20 DEC · 06:15". */
+internal fun ticketWhen(startsAt: String?): String? {
+    if (startsAt.isNullOrBlank()) return null
+    val day = tripDates(startsAt.take(10), null)
+    val time = startsAt.substringAfter('T', "").take(5)
+    return if (time.isEmpty()) day else "$day · $time"
+}

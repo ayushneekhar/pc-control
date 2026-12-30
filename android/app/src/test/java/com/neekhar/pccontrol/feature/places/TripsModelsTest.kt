@@ -1,0 +1,102 @@
+package com.neekhar.pccontrol.feature.places
+
+import com.neekhar.pccontrol.core.network.PcApiClient
+import kotlinx.serialization.encodeToString
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.time.LocalDate
+
+class TripsModelsTest {
+    private val json = PcApiClient.DefaultJson
+
+    private fun trip(id: Long, status: TripStatus = TripStatus.Planned, start: String? = null, pinned: Boolean = false) =
+        Trip(id = id, title = "Trip $id", status = status, startDate = start, pinned = pinned, addedBy = "ayush",
+            addedByName = "Ayush", createdAt = id, updatedAt = id)
+
+    @Test
+    fun decodesATripWithTicketsAndAnAttachment() {
+        val body = """
+            {"trip": {"id": 7, "title": "Udaipur", "status": "upcoming", "start_date": "2026-12-20",
+             "end_date": "2026-12-24", "hidden_from_partner": true, "added_by": "ayush", "added_by_name": "Ayush",
+             "created_at": 1, "updated_at": 2, "tickets_total": 1250.5, "status_label": "Upcoming",
+             "photos": [{"id": 3, "trip_id": 7, "url": "/pc/api/trips/7/photos/3", "thumb_url": "/pc/api/trips/7/photos/3?thumb=1",
+               "uploaded_by": "amrita", "uploaded_by_name": "Amrita", "is_cover": true, "position": 0, "created_at": 1}],
+             "tickets": [{"id": 1, "trip_id": 7, "type": "train", "type_label": "Train", "title": "12965",
+               "confirmation": "PNR 42", "starts_at": "2026-12-20T06:15", "price": 1250.5,
+               "file": {"url": "/pc/api/trips/7/tickets/1/file?v=ab", "name": "e.pdf", "mime": "application/pdf", "size": 9},
+               "added_by": "ayush", "added_by_name": "Ayush", "created_at": 1, "updated_at": 1}]}}
+        """.trimIndent()
+        val trip = json.decodeFromString<TripResponse>(body).trip
+        assertTrue(trip.hiddenFromPartner)
+        assertEquals(TripStatus.Upcoming, trip.status)
+        assertEquals(3L, trip.cover?.id)
+        val ticket = trip.tickets.single()
+        assertEquals(TicketType.Train, ticket.type)
+        assertTrue(ticket.file!!.isPdf)
+        assertEquals("PNR 42", ticket.confirmation)
+    }
+
+    @Test
+    fun requestsOmitWhatDidNotChange() {
+        val original = trip(1, start = "2026-12-20").copy(hiddenFromPartner = true, destination = "Rajasthan")
+        val editor = TripEditor.of(original)
+        assertEquals(TripRequest(), editor.request())
+        val edited = editor.copy(fields = editor.fields.copy(destination = "", hiddenFromPartner = false))
+        assertEquals(TripRequest(destination = "", hiddenFromPartner = false), edited.request())
+        val encoded = json.encodeToString(TripRequest(hiddenFromPartner = true, startDate = "2026-12-20"))
+        assertTrue(encoded.contains("\"hidden_from_partner\":true"))
+        assertTrue(encoded.contains("\"start_date\":\"2026-12-20\""))
+    }
+
+    @Test
+    fun datesMustRunForwards() {
+        assertTrue(TripEditor(fields = TripRequest(startDate = "2026-05-01", endDate = "2026-05-04")).datesValid)
+        assertFalse(TripEditor(fields = TripRequest(startDate = "2026-05-04", endDate = "2026-05-01")).datesValid)
+        assertTrue(TripEditor(fields = TripRequest(startDate = "2026-05-04", endDate = "")).datesValid)
+    }
+
+    @Test
+    fun ticketPricesAreNumbersOrNothing() {
+        assertTrue(TicketEditor(1, fields = TicketRequest(price = "₹1,250.50")).priceValid)
+        assertTrue(TicketEditor(1, fields = TicketRequest(price = " ")).priceValid)
+        assertFalse(TicketEditor(1, fields = TicketRequest(price = "lots")).priceValid)
+        assertFalse(TicketEditor(1, fields = TicketRequest(price = "-4")).priceValid)
+        val fresh = TicketEditor(1, fields = TicketRequest(type = "flight", title = " 6E 123 ", price = "₹4,500", notes = ""))
+        assertEquals(TicketRequest(type = "flight", title = "6E 123", price = "4500"), fresh.request())
+    }
+
+    @Test
+    fun comingTripsComeFirstSoonestFirst() {
+        val rows = listOf(
+            trip(1, TripStatus.Completed, "2025-01-01"), trip(2, TripStatus.Completed, "2026-01-01"),
+            trip(3, TripStatus.Upcoming, "2026-09-01"), trip(4, TripStatus.Planned, null),
+            trip(5, TripStatus.Upcoming, "2026-08-01"), trip(6, TripStatus.Completed, null, pinned = true),
+        ).sortedWith(tripOrder)
+        assertEquals(listOf(6L, 5L, 3L, 4L, 2L, 1L), rows.map { it.id })
+    }
+
+    @Test
+    fun datesReadLikeAStamp() {
+        val today = LocalDate.of(2026, 6, 1)
+        assertEquals("20 – 24 DEC", tripDates("2026-12-20", "2026-12-24", today))
+        assertEquals("28 DEC – 2 JAN 2027", tripDates("2026-12-28", "2027-01-02", today))
+        assertEquals("20 DEC 2027", tripDates("2027-12-20", null, today))
+        assertEquals("", tripDates(null, null, today))
+        assertNull(ticketWhen(null))
+        assertEquals("₹1,250.5", rupees(1250.5))
+        assertEquals("1250", plainPrice(1250.0))
+    }
+
+    @Test
+    fun searchLooksInsideTickets() {
+        val t = trip(1).copy(tickets = listOf(Ticket(1, 1, TicketType.Flight, "Indigo 6E 123", addedBy = "ayush",
+            addedByName = "Ayush", createdAt = 1, updatedAt = 1)))
+        assertTrue(t.matches(TripsFilters(query = "6e 123")))
+        assertFalse(t.matches(TripsFilters(query = "train")))
+        assertFalse(t.matches(TripsFilters(addedBy = "amrita")))
+        assertEquals(ScrapbookBoard.TRIPS, ScrapbookBoard.of("trips"))
+    }
+}

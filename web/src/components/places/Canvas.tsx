@@ -3,7 +3,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, type ReactNode } from 'react';
 import { LayoutGrid, Maximize, Minus, Plus, Shapes } from 'lucide-react';
 import {
-  BOARD_CARD,
   clampBoard,
   fitCamera,
   rectsOverlap,
@@ -12,7 +11,6 @@ import {
   type BoardPoint,
   type BoardRect,
 } from '../../lib/placesBoard';
-import type { Place } from '../../types/places';
 import { prefersReducedMotion } from './Cards';
 
 export type BoardView = 'canvas' | 'grid';
@@ -48,9 +46,9 @@ function isEditable(el: EventTarget | null): boolean {
   return Boolean((el as HTMLElement | null)?.closest?.('input, textarea, select, [contenteditable=""], [contenteditable="true"]'));
 }
 
-function readCamera(): { cx: number; cy: number; z: number } | null {
+function readCamera(key: string): { cx: number; cy: number; z: number } | null {
   try {
-    const v = JSON.parse(localStorage.getItem(CAMERA_KEY) || 'null');
+    const v = JSON.parse(localStorage.getItem(key) || 'null');
     if (v && [v.cx, v.cy, v.z].every((n) => typeof n === 'number' && Number.isFinite(n))) return v;
   } catch {
     /* ignore */
@@ -71,9 +69,14 @@ export function ViewToggle({ view, onView, className = '' }: { view: BoardView; 
   );
 }
 
-export function BoardCanvas({
+/** Anything the canvas can hold: its id is the key for the layout and the drag. */
+export type CanvasCard = { id: number; board_x?: number | null };
+
+export function BoardCanvas<T extends CanvasCard>({
   places,
   layout,
+  sizeOf,
+  cameraKey = CAMERA_KEY,
   renderCard,
   onMove,
   onOpen,
@@ -85,12 +88,16 @@ export function BoardCanvas({
   overlay,
 }: {
   /** Cards to show (already filtered). */
-  places: Place[];
-  /** Top-left of every card, from `boardLayout` over all places. */
+  places: T[];
+  /** Top-left of every card, from `boardLayout` over all of them. */
   layout: Map<number, BoardPoint>;
-  renderCard: (p: Place) => ReactNode;
-  onMove: (p: Place, x: number, y: number) => void;
-  onOpen: (p: Place) => void;
+  /** A card's estimated size before it is measured. */
+  sizeOf: (p: T) => { w: number; h: number };
+  /** Where this board's camera is remembered, so each board keeps its own view. */
+  cameraKey?: string;
+  renderCard: (p: T) => ReactNode;
+  onMove: (p: T, x: number, y: number) => void;
+  onOpen: (p: T) => void;
   onView: (v: BoardView) => void;
   /** Detail spread open: no keyboard shortcuts. */
   paused: boolean;
@@ -114,8 +121,8 @@ export function BoardCanvas({
   const suppressClickUntil = useRef(0);
   const lastPointerType = useRef('mouse');
   const zTop = useRef(10);
-  const latest = useRef({ places, layout, onMove, onOpen });
-  latest.current = { places, layout, onMove, onOpen };
+  const latest = useRef({ places, layout, sizeOf, onMove, onOpen });
+  latest.current = { places, layout, sizeOf, onMove, onOpen };
 
   const size = () => {
     const el = viewportRef.current;
@@ -144,12 +151,12 @@ export function BoardCanvas({
       const { x, y, z } = cam.current;
       if (!w || !h) return;
       try {
-        localStorage.setItem(CAMERA_KEY, JSON.stringify({ cx: (w / 2 - x) / z, cy: (h / 2 - y) / z, z }));
+        localStorage.setItem(cameraKey, JSON.stringify({ cx: (w / 2 - x) / z, cy: (h / 2 - y) / z, z }));
       } catch {
         /* private mode */
       }
     }, 300);
-  }, []);
+  }, [cameraKey]);
 
   /** Set the camera; `moving` promotes the world to its own layer only while it moves (crisp text at rest). */
   const setCam = useCallback(
@@ -196,14 +203,14 @@ export function BoardCanvas({
 
   /** On-canvas rects of the visible cards, measured when rendered (else the size estimate). */
   const visibleRects = useCallback((): (BoardRect & { id: number })[] => {
-    const { places: list, layout: lay } = latest.current;
+    const { places: list, layout: lay, sizeOf: estimate } = latest.current;
     const world = worldRef.current;
     const out: (BoardRect & { id: number })[] = [];
     for (const p of list) {
       const pos = lay.get(p.id);
       if (!pos) continue;
       const node = world?.querySelector<HTMLElement>(`[data-node-id="${p.id}"]`);
-      const est = BOARD_CARD[p.status === 'visited' ? 'polaroid' : 'ticket'];
+      const est = estimate(p);
       out.push({ id: p.id, x: pos.x, y: pos.y, w: node?.offsetWidth || est.w, h: node?.offsetHeight || est.h });
     }
     return out;
@@ -238,7 +245,7 @@ export function BoardCanvas({
     if (placed.current) return;
     const { w, h } = size();
     if (!w || !h) return;
-    const saved = readCamera();
+    const saved = readCamera(cameraKey);
     if (saved) {
       cam.current = { x: w / 2 - saved.cx * saved.z, y: h / 2 - saved.cy * saved.z, z: saved.z };
       placed.current = true;
@@ -249,7 +256,7 @@ export function BoardCanvas({
       cam.current = { x: w / 2, y: h / 2, z: 1 };
     }
     apply();
-  }, [places.length, apply, visibleRects]);
+  }, [places.length, apply, visibleRects, cameraKey]);
 
   // Tab / filter change: if none of the cards are on screen any more, frame the ones that are left.
   const lastFitKey = useRef(fitKey);

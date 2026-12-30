@@ -1,5 +1,5 @@
 import { ApiError, apiFetchJson, authHeaders } from './api';
-import type { Ticket, TicketInput, Trip, TripInput, TripPhoto, TripsListResponse } from '../types/trips';
+import type { ParsedTicket, Ticket, TicketInput, Trip, TripInput, TripPhoto, TripsListResponse } from '../types/trips';
 
 const BASE = '/pc/api/trips';
 
@@ -44,6 +44,9 @@ export const tripsApi = {
   create: (body: TripInput) => apiFetchJson<TripRes>(BASE, { method: 'POST', body }),
   update: (id: number, body: TripInput) => apiFetchJson<TripRes>(`${BASE}/${id}`, { method: 'PATCH', body }),
   remove: (id: number) => apiFetchJson<{ ok: boolean; deleted: number }>(`${BASE}/${id}`, { method: 'DELETE' }),
+  /** A drop on the canvas (top-left corner), or a reset with both null. */
+  moveOnBoard: (id: number, x: number | null, y: number | null) =>
+    apiFetchJson<TripRes>(`${BASE}/${id}`, { method: 'PATCH', body: { board_x: x, board_y: y } }),
 
   comment: (id: number, body: string) =>
     apiFetchJson<TripRes>(`${BASE}/${id}/comments`, { method: 'POST', body: { body } }),
@@ -70,6 +73,12 @@ export const tripsApi = {
     const form = new FormData();
     form.append('file', file, file.name || 'ticket');
     return postForm<TicketRes>(`${BASE}/${id}/tickets/${ticketId}/file`, form, onProgress);
+  },
+  /** Reads a confirmation PDF or photo into ticket fields to prefill the form. Nothing is stored. */
+  parseTicket: (file: File) => {
+    const form = new FormData();
+    form.append('file', file, file.name || 'ticket');
+    return postForm<ParsedTicket>(`${BASE}/parse-ticket`, form);
   },
   detach: (id: number, ticketId: number) =>
     apiFetchJson<TicketRes>(`${BASE}/${id}/tickets/${ticketId}/file`, { method: 'DELETE' }),
@@ -125,7 +134,10 @@ export function ticketWhen(iso: string | null): string {
   return time ? `${date} · ${time}` : date;
 }
 
+/** `₹3,056.30` with paise, `₹1,250` for whole rupees. */
 export function rupees(n: number | null | undefined): string {
-  if (n == null) return '';
-  return `₹${n.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+  if (n == null || !Number.isFinite(n)) return '';
+  const paise = Math.round(n * 100);
+  const whole = paise % 100 === 0;
+  return `₹${(paise / 100).toLocaleString('en-IN', whole ? { maximumFractionDigits: 0 } : { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }

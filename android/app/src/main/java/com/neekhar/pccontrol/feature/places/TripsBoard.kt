@@ -26,28 +26,36 @@ private val CoverGrid = DpSize(600.dp, 150.dp)
 /** "Away Together": a boarding pass for every trip, with its tickets and bookings tucked inside. */
 @Composable
 internal fun TripsBoard(state: TripsState, vm: TripsViewModel, chrome: ScrapbookChrome) {
-    val matching = remember(state.trips, state.filters) { state.trips.filter { it.matches(state.filters) } }
+    val all = remember(state.trips, state.moves) { state.positioned() }
+    val matching = remember(all, state.filters) { all.filter { it.matches(state.filters) } }
     val visible = remember(matching, state.filters.status) {
         matching.filter { state.filters.status == null || it.status == state.filters.status }
     }
     val error = state.error ?: state.loadError
     ScrapbookPage(state.loading && !state.loaded && state.trips.isEmpty(), error, vm::retry,
         { TripsMasthead(state, vm, matching) }) {
-        DottedPaper()
-        LazyVerticalStaggeredGrid(
-            columns = StaggeredGridCells.Adaptive(300.dp),
-            modifier = Modifier.widthIn(max = 1000.dp).fillMaxSize(),
-            state = rememberBoardGrid(state.filters),
-            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 80.dp),
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
-            verticalItemSpacing = 12.dp,
-        ) {
-            items(visible, key = { it.id }, contentType = { if (it.cover != null) "pass-photo" else "pass" }) { trip ->
-                BoardingPass(trip, vm)
+        if (chrome.canvas) {
+            BoardCanvas(all, visible, state.filters, vm::move, state.added, vm::addedSeen,
+                { fit -> BoardDock(chrome, !state.busy, vm::add, fit = fit) }) { trip, viewport, lifted ->
+                BoardingPass(trip, vm, viewport, lifted)
             }
+        } else {
+            DottedPaper()
+            LazyVerticalStaggeredGrid(
+                columns = StaggeredGridCells.Adaptive(300.dp),
+                modifier = Modifier.widthIn(max = 1000.dp).fillMaxSize(),
+                state = rememberBoardGrid(state.filters),
+                contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 80.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalItemSpacing = 12.dp,
+            ) {
+                items(visible, key = { it.id }, contentType = { if (it.cover != null) "pass-photo" else "pass" }) { trip ->
+                    BoardingPass(trip, vm)
+                }
+            }
+            LaunchedEffect(state.added) { if (state.added != null) vm.addedSeen() }
+            BoardDock(chrome, !state.busy, vm::add, Modifier.align(Alignment.BottomCenter).padding(12.dp))
         }
-        // Trips are few and dated, so they only come as a grid.
-        BoardDock(chrome, !state.busy, vm::add, Modifier.align(Alignment.BottomCenter).padding(12.dp), views = false)
         if (visible.isEmpty() && state.loaded && error == null) {
             val status = state.filters.status
             val hidden = state.trips.any { status == null || it.status == status }
@@ -77,12 +85,12 @@ private fun TripsMasthead(state: TripsState, vm: TripsViewModel, matching: List<
 
 /** A trip's boarding pass: its cover (or a blank stub), then the typewritten details below a perforation. */
 @Composable
-private fun BoardingPass(trip: Trip, vm: TripsViewModel) {
+private fun BoardingPass(trip: Trip, vm: TripsViewModel, viewport: BoardViewport? = null, lifted: Boolean = false) {
     val ink = inkFor(trip.addedBy)
     val cover = trip.cover
     val dates = remember(trip.startDate, trip.endDate) { trip.dates }
     val number = remember(trip.id) { ticketNumber(trip.id) }
-    Print(trip.id, { vm.open(trip.id, trip) }, RoundedCornerShape(6.dp)) {
+    Print(trip.id, { vm.open(trip.id, trip) }, RoundedCornerShape(6.dp), viewport, lifted) {
         Spacer(Modifier.fillMaxWidth().height(6.dp).background(if (trip.hiddenFromPartner) Mustard else ink))
         Box(Modifier.fillMaxWidth().height(if (cover != null) 150.dp else 64.dp)) {
             if (cover != null) {

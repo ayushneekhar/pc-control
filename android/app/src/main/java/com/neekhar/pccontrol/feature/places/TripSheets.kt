@@ -13,6 +13,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -70,6 +71,12 @@ internal fun TripSheet(trip: Trip, state: TripsState, vm: TripsViewModel, addPho
         add(SheetAction("Edit details") { vm.edit(trip) })
         add(SheetAction("Add a ticket or booking") { vm.addTicket(trip) })
         add(SheetAction(if (trip.pinned) "Unpin" else "Pin to the top") { vm.pin(trip) })
+        // Ayush only: the server never sends a hidden trip to Amrita, so she never sees this either way.
+        if (vm.admin) {
+            if (trip.hiddenFromPartner) add(SheetAction("Show to Amrita") { vm.setHidden(trip, false) })
+            else add(SheetAction("Hide from Amrita (Surprise)") { vm.setHidden(trip, true) })
+        }
+        if (trip.boardX != null) add(SheetAction("Reset board position", RESET_POSITION) { vm.resetPosition(trip) })
         add(SheetAction("Delete trip", Ask("Delete ${trip.title}?",
             "Its tickets, attachments, photos, ratings and comments will be removed from your shared scrapbook.",
             "Delete")) { vm.delete(trip) })
@@ -82,10 +89,16 @@ internal fun TripSheet(trip: Trip, state: TripsState, vm: TripsViewModel, addPho
     }
     ScrapbookSheet(trip.title, state.error, vm::dismiss, actions, !busy, footer = { UploadProgress(vm.uploadProgress) }) {
         Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            if (heading.isNotEmpty()) Text(heading, style = Small, fontWeight = FontWeight.Bold)
+            if (heading.isNotEmpty() || trip.hiddenFromPartner) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (heading.isNotEmpty()) {
+                        Text(heading, Modifier.weight(1f, fill = false), style = Small, fontWeight = FontWeight.Bold)
+                    }
+                    if (trip.hiddenFromPartner) HiddenChip()
+                }
+            }
             Text("planned by ${trip.addedByName}", style = handStyleFor(trip.addedBy), color = inkFor(trip.addedBy))
         }
-        if (vm.admin) SurpriseSwitch(trip.hiddenFromPartner, !busy) { vm.setHidden(trip, it) }
         Chips(StatusChoices, trip.status.wire, !busy) { wire ->
             TripStatus.entries.firstOrNull { it.wire == wire }?.let { vm.setStatus(trip, it) }
         }
@@ -97,7 +110,7 @@ internal fun TripSheet(trip: Trip, state: TripsState, vm: TripsViewModel, addPho
         }
         trip.notes?.let {
             SectionRule("ITINERARY & NOTES")
-            Text(it, style = handStyleFor(trip.addedBy), color = inkFor(trip.addedBy))
+            Text(it, style = Body)
         }
         Comments(trip.comments, vm.amrita, busy, { body, sent -> vm.comment(trip, body, sent) }) { vm.deleteComment(trip, it) }
     }
@@ -115,7 +128,15 @@ private fun SectionRule(label: String) {
     }
 }
 
-/** Ayush's switch for a surprise. The server drops hidden trips from Amrita's every response. */
+/** A quiet reminder, for Ayush only, that Amrita can't see this trip. Hiding and showing live in the ⋮ menu. */
+@Composable
+private fun HiddenChip() {
+    Text("HIDDEN", Modifier.clip(RoundedCornerShape(4.dp)).background(Mustard.copy(alpha = .16f))
+        .padding(horizontal = 6.dp, vertical = 1.dp), style = Typewriter, fontSize = 10.sp, fontWeight = FontWeight.Bold,
+        letterSpacing = 1.sp, color = Mustard, maxLines = 1)
+}
+
+/** Ayush's switch for a surprise while planning a trip. The server drops hidden trips from Amrita's every response. */
 @Composable
 private fun SurpriseSwitch(hidden: Boolean, enabled: Boolean, change: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
@@ -180,7 +201,7 @@ private fun TicketStub(ticket: Ticket, busy: Boolean, vm: TripsViewModel, attach
             val facts = remember(ticket.startsAt, ticket.price) { ticket.facts }
             if (facts.isNotEmpty()) Text(facts, style = Typewriter, color = Sepia)
             ticket.notes?.let {
-                Text(it, style = handStyleFor(ticket.addedBy), color = inkFor(ticket.addedBy), maxLines = 3, overflow = TextOverflow.Ellipsis)
+                Text(it, style = Small, maxLines = 4, overflow = TextOverflow.Ellipsis)
             }
         }
         if (file != null) {
@@ -286,13 +307,28 @@ internal fun TicketEditorSheet(editor: TicketEditor, state: TripsState, vm: Trip
     val day = f.startsAt?.take(10)?.takeIf { it.length == 10 }
     val time = f.startsAt?.substringAfter('T', "").orEmpty()
     val timeValid = time.isEmpty() || TimeRe.matches(time)
+    val context = LocalContext.current
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) vm.stageTicketFile(context, uri)
+    }
+    val staged = editor.file
     ScrapbookSheet(if (editing) "Edit ticket" else "Add a ticket or booking", state.error, vm::dismiss, footer = { close ->
-        Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            PaperButton("Cancel", close, enabled = enabled)
-            PaperButton(if (state.busy) "Saving…" else "Save ticket", vm::saveTicket, Modifier.weight(1f), Forest, CardPaper,
-                enabled && !f.title.isNullOrBlank() && editor.priceValid && timeValid)
+        Column {
+            UploadProgress(vm.uploadProgress)
+            Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PaperButton("Cancel", close, enabled = enabled)
+                PaperButton(when {
+                    state.busy -> "Saving…"
+                    editor.reading -> "Reading the ticket…"
+                    staged != null -> "Save ticket & file"
+                    else -> "Save ticket"
+                }, { vm.saveTicket(context) }, Modifier.weight(1f), Forest, CardPaper,
+                    enabled && !editor.reading && !f.title.isNullOrBlank() && editor.priceValid && timeValid)
+            }
         }
     }) {
+        TicketFilePicker(staged, editor.reading, editor.hint, editing && editor.original?.file != null, enabled,
+            { picker.launch(AttachTypes) }, vm::unstageTicketFile)
         Chips(TicketChoices, f.type, enabled) { v -> change { it.copy(type = v ?: it.type) } }
         Field("Title, e.g. 12965 Udaipur Express", f.title, enabled) { v -> change { it.copy(title = v) } }
         Field("PNR / confirmation code", f.confirmation, enabled) { v -> change { it.copy(confirmation = v) } }
@@ -311,9 +347,48 @@ internal fun TicketEditorSheet(editor: TicketEditor, state: TripsState, vm: Trip
         Field("Price (₹)", f.price, enabled) { v -> change { it.copy(price = v) } }
         if (!editor.priceValid) Text("The price should be a number, like 1250.", style = Small, color = Tomato)
         Field("Notes: seats, coach, check-in…", f.notes, enabled, lines = 3) { v -> change { it.copy(notes = v) } }
-        if (!editing) Text("Save it, then tap Attach to add the PDF or a screenshot.", style = Small, color = Sepia)
     }
     if (picking) DateDialog(day, { picking = false }) { v ->
         change { it.copy(startsAt = if (time.isEmpty()) v else "${v}T$time") }
+    }
+}
+
+/**
+ * The top of the ticket editor: pick the PDF or a screenshot once. The server reads it to fill in the form, and the same
+ * file is attached when the ticket is saved.
+ */
+@Composable
+private fun TicketFilePicker(
+    staged: StagedFile?,
+    reading: Boolean,
+    hint: String?,
+    replaces: Boolean,
+    enabled: Boolean,
+    pick: () -> Unit,
+    clear: () -> Unit,
+) {
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Kraft.copy(alpha = .55f))
+        .padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (staged == null) {
+            PaperButton("Upload ticket (PDF / image) to auto-fill", pick, Modifier.fillMaxWidth(), Ink, Paper, enabled)
+            Text(if (replaces) "Picking a file replaces the attachment when you save."
+                else "We’ll read the PNR, date and price, and attach the file when you save.", style = Small, color = Sepia)
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("📎", fontSize = 16.sp)
+                Text(staged.name, Modifier.weight(1f), style = Small, fontWeight = FontWeight.Bold, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis)
+                PaperButton("Change", pick, enabled = enabled && !reading, compact = true)
+                PaperButton("Remove", clear, enabled = enabled, compact = true)
+            }
+            if (reading) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = Tomato, trackColor = Kraft)
+                    Text("Reading the ticket…", style = Small, color = Sepia)
+                }
+            } else {
+                hint?.let { Text(it, style = Small, color = Sepia) }
+            }
+        }
     }
 }

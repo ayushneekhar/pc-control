@@ -4,6 +4,7 @@ photos, and the HTTP surface for both `ayush` (admin) and `amrita` (member)."""
 from __future__ import annotations
 
 import os
+import shutil
 import sqlite3
 import stat
 import sys
@@ -17,11 +18,132 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import auth_users  # noqa: E402
 import pcapi  # noqa: E402
 import places  # noqa: E402
+import ticket_parse  # noqa: E402
 import trips  # noqa: E402
 import test_places as tp  # noqa: E402
 
 PDF = b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n"
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+
+# ---------------------------------------------------------------- parse-ticket fixtures
+# Text as `pdftotext -layout` prints real confirmations (names, numbers and PNRs changed).
+
+IRCTC_ERS = """
+                                             Electronic Reservation Slip (ERS)
+
+              Booked From                                                                                                   To
+
+            Yesvantpur Jn (YPR)                            Yesvantpur Jn (YPR)                                       Udupi (UD)
+     Start Date* 25-Feb-2027                        Departure* --:-- 25-Feb-2027                         Arrival* --:-- 25-Feb-2027
+                     PNR                                      Train No./Name                                              Class
+              4417730192                            20646/Mao Vandebharat                                     AC Chair Car (CC)
+                   Quota                                            Distance                                       Booking Date
+               General (GN)                                          494 KM                              30-Dec-2026 13:46:26 HRS
+Passenger Details
+# Name                             Age       Gender            Food Choice                  Booking Status                   Current Status
+1 Passenger One                     23       FEMALE                   Veg                    CNF/C3/1/WS                     CNF/C3/1/WS
+2 Passenger Two                     26        MALE                    Veg                    CNF/C3/2/NC                      CNF/C3/2/NC
+Acronyms:        RLWL:REMOTE LOCATION WAITLIST                PQWL:POOLED QUOTA WAITLIST                   RSWL:ROAD-SIDE WAITLIST
+
+Transaction ID: 100007080887766
+Payment Details
+Ticket fare                                       \u20b9 2162.00
+
+Catering Charges                                  \u20b9 858.00
+
+IRCTC Convenience Fee (Incl. of GST)              \u20b9 35.40
+
+Total Fare (all inclusive)                        \u20b9 3056.30
+  This ticket is booked on a personal User ID, its sale/purchase is an offence u/s 143 of the Railways Act,1989.
+    Trade Centre, Nauroji Nagar, New Delhi- 110029, after filing TDR online within prescribed time for claiming refund.
+                    Contact us on: - care@irctc.co.in OR 24*7 Hrs Customer Support at 14646 OR 0755-6610661, 0755-4090600
+"""
+
+AMAZON_TRAIN = """
+amazon pay
+Train Ticket Booking Confirmed
+Booking ID: 402-1234567-7654321
+PNR: 4521987630
+Train No. & Name: 12965 / UDAIPUR CITY EXP
+From: Bandra Terminus (BDTS)    To: Udaipur City (UDZ)
+Departure: 20 Dec 2026, 06:15 PM
+Arrival: 21 Dec 2026, 09:40 AM
+Class: Sleeper (SL)   Quota: General
+Passenger 1   A N   26 M   CNF/S5/32/LB
+Passenger 2   B N   23 F   CNF/S5/35/LB
+Booked on 14 Nov 2026
+Base Fare                  Rs. 1,240.00
+Convenience Fee            Rs. 23.60
+Total Amount Paid          Rs. 1,263.60
+"""
+
+AIRBNB = """
+airbnb
+Your booking is confirmed! You're going to Udupi.
+Seaside Cottage near Malpe Beach
+Entire cottage hosted by Ravi
+Check-in                        Checkout
+Thu, Feb 25, 2027               Sun, Feb 28, 2027
+3:00 PM                         11:00 AM
+Guests
+2 guests
+Confirmation code
+HMXK4P2ZQ9
+\u20b97,500.00 x 3 nights          \u20b922,500.00
+Cleaning fee                  \u20b91,200.00
+Total (INR)                   \u20b926,820.50
+"""
+
+INDIGO = """
+IndiGo
+Booking Confirmation
+PNR/Booking Ref.: K7XM2P
+Booking Date: 01 Dec 2026
+Flight      Date              Departure          Arrival
+6E 2134     Sun, 20 Dec 2026  BLR 06:15  T1      DEL 09:05  T1
+Bengaluru (BLR) \u2192 Delhi (DEL)
+Passenger: Mr A N   Seat: 14C
+Check-in Baggage: 15 kg
+Airfare Charges         \u20b9 4,820
+Total Amount           \u20b9 5,312
+"""
+
+REDBUS = """
+redBus
+Ticket Confirmed
+TIN: TT9X42715831
+Operator: VRL Travels
+From: Bengaluru To: Mangaluru
+Date of Journey: 24-02-2027
+Departure Time: 22:30
+Boarding Point: Anand Rao Circle
+Seat No(s): 12, 13
+Total Fare: Rs 1,800.00
+"""
+
+
+def text_pdf(lines):
+    """A real one-page PDF with these lines in Helvetica, for the pdftotext round trip."""
+    esc = [ln.replace("\\\\", "\\\\\\\\").replace("(", "\\\\(").replace(")", "\\\\)") for ln in lines]
+    stream = ("BT /F1 11 Tf 40 800 Td 14 TL " + " ".join(f"({ln}) '" for ln in esc) + " ET").encode("latin-1")
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for i, body in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % i + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    out += b"".join(b"%010d 00000 n \n" % o for o in offsets)
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+    return bytes(out)
 
 
 def parts(name, data, ctype="application/octet-stream", **fields):
@@ -424,6 +546,122 @@ class PhotoTests(_Base):
         self.assertEqual(os.listdir(self.store.photos_dir), [])
 
 
+class ParseTicketTests(_Base):
+    def fields(self, text):
+        res = ticket_parse.parse_text(text)
+        return res["fields"], res["matched"]
+
+    def test_irctc_ers(self):
+        f, matched = self.fields(IRCTC_ERS)
+        self.assertTrue(matched)
+        self.assertEqual(f, {
+            "type": "train", "title": "20646 Mao Vandebharat · YPR → UD", "confirmation": "4417730192",
+            "starts_at": "2027-02-25", "price": 3056.3,
+            "notes": "Class: AC Chair Car (CC)\nSeats: C3/1 WS, C3/2 NC (CNF)",
+        })
+
+    def test_irctc_without_layout_keeps_one_seat_each(self):
+        flat = "\n\n".join(cell.strip() for line in IRCTC_ERS.splitlines() for cell in line.split("   ") if cell.strip())
+        f, matched = self.fields(flat)
+        self.assertTrue(matched)
+        self.assertEqual((f["confirmation"], f["starts_at"], f["price"]), ("4417730192", "2027-02-25", 3056.3))
+        self.assertIn("Seats: C3/1 WS, C3/2 NC (CNF)", f["notes"])
+
+    def test_amazon_pay_train(self):
+        f, matched = self.fields(AMAZON_TRAIN)
+        self.assertTrue(matched)
+        self.assertEqual(f["type"], "train")
+        self.assertEqual(f["title"], "12965 Udaipur City Exp · BDTS → UDZ")
+        self.assertEqual(f["confirmation"], "4521987630")
+        self.assertEqual(f["starts_at"], "2026-12-20T18:15")
+        self.assertEqual(f["price"], 1263.6)
+        self.assertEqual(f["notes"], "Class: Sleeper (SL)\nSeats: S5/32 LB, S5/35 LB (CNF)\nArrives 21 Dec 2026 · 09:40")
+
+    def test_airbnb_stay(self):
+        f, matched = self.fields(AIRBNB)
+        self.assertTrue(matched)
+        self.assertEqual(f, {
+            "type": "stay", "title": "Seaside Cottage near Malpe Beach", "confirmation": "HMXK4P2ZQ9",
+            "starts_at": "2027-02-25T15:00", "price": 26820.5,
+            "notes": "Check-out 28 Feb 2027 · 3 nights · 2 guests · via Airbnb",
+        })
+
+    def test_indigo_flight(self):
+        f, matched = self.fields(INDIGO)
+        self.assertTrue(matched)
+        self.assertEqual(f, {
+            "type": "flight", "title": "IndiGo 6E 2134 · BLR → DEL", "confirmation": "K7XM2P",
+            "starts_at": "2026-12-20T06:15", "price": 5312.0, "notes": "Seat 14C · Baggage 15kg",
+        })
+
+    def test_redbus(self):
+        f, matched = self.fields(REDBUS)
+        self.assertTrue(matched)
+        self.assertEqual(f["type"], "bus")
+        self.assertEqual(f["title"], "VRL Travels · Bengaluru → Mangaluru")
+        self.assertEqual((f["confirmation"], f["starts_at"], f["price"]), ("TT9X42715831", "2027-02-24T22:30", 1800.0))
+        self.assertEqual(f["notes"], "Seats: 12, 13\nBoarding: Anand Rao Circle")
+
+    def test_unknown_and_empty_text(self):
+        self.assertEqual(ticket_parse.parse_text(""), {"fields": {}, "matched": False})
+        self.assertEqual(ticket_parse.parse_text("   \n "), {"fields": {}, "matched": False})
+        f, matched = self.fields("Receipt\nInvoice date 01 Jan 2027\nEvent on 14 Feb 2027\nTotal: Rs. 499")
+        self.assertFalse(matched)
+        self.assertEqual(f, {"starts_at": "2027-02-14", "price": 499.0})
+        f, matched = self.fields("Dear customer, thank you.")
+        self.assertEqual((f, matched), ({}, False))
+
+    def test_fields_are_valid_ticket_input(self):
+        tid = self.add()["id"]
+        for text in (IRCTC_ERS, AMAZON_TRAIN, AIRBNB, INDIGO, REDBUS):
+            f, _ = self.fields(text)
+            code, res = self.call("POST", f"/{tid}/tickets", f)
+            self.assertEqual(code, 201, (res, f))
+
+    def test_service_reads_one_file(self):
+        seen = []
+
+        def extract(data, kind):
+            seen.append(kind)
+            return INDIGO
+
+        code, res = self.svc.parse_ticket(parts("e-ticket.pdf", PDF), extract)
+        self.assertEqual((code, res["matched"], res["fields"]["confirmation"]), (200, True, "K7XM2P"))
+        self.assertEqual(self.svc.parse_ticket(parts("shot.png", PNG), extract)[0], 200)
+        self.assertEqual(seen, ["pdf", "png"])
+        self.assertEqual(self.svc.parse_ticket([], extract)[0], 400)
+        self.assertEqual(self.svc.parse_ticket(parts("a.pdf", PDF) + parts("b.pdf", PDF), extract)[0], 400)
+        self.assertEqual(self.svc.parse_ticket(parts("a.txt", b"hello there"), extract)[0], 415)
+        self.assertEqual(self.svc.parse_ticket(parts("a.gif", b"GIF89a" + b"\0" * 20), extract)[0], 415)
+        with mock.patch.object(trips, "MAX_FILE_BYTES", 10):
+            self.assertEqual(self.svc.parse_ticket(parts("a.pdf", PDF), extract)[0], 413)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(self.files(), [])  # nothing is stored
+
+    def test_unreadable_files_answer_empty(self):
+        with mock.patch.object(ticket_parse.shutil, "which", return_value=None):
+            self.assertEqual(ticket_parse.extract_text(PDF, "pdf"), "")
+            self.assertEqual(ticket_parse.extract_text(PNG, "png"), "")
+            self.assertEqual(self.svc.parse_ticket(parts("x.png", PNG)), (200, {"fields": {}, "matched": False}))
+        broken = mock.Mock(side_effect=RuntimeError("boom"))
+        with mock.patch.object(ticket_parse, "PDF_READERS", (broken,)):
+            self.assertEqual(ticket_parse.extract_text(PDF, "pdf"), "")
+        self.assertEqual(self.call("POST", "/parse-ticket", {})[0], 415)
+        self.assertEqual(self.call("GET", "/parse-ticket")[0], 405)
+
+    @unittest.skipUnless(shutil.which("pdftotext"), "pdftotext not installed")
+    def test_real_pdf_through_pdftotext(self):
+        pdf = text_pdf(["IndiGo Boarding Pass", "PNR: Q4ZT8M", "Flight 6E 6151  BLR -> GOI",
+                        "Departure: 05 Mar 2027 07:40", "Total Amount: Rs. 3,456.00"])
+        text = ticket_parse.extract_text(pdf, "pdf")
+        self.assertIn("Q4ZT8M", text)
+        code, res = self.svc.parse_ticket(parts("bp.pdf", pdf))
+        self.assertEqual(code, 200)
+        self.assertEqual(res["fields"], {"type": "flight", "title": "IndiGo 6E 6151 · BLR → GOI",
+                                         "confirmation": "Q4ZT8M", "starts_at": "2027-03-05T07:40",
+                                         "price": 3456.0})
+
+
 class HttpTripsTests(tp.HttpPlacesTests):
     """Runs on the Places HTTP harness: real server, real sessions for both people."""
 
@@ -500,10 +738,23 @@ class HttpTripsTests(tp.HttpPlacesTests):
         code, data, hdrs = self.req("GET", path + "/1?thumb=1", headers=self.ayush)
         self.assertEqual((code, data[:4], hdrs["Content-Type"]), (200, b"RIFF", "image/webp"))
 
+
+    def test_parse_ticket_over_http(self):
+        with mock.patch.object(ticket_parse, "extract_text", return_value=AIRBNB):
+            code, res = self.upload("/pc/api/trips/parse-ticket", "airbnb.pdf", PDF, self.amrita)
+            self.assertEqual((code, res["matched"], res["fields"]["confirmation"]), (200, True, "HMXK4P2ZQ9"))
+            r = urllib.request.Request(self.base + "/pc/api/trips/parse-ticket", data=PNG, method="POST",
+                                       headers={**self.ayush, "Content-Type": "image/png", "X-Filename": "s.png"})
+            with urllib.request.urlopen(r, timeout=8) as resp:
+                import json
+                self.assertEqual(json.loads(resp.read())["fields"]["type"], "stay")
+        self.assertEqual(self.upload("/pc/api/trips/parse-ticket", "x.txt", b"plain text", self.ayush)[0], 415)
+        self.assertIn(self.upload("/pc/api/trips/parse-ticket", "x.pdf", PDF, {})[0], (401, 403))
+
     def test_trips_need_a_session(self):
         for method, path in (("GET", ""), ("POST", ""), ("PATCH", "/1"), ("DELETE", "/1"), ("POST", "/1/comments"),
                              ("POST", "/1/photos"), ("POST", "/1/tickets"), ("POST", "/1/tickets/1/file"),
-                             ("GET", "/1/tickets/1/file")):
+                             ("GET", "/1/tickets/1/file"), ("POST", "/parse-ticket")):
             code, _, _ = self.req(method, "/pc/api/trips" + path, {} if method in ("POST", "PATCH") else None)
             self.assertIn(code, (401, 403), (method, path))
         self.assertEqual(self.trips_store.list_all(), [])

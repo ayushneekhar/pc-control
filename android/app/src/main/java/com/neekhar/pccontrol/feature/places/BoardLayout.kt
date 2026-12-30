@@ -32,7 +32,9 @@ enum class Lattice(val width: Int, val height: Int, val stepX: Int, val stepY: I
     Keepsake(256, 192, 316, 244, 1),   // a visited place without a photo
     Postcard(340, 216, 384, 268, -1),  // an activity idea
     Snapshot(300, 372, 352, 424, 1),   // a done activity with a photo
-    Postmarked(340, 216, 384, 268, 1); // a done activity without one
+    Postmarked(340, 216, 384, 268, 1), // a done activity without one
+    Boarding(320, 350, 364, 402, 1),   // a trip's boarding pass with a cover photo
+    Stub(320, 260, 364, 312, -1);      // a trip's boarding pass without one
 
     internal fun rect(x: Float, y: Float) = BoardRect(x, y, width.toFloat(), height.toFloat())
 }

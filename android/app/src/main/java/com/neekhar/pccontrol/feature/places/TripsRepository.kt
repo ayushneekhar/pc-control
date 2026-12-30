@@ -33,6 +33,9 @@ class TripsRepository(private val api: PcApiClient) {
 
     suspend fun patch(id: Long, body: TripRequest) = api.patchJson<TripRequest, TripResponse>("$TRIPS_PATH/$id", body)
 
+    /** A move on the canvas: `board_x` / `board_y` only, both null for a reset. */
+    suspend fun patch(id: Long, body: JsonObject) = api.patchJson<JsonObject, TripResponse>("$TRIPS_PATH/$id", body)
+
     suspend fun delete(id: Long) = api.deleteJson<DeleteTripResponse>("$TRIPS_PATH/$id")
 
     suspend fun addComment(id: Long, body: String) =
@@ -74,27 +77,7 @@ class TripsRepository(private val api: PcApiClient) {
     suspend fun attach(context: Context, id: Long, ticketId: Long, uri: Uri, progress: (String) -> Unit): ApiResult<TicketResponse> =
         withContext(Dispatchers.IO) {
             try {
-                val resolver = context.contentResolver
-                val mime = resolver.getType(uri)?.lowercase()
-                require(mime == null || mime in TicketMimes) { "Attach a PDF, JPEG, PNG or WebP file." }
-                val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                    if (c.moveToFirst()) c.getString(0) else null
-                } ?: "ticket"
-                val bytes = resolver.openInputStream(uri)?.use { input ->
-                    val buffer = ByteArray(64 * 1024)
-                    val out = java.io.ByteArrayOutputStream()
-                    while (true) {
-                        val n = input.read(buffer)
-                        if (n < 0) break
-                        out.write(buffer, 0, n)
-                        require(out.size() <= MAX_TICKET_FILE_BYTES) { "Attachments can be at most 15 MB." }
-                    }
-                    out.toByteArray()
-                } ?: error("Couldn’t read that file.")
-                require(bytes.isNotEmpty()) { "That file is empty." }
-                val body = MultipartBody.Builder().setType(MultipartBody.FORM)
-                    .addFormDataPart("file", name, bytes.toRequestBody((mime ?: "application/octet-stream").toMediaType()))
-                    .build()
+                val body = ticketFileBody(context, uri)
                 progress("Uploading…")
                 api.postMultipart<TicketResponse>(
                     "$TRIPS_PATH/$id/tickets/$ticketId/file", body, timeoutMs = 120_000L,
@@ -108,6 +91,51 @@ class TripsRepository(private val api: PcApiClient) {
                 ApiResult.Error(0, e.message ?: "Couldn’t attach that file.", cause = e)
             }
         }
+
+    /** Reads a picked confirmation on the server into ticket fields. Nothing is stored. */
+    suspend fun parseTicket(context: Context, uri: Uri): ApiResult<ParsedTicket> = withContext(Dispatchers.IO) {
+        try {
+            api.postMultipart<ParsedTicket>("$TRIPS_PATH/parse-ticket", ticketFileBody(context, uri), timeoutMs = 90_000L)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            ApiResult.Error(0, e.message ?: "Couldn’t read that file.", cause = e)
+        }
+    }
+
+    /** The picked file's name, for the chip in the ticket editor. */
+    suspend fun displayName(context: Context, uri: Uri): String = withContext(Dispatchers.IO) {
+        runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "ticket"
+    }
+
+    /** One `file` part holding a picked PDF or image, checked for type and the 15 MB limit. Call off the main thread. */
+    private fun ticketFileBody(context: Context, uri: Uri): MultipartBody {
+        val resolver = context.contentResolver
+        val mime = resolver.getType(uri)?.lowercase()
+        require(mime == null || mime in TicketMimes) { "Attach a PDF, JPEG, PNG or WebP file." }
+        val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        } ?: "ticket"
+        val bytes = resolver.openInputStream(uri)?.use { input ->
+            val buffer = ByteArray(64 * 1024)
+            val out = java.io.ByteArrayOutputStream()
+            while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                out.write(buffer, 0, n)
+                require(out.size() <= MAX_TICKET_FILE_BYTES) { "Attachments can be at most 15 MB." }
+            }
+            out.toByteArray()
+        } ?: error("Couldn’t read that file.")
+        require(bytes.isNotEmpty()) { "That file is empty." }
+        return MultipartBody.Builder().setType(MultipartBody.FORM)
+            .addFormDataPart("file", name, bytes.toRequestBody((mime ?: "application/octet-stream").toMediaType()))
+            .build()
+    }
 
     /**
      * Downloads an attachment into `cacheDir/trip-files/<trip>/<ticket>/<name>` (covered by the FileProvider

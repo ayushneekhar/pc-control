@@ -86,6 +86,9 @@ export interface Trip {
   /** A surprise: only an admin ever receives a trip with this set. */
   hidden_from_partner: boolean;
   pinned: boolean;
+  /** Saved canvas spot (top-left corner), or null for the automatic layout. */
+  board_x: number | null;
+  board_y: number | null;
   added_by: PersonId;
   added_by_name: string;
   created_at: number;
@@ -114,6 +117,8 @@ export interface TripInput {
   rating?: number | null;
   hidden_from_partner?: boolean;
   pinned?: boolean;
+  board_x?: number | null;
+  board_y?: number | null;
 }
 
 export interface TicketInput {
@@ -123,6 +128,19 @@ export interface TicketInput {
   starts_at?: string | null;
   price?: number | null;
   notes?: string | null;
+}
+
+/** `POST /pc/api/trips/parse-ticket`: only the fields that were found are present. */
+export interface ParsedTicket {
+  fields: {
+    type?: TicketType;
+    title?: string;
+    confirmation?: string;
+    starts_at?: string;
+    price?: number;
+    notes?: string;
+  };
+  matched: boolean;
 }
 
 export interface TripsListResponse {

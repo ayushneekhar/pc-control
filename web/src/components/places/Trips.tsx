@@ -1,9 +1,10 @@
 // "Away Together": the Trips chapter of Table for Two. Boarding-pass cards on the board; each trip opens into a
 // sheet with its dates, stay, itinerary, photos, ratings, comments and a wallet of tickets & bookings.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { EyeOff, FileText, ImagePlus, Paperclip, Pin, Plus, Star, Trash2, X } from 'lucide-react';
+import { Eye, EyeOff, FileText, ImagePlus, MoreVertical, Paperclip, Pin, Plus, Star, Trash2, Upload, X } from 'lucide-react';
 import { AuthImage } from '../AuthImage';
-import { seededTilt } from '../../lib/placesBoard';
+import { BOARD_CARD, boardLayout, seededTilt } from '../../lib/placesBoard';
+import { BoardCanvas, type BoardView } from './Canvas';
 import { MAX_TICKET_FILE_BYTES, openTicketFile, rupees, ticketWhen, tripDates, tripsApi } from '../../lib/tripsApi';
 import type { PersonId } from '../../types/places';
 import {
@@ -22,6 +23,10 @@ import { HeartRating, InlineField, Ink, WaxSeal, cssVars, errText, personName, r
 type StatusFilter = TripStatus | 'all';
 
 const glyphFor = (t: TicketType) => TICKET_TYPES.find((x) => x.id === t)?.glyph || '✦';
+
+/** Passes with a cover photo are taller, so they get their own side of the canvas (Android: Lattice.Boarding / Stub). */
+const tripKind = (t: Trip) => (t.photos.length > 0 ? ('pass' as const) : ('stub' as const));
+const tripSize = (t: Trip) => BOARD_CARD[tripKind(t)];
 
 function matches(t: Trip, q: string): boolean {
   if (!q) return true;
@@ -161,14 +166,25 @@ function AddTrip({ isAdmin, onCreated, onNotify }: { isAdmin: boolean; onCreated
 // ---------------------------------------------------------------- tickets
 
 const BLANK_TICKET: TicketInput = { type: 'train', title: '', confirmation: '', starts_at: '', price: null, notes: '' };
+const TICKET_ACCEPT = 'application/pdf,image/jpeg,image/png,image/webp';
+
+/** A parsed field wins on a new ticket; on an existing one it only fills a blank, so nothing typed is lost. */
+function fill<T>(current: T | null | undefined, found: T | undefined, overwrite: boolean): T | null | undefined {
+  if (found == null || found === '') return current;
+  return overwrite || current == null || current === '' ? found : current;
+}
 
 function TicketForm({
   initial,
+  editing,
+  hasFile,
   busy,
   onSave,
   onCancel,
 }: {
   initial: TicketInput;
+  editing: boolean;
+  hasFile: boolean;
   busy: boolean;
   onSave: (t: TicketInput, file: File | null) => void;
   onCancel: () => void;
@@ -176,10 +192,53 @@ function TicketForm({
   const [f, setF] = useState<TicketInput>(initial);
   const [file, setFile] = useState<File | null>(null);
   const [price, setPrice] = useState(initial.price != null ? String(initial.price) : '');
+  const [reading, setReading] = useState(false);
+  const [hint, setHint] = useState<string | null>(null);
+  const readSeq = useRef(0);
   const set = (patch: TicketInput) => setF((x) => ({ ...x, ...patch }));
+  const [day, time] = (f.starts_at || '').split('T');
+  const setWhen = (d: string, t: string) => set({ starts_at: d ? (t ? `${d}T${t}` : d) : '' });
+
+  // Picking a file stages it for the save and has the server read it to fill in the form.
+  const pick = async (picked: File | null) => {
+    const seq = ++readSeq.current;
+    setFile(picked);
+    setHint(null);
+    if (!picked) {
+      setReading(false);
+      return;
+    }
+    if (picked.size > MAX_TICKET_FILE_BYTES) {
+      setFile(null);
+      setHint('Attachments can be at most 15 MB.');
+      return;
+    }
+    setReading(true);
+    try {
+      const { fields: got, matched } = await tripsApi.parseTicket(picked);
+      if (seq !== readSeq.current) return;
+      const overwrite = !editing;
+      setF((x) => ({
+        ...x,
+        type: got.type && overwrite ? got.type : x.type,
+        title: fill(x.title, got.title, overwrite) ?? '',
+        confirmation: fill(x.confirmation, got.confirmation, overwrite),
+        starts_at: fill(x.starts_at, got.starts_at, overwrite),
+        notes: fill(x.notes, got.notes, overwrite),
+      }));
+      if (got.price != null) setPrice((p) => (overwrite || !p.trim() ? String(got.price) : p));
+      setHint(matched ? 'Filled in from the ticket. Check it, then save.' : 'Couldn’t pick out the details. Fill them in; the file is attached when you save.');
+    } catch (e) {
+      if (seq !== readSeq.current) return;
+      setHint(`${errText(e, 'Couldn’t read it')}. The file is still attached when you save.`);
+    } finally {
+      if (seq === readSeq.current) setReading(false);
+    }
+  };
+
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!f.title?.trim()) return;
+    if (!f.title?.trim() || reading) return;
     const n = price.trim() ? Number(price.replace(/[₹,\s]/g, '')) : null;
     onSave(
       {
@@ -195,6 +254,31 @@ function TicketForm({
   };
   return (
     <form className="tft-ticket-form" onSubmit={submit}>
+      <div className={`tft-ticket-upload ${file ? 'has-file' : ''}`}>
+        {file ? (
+          <div className="tft-ticket-upload-file">
+            <Paperclip size={15} aria-hidden />
+            <span className="tft-ticket-upload-name">{file.name}</span>
+            <label className="tft-btn tft-btn-quiet">
+              Change
+              <input type="file" accept={TICKET_ACCEPT} disabled={busy || reading} onChange={(e) => { const p = e.target.files?.[0] || null; e.target.value = ''; if (p) void pick(p); }} />
+            </label>
+            <button type="button" className="tft-icon-btn" onClick={() => void pick(null)} disabled={busy} aria-label="Remove the file">
+              <X size={15} />
+            </button>
+          </div>
+        ) : (
+          <label className="tft-btn tft-btn-ink tft-ticket-upload-btn">
+            <Upload size={15} aria-hidden /> Upload ticket (PDF / image) to auto-fill
+            <input type="file" accept={TICKET_ACCEPT} disabled={busy} onChange={(e) => { const p = e.target.files?.[0] || null; e.target.value = ''; if (p) void pick(p); }} />
+          </label>
+        )}
+        <p className="tft-ticket-upload-hint" aria-live="polite">
+          {reading
+            ? 'Reading the ticket…'
+            : hint || (hasFile ? 'Picking a file replaces the attachment when you save.' : 'We’ll read the PNR, date and price, and attach the file when you save.')}
+        </p>
+      </div>
       <div className="tft-ticket-types" role="radiogroup" aria-label="Type">
         {TICKET_TYPES.map((t) => (
           <button key={t.id} type="button" role="radio" aria-checked={f.type === t.id} className={`tft-pill ${f.type === t.id ? 'is-on' : ''}`} onClick={() => set({ type: t.id })}>
@@ -205,29 +289,17 @@ function TicketForm({
       <input className="tft-field" value={f.title || ''} onChange={(e) => set({ title: e.target.value })} placeholder="Title, e.g. 12965 Udaipur Express" aria-label="Ticket title" maxLength={160} required />
       <div className="tft-ticket-form-row">
         <input className="tft-field" value={f.confirmation || ''} onChange={(e) => set({ confirmation: e.target.value })} placeholder="PNR / confirmation" aria-label="PNR or confirmation code" maxLength={80} />
-        <input className="tft-field" type="datetime-local" value={f.starts_at || ''} onChange={(e) => set({ starts_at: e.target.value })} aria-label="Date and time" />
+        <input className="tft-field" type="date" value={day || ''} onChange={(e) => setWhen(e.target.value, time || '')} aria-label="Date" />
+        <input className="tft-field" type="time" value={time || ''} disabled={!day} onChange={(e) => setWhen(day || '', e.target.value)} aria-label="Time" />
         <input className="tft-field" inputMode="decimal" value={price} onChange={(e) => setPrice(e.target.value)} placeholder="₹ price" aria-label="Price" />
       </div>
-      <textarea className="tft-field" rows={2} value={f.notes || ''} onChange={(e) => set({ notes: e.target.value })} placeholder="Seats, coach, check-in time…" aria-label="Ticket notes" />
-      <label className="tft-ticket-file">
-        <Paperclip size={14} aria-hidden />
-        <span>{file ? file.name : 'Attach the PDF or a screenshot (optional)'}</span>
-        <input
-          type="file"
-          accept="application/pdf,image/jpeg,image/png,image/webp"
-          onChange={(e) => {
-            const picked = e.target.files?.[0] || null;
-            e.target.value = '';
-            setFile(picked);
-          }}
-        />
-      </label>
+      <textarea className="tft-field tft-ticket-notes-field" rows={3} value={f.notes || ''} onChange={(e) => set({ notes: e.target.value })} placeholder="Seats, coach, check-in time…" aria-label="Ticket notes" />
       <div className="tft-ticket-form-actions">
         <button type="button" className="tft-btn tft-btn-quiet" onClick={onCancel} disabled={busy}>
           Cancel
         </button>
-        <button type="submit" className="tft-btn tft-btn-ink" disabled={busy || !f.title?.trim()}>
-          {busy ? 'Saving…' : 'Save ticket'}
+        <button type="submit" className="tft-btn tft-btn-ink" disabled={busy || reading || !f.title?.trim()}>
+          {busy ? 'Saving…' : reading ? 'Reading the ticket…' : file ? 'Save ticket & file' : 'Save ticket'}
         </button>
       </div>
     </form>
@@ -264,7 +336,7 @@ function TicketRow({
         <span className="tft-wallet-title">{ticket.title}</span>
         {ticket.confirmation && <span className="tft-wallet-pnr">{ticket.confirmation}</span>}
         {meta && <span className="tft-wallet-meta">{meta}</span>}
-        {ticket.notes && <Ink who={ticket.added_by} className="tft-wallet-notes">{ticket.notes}</Ink>}
+        {ticket.notes && <span className="tft-wallet-notes">{ticket.notes}</span>}
       </button>
       <div className="tft-wallet-tools">
         {ticket.file ? (
@@ -326,12 +398,15 @@ function TripSheet({
   onNotify: (m: string) => void;
 }) {
   const [busy, setBusy] = useState(false);
-  const [ticketForm, setTicketForm] = useState<{ id: number | null; initial: TicketInput } | null>(null);
+  // `key` stays put when a new ticket gets its id, so a failed upload can be retried without picking the file again.
+  const [ticketForm, setTicketForm] = useState<{ id: number | null; initial: TicketInput; key: string } | null>(null);
   const [comment, setComment] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [progress, setProgress] = useState<string | null>(null);
   const [lightbox, setLightbox] = useState<string | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
   const photoRef = useRef<HTMLInputElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const prev = document.body.style.overflow;
@@ -344,11 +419,20 @@ function TripSheet({
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (lightbox) setLightbox(null);
+      else if (menuOpen) setMenuOpen(false);
       else onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, lightbox]);
+  }, [onClose, lightbox, menuOpen]);
+  useEffect(() => {
+    if (!menuOpen) return;
+    const away = (e: PointerEvent) => {
+      if (!menuRef.current?.contains(e.target as Node)) setMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', away);
+    return () => document.removeEventListener('pointerdown', away);
+  }, [menuOpen]);
 
   const run = async (work: () => Promise<Trip | null | undefined>, fail: string) => {
     setBusy(true);
@@ -376,6 +460,8 @@ function TripSheet({
       const res = id == null ? await tripsApi.addTicket(trip.id, body) : await tripsApi.updateTicket(trip.id, id, body);
       onTrip(res.trip);
       const ticketId = res.ticket?.id;
+      // The ticket exists now: a retry after a failed upload must edit it, not add a second one.
+      if (id == null && ticketId != null) setTicketForm((tf) => (tf ? { ...tf, id: ticketId } : tf));
       if (file && ticketId != null) {
         setProgress('Uploading…');
         return (await tripsApi.attach(trip.id, ticketId, file, (f) => setProgress(`Uploading · ${Math.round(f * 100)}%`))).trip;
@@ -437,6 +523,11 @@ function TripSheet({
             <InlineField value={trip.title} onCommit={(v) => v && void patch({ title: v })} ariaLabel="Trip title" className="tft-spread-name" maxLength={160} />
             <div className="tft-spread-byline">
               <Ink who={trip.added_by}>planned by {personName(trip.added_by)}</Ink>
+              {isAdmin && trip.hidden_from_partner && (
+                <span className="tft-trip-hidden-chip" title="Amrita can’t see this trip. Show it from the ⋮ menu.">
+                  <EyeOff size={11} aria-hidden /> Hidden
+                </span>
+              )}
               <span className={`tft-save-dot ${busy ? 'is-busy' : ''}`}>{progress || (busy ? 'saving…' : 'saved')}</span>
             </div>
           </div>
@@ -449,28 +540,55 @@ function TripSheet({
           >
             <Pin size={18} fill={trip.pinned ? 'currentColor' : 'none'} />
           </button>
+          {isAdmin && (
+            <div className="tft-menu-wrap" ref={menuRef}>
+              <button
+                type="button"
+                className="tft-icon-btn"
+                aria-label="More for this trip"
+                aria-haspopup="menu"
+                aria-expanded={menuOpen}
+                onClick={() => setMenuOpen((o) => !o)}
+              >
+                <MoreVertical size={18} />
+              </button>
+              {menuOpen && (
+                <div className="tft-sheet-menu" role="menu">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={busy}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      void patch({ hidden_from_partner: !trip.hidden_from_partner });
+                    }}
+                  >
+                    {trip.hidden_from_partner ? <Eye size={15} aria-hidden /> : <EyeOff size={15} aria-hidden />}
+                    {trip.hidden_from_partner ? 'Show to Amrita' : 'Hide from Amrita (Surprise)'}
+                  </button>
+                  {trip.board_x != null && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={busy}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        void run(async () => (await tripsApi.moveOnBoard(trip.id, null, null)).trip, 'Could not reset its spot');
+                      }}
+                    >
+                      Reset board position
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
           <button type="button" className="tft-icon-btn" onClick={onClose} aria-label="Close">
             <X size={20} />
           </button>
         </header>
 
         <div className="tft-trip-sheet-body">
-          {isAdmin && (
-            <button
-              type="button"
-              className={`tft-trip-surprise ${trip.hidden_from_partner ? 'is-on' : ''}`}
-              aria-pressed={trip.hidden_from_partner}
-              disabled={busy}
-              onClick={() => void patch({ hidden_from_partner: !trip.hidden_from_partner })}
-            >
-              <EyeOff size={16} aria-hidden />
-              <span>
-                <strong>{trip.hidden_from_partner ? 'Surprise · hidden from Amrita' : 'Visible to both of us'}</strong>
-                <small>{trip.hidden_from_partner ? 'Tap to reveal it, tickets and all.' : 'Tap to keep this trip a secret for now.'}</small>
-              </span>
-            </button>
-          )}
-
           <section className="tft-trip-section" aria-label="Details">
             <div className="tft-seg" role="group" aria-label="Status">
               {TRIP_STATUSES.map((s) => (
@@ -515,13 +633,21 @@ function TripSheet({
               {trip.tickets_total > 0 && <span className="tft-wallet-total">{rupees(trip.tickets_total)} in all</span>}
               <span className="tft-grow" />
               {!ticketForm && (
-                <button type="button" className="tft-btn tft-btn-quiet" onClick={() => setTicketForm({ id: null, initial: BLANK_TICKET })} disabled={busy}>
+                <button type="button" className="tft-btn tft-btn-quiet" onClick={() => setTicketForm({ id: null, initial: BLANK_TICKET, key: `new-${Date.now()}` })} disabled={busy}>
                   <Plus size={14} /> Add ticket
                 </button>
               )}
             </div>
             {ticketForm && (
-              <TicketForm key={ticketForm.id ?? 'new'} initial={ticketForm.initial} busy={busy} onSave={(t, f) => void saveTicket(t, f)} onCancel={() => setTicketForm(null)} />
+              <TicketForm
+                key={ticketForm.key}
+                initial={ticketForm.initial}
+                editing={ticketForm.id != null}
+                hasFile={ticketForm.id != null && Boolean(trip.tickets.find((t) => t.id === ticketForm.id)?.file)}
+                busy={busy}
+                onSave={(t, f) => void saveTicket(t, f)}
+                onCancel={() => setTicketForm(null)}
+              />
             )}
             {trip.tickets.length > 0 ? (
               <ul className="tft-wallet-list">
@@ -533,6 +659,7 @@ function TripSheet({
                     onEdit={() =>
                       setTicketForm({
                         id: t.id,
+                        key: `ticket-${t.id}`,
                         initial: { type: t.type, title: t.title, confirmation: t.confirmation, starts_at: t.starts_at, price: t.price, notes: t.notes },
                       })
                     }
@@ -544,7 +671,7 @@ function TripSheet({
                 ))}
               </ul>
             ) : (
-              !ticketForm && <p className="tft-trip-empty">No tickets yet. Add the train, flight or stay and attach the PDF.</p>
+              !ticketForm && <p className="tft-trip-empty">No tickets yet. Add one and upload its PDF: the details fill themselves in.</p>
             )}
           </section>
 
@@ -557,7 +684,7 @@ function TripSheet({
               ariaLabel="Itinerary and notes"
               multiline
               rows={5}
-              className={`tft-field-hand tft-ink-${trip.added_by} tft-notes-field`}
+              className="tft-trip-notes"
             />
           </section>
 
@@ -676,6 +803,8 @@ export function TripsBoard({
   query,
   onNotify,
   onCount,
+  view,
+  onView,
 }: {
   me: PersonId;
   isAdmin: boolean;
@@ -683,13 +812,18 @@ export function TripsBoard({
   query: string;
   onNotify: (m: string) => void;
   onCount?: (n: number) => void;
+  view: BoardView;
+  onView: (v: BoardView) => void;
 }) {
   const [trips, setTrips] = useState<Trip[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<StatusFilter>('all');
   const [openId, setOpenId] = useState<number | null>(null);
+  const [focusId, setFocusId] = useState<number | null>(null);
   const req = useRef<AbortController | null>(null);
+  const moveSeq = useRef(new Map<number, number>());
+  const canvas = view === 'canvas';
 
   const load = useCallback(async (silent = false) => {
     req.current?.abort();
@@ -738,49 +872,106 @@ export function TripsBoard({
   const visible = useMemo(() => sortTrips(scoped.filter((t) => status === 'all' || t.status === status)), [scoped, status]);
   const open = openId != null ? trips.find((t) => t.id === openId) || null : null;
   const close = useCallback(() => setOpenId(null), []);
+  const clearFocus = useCallback(() => setFocusId(null), []);
+
+  // Canvas spots for every trip (not just the visible ones) so filtering never shuffles the board.
+  const layout = useMemo(
+    () =>
+      boardLayout(
+        trips.map((t) => ({
+          id: t.id,
+          kind: tripKind(t),
+          saved: t.board_x != null && t.board_y != null ? { x: t.board_x, y: t.board_y } : null,
+        })),
+      ),
+    [trips],
+  );
+
+  // Drop on the canvas: move now, save in the background; only the newest move per card may land.
+  const moveTrip = useCallback(
+    async (t: Trip, x: number, y: number) => {
+      const seq = (moveSeq.current.get(t.id) || 0) + 1;
+      moveSeq.current.set(t.id, seq);
+      const before = { board_x: t.board_x, board_y: t.board_y };
+      setTrips((list) => list.map((q) => (q.id === t.id ? { ...q, board_x: x, board_y: y } : q)));
+      try {
+        const res = await tripsApi.moveOnBoard(t.id, x, y);
+        if (moveSeq.current.get(t.id) === seq) upsert(res.trip);
+      } catch (e) {
+        if (moveSeq.current.get(t.id) !== seq) return;
+        setTrips((list) => list.map((q) => (q.id === t.id ? { ...q, ...before } : q)));
+        onNotify(errText(e, 'Could not save where that card goes'));
+      }
+    },
+    [upsert, onNotify],
+  );
+
+  const message =
+    error && !trips.length ? (
+      <div className="tft-empty" role="alert">
+        <p>{error}</p>
+        <button type="button" className="tft-btn tft-btn-ink" onClick={() => void load()}>
+          Try again
+        </button>
+      </div>
+    ) : loading && !trips.length ? (
+      <p className="tft-trip-empty">Unfolding the map…</p>
+    ) : visible.length === 0 ? (
+      <div className="tft-empty">
+        <p className="tft-empty-title">{trips.length ? 'No trips match' : 'Nowhere booked yet'}</p>
+        {!trips.length && <p>Add a destination above, then keep the tickets, stay and plans together on its card.</p>}
+      </div>
+    ) : null;
 
   return (
-    <div className="tft-trips">
-      <AddTrip
-        isAdmin={isAdmin}
-        onNotify={onNotify}
-        onCreated={(t) => {
-          upsert(t);
-          setStatus('all');
-          setOpenId(t.id);
-          onNotify(t.hidden_from_partner ? `${t.title} saved as a surprise` : `${t.title} is on the board`);
-        }}
-      />
-      <div className="tft-pills tft-trip-filter" role="group" aria-label="Trip status">
-        {(['all', ...TRIP_STATUSES.map((s) => s.id)] as StatusFilter[]).map((s) => {
-          const n = s === 'all' ? scoped.length : scoped.filter((t) => t.status === s).length;
-          return (
-            <button key={s} type="button" className={`tft-pill ${status === s ? 'is-on' : ''}`} aria-pressed={status === s} onClick={() => setStatus(s)}>
-              {s === 'all' ? 'All' : TRIP_STATUSES.find((x) => x.id === s)?.label} <span className="tft-pill-count">{n}</span>
-            </button>
-          );
-        })}
+    <div className={`tft-trips ${canvas ? 'is-canvas-view' : ''}`}>
+      <div className="tft-trips-head">
+        <AddTrip
+          isAdmin={isAdmin}
+          onNotify={onNotify}
+          onCreated={(t) => {
+            upsert(t);
+            setStatus('all');
+            setOpenId(t.id);
+            if (canvas) setFocusId(t.id);
+            onNotify(t.hidden_from_partner ? `${t.title} saved as a surprise` : `${t.title} is on the board`);
+          }}
+        />
+        <div className="tft-pills tft-trip-filter" role="group" aria-label="Trip status">
+          {(['all', ...TRIP_STATUSES.map((s) => s.id)] as StatusFilter[]).map((s) => {
+            const n = s === 'all' ? scoped.length : scoped.filter((t) => t.status === s).length;
+            return (
+              <button key={s} type="button" className={`tft-pill ${status === s ? 'is-on' : ''}`} aria-pressed={status === s} onClick={() => setStatus(s)}>
+                {s === 'all' ? 'All' : TRIP_STATUSES.find((x) => x.id === s)?.label} <span className="tft-pill-count">{n}</span>
+              </button>
+            );
+          })}
+        </div>
       </div>
-      {error && !trips.length ? (
-        <div className="tft-empty" role="alert">
-          <p>{error}</p>
-          <button type="button" className="tft-btn tft-btn-ink" onClick={() => void load()}>
-            Try again
-          </button>
-        </div>
-      ) : loading && !trips.length ? (
-        <p className="tft-trip-empty">Unfolding the map…</p>
-      ) : visible.length === 0 ? (
-        <div className="tft-empty">
-          <p className="tft-empty-title">{trips.length ? 'No trips match' : 'Nowhere booked yet'}</p>
-          {!trips.length && <p>Add a destination above, then keep the tickets, stay and plans together on its card.</p>}
-        </div>
+      {canvas ? (
+        <BoardCanvas
+          places={visible}
+          layout={layout}
+          sizeOf={tripSize}
+          cameraKey="tft-trips-camera"
+          renderCard={(t) => <TripCard trip={t} onOpen={(x) => setOpenId(x.id)} />}
+          onMove={(t, x, y) => void moveTrip(t, x, y)}
+          onOpen={(t) => setOpenId(t.id)}
+          onView={onView}
+          paused={open != null}
+          fitKey={`${status}|${person}|${q}`}
+          focusId={focusId}
+          onFocused={clearFocus}
+          overlay={message}
+        />
       ) : (
-        <div className="tft-trip-grid-board">
-          {visible.map((t) => (
-            <TripCard key={t.id} trip={t} onOpen={(x) => setOpenId(x.id)} />
-          ))}
-        </div>
+        message || (
+          <div className="tft-trip-grid-board">
+            {visible.map((t) => (
+              <TripCard key={t.id} trip={t} onOpen={(x) => setOpenId(x.id)} />
+            ))}
+          </div>
+        )
       )}
       {open && (
         <TripSheet

@@ -90,8 +90,8 @@ data class Trip(
     val tickets: List<Ticket> = emptyList(),
     @SerialName("tickets_total") val ticketsTotal: Double = 0.0,
 ) : BoardCard {
-    // Trips are only shown as a grid, so this is never laid out on the canvas.
-    override val lattice get() = Lattice.Postcard
+    // Passes with a cover photo are taller, so they get their own side of the canvas (web: `pass` / `stub`).
+    override val lattice get() = if (cover != null) Lattice.Boarding else Lattice.Stub
 
     val cover get() = photos.firstOrNull { it.isCover } ?: photos.firstOrNull()
 
@@ -217,11 +217,58 @@ data class TripEditor(
     }
 }
 
+/** What `POST /pc/api/trips/parse-ticket` read off a confirmation. Only the fields it found are set. */
+@Serializable
+@Immutable
+data class ParsedTicketFields(
+    val type: String? = null,
+    val title: String? = null,
+    val confirmation: String? = null,
+    @SerialName("starts_at") val startsAt: String? = null,
+    val price: Double? = null,
+    val notes: String? = null,
+)
+
+@Serializable
+@Immutable
+data class ParsedTicket(val fields: ParsedTicketFields = ParsedTicketFields(), val matched: Boolean = false)
+
+/** A PDF or image picked in the ticket editor. It is uploaded right after the ticket is saved. */
+@Immutable
+data class StagedFile(val uri: String, val name: String)
+
+/**
+ * Fills the form from a parsed confirmation. A new ticket takes everything that was read; an existing one only gets
+ * its blanks filled, so a re-upload never undoes what someone typed.
+ */
+internal fun TicketRequest.filledFrom(parsed: ParsedTicketFields, overwrite: Boolean): TicketRequest {
+    fun pick(old: String?, new: String?): String? = when {
+        new.isNullOrBlank() -> old
+        overwrite || old.isNullOrBlank() -> new
+        else -> old
+    }
+    val kind = parsed.type?.takeIf { wire -> TicketType.entries.any { it.wire == wire } }
+    return copy(
+        type = if (kind != null && overwrite) kind else type,
+        title = pick(title, parsed.title),
+        confirmation = pick(confirmation, parsed.confirmation),
+        startsAt = pick(startsAt, parsed.startsAt),
+        price = pick(price, parsed.price?.takeIf { it >= 0 }?.let(::plainPrice)),
+        notes = pick(notes, parsed.notes),
+    )
+}
+
 @Immutable
 data class TicketEditor(
     val tripId: Long,
     val original: Ticket? = null,
     val fields: TicketRequest = TicketRequest(type = TicketType.Train.wire),
+    /** The attachment to upload on save, picked at the top of the sheet. */
+    val file: StagedFile? = null,
+    /** The picked file is being read to fill in the form. */
+    val reading: Boolean = false,
+    /** What the reader made of the file, shown under the picker. */
+    val hint: String? = null,
 ) {
     fun request(): TicketRequest {
         val f = fields.copy(title = fields.title?.trim(), price = fields.price?.trim()?.removePrefix("₹")?.replace(",", "")?.trim())
@@ -258,9 +305,17 @@ data class TicketEditor(
 internal fun plainPrice(value: Double): String =
     if (value % 1.0 == 0.0) value.toLong().toString() else value.toString()
 
-private val indian = java.text.NumberFormat.getNumberInstance(Locale("en", "IN")).apply { maximumFractionDigits = 2 }
+private val indianWhole = java.text.NumberFormat.getNumberInstance(Locale("en", "IN")).apply { maximumFractionDigits = 0 }
+private val indianPaise = java.text.NumberFormat.getNumberInstance(Locale("en", "IN")).apply {
+    minimumFractionDigits = 2
+    maximumFractionDigits = 2
+}
 
-internal fun rupees(value: Double): String = "₹" + indian.format(value)
+/** ₹3,056.30 with paise, ₹1,250 for whole rupees. */
+internal fun rupees(value: Double): String {
+    val paise = Math.round(value * 100)
+    return "₹" + if (paise % 100 == 0L) indianWhole.format(paise / 100) else indianPaise.format(paise / 100.0)
+}
 
 private val dayMonth = DateTimeFormatter.ofPattern("d MMM", Locale.ENGLISH)
 private val dayMonthYear = DateTimeFormatter.ofPattern("d MMM yyyy", Locale.ENGLISH)

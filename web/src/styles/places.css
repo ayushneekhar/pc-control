@@ -2711,6 +2711,18 @@
 /* ---------------------------------------------------------------- trips ("Away Together") */
 
 .places-board-root .tft-trips { display: flex; flex-direction: column; gap: 18px; padding-top: 18px; }
+.places-board-root .tft-trips-head { display: flex; flex-direction: column; gap: 18px; }
+
+/* Canvas view: the add form and filters stay put above the dotted paper, which takes the rest of the screen. */
+.places-board-root.is-canvas .tft-trips.is-canvas-view { flex: 1; min-height: 0; gap: 0; padding-top: 0; }
+.places-board-root.is-canvas .tft-trips-head {
+  gap: 10px;
+  width: 100%;
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 4px clamp(16px, 3.2vw, 44px) 10px;
+}
+.places-board-root .tft-node .tft-trip-card { width: 320px; }
 
 .places-board-root .tft-trip-add {
   display: flex;
@@ -2817,24 +2829,53 @@
 .places-board-root .tft-trip-grid .tft-label { margin: 0; }
 .places-board-root .tft-trip-stay-link { align-self: flex-start; }
 
-.places-board-root .tft-trip-surprise {
+/* Itineraries run long: readable sans, never handwriting. */
+.places-board-root .tft-trip-notes { min-height: 124px; font: 400 15px/1.6 var(--tft-sans); color: var(--ink); }
+
+/* Ayush only: a quiet reminder that Amrita can't see this trip. Hiding and showing live in the ⋮ menu. */
+.places-board-root .tft-trip-hidden-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(217, 155, 38, 0.14);
+  color: var(--mustard);
+  font: 700 10.5px/1.3 var(--tft-mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.places-board-root .tft-menu-wrap { position: relative; }
+.places-board-root .tft-sheet-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  min-width: 240px;
+  padding: 6px;
+  border-radius: 10px;
+  background: var(--card);
+  box-shadow: 0 10px 28px rgba(42, 36, 32, 0.22), 0 0 0 1px var(--line);
+}
+.places-board-root .tft-sheet-menu button {
   display: flex;
   align-items: center;
-  gap: 12px;
-  width: 100%;
-  padding: 12px 14px;
-  border: 1.5px dashed var(--line-strong);
-  border-radius: 12px;
-  background: transparent;
-  color: var(--sepia);
+  gap: 9px;
+  padding: 9px 12px;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  color: var(--ink);
+  font: 600 14px/1.2 var(--tft-sans);
   text-align: left;
   cursor: pointer;
-  font: inherit;
 }
-.places-board-root .tft-trip-surprise span { display: flex; flex-direction: column; gap: 2px; }
-.places-board-root .tft-trip-surprise strong { font: 700 14.5px/1.2 var(--tft-sans); color: var(--ink); }
-.places-board-root .tft-trip-surprise small { font-size: 12.5px; }
-.places-board-root .tft-trip-surprise.is-on { border-style: solid; border-color: var(--mustard); color: var(--mustard); background: rgba(217, 155, 38, 0.1); }
+.places-board-root .tft-sheet-menu button:hover:not(:disabled),
+.places-board-root .tft-sheet-menu button:focus-visible { background: var(--hover); outline: none; }
+.places-board-root .tft-sheet-menu button:disabled { opacity: 0.5; cursor: default; }
 
 .places-board-root .tft-wallet-total { font: 700 12px/1 var(--tft-mono); color: var(--sepia); }
 .places-board-root .tft-wallet-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
@@ -2859,15 +2900,23 @@
 .places-board-root .tft-wallet-title { font: 700 16px/1.25 var(--tft-serif); overflow-wrap: anywhere; }
 .places-board-root .tft-wallet-pnr { font: 700 13px/1.2 var(--tft-mono); letter-spacing: 0.06em; }
 .places-board-root .tft-wallet-meta { font: 400 12.5px/1.3 var(--tft-mono); color: var(--sepia); }
-.places-board-root .tft-wallet-notes { font-size: 17px; line-height: 1.15; }
+/* Ticket notes hold PNRs, coaches and check-in times: plain sans, line breaks kept. */
+.places-board-root .tft-wallet-notes { font: 400 13.5px/1.45 var(--tft-sans); color: var(--ink); white-space: pre-line; overflow-wrap: anywhere; }
 .places-board-root .tft-wallet-tools { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
 
 .places-board-root .tft-ticket-form { display: flex; flex-direction: column; gap: 10px; padding: 14px; border-radius: 12px; background: var(--pill-bg); border: 1.5px dashed var(--line-strong); }
 .places-board-root .tft-ticket-types { display: flex; flex-wrap: wrap; gap: 6px; }
 .places-board-root .tft-ticket-form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
 .places-board-root .tft-ticket-form-actions { display: flex; justify-content: flex-end; gap: 8px; }
-.places-board-root .tft-ticket-file { position: relative; display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-radius: 10px; border: 1px dashed var(--line-strong); color: var(--sepia); font-size: 13.5px; cursor: pointer; }
-.places-board-root .tft-ticket-file input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+.places-board-root .tft-ticket-notes-field { font: 400 14px/1.45 var(--tft-sans); }
+/* Upload first: the server reads the PDF or photo into the form, and the file is attached on save. */
+.places-board-root .tft-ticket-upload { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 10px; background: var(--kraft); }
+.places-board-root .tft-ticket-upload label { position: relative; overflow: hidden; cursor: pointer; }
+.places-board-root .tft-ticket-upload input[type='file'] { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+.places-board-root .tft-ticket-upload-btn { justify-content: center; width: 100%; }
+.places-board-root .tft-ticket-upload-file { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.places-board-root .tft-ticket-upload-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 700 13.5px/1.2 var(--tft-sans); }
+.places-board-root .tft-ticket-upload-hint { margin: 0; font-size: 12.5px; color: var(--sepia); }
 
 .places-board-root .tft-trip-photos { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 10px; }
 .places-board-root .tft-trip-photo { position: relative; margin: 0; aspect-ratio: 1; overflow: hidden; border-radius: 6px; background: var(--kraft); box-shadow: var(--shadow-card); }

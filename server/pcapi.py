@@ -13166,6 +13166,8 @@ class H(BaseHTTPRequestHandler):
             ticket_ref = trips_mod.match_ticket_file_path(path)
             if ticket_ref is not None:
                 return self.ticket_file_upload(*ticket_ref)
+            if path == trips_mod.PARSE_TICKET_PATH:
+                return self.ticket_parse_upload()
             limit = {
                 "/api/notify": 16 * 1024 * 1024,
                 "/api/crash": 2 * 1024 * 1024,
@@ -13987,29 +13989,55 @@ class H(BaseHTTPRequestHandler):
             ("Content-Security-Policy", "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'"),
         ], cache_control=cache)
 
-    def ticket_file_upload(self, trip_id, ticket_id):
-        """POST /pc/api/trips/<id>/tickets/<ticket>/file as multipart/form-data (one `file` part, PDF or image)."""
-        ctype = self.headers.get("Content-Type") or ""
+    def _read_ticket_body(self):
+        """The request body of a ticket attachment upload (15 MB at most), or None after sending the error."""
         raw_cl = self.headers.get("Content-Length")
         try:
             n = int(raw_cl) if raw_cl is not None else -1
         except ValueError:
             n = -1
         if n < 0:
-            return self.send_json(411, {"error": "Content-Length is required"})
+            self.send_json(411, {"error": "Content-Length is required"})
+            return None
         if n > trips_mod.MAX_FILE_UPLOAD_BODY:
             self.close_connection = True
-            return self.send_json(413, {"error": "attachment is too large (15 MB at most)"})
+            self.send_json(413, {"error": "attachment is too large (15 MB at most)"})
+            return None
         body = self.rfile.read(n) if n else b""
         if len(body) != n:
             self.close_connection = True
-            return self.send_json(400, {"error": "upload was cut short"})
+            self.send_json(400, {"error": "upload was cut short"})
+            return None
+        return body
+
+    def ticket_file_upload(self, trip_id, ticket_id):
+        """POST /pc/api/trips/<id>/tickets/<ticket>/file as multipart/form-data (one `file` part, PDF or image)."""
+        body = self._read_ticket_body()
+        if body is None:
+            return
         try:
-            parts = places_mod.parse_multipart(ctype, body)
+            parts = places_mod.parse_multipart(self.headers.get("Content-Type") or "", body)
         except places_mod.PlacesError as e:
             return self.send_json(e.status, {"error": e.message})
         del body
         return self.send_json(*_trips_service().upload_ticket_file(trip_id, ticket_id, parts))
+
+    def ticket_parse_upload(self):
+        """POST /pc/api/trips/parse-ticket: a PDF or image (multipart `file` part, or the raw body) → ticket fields."""
+        body = self._read_ticket_body()
+        if body is None:
+            return
+        ctype = self.headers.get("Content-Type") or ""
+        if ctype.split(";", 1)[0].strip().lower() == "multipart/form-data":
+            try:
+                parts = places_mod.parse_multipart(ctype, body)
+            except places_mod.PlacesError as e:
+                return self.send_json(e.status, {"error": e.message})
+        else:
+            name = (self.headers.get("X-Filename") or "").strip()[:200] or None
+            parts = [places_mod.UploadPart("file", name, ctype, body)]
+        del body
+        return self.send_json(*_trips_service().parse_ticket(parts))
 
     def chat_upload_binary(self, qs):
         """Accept raw binary attachment upload without base64/JSON wrapping overhead."""

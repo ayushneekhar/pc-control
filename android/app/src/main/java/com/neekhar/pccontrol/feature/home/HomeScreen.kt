@@ -31,7 +31,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.LocationOn
+import androidx.compose.material.icons.rounded.CollectionsBookmark
 import androidx.compose.material.icons.rounded.ShoppingCart
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Storage
@@ -1021,7 +1021,8 @@ private fun HomeRoutes(
             add(HomeRoute("jobs", "Jobs", Icons.Rounded.Work, "SWE roles & tailored CVs", open = onOpenJobs))
             add(HomeRoute("expenses", "Expenses", Icons.Rounded.ShoppingCart, "Split groceries & log to Cashew", open = onOpenExpenses))
             add(HomeRoute("capture", "Capture rules", Icons.Rounded.Visibility, "Proxy capture & website rewrites", open = onOpenAgentView))
-            add(HomeRoute("places", "Places", Icons.Rounded.LocationOn, null, listed = false, open = onOpenPlaces))
+            add(HomeRoute("places", "Scrapbook", Icons.Rounded.CollectionsBookmark, "Places, movies, activities & trips",
+                listed = false, open = onOpenPlaces))
             if (state.catCamEnabled) {
                 add(HomeRoute("cameras", "Cameras", Icons.Rounded.Videocam, null, listed = false) { onOpenCams(null) })
             }

@@ -1,11 +1,11 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import {
+  BookHeart,
   Briefcase,
   Compass,
   HardDrive,
   KeyRound,
   LogOut,
-  MapPin,
   Play,
   Tv,
   X,
@@ -125,7 +125,7 @@ const NAV_ITEMS: { id: AppTab; label: string; icon: LucideIcon }[] = [
   { id: 'discover', label: 'Discover', icon: Compass },
   { id: 'space', label: 'Space', icon: HardDrive },
   { id: 'jobs', label: 'Jobs', icon: Briefcase },
-  { id: 'places', label: 'Places', icon: MapPin },
+  { id: 'places', label: 'Scrapbook', icon: BookHeart },
 ];
 
 export const App: React.FC = () => {
@@ -357,7 +357,7 @@ function Dashboard({ tab, whoami, isAdmin, canSpace, navigateTab, handleSignOut,
             <span className={`dot ${projector.isProjectorOn ? 'dot-ok' : 'dot-faint'}`} />
             <span className="truncate">{projector.projectorName}</span>
           </div>
-          <div className="sidebar-brand-title">{tab === 'jobs' ? 'Jobs' : tab === 'places' ? 'Places' : 'Watch'}</div>
+          <div className="sidebar-brand-title">{tab === 'jobs' ? 'Jobs' : tab === 'places' ? 'Scrapbook' : 'Watch'}</div>
         </div>
 
         <nav className="sidebar-nav">

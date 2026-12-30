@@ -142,7 +142,8 @@ export interface BoardCamera extends BoardPoint {
   z: number;
 }
 
-export type BoardCardKind = 'ticket' | 'polaroid';
+/** Places are tickets or polaroids; trips are boarding passes, with a cover photo (`pass`) or without (`stub`). */
+export type BoardCardKind = 'ticket' | 'polaroid' | 'pass' | 'stub';
 
 export interface BoardLayoutCard {
   id: number;
@@ -160,6 +161,8 @@ export const ZOOM_MAX = 1.8;
 export const BOARD_CARD: Record<BoardCardKind, { w: number; h: number }> = {
   ticket: { w: 340, h: 180 },
   polaroid: { w: 256, h: 410 },
+  pass: { w: 320, h: 350 },
+  stub: { w: 320, h: 260 },
 };
 
 /**
@@ -169,6 +172,9 @@ export const BOARD_CARD: Record<BoardCardKind, { w: number; h: number }> = {
 export const BOARD_CELL: Record<BoardCardKind, { w: number; h: number; side: -1 | 1 }> = {
   ticket: { w: 384, h: 236, side: -1 },
   polaroid: { w: 316, h: 462, side: 1 },
+  // Mirrors Lattice.Boarding / Lattice.Stub in the Android app.
+  pass: { w: 364, h: 402, side: 1 },
+  stub: { w: 364, h: 312, side: -1 },
 };
 
 /** Gap between the two clusters at the origin. */
@@ -245,7 +251,7 @@ export function boardLayout(cards: BoardLayoutCard[]): Map<number, BoardPoint & 
     saved.push({ ...c.saved, ...BOARD_CARD[c.kind] });
   }
   const taken: BoardRect[] = saved.slice();
-  for (const kind of ['ticket', 'polaroid'] as BoardCardKind[]) {
+  for (const kind of ['ticket', 'polaroid', 'pass', 'stub'] as BoardCardKind[]) {
     const group = sorted.filter((c) => c.kind === kind);
     let slots = spiralSlots(group.length, kind);
     const bumped: BoardLayoutCard[] = [];

@@ -17,6 +17,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -50,7 +51,8 @@ internal fun ScrapbookPage(
                     PaperButton("Retry", retry)
                 }
             }
-            Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.TopCenter, content = board)
+            // Clipped, so the dotted paper (which slides up to one dot under the camera) never draws over the filters.
+            Box(Modifier.fillMaxWidth().weight(1f).clipToBounds(), contentAlignment = Alignment.TopCenter, content = board)
         }
         if (firstLoad) {
             // Its own layer, so its endless animation doesn't redraw the page.

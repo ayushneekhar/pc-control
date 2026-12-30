@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, Heart, Map as MapIcon, Moon, Plane, Search, Sun } from 'lucide-react';
 import { placeAverage, placesApi } from '../lib/placesApi';
-import { boardLayout, groupByArea, pinnedFirst } from '../lib/placesBoard';
+import { BOARD_CARD, boardLayout, groupByArea, pinnedFirst } from '../lib/placesBoard';
 import { isPlacesPath, placeIdFromPath, placesUrl } from '../lib/placesRoute';
 import type { WhoAmIResponse } from '../types/api';
 import { PEOPLE, type LovedDish, type PersonId, type Place, type PlaceSort } from '../types/places';
@@ -18,6 +18,8 @@ import { PlaceSpread } from '../components/places/Spread';
 import '../styles/places.css';
 
 type BoardTab = 'want_to_go' | 'visited' | 'all' | 'order_again' | 'trips';
+
+const placeSize = (p: Place) => BOARD_CARD[p.status === 'visited' ? 'polaroid' : 'ticket'];
 type PersonFilter = PersonId | 'all';
 
 const GROUP_KEY = 'tft-group-by-area';
@@ -119,7 +121,7 @@ export default function PlacesPage({
   useEffect(() => writePref(THEME_KEY, dark ? 'dark' : 'light'), [dark]);
   useEffect(() => writePref(COLLAPSE_KEY, collapsed ? '1' : '0'), [collapsed]);
 
-  const isCanvas = view === 'canvas' && tab !== 'order_again' && tab !== 'trips';
+  const isCanvas = view === 'canvas' && tab !== 'order_again';
   const headerHidden = collapsed && !captureBusy;
 
   // The canvas fills the viewport below whatever sits above the board (account bar, offline banner).
@@ -504,7 +506,9 @@ export default function PlacesPage({
 
   let content: React.ReactNode;
   if (trips) {
-    content = <TripsBoard me={me} isAdmin={isAdmin} person={person} query={query} onNotify={onNotify} onCount={setTripCount} />;
+    content = (
+      <TripsBoard me={me} isAdmin={isAdmin} person={person} query={query} onNotify={onNotify} onCount={setTripCount} view={view} onView={setView} />
+    );
   } else if (tab === 'order_again') {
     content = (
       <OrderAgain
@@ -521,6 +525,7 @@ export default function PlacesPage({
       <BoardCanvas
         places={visible}
         layout={layout}
+        sizeOf={placeSize}
         renderCard={renderCard}
         onMove={moveCard}
         onOpen={openPlace}
@@ -668,7 +673,7 @@ export default function PlacesPage({
         {content}
       </div>
 
-      {!isCanvas && tab !== 'order_again' && !trips && <ViewToggle view="grid" onView={setView} className="tft-view-float" />}
+      {!isCanvas && tab !== 'order_again' && <ViewToggle view="grid" onView={setView} className="tft-view-float" />}
 
       {openPlaceObj && (
         <PlaceSpread

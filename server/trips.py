@@ -23,6 +23,7 @@ import urllib.parse
 from typing import Any, Callable
 
 import places as _p
+import ticket_parse
 from places import PEOPLE, PlacesError, UploadPart
 
 STATUSES: tuple[tuple[str, str], ...] = (("planned", "Planned"), ("upcoming", "Upcoming"), ("completed", "Completed"))
@@ -386,6 +387,7 @@ _TICKET_RE = re.compile(r"/api/trips/(\d{1,19})/tickets/(\d{1,19})")
 _TICKET_FILE_RE = re.compile(r"/api/trips/(\d{1,19})/tickets/(\d{1,19})/file")
 
 _WRONG_METHOD = (405, {"error": "method not allowed"})
+PARSE_TICKET_PATH = "/api/trips/parse-ticket"
 
 
 def is_trips_path(path: str) -> bool:
@@ -470,6 +472,11 @@ class TripsService(_p.PhotoLogbook):
             if m == "GET":
                 return self.list_trips(q)
             return self.create_trip(b) if m == "POST" else _WRONG_METHOD
+        if path == PARSE_TICKET_PATH:
+            # The file itself is read by the HTTP layer (`parse_ticket`); a JSON POST lands here.
+            if m != "POST":
+                return _WRONG_METHOD
+            return 415, {"error": "send the PDF or image as multipart/form-data or as the raw request body"}
         mt = _ANY_ENTRY_RE.fullmatch(path)
         if mt is None:
             return 404, {"error": "not found"}
@@ -764,18 +771,7 @@ class TripsService(_p.PhotoLogbook):
             self._guard(trip_id)
             if self.store.get_ticket(trip_id, ticket_id) is None:
                 raise PlacesError(404, "ticket not found")
-            files = [pt for pt in parts if pt.filename is not None or pt.name in ("file", "attachment")]
-            files = [pt for pt in files if pt.data or pt.filename]
-            if len(files) != 1:
-                raise PlacesError(400, "attach exactly one file as a `file` part")
-            data = files[0].data
-            if not data:
-                raise PlacesError(400, "file is empty")
-            if len(data) > MAX_FILE_BYTES:
-                raise PlacesError(413, f"attachments must be at most {MAX_FILE_BYTES // (1024 * 1024)} MB")
-            kind = sniff_file(data)
-            if kind is None:
-                raise PlacesError(415, "attach a PDF, JPEG, PNG or WebP file")
+            part, data, kind = _one_file(parts)
             ext, mime = FILE_KINDS[kind]
             name = f"{trip_id}-{secrets.token_hex(8)}.{ext}"
             try:
@@ -784,7 +780,7 @@ class TripsService(_p.PhotoLogbook):
                 raise PlacesError(500, "couldn't store the attachment") from None
             try:
                 res = self.store.update_ticket(trip_id, ticket_id, {
-                    "file_name": name, "file_original": _display_name(files[0].filename, ext),
+                    "file_name": name, "file_original": _display_name(part.filename, ext),
                     "file_mime": mime, "file_size": len(data)})
             except BaseException:
                 self._remove_ticket_file(name)
@@ -800,6 +796,21 @@ class TripsService(_p.PhotoLogbook):
             return e.status, {"error": e.message}
         except sqlite3.Error as e:
             return 500, {"error": f"trips database error: {type(e).__name__}"}
+
+    def parse_ticket(self, parts: list[UploadPart],
+                     extract: Callable[[bytes, str], str] | None = None) -> tuple[int, dict[str, Any]]:
+        """POST /api/trips/parse-ticket: read a confirmation PDF or photo into ticket fields to prefill the form.
+
+        Nothing is stored. The reply is `{"fields": {type, title, confirmation, starts_at, price, notes}, "matched"}`
+        with only the fields that were found.
+        """
+        try:
+            self._actor()
+            _, data, kind = _one_file(parts)
+            text = (extract or ticket_parse.extract_text)(data, kind)
+            return 200, ticket_parse.parse_text(text)
+        except PlacesError as e:
+            return e.status, {"error": e.message}
 
     def delete_ticket_file(self, trip_id: int, ticket_id: int):
         self._actor()
@@ -836,6 +847,23 @@ class TripsService(_p.PhotoLogbook):
         etag = '"' + str(row["file_name"]).split("-", 1)[-1].split(".", 1)[0] + '"'
         return 200, (data[:MAX_FILE_BYTES], str(row.get("file_mime") or "application/octet-stream"),
                      str(row.get("file_original") or "ticket"), etag)
+
+
+def _one_file(parts: list[UploadPart]) -> tuple[UploadPart, bytes, str]:
+    """The single uploaded file, its bytes and sniffed kind; or a PlacesError saying what's wrong with it."""
+    files = [pt for pt in parts if pt.filename is not None or pt.name in ("file", "attachment")]
+    files = [pt for pt in files if pt.data or pt.filename]
+    if len(files) != 1:
+        raise PlacesError(400, "attach exactly one file as a `file` part")
+    data = files[0].data
+    if not data:
+        raise PlacesError(400, "file is empty")
+    if len(data) > MAX_FILE_BYTES:
+        raise PlacesError(413, f"attachments must be at most {MAX_FILE_BYTES // (1024 * 1024)} MB")
+    kind = sniff_file(data)
+    if kind is None:
+        raise PlacesError(415, "attach a PDF, JPEG, PNG or WebP file")
+    return files[0], data, kind
 
 
 def content_disposition(name: str) -> str:

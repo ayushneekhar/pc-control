@@ -101,6 +101,8 @@ internal val Hand = TextStyle(fontFamily = Caveat, fontWeight = FontWeight.Mediu
 private val AmritaHand = TextStyle(fontFamily = GochiHand, fontWeight = FontWeight.Normal, fontSize = 16.sp, lineHeight = 20.sp)
 internal val Typewriter = TextStyle(fontFamily = CourierPrime, fontSize = 12.sp, lineHeight = 16.sp)
 internal val Small = TextStyle(fontFamily = FontFamily.SansSerif, fontSize = 13.sp, lineHeight = 17.sp)
+/** Plain reading text for long notes (itineraries, PNR and seat details): handwriting is for short accents only. */
+internal val Body = TextStyle(fontFamily = FontFamily.SansSerif, fontSize = 15.sp, lineHeight = 22.sp)
 
 private val ButtonText = Small.copy(fontWeight = FontWeight.SemiBold)
 private val FieldText = Typewriter.copy(fontSize = 15.sp, lineHeight = 20.sp)

@@ -86,8 +86,39 @@ class TripsModelsTest {
         assertEquals("20 DEC 2027", tripDates("2027-12-20", null, today))
         assertEquals("", tripDates(null, null, today))
         assertNull(ticketWhen(null))
-        assertEquals("₹1,250.5", rupees(1250.5))
+        assertEquals("₹1,250.50", rupees(1250.5))
+        assertEquals("₹3,056.30", rupees(3056.3))
+        // Below a lakh: the JVM's java.text has no secondary grouping (₹125,000), Android's ICU does (₹1,25,000).
+        assertEquals("₹12,500", rupees(12500.0))
+        assertEquals("₹0.90", rupees(0.9))
         assertEquals("1250", plainPrice(1250.0))
+    }
+
+    @Test
+    fun aParsedTicketFillsTheForm() {
+        val body = """{"fields": {"type": "train", "title": "26655 Mao Vandebharat · YPR → UD", "confirmation": "1013750283",
+            "starts_at": "2027-02-25", "price": 3056.3, "notes": "Class: AC Chair Car (CC)"}, "matched": true}"""
+        val parsed = json.decodeFromString<ParsedTicket>(body)
+        assertTrue(parsed.matched)
+        val fresh = TicketRequest(type = TicketType.Flight.wire).filledFrom(parsed.fields, overwrite = true)
+        assertEquals(TicketRequest(type = "train", title = "26655 Mao Vandebharat · YPR → UD", confirmation = "1013750283",
+            startsAt = "2027-02-25", price = "3056.3", notes = "Class: AC Chair Car (CC)"), fresh)
+        val typed = TicketRequest(type = "bus", title = "Our train", confirmation = "")
+            .filledFrom(parsed.fields, overwrite = false)
+        assertEquals("bus", typed.type)
+        assertEquals("Our train", typed.title)
+        assertEquals("1013750283", typed.confirmation)
+        assertEquals(ParsedTicket(), json.decodeFromString<ParsedTicket>("""{"fields": {}, "matched": false}"""))
+        assertEquals("other", TicketRequest(type = "other").filledFrom(ParsedTicketFields(type = "ferry"), true).type)
+    }
+
+    @Test
+    fun passesWithACoverSitOnTheirOwnSide() {
+        val photo = json.decodeFromString<PlacePhoto>("""{"id": 3, "url": "/pc/api/trips/7/photos/3",
+            "thumb_url": "/pc/api/trips/7/photos/3?thumb=1", "uploaded_by": "amrita", "uploaded_by_name": "Amrita",
+            "is_cover": true, "position": 0, "created_at": 1}""")
+        assertEquals(Lattice.Stub, trip(1).lattice)
+        assertEquals(Lattice.Boarding, trip(1).copy(photos = listOf(photo)).lattice)
     }
 
     @Test

@@ -2770,9 +2770,6 @@
   display: grid;
   place-items: center;
   height: 100%;
-  font-size: 46px;
-  color: var(--sepia);
-  opacity: 0.55;
   background-image: repeating-linear-gradient(135deg, transparent 0 14px, var(--hover) 14px 15px);
 }
 .places-board-root .tft-trip-stamp {
@@ -2818,8 +2815,8 @@
   overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
-  gap: 22px;
-  padding: 18px 26px 32px;
+  gap: 34px;
+  padding: 24px 28px 40px;
 }
 .places-board-root .tft-trip-section { display: flex; flex-direction: column; gap: 10px; }
 .places-board-root .tft-trip-section-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
@@ -2830,7 +2827,7 @@
 .places-board-root .tft-trip-stay-link { align-self: flex-start; }
 
 /* Itineraries run long: readable sans, never handwriting. */
-.places-board-root .tft-trip-notes { min-height: 124px; font: 400 15px/1.6 var(--tft-sans); color: var(--ink); }
+.places-board-root .tft-trip-notes { min-height: 124px; font: 400 14.5px/1.55 var(--tft-sans); color: var(--ink); }
 
 /* Ayush only: a quiet reminder that Amrita can't see this trip. Hiding and showing live in the ⋮ menu. */
 .places-board-root .tft-trip-hidden-chip {
@@ -2878,31 +2875,141 @@
 .places-board-root .tft-sheet-menu button:disabled { opacity: 0.5; cursor: default; }
 
 .places-board-root .tft-wallet-total { font: 700 12px/1 var(--tft-mono); color: var(--sepia); }
-.places-board-root .tft-wallet-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
-.places-board-root .tft-wallet-ticket {
+.places-board-root .tft-wallet-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 14px; }
+
+/* Travel stamps: each kind of ticket gets its own ink (Android: TravelStamps.kt). */
+.places-board-root { --stamp: #9A7B5C; }
+.places-board-root .is-train { --stamp: #3F7F86; }
+.places-board-root .is-flight { --stamp: #C4623F; }
+.places-board-root .is-stay { --stamp: #C98F2B; }
+.places-board-root .is-bus { --stamp: #6F9363; }
+.places-board-root .is-activity { --stamp: #4A5F86; }
+.places-board-root .is-other { --stamp: #9A7B5C; }
+.places-board-root.is-dark .is-train { --stamp: #6A9CA1; }
+.places-board-root.is-dark .is-flight { --stamp: #D4876B; }
+.places-board-root.is-dark .is-stay { --stamp: #D6AB5E; }
+.places-board-root.is-dark .is-bus { --stamp: #90AB86; }
+.places-board-root.is-dark .is-activity { --stamp: #7887A4; }
+.places-board-root.is-dark .is-other { --stamp: #B29A82; }
+.places-board-root .tft-glyph { flex: none; display: block; }
+/* A postage stamp: a pale wash of its colour, a perforated edge punched in paper, and a dashed frame. */
+.places-board-root .tft-stamp {
+  position: relative;
+  flex: none;
   display: grid;
-  grid-template-columns: 44px minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 12px;
-  padding: 12px 14px;
-  border-radius: 10px;
-  background: var(--card);
-  box-shadow: var(--shadow-card);
-  border-left: 4px solid var(--kraft-deep);
+  place-items: center;
+  width: var(--stamp-size, 44px);
+  height: var(--stamp-size, 44px);
+  background: color-mix(in srgb, var(--stamp) 16%, var(--card));
+  outline: 3px dotted var(--card);
+  outline-offset: -1.5px;
 }
-.places-board-root .tft-wallet-ticket.is-train { border-left-color: var(--ayush); }
-.places-board-root .tft-wallet-ticket.is-flight { border-left-color: var(--tomato); }
-.places-board-root .tft-wallet-ticket.is-stay { border-left-color: var(--mustard); }
-.places-board-root .tft-wallet-ticket.is-bus { border-left-color: var(--amrita); }
-.places-board-root .tft-wallet-glyph { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 999px; background: var(--kraft); font-size: 20px; }
-.places-board-root .tft-wallet-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 0; border: 0; background: none; color: inherit; text-align: left; cursor: pointer; font: inherit; }
-.places-board-root .tft-wallet-type { font: 700 10px/1 var(--tft-mono); letter-spacing: 0.14em; text-transform: uppercase; color: var(--sepia); }
-.places-board-root .tft-wallet-title { font: 700 16px/1.25 var(--tft-serif); overflow-wrap: anywhere; }
-.places-board-root .tft-wallet-pnr { font: 700 13px/1.2 var(--tft-mono); letter-spacing: 0.06em; }
-.places-board-root .tft-wallet-meta { font: 400 12.5px/1.3 var(--tft-mono); color: var(--sepia); }
-/* Ticket notes hold PNRs, coaches and check-in times: plain sans, line breaks kept. */
-.places-board-root .tft-wallet-notes { font: 400 13.5px/1.45 var(--tft-sans); color: var(--ink); white-space: pre-line; overflow-wrap: anywhere; }
-.places-board-root .tft-wallet-tools { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
+.places-board-root .tft-stamp::after {
+  content: '';
+  position: absolute;
+  inset: 4px;
+  border: 1px dashed color-mix(in srgb, var(--stamp) 55%, transparent);
+  border-radius: 2px;
+  pointer-events: none;
+}
+
+/* A ticket printed like a boarding-pass stub: room on every side, the full title, the PNR below a perforation. */
+.places-board-root .tft-stub {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 12px 16px 18px;
+  border-radius: 12px;
+  background: var(--card);
+  box-shadow: 0 0 0 1px var(--line), 0 8px 18px -14px rgba(42, 36, 32, 0.4);
+  cursor: pointer;
+  transition: box-shadow 0.15s ease;
+}
+.places-board-root .tft-stub:hover { box-shadow: 0 0 0 1px var(--line-strong), 0 12px 22px -14px rgba(42, 36, 32, 0.45); }
+.places-board-root .tft-stub-head { display: flex; align-items: center; gap: 14px; }
+.places-board-root .tft-stub-kind { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.places-board-root .tft-stub-type { font: 700 11px/1 var(--tft-mono); letter-spacing: 0.18em; text-transform: uppercase; color: var(--stamp); }
+.places-board-root .tft-stub-when { font: 400 12.5px/1.2 var(--tft-mono); color: var(--sepia); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.places-board-root .tft-stub-price { font: 700 13.5px/1 var(--tft-mono); color: var(--ink); white-space: nowrap; }
+.places-board-root .tft-stub-dots { color: var(--sepia); }
+.places-board-root .tft-stub-title {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  margin: 0;
+  padding: 0 6px 0 0;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  font: 600 18px/1.35 var(--tft-serif);
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.places-board-root .tft-stub-title:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; border-radius: 4px; }
+.places-board-root .tft-stub-notes-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; margin-top: -4px; padding-right: 6px; }
+/* Ticket notes hold coaches and check-in times: soft sans, line breaks kept, two lines until opened. */
+.places-board-root .tft-stub-notes {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  margin: 0;
+  font: 400 13.5px/1.55 var(--tft-sans);
+  color: color-mix(in srgb, var(--ink) 72%, transparent);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+.places-board-root .tft-stub-notes.is-open { display: block; -webkit-line-clamp: unset; }
+.places-board-root .tft-stub-more { padding: 0; border: 0; background: none; color: var(--sepia); font: 700 12px/1.4 var(--tft-mono); cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
+.places-board-root .tft-stub-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: 6px;
+  padding-top: 12px;
+  border-top: 1.5px dashed var(--line-strong);
+}
+.places-board-root .tft-stub-code { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 700 13px/1.2 var(--tft-mono); letter-spacing: 0.08em; color: var(--ink); }
+.places-board-root .tft-stub-foot .tft-pill { height: 30px; padding: 0 12px; font-size: 12.5px; text-decoration: none; }
+.places-board-root .tft-pill-ink { background: var(--ink); color: var(--paper); box-shadow: none; }
+.places-board-root .tft-sheet-menu button.is-danger { color: var(--tomato); }
+.places-board-root .tft-kind-pill.is-on { background: color-mix(in srgb, var(--stamp) 18%, var(--card)); color: var(--ink); box-shadow: inset 0 0 0 1.5px var(--stamp); }
+
+/* When a stay ticket already holds the booking, the trip's own stay fields fold into one quiet line. */
+.places-board-root .tft-trip-stay-fold summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  list-style: none;
+  font: 400 12.5px/1.3 var(--tft-mono);
+  color: var(--sepia);
+  cursor: pointer;
+}
+.places-board-root .tft-trip-stay-fold summary::-webkit-details-marker { display: none; }
+.places-board-root .tft-trip-stay-fold summary span { text-decoration: underline dotted; text-underline-offset: 3px; }
+.places-board-root .tft-trip-stay-fold[open] summary { margin-bottom: 10px; }
+
+/* The itinerary on a warm inset page: soft ink, generous leading, days in bold serif, a pause between paragraphs. */
+.places-board-root .tft-itinerary {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: 100%;
+  padding: 20px 22px;
+  border: 0;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--kraft) 38%, transparent);
+  color: color-mix(in srgb, var(--ink) 82%, transparent);
+  font: 400 14.5px/1.55 var(--tft-sans);
+  text-align: left;
+  cursor: text;
+}
+.places-board-root .tft-itinerary:hover { background: color-mix(in srgb, var(--kraft) 52%, transparent); }
+.places-board-root .tft-itinerary p { margin: 0; }
+.places-board-root .tft-itinerary-line { display: block; overflow-wrap: anywhere; }
+.places-board-root .tft-itinerary strong { font: 600 15px/1.55 var(--tft-serif); color: var(--ink); }
 
 .places-board-root .tft-ticket-form { display: flex; flex-direction: column; gap: 10px; padding: 14px; border-radius: 12px; background: var(--pill-bg); border: 1.5px dashed var(--line-strong); }
 .places-board-root .tft-ticket-types { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -2934,12 +3041,12 @@
 
 @media (max-width: 767px) {
   .places-board-root .tft-trips { padding-top: 12px; }
-  .places-board-root .tft-trip-sheet-body { padding: 16px 16px calc(28px + env(safe-area-inset-bottom, 0px)); }
+  .places-board-root .tft-trip-sheet-body { gap: 28px; padding: 18px 16px calc(28px + env(safe-area-inset-bottom, 0px)); }
   .places-board-root .tft-trip-add-date { flex: 1 1 130px; }
   .places-board-root .tft-trip-add-date .tft-field { width: 100%; }
-  .places-board-root .tft-wallet-ticket { grid-template-columns: 36px minmax(0, 1fr); }
-  .places-board-root .tft-wallet-glyph { width: 36px; height: 36px; font-size: 17px; }
-  .places-board-root .tft-wallet-tools { grid-column: 1 / -1; }
+  .places-board-root .tft-stub { padding: 14px 8px 14px 14px; }
+  .places-board-root .tft-stub-head { gap: 12px; }
+  .places-board-root .tft-itinerary { padding: 16px 16px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

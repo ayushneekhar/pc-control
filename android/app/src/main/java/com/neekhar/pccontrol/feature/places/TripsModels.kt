@@ -17,13 +17,13 @@ enum class TripStatus(val wire: String, val label: String) {
 }
 
 @Serializable
-enum class TicketType(override val wire: String, override val label: String, val glyph: String) : Facet {
-    @SerialName("train") Train("train", "Train", "🚆"),
-    @SerialName("flight") Flight("flight", "Flight", "✈"),
-    @SerialName("stay") Stay("stay", "Stay", "🛏"),
-    @SerialName("bus") Bus("bus", "Bus", "🚌"),
-    @SerialName("activity") Activity("activity", "Activity", "🎟"),
-    @SerialName("other") Other("other", "Other", "✦"),
+enum class TicketType(override val wire: String, override val label: String, val code: String) : Facet {
+    @SerialName("train") Train("train", "Train", "PNR"),
+    @SerialName("flight") Flight("flight", "Flight", "PNR"),
+    @SerialName("stay") Stay("stay", "Stay", "CONF."),
+    @SerialName("bus") Bus("bus", "Bus", "PNR"),
+    @SerialName("activity") Activity("activity", "Activity", "REF."),
+    @SerialName("other") Other("other", "Other", "REF."),
 }
 
 /** A ticket's attachment, served only to people who can see its trip. */
@@ -56,8 +56,8 @@ data class Ticket(
     @SerialName("created_at") val createdAt: Long,
     @SerialName("updated_at") val updatedAt: Long,
 ) {
-    /** "20 DEC · 06:15 · ₹1,250". */
-    val facts get() = listOfNotNull(ticketWhen(startsAt), price?.let(::rupees)).joinToString(" · ")
+    /** "PNR 1013750283", "CONF. HM4X2". */
+    val code get() = confirmation?.takeIf { it.isNotBlank() }?.let { "${type.code} $it" }
 }
 
 @Serializable
@@ -96,6 +96,22 @@ data class Trip(
     val cover get() = photos.firstOrNull { it.isCover } ?: photos.firstOrNull()
 
     val dates get() = tripDates(startDate, endDate)
+
+    /**
+     * The stay ticket that already holds this trip's stay, so the sheet doesn't print the same booking twice.
+     * Matches on the confirmation code, or on the stay's name appearing in the ticket's title (or the other way round).
+     */
+    val stayTicket: Ticket? get() {
+        val name = squash(stayName)
+        val conf = squash(stayConfirmation)
+        if (name.isEmpty() && conf.isEmpty()) return null
+        return tickets.firstOrNull { t ->
+            if (t.type != TicketType.Stay) return@firstOrNull false
+            val title = squash(t.title)
+            (conf.isNotEmpty() && conf == squash(t.confirmation)) ||
+                (name.length >= 3 && title.isNotEmpty() && (name in title || title in name))
+        }
+    }
 
     fun rating(amrita: Boolean) = if (amrita) ratingAmrita else ratingAyush
 
@@ -339,3 +355,25 @@ internal fun ticketWhen(startsAt: String?): String? {
     val time = startsAt.substringAfter('T', "").take(5)
     return if (time.isEmpty()) day else "$day · $time"
 }
+
+private fun squash(text: String?) = text.orEmpty().lowercase(Locale.ROOT).filter { it.isLetterOrDigit() }
+
+/** One line of an itinerary, with its day ("Thu Feb 25:", "Day 2 –") split off so it can be set in bold. */
+@Immutable
+internal data class ItineraryLine(val day: String?, val text: String)
+
+private val Month = """(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?"""
+private val MonthDay = """(?:\d{1,2}(?:st|nd|rd|th)?\s+$Month|$Month\s+\d{1,2}(?:st|nd|rd|th)?)"""
+private val Weekday = """(?:mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|thu(?:r|rs|rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\.?,?"""
+private val DayPrefix = Regex(
+    """^((?:day\s*\d{1,2}|$Weekday(?:\s+$MonthDay)?|$MonthDay)(?:\s*:|\s+[–—-](?=\s)))\s*(.*)$""",
+    RegexOption.IGNORE_CASE,
+)
+
+/** Splits an itinerary into paragraphs at blank lines, and each line into its day prefix (if any) and the rest. */
+internal fun itinerary(notes: String?): List<List<ItineraryLine>> =
+    notes.orEmpty().replace("\r\n", "\n").split(Regex("""\n\s*\n""")).mapNotNull { block ->
+        block.lines().map { it.trimEnd() }.filter { it.isNotBlank() }.map { line ->
+            DayPrefix.find(line.trim())?.let { m -> ItineraryLine(m.groupValues[1], m.groupValues[2]) } ?: ItineraryLine(null, line.trim())
+        }.takeIf { it.isNotEmpty() }
+    }

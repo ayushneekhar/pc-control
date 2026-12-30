@@ -18,6 +18,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -75,7 +76,10 @@ internal fun ScrapbookSheet(
                 }
                 IconButton(onClick = close) { Icon(Icons.Rounded.Close, "Close") }
             }
-            Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(vertical = 8.dp),
+            // A hairline under the title once the page scrolls, so content slides under it instead of clipping at the text.
+            val scroll = rememberScrollState()
+            HorizontalDivider(color = if (scroll.canScrollBackward) Rule else Color.Transparent)
+            Column(Modifier.weight(1f, fill = false).verticalScroll(scroll).padding(top = 12.dp, bottom = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
             error?.let { Text(it, style = Small, color = Tomato) }
             footer(close)

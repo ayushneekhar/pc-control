@@ -1,3 +1,5 @@
+@file:OptIn(ExperimentalLayoutApi::class)
+
 package com.neekhar.pccontrol.feature.places
 
 import android.app.Activity
@@ -7,9 +9,10 @@ import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.MoreVert
@@ -27,6 +30,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -39,7 +46,6 @@ import kotlinx.coroutines.launch
 import java.io.File
 
 private val StatusChoices by lazy { TripStatus.entries.map { it.wire to it.label } }
-private val TicketChoices by lazy { TicketType.entries.map { it.wire to "${it.glyph} ${it.label}" } }
 private val AttachTypes = arrayOf("application/pdf", "image/jpeg", "image/png", "image/webp")
 private val TimeRe = Regex("""\d{2}:\d{2}""")
 
@@ -103,15 +109,14 @@ internal fun TripSheet(trip: Trip, state: TripsState, vm: TripsViewModel, addPho
             TripStatus.entries.firstOrNull { it.wire == wire }?.let { vm.setStatus(trip, it) }
         }
         Filmstrip(trip.photos, vm, busy, photoActions) { lightbox = it }
-        StayCard(trip)
-        Tickets(trip, busy, vm, attach, openFile)
+        val stayTicket = remember(trip) { trip.stayTicket }
+        if (stayTicket == null) StayCard(trip, busy) { vm.edit(trip) }
+        Tickets(trip, stayTicket, busy, vm, attach, openFile)
         if (trip.status == TripStatus.Completed || trip.ratingAyush != null || trip.ratingAmrita != null) {
             RatingRows(trip.ratingAyush, trip.ratingAmrita, trip.ratingAvg, vm.amrita, busy, stars = false) { vm.rate(trip, it) }
         }
-        trip.notes?.let {
-            SectionRule("ITINERARY & NOTES")
-            Text(it, style = Body)
-        }
+        trip.notes?.takeIf { it.isNotBlank() }?.let { Itinerary(it) }
+        Spacer(Modifier.height(4.dp))
         Comments(trip.comments, vm.amrita, busy, { body, sent -> vm.comment(trip, body, sent) }) { vm.deleteComment(trip, it) }
     }
     lightbox?.let { id ->
@@ -120,11 +125,94 @@ internal fun TripSheet(trip: Trip, state: TripsState, vm: TripsViewModel, addPho
     }
 }
 
+/** A quiet typewritten section label on a hairline, with room above it so each part of the trip can breathe. */
 @Composable
-private fun SectionRule(label: String) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(label, style = Typewriter, fontSize = 14.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+private fun SectionRule(label: String, trailing: String? = null) {
+    Row(Modifier.padding(top = 14.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(label, style = Typewriter, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp, color = Sepia)
         HorizontalDivider(Modifier.weight(1f), color = Rule)
+        trailing?.let { Text(it, style = Typewriter, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Sepia) }
+    }
+}
+
+private val StubShape = RoundedCornerShape(12.dp)
+
+/** The paper every ticket (and the stay) is printed on: warm card, a hairline edge, room on all sides. */
+@Composable
+private fun Stub(onClick: () -> Unit, enabled: Boolean, label: String, content: @Composable ColumnScope.() -> Unit) {
+    Column(Modifier.fillMaxWidth().clip(StubShape).background(CardPaper).border(1.dp, Rule, StubShape)
+        .clickable(enabled = enabled, role = Role.Button, onClickLabel = label, onClick = onClick)
+        .padding(start = 16.dp, end = 6.dp, top = 14.dp, bottom = 14.dp), content = content)
+}
+
+/** Stamp, kind and when on the left; the price and the ⋮ on the right. */
+@Composable
+private fun StubHead(type: TicketType, tilt: Float, schedule: String?, price: String?, menu: @Composable () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        TravelStamp(type, tilt = tilt)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(type.label.uppercase(), style = Typewriter, fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                letterSpacing = 2.sp, color = stampTint(type), maxLines = 1)
+            schedule?.let { Text(it, style = Typewriter, color = Sepia, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+        }
+        price?.let { Text(it, style = Typewriter, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1) }
+        menu()
+    }
+}
+
+/** Below a perforation: the code to show at the counter, and the file or booking one tap away. */
+@Composable
+private fun StubFoot(code: String?, links: @Composable RowScope.() -> Unit) {
+    Column(Modifier.padding(end = 10.dp)) {
+        Perforation()
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(code.orEmpty(), Modifier.weight(1f), style = Typewriter, fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                letterSpacing = 1.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            links()
+        }
+    }
+}
+
+/** Notes in soft sans, two lines until tapped open. */
+@Composable
+private fun StubNotes(notes: String) {
+    var open by rememberSaveable(notes) { mutableStateOf(false) }
+    var clipped by remember(notes) { mutableStateOf(false) }
+    Column(Modifier.padding(end = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(notes, style = Small, fontSize = 13.5.sp, lineHeight = 20.sp, color = Ink.copy(alpha = .72f),
+            maxLines = if (open) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis,
+            onTextLayout = { if (!open) clipped = it.hasVisualOverflow })
+        if (clipped || open) {
+            Text(if (open) "Less" else "More", Modifier.clip(RoundedCornerShape(4.dp))
+                .clickable(role = Role.Button) { open = !open }.padding(vertical = 2.dp),
+                style = Typewriter, fontWeight = FontWeight.Bold, color = Sepia)
+        }
+    }
+}
+
+/** The day-by-day plan on a warm inset page: soft ink, generous leading, days in bold, a pause between paragraphs. */
+@Composable
+private fun Itinerary(notes: String) {
+    val blocks = remember(notes) { itinerary(notes) }
+    if (blocks.isEmpty()) return
+    SectionRule("ITINERARY & NOTES")
+    val soft = Ink.copy(alpha = .8f)
+    val day = SpanStyle(fontFamily = Heading.fontFamily, fontWeight = FontWeight.Bold, color = Ink)
+    Column(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 8.dp).clip(StubShape).background(Kraft.copy(alpha = .32f))
+        .padding(horizontal = 18.dp, vertical = 18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        blocks.forEach { lines ->
+            Text(buildAnnotatedString {
+                lines.forEachIndexed { i, line ->
+                    if (i > 0) append('\n')
+                    line.day?.let {
+                        withStyle(day) { append(it) }
+                        if (line.text.isNotEmpty()) append(' ')
+                    }
+                    append(line.text)
+                }
+            }, style = Body, fontSize = 14.5.sp, lineHeight = 22.5.sp, color = soft)
+        }
     }
 }
 
@@ -155,75 +243,91 @@ private fun SurpriseSwitch(hidden: Boolean, enabled: Boolean, change: (Boolean) 
     }
 }
 
+/** The trip's own stay, printed like a ticket. Hidden when a stay ticket below already holds the same booking. */
 @Composable
-private fun StayCard(trip: Trip) {
+private fun StayCard(trip: Trip, busy: Boolean, edit: () -> Unit) {
     if (trip.stayName == null && trip.stayConfirmation == null && trip.stayUrl == null) return
     val context = LocalContext.current
     SectionRule("STAY")
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            trip.stayName?.let { Text(it, style = Heading, fontSize = 17.sp, lineHeight = 21.sp) }
-            trip.stayConfirmation?.let { Text("CONF. $it", style = Typewriter, fontWeight = FontWeight.Bold) }
+    Stub(edit, !busy, "Edit the stay") {
+        StubHead(TicketType.Stay, stampTilt(trip.id), null, null) {}
+        trip.stayName?.let {
+            Spacer(Modifier.height(12.dp))
+            Text(it, Modifier.padding(end = 10.dp), style = Heading, fontSize = 18.sp, lineHeight = 24.sp)
         }
-        trip.stayUrl?.let { url -> PaperButton("Booking ↗", { context.openLink(url) }, compact = true) }
+        if (trip.stayConfirmation != null || trip.stayUrl != null) {
+            Spacer(Modifier.height(6.dp))
+            StubFoot(trip.stayConfirmation?.let { "CONF. $it" }) {
+                trip.stayUrl?.let { url -> PaperButton("Booking ↗", { context.openLink(url) }, compact = true) }
+            }
+        }
     }
 }
 
 @Composable
-private fun Tickets(trip: Trip, busy: Boolean, vm: TripsViewModel, attach: (Ticket) -> Unit, open: (Ticket) -> Unit) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text("TICKETS & BOOKINGS", style = Typewriter, fontSize = 14.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
-        HorizontalDivider(Modifier.weight(1f), color = Rule)
-        if (trip.ticketsTotal > 0) Text(rupees(trip.ticketsTotal), style = Typewriter, color = Sepia)
+private fun Tickets(trip: Trip, stayTicket: Ticket?, busy: Boolean, vm: TripsViewModel, attach: (Ticket) -> Unit,
+    open: (Ticket) -> Unit) {
+    SectionRule("TICKETS & BOOKINGS", trip.ticketsTotal.takeIf { it > 0 }?.let(::rupees))
+    trip.tickets.forEach { ticket ->
+        key(ticket.id) {
+            TicketStub(ticket, busy, vm, attach, open, booking = trip.stayUrl.takeIf { ticket.id == stayTicket?.id })
+        }
     }
-    trip.tickets.forEach { ticket -> key(ticket.id) { TicketStub(ticket, busy, vm, attach, open) } }
     PaperButton(if (trip.tickets.isEmpty()) "+ Add the train, flight or stay" else "+ Add another",
-        { vm.addTicket(trip) }, Modifier.fillMaxWidth(), enabled = !busy)
+        { vm.addTicket(trip) }, Modifier.fillMaxWidth(), fill = Color.Transparent, color = Sepia, enabled = !busy)
 }
 
-/** One ticket: its kind, the name and PNR in type, and its attachment one tap away. */
+/**
+ * One ticket, laid out like a boarding-pass stub: a stamp for its kind with the date and price, the full title,
+ * two lines of notes, and below a perforation the PNR with the file (or the stay's booking) one tap away.
+ * Attaching lives in the ⋮ menu, so a ticket without a file stays clean.
+ */
 @Composable
-private fun TicketStub(ticket: Ticket, busy: Boolean, vm: TripsViewModel, attach: (Ticket) -> Unit, open: (Ticket) -> Unit) {
+private fun TicketStub(ticket: Ticket, busy: Boolean, vm: TripsViewModel, attach: (Ticket) -> Unit, open: (Ticket) -> Unit,
+    booking: String? = null) {
     var menu by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }
     val file = ticket.file
-    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(CardPaper)
-        .clickable(enabled = !busy, role = Role.Button) { vm.editTicket(ticket) }
-        .padding(start = 10.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Box(Modifier.size(40.dp).background(Kraft, CircleShape), contentAlignment = Alignment.Center) {
-            Text(ticket.type.glyph, fontSize = 18.sp)
-        }
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-            Text(ticket.type.label.uppercase(), style = Typewriter, fontSize = 10.sp, color = Sepia, letterSpacing = 1.sp)
-            Text(ticket.title, style = Heading, fontSize = 16.sp, lineHeight = 20.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            ticket.confirmation?.let { Text(it, style = Typewriter, fontWeight = FontWeight.Bold) }
-            val facts = remember(ticket.startsAt, ticket.price) { ticket.facts }
-            if (facts.isNotEmpty()) Text(facts, style = Typewriter, color = Sepia)
-            ticket.notes?.let {
-                Text(it, style = Small, maxLines = 4, overflow = TextOverflow.Ellipsis)
+    val context = LocalContext.current
+    val schedule = remember(ticket.startsAt) { ticketWhen(ticket.startsAt) }
+    val price = remember(ticket.price) { ticket.price?.let(::rupees) }
+    Stub({ vm.editTicket(ticket) }, !busy, "Edit ${ticket.title}") {
+        StubHead(ticket.type, stampTilt(ticket.id), schedule, price) {
+            Box {
+                IconButton(onClick = { menu = true }, enabled = !busy) {
+                    Icon(Icons.Rounded.MoreVert, "More for ${ticket.title}", tint = Sepia)
+                }
+                DropdownMenu(menu, { menu = false }, containerColor = CardPaper) {
+                    val items = buildList<Pair<String, () -> Unit>> {
+                        add("Edit" to { vm.editTicket(ticket) })
+                        add((if (file != null) "Replace attachment" else "Attach a PDF or image") to { attach(ticket) })
+                        if (file != null) add("Remove attachment" to { vm.detach(ticket) })
+                        add("Delete ticket" to { deleting = true })
+                    }
+                    items.forEach { (label, run) ->
+                        DropdownMenuItem(text = { Text(label, style = Typewriter, fontSize = 14.sp) }, onClick = {
+                            menu = false
+                            run()
+                        })
+                    }
+                }
             }
         }
-        if (file != null) {
-            PaperButton(if (file.isPdf) "PDF ↗" else "Image ↗", { open(ticket) }, fill = Ink, color = Paper, enabled = !busy,
-                compact = true)
-        } else {
-            PaperButton("Attach", { attach(ticket) }, enabled = !busy, compact = true)
+        Spacer(Modifier.height(12.dp))
+        Text(ticket.title, Modifier.padding(end = 10.dp), style = Heading, fontSize = 18.sp, lineHeight = 24.sp,
+            maxLines = 3, overflow = TextOverflow.Ellipsis)
+        ticket.notes?.takeIf { it.isNotBlank() }?.let {
+            Spacer(Modifier.height(6.dp))
+            StubNotes(it)
         }
-        Box {
-            IconButton(onClick = { menu = true }, enabled = !busy) { Icon(Icons.Rounded.MoreVert, "More for ${ticket.title}") }
-            DropdownMenu(menu, { menu = false }, containerColor = CardPaper) {
-                val items = buildList<Pair<String, () -> Unit>> {
-                    add("Edit" to { vm.editTicket(ticket) })
-                    add((if (file != null) "Replace attachment" else "Attach a PDF or image") to { attach(ticket) })
-                    if (file != null) add("Remove attachment" to { vm.detach(ticket) })
-                    add("Delete ticket" to { deleting = true })
-                }
-                items.forEach { (label, run) ->
-                    DropdownMenuItem(text = { Text(label, style = Typewriter, fontSize = 14.sp) }, onClick = {
-                        menu = false
-                        run()
-                    })
+        val code = ticket.code
+        if (code != null || file != null || booking != null) {
+            Spacer(Modifier.height(6.dp))
+            StubFoot(code) {
+                booking?.let { url -> PaperButton("Booking ↗", { context.openLink(url) }, compact = true) }
+                if (file != null) {
+                    PaperButton(if (file.isPdf) "PDF ↗" else "Image ↗", { open(ticket) }, fill = Ink, color = Paper,
+                        enabled = !busy, compact = true)
                 }
             }
         }
@@ -329,7 +433,7 @@ internal fun TicketEditorSheet(editor: TicketEditor, state: TripsState, vm: Trip
     }) {
         TicketFilePicker(staged, editor.reading, editor.hint, editing && editor.original?.file != null, enabled,
             { picker.launch(AttachTypes) }, vm::unstageTicketFile)
-        Chips(TicketChoices, f.type, enabled) { v -> change { it.copy(type = v ?: it.type) } }
+        TicketKinds(f.type, enabled) { v -> change { it.copy(type = v) } }
         Field("Title, e.g. 12965 Udaipur Express", f.title, enabled) { v -> change { it.copy(title = v) } }
         Field("PNR / confirmation code", f.confirmation, enabled) { v -> change { it.copy(confirmation = v) } }
         Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -375,7 +479,9 @@ private fun TicketFilePicker(
                 else "We’ll read the PNR, date and price, and attach the file when you save.", style = Small, color = Sepia)
         } else {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("📎", fontSize = 16.sp)
+                Text(if (staged.name.endsWith(".pdf", ignoreCase = true)) "PDF" else "IMG", Modifier
+                    .clip(RoundedCornerShape(4.dp)).background(Ink).padding(horizontal = 6.dp, vertical = 2.dp),
+                    style = Typewriter, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp, color = Paper)
                 Text(staged.name, Modifier.weight(1f), style = Small, fontWeight = FontWeight.Bold, maxLines = 1,
                     overflow = TextOverflow.Ellipsis)
                 PaperButton("Change", pick, enabled = enabled && !reading, compact = true)
@@ -388,6 +494,25 @@ private fun TicketFilePicker(
                 }
             } else {
                 hint?.let { Text(it, style = Small, color = Sepia) }
+            }
+        }
+    }
+}
+
+/** The kinds of ticket as little stamped chips. One is always chosen. */
+@Composable
+private fun TicketKinds(value: String?, enabled: Boolean, change: (String) -> Unit) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        TicketType.entries.forEach { type ->
+            val active = type.wire == value
+            val shape = RoundedCornerShape(18.dp)
+            Row(Modifier.clip(shape).background(if (active) stampTint(type).copy(alpha = .18f) else Kraft.copy(alpha = .6f))
+                .border(1.dp, if (active) stampTint(type) else Color.Transparent, shape)
+                .selectable(active, enabled, Role.RadioButton) { change(type.wire) }
+                .heightIn(min = 36.dp).padding(start = 8.dp, end = 12.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                TravelGlyph(type, size = 20.dp)
+                Text(type.label, style = Small, fontWeight = FontWeight.SemiBold, color = if (enabled) Ink else Sepia)
             }
         }
     }

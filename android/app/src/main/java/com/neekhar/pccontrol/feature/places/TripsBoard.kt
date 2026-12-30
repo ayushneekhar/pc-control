@@ -96,8 +96,8 @@ private fun BoardingPass(trip: Trip, vm: TripsViewModel, viewport: BoardViewport
             if (cover != null) {
                 CardPicture(vm, cover.thumbUrl, CoverGrid, Modifier.fillMaxSize().background(Paper), trip.title)
             } else {
-                Text("✈", Modifier.align(Alignment.CenterStart).padding(start = 14.dp), style = Heading, fontSize = 30.sp,
-                    color = Sepia.copy(alpha = .6f))
+                TravelStamp(TicketType.Flight, Modifier.align(Alignment.CenterStart).padding(start = 14.dp), size = 40.dp,
+                    tilt = stampTilt(trip.id))
             }
             StatusStamp(trip.status, Modifier.align(Alignment.TopEnd).padding(10.dp))
             PinMark(trip.pinned, Modifier.align(Alignment.TopStart).padding(8.dp))

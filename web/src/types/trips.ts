@@ -9,13 +9,13 @@ export const TRIP_STATUSES: { id: TripStatus; label: string }[] = [
   { id: 'completed', label: 'Completed' },
 ];
 
-export const TICKET_TYPES: { id: TicketType; label: string; glyph: string }[] = [
-  { id: 'train', label: 'Train', glyph: '🚆' },
-  { id: 'flight', label: 'Flight', glyph: '✈' },
-  { id: 'stay', label: 'Stay', glyph: '🛏' },
-  { id: 'bus', label: 'Bus', glyph: '🚌' },
-  { id: 'activity', label: 'Activity', glyph: '🎟' },
-  { id: 'other', label: 'Other', glyph: '✦' },
+export const TICKET_TYPES: { id: TicketType; label: string }[] = [
+  { id: 'train', label: 'Train' },
+  { id: 'flight', label: 'Flight' },
+  { id: 'stay', label: 'Stay' },
+  { id: 'bus', label: 'Bus' },
+  { id: 'activity', label: 'Activity' },
+  { id: 'other', label: 'Other' },
 ];
 
 export interface TripPhoto {

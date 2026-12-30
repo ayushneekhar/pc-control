@@ -1,7 +1,7 @@
 // "Away Together": the Trips chapter of Table for Two. Boarding-pass cards on the board; each trip opens into a
 // sheet with its dates, stay, itinerary, photos, ratings, comments and a wallet of tickets & bookings.
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Eye, EyeOff, FileText, ImagePlus, MoreVertical, Paperclip, Pin, Plus, Star, Trash2, Upload, X } from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Eye, EyeOff, ImagePlus, MoreVertical, Paperclip, Pin, Plus, Star, Trash2, Upload, X } from 'lucide-react';
 import { AuthImage } from '../AuthImage';
 import { BOARD_CARD, boardLayout, seededTilt } from '../../lib/placesBoard';
 import { BoardCanvas, type BoardView } from './Canvas';
@@ -12,17 +12,16 @@ import {
   TRIP_STATUSES,
   type Ticket,
   type TicketInput,
-  type TicketType,
   type Trip,
   type TripInput,
   type TripStatus,
 } from '../../types/trips';
 import { imageFiles } from './Cards';
+import { TravelGlyph, TravelStamp, stampTilt } from './TravelStamp';
+import { itinerary, stayTicket, ticketCode } from '../../lib/tripsText';
 import { HeartRating, InlineField, Ink, WaxSeal, cssVars, errText, personName, ratingKey } from './ink';
 
 type StatusFilter = TripStatus | 'all';
-
-const glyphFor = (t: TicketType) => TICKET_TYPES.find((x) => x.id === t)?.glyph || '✦';
 
 /** Passes with a cover photo are taller, so they get their own side of the canvas (Android: Lattice.Boarding / Stub). */
 const tripKind = (t: Trip) => (t.photos.length > 0 ? ('pass' as const) : ('stub' as const));
@@ -61,10 +60,10 @@ function TripCard({ trip, onOpen }: { trip: Trip; onOpen: (t: Trip) => void }) {
       <button type="button" className="tft-trip-hit" onClick={() => onOpen(trip)} aria-label={`Open ${trip.title}`} />
       <div className="tft-trip-cover">
         {trip.cover_thumb_url ? (
-          <AuthImage src={trip.cover_thumb_url} alt="" loading="lazy" className="tft-trip-cover-img" fallback={<span className="tft-trip-cover-blank">✈</span>} />
+          <AuthImage src={trip.cover_thumb_url} alt="" loading="lazy" className="tft-trip-cover-img" fallback={<span className="tft-trip-cover-blank"><TravelStamp type="flight" tilt={stampTilt(trip.id)} /></span>} />
         ) : (
           <span className="tft-trip-cover-blank" aria-hidden>
-            ✈
+            <TravelStamp type="flight" tilt={stampTilt(trip.id)} />
           </span>
         )}
         <span className={`tft-trip-stamp is-${trip.status}`}>{trip.status_label}</span>
@@ -281,8 +280,8 @@ function TicketForm({
       </div>
       <div className="tft-ticket-types" role="radiogroup" aria-label="Type">
         {TICKET_TYPES.map((t) => (
-          <button key={t.id} type="button" role="radio" aria-checked={f.type === t.id} className={`tft-pill ${f.type === t.id ? 'is-on' : ''}`} onClick={() => set({ type: t.id })}>
-            <span aria-hidden>{t.glyph}</span> {t.label}
+          <button key={t.id} type="button" role="radio" aria-checked={f.type === t.id} className={`tft-pill tft-kind-pill is-${t.id} ${f.type === t.id ? 'is-on' : ''}`} onClick={() => set({ type: t.id })}>
+            <TravelGlyph type={t.id} size={18} /> {t.label}
           </button>
         ))}
       </div>
@@ -306,9 +305,43 @@ function TicketForm({
   );
 }
 
+/** Ticket notes in soft sans: two lines until opened. "More" appears only when they actually run over. */
+function StubNotes({ text }: { text: string }) {
+  const [open, setOpen] = useState(false);
+  const [clipped, setClipped] = useState(false);
+  const ref = useRef<HTMLParagraphElement | null>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || open) return;
+    const measure = () => setClipped(el.scrollHeight > el.clientHeight + 1);
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [text, open]);
+  return (
+    <div className="tft-stub-notes-wrap">
+      <p ref={ref} className={`tft-stub-notes ${open ? 'is-open' : ''}`}>
+        {text}
+      </p>
+      {(clipped || open) && (
+        <button type="button" className="tft-stub-more" onClick={() => setOpen(!open)} aria-expanded={open}>
+          {open ? 'Less' : 'More'}
+        </button>
+      )}
+    </div>
+  );
+}
+
+/**
+ * One ticket, laid out like a boarding-pass stub: a stamp for its kind with the date and price, the full title, two
+ * lines of notes, and below a perforation the PNR with the file (or the stay's booking) one tap away. Attaching lives
+ * in the ⋮ menu, so a ticket without a file stays clean (Android: TicketStub).
+ */
 function TicketRow({
   ticket,
   busy,
+  booking,
   onEdit,
   onAttach,
   onDetach,
@@ -317,64 +350,153 @@ function TicketRow({
 }: {
   ticket: Ticket;
   busy: boolean;
+  /** The trip's booking link, when this is the stay ticket that holds it. */
+  booking?: string | null;
   onEdit: () => void;
   onAttach: (f: File) => void;
   onDetach: () => void;
   onDelete: () => void;
   onOpenFile: () => void;
 }) {
+  const [menu, setMenu] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
-  const meta = [ticketWhen(ticket.starts_at), rupees(ticket.price)].filter(Boolean).join(' · ');
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const when = ticketWhen(ticket.starts_at);
+  const price = rupees(ticket.price);
+  const code = ticketCode(ticket);
+  useEffect(() => {
+    if (!menu) return;
+    const away = (e: MouseEvent) => {
+      if (!menuRef.current?.contains(e.target as Node)) {
+        setMenu(false);
+        setConfirming(false);
+      }
+    };
+    document.addEventListener('mousedown', away);
+    return () => document.removeEventListener('mousedown', away);
+  }, [menu]);
+  const close = () => {
+    setMenu(false);
+    setConfirming(false);
+  };
   return (
-    <li className={`tft-wallet-ticket is-${ticket.type}`}>
-      <span className="tft-wallet-glyph" aria-hidden>
-        {glyphFor(ticket.type)}
-      </span>
-      <button type="button" className="tft-wallet-main" onClick={onEdit} disabled={busy} aria-label={`Edit ${ticket.title}`}>
-        <span className="tft-wallet-type">{ticket.type_label}</span>
-        <span className="tft-wallet-title">{ticket.title}</span>
-        {ticket.confirmation && <span className="tft-wallet-pnr">{ticket.confirmation}</span>}
-        {meta && <span className="tft-wallet-meta">{meta}</span>}
-        {ticket.notes && <span className="tft-wallet-notes">{ticket.notes}</span>}
-      </button>
-      <div className="tft-wallet-tools">
-        {ticket.file ? (
-          <>
-            <button type="button" className="tft-pill" onClick={onOpenFile} title={ticket.file.name}>
-              <FileText size={14} /> {ticket.file.mime === 'application/pdf' ? 'PDF' : 'Image'}
-            </button>
-            <button type="button" className="tft-icon-btn" onClick={onDetach} disabled={busy} aria-label="Remove attachment" title="Remove attachment">
-              <X size={15} />
-            </button>
-          </>
-        ) : (
-          <button type="button" className="tft-pill" onClick={() => fileRef.current?.click()} disabled={busy}>
-            <Paperclip size={14} /> Attach
+    <li
+      className={`tft-stub is-${ticket.type}`}
+      onClick={(e) => {
+        if (!busy && !(e.target as HTMLElement).closest('button, a, input, .tft-sheet-menu')) onEdit();
+      }}
+    >
+      <div className="tft-stub-head">
+        <TravelStamp type={ticket.type} tilt={stampTilt(ticket.id)} />
+        <div className="tft-stub-kind">
+          <span className="tft-stub-type">{ticket.type_label}</span>
+          {when && <span className="tft-stub-when">{when}</span>}
+        </div>
+        {price && <span className="tft-stub-price">{price}</span>}
+        <div className="tft-menu-wrap" ref={menuRef}>
+          <button type="button" className="tft-icon-btn tft-stub-dots" onClick={() => setMenu(!menu)} disabled={busy} aria-haspopup="menu" aria-expanded={menu} aria-label={`More for ${ticket.title}`}>
+            <MoreVertical size={17} />
           </button>
-        )}
-        <input
-          ref={fileRef}
-          type="file"
-          hidden
-          accept="application/pdf,image/jpeg,image/png,image/webp"
-          onChange={(e) => {
-            const picked = e.target.files?.[0];
-            e.target.value = '';
-            if (picked) onAttach(picked);
-          }}
-        />
-        {confirming ? (
-          <button type="button" className="tft-btn tft-btn-danger" onClick={onDelete} disabled={busy} onBlur={() => setConfirming(false)}>
-            Delete?
-          </button>
-        ) : (
-          <button type="button" className="tft-icon-btn" onClick={() => setConfirming(true)} disabled={busy} aria-label={`Delete ${ticket.title}`}>
-            <Trash2 size={15} />
-          </button>
-        )}
+          {menu && (
+            <div className="tft-sheet-menu" role="menu">
+              <button type="button" role="menuitem" onClick={() => { close(); onEdit(); }}>
+                Edit
+              </button>
+              <button type="button" role="menuitem" disabled={busy} onClick={() => { close(); fileRef.current?.click(); }}>
+                <Paperclip size={15} aria-hidden /> {ticket.file ? 'Replace attachment' : 'Attach a PDF or image'}
+              </button>
+              {ticket.file && (
+                <button type="button" role="menuitem" disabled={busy} onClick={() => { close(); onDetach(); }}>
+                  <X size={15} aria-hidden /> Remove attachment
+                </button>
+              )}
+              <button type="button" role="menuitem" className="is-danger" disabled={busy} onClick={() => (confirming ? (close(), onDelete()) : setConfirming(true))}>
+                <Trash2 size={15} aria-hidden /> {confirming ? 'Tap again to delete' : 'Delete ticket'}
+              </button>
+            </div>
+          )}
+        </div>
       </div>
+      <button type="button" className="tft-stub-title" onClick={onEdit} disabled={busy} aria-label={`Edit ${ticket.title}`}>
+        {ticket.title}
+      </button>
+      {ticket.notes && <StubNotes text={ticket.notes} />}
+      {(code || ticket.file || booking) && (
+        <div className="tft-stub-foot">
+          <span className="tft-stub-code">{code}</span>
+          {booking && (
+            <a className="tft-pill" href={booking} target="_blank" rel="noopener noreferrer">
+              Booking ↗
+            </a>
+          )}
+          {ticket.file && (
+            <button type="button" className="tft-pill tft-pill-ink" onClick={onOpenFile} title={ticket.file.name}>
+              {ticket.file.mime === 'application/pdf' ? 'PDF' : 'Image'} ↗
+            </button>
+          )}
+        </div>
+      )}
+      <input
+        ref={fileRef}
+        type="file"
+        hidden
+        accept="application/pdf,image/jpeg,image/png,image/webp"
+        onChange={(e) => {
+          const picked = e.target.files?.[0];
+          e.target.value = '';
+          if (picked) onAttach(picked);
+        }}
+      />
     </li>
+  );
+}
+
+/** The day-by-day plan on a warm inset page: soft ink, generous leading, days in bold. Click it to edit. */
+function Itinerary({ value, busy, onCommit }: { value: string | null; busy: boolean; onCommit: (v: string) => void }) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(value || '');
+  const blocks = useMemo(() => itinerary(value), [value]);
+  useEffect(() => {
+    if (!editing) setDraft(value || '');
+  }, [value, editing]);
+  const done = () => {
+    setEditing(false);
+    if (draft.trim() !== (value || '').trim()) onCommit(draft.trim());
+  };
+  if (editing || blocks.length === 0) {
+    return (
+      <textarea
+        className="tft-field tft-trip-notes"
+        value={draft}
+        rows={Math.max(6, Math.min(18, draft.split('\n').length + 1))}
+        autoFocus={editing}
+        disabled={busy}
+        placeholder={'Thu Feb 25: Reach Udupi, Krishna temple\nFri Feb 26: St Mary’s Island…'}
+        aria-label="Itinerary and notes"
+        onFocus={() => setEditing(true)}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={done}
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') (e.target as HTMLTextAreaElement).blur();
+        }}
+      />
+    );
+  }
+  return (
+    <button type="button" className="tft-itinerary" onClick={() => setEditing(true)} disabled={busy} aria-label="Edit the itinerary">
+      {blocks.map((lines, i) => (
+        <p key={i}>
+          {lines.map((l, j) => (
+            <span key={j} className="tft-itinerary-line">
+              {l.day && <strong>{l.day}</strong>}
+              {l.day && l.text ? ' ' : ''}
+              {l.text}
+            </span>
+          ))}
+        </p>
+      ))}
+    </button>
   );
 }
 
@@ -515,6 +637,7 @@ function TripSheet({
   };
 
   const avg = trip.rating_avg;
+  const booked = useMemo(() => stayTicket(trip), [trip]);
   return (
     <div className="tft-spread-backdrop" onClick={onClose}>
       <div className="tft-spread tft-trip-sheet" role="dialog" aria-modal="true" aria-label={trip.title} tabIndex={-1} onClick={(e) => e.stopPropagation()}>
@@ -613,6 +736,19 @@ function TripSheet({
             </div>
           </section>
 
+          {booked ? (
+            <details className="tft-trip-section tft-trip-stay-fold">
+              <summary>
+                <TravelGlyph type="stay" size={18} />
+                <span>Stay details are on the booking below</span>
+              </summary>
+              <div className="tft-trip-grid">
+                <InlineField value={trip.stay_name} onCommit={(v) => void patch({ stay_name: v || null })} ariaLabel="Stay name" placeholder="Hotel / homestay" maxLength={160} />
+                <InlineField value={trip.stay_confirmation} onCommit={(v) => void patch({ stay_confirmation: v || null })} ariaLabel="Stay confirmation code" placeholder="Confirmation code" maxLength={80} />
+                <InlineField value={trip.stay_url} onCommit={(v) => void patch({ stay_url: v || null })} ariaLabel="Stay link" placeholder="Booking link" type="url" />
+              </div>
+            </details>
+          ) : (
           <section className="tft-trip-section" aria-label="Stay">
             <h3 className="tft-label">Stay</h3>
             <div className="tft-trip-grid">
@@ -626,6 +762,7 @@ function TripSheet({
               </a>
             )}
           </section>
+          )}
 
           <section className="tft-trip-section tft-wallet" aria-label="Tickets and bookings">
             <div className="tft-trip-section-head">
@@ -656,6 +793,7 @@ function TripSheet({
                     key={t.id}
                     ticket={t}
                     busy={busy}
+                    booking={booked?.id === t.id ? trip.stay_url : null}
                     onEdit={() =>
                       setTicketForm({
                         id: t.id,
@@ -677,15 +815,7 @@ function TripSheet({
 
           <section className="tft-trip-section" aria-label="Itinerary">
             <h3 className="tft-label">Itinerary &amp; notes</h3>
-            <InlineField
-              value={trip.notes}
-              onCommit={(v) => void patch({ notes: v || null })}
-              placeholder="Day 1: … Day 2: …"
-              ariaLabel="Itinerary and notes"
-              multiline
-              rows={5}
-              className="tft-trip-notes"
-            />
+            <Itinerary value={trip.notes} busy={busy} onCommit={(v) => void patch({ notes: v || null })} />
           </section>
 
           <section className="tft-trip-section" aria-label="Photos">

@@ -130,4 +130,35 @@ class TripsModelsTest {
         assertFalse(t.matches(TripsFilters(addedBy = "amrita")))
         assertEquals(ScrapbookBoard.TRIPS, ScrapbookBoard.of("trips"))
     }
+
+    private fun ticket(id: Long, type: TicketType, title: String, confirmation: String? = null) =
+        Ticket(id, 1, type, title, confirmation, addedBy = "ayush", addedByName = "Ayush", createdAt = 1, updatedAt = 1)
+
+    @Test
+    fun aStayTicketForTheSameBookingReplacesTheStayBlock() {
+        val train = ticket(1, TicketType.Train, "Matsyagandha Express", "1013750283")
+        val stay = ticket(2, TicketType.Stay, "Sea Breeze Homestay, Malpe")
+        val base = trip(1).copy(tickets = listOf(train, stay))
+        assertNull(base.stayTicket)
+        assertEquals(stay, base.copy(stayName = "Sea Breeze Homestay").stayTicket)
+        assertEquals(stay, base.copy(stayConfirmation = "hm-4x2", tickets = listOf(train, stay.copy(confirmation = "HM4X2"))).stayTicket)
+        assertNull(base.copy(stayName = "Taj Gateway").stayTicket)
+        // Only stay tickets count, even when a train happens to share the code.
+        assertNull(base.copy(stayConfirmation = "1013750283").stayTicket)
+        assertEquals("PNR 1013750283", train.code)
+        assertEquals("CONF. HM4X2", stay.copy(confirmation = "HM4X2").code)
+        assertNull(stay.code)
+    }
+
+    @Test
+    fun itinerarySplitsParagraphsAndPicksOutTheDays() {
+        val blocks = itinerary("Thu Feb 25: Reach Udupi, Krishna temple\nEvening at Malpe\n\n\nDay 2 – St Mary's Island\r\n\nSunset: Kapu beach")
+        assertEquals(3, blocks.size)
+        assertEquals(ItineraryLine("Thu Feb 25:", "Reach Udupi, Krishna temple"), blocks[0][0])
+        assertEquals(ItineraryLine(null, "Evening at Malpe"), blocks[0][1])
+        assertEquals(ItineraryLine("Day 2 –", "St Mary's Island"), blocks[1][0])
+        assertEquals(ItineraryLine(null, "Sunset: Kapu beach"), blocks[2][0])
+        assertEquals(ItineraryLine("25 February:", "Home"), itinerary("25 February: Home")[0][0])
+        assertTrue(itinerary("  \n ").isEmpty())
+    }
 }

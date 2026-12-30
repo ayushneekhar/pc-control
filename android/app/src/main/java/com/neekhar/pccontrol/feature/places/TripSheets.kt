@@ -148,9 +148,9 @@ private fun Stub(onClick: () -> Unit, enabled: Boolean, label: String, content: 
 
 /** Stamp, kind and when on the left; the price and the ⋮ on the right. */
 @Composable
-private fun StubHead(type: TicketType, tilt: Float, schedule: String?, price: String?, menu: @Composable () -> Unit) {
+private fun StubHead(type: TicketType, schedule: String?, price: String?, menu: @Composable () -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        TravelStamp(type, tilt = tilt)
+        TravelStamp(type)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(type.label.uppercase(), style = Typewriter, fontSize = 11.sp, fontWeight = FontWeight.Bold,
                 letterSpacing = 2.sp, color = stampTint(type), maxLines = 1)
@@ -250,7 +250,7 @@ private fun StayCard(trip: Trip, busy: Boolean, edit: () -> Unit) {
     val context = LocalContext.current
     SectionRule("STAY")
     Stub(edit, !busy, "Edit the stay") {
-        StubHead(TicketType.Stay, stampTilt(trip.id), null, null) {}
+        StubHead(TicketType.Stay, null, null) {}
         trip.stayName?.let {
             Spacer(Modifier.height(12.dp))
             Text(it, Modifier.padding(end = 10.dp), style = Heading, fontSize = 18.sp, lineHeight = 24.sp)
@@ -292,7 +292,7 @@ private fun TicketStub(ticket: Ticket, busy: Boolean, vm: TripsViewModel, attach
     val schedule = remember(ticket.startsAt) { ticketWhen(ticket.startsAt) }
     val price = remember(ticket.price) { ticket.price?.let(::rupees) }
     Stub({ vm.editTicket(ticket) }, !busy, "Edit ${ticket.title}") {
-        StubHead(ticket.type, stampTilt(ticket.id), schedule, price) {
+        StubHead(ticket.type, schedule, price) {
             Box {
                 IconButton(onClick = { menu = true }, enabled = !busy) {
                     Icon(Icons.Rounded.MoreVert, "More for ${ticket.title}", tint = Sepia)
@@ -511,7 +511,7 @@ private fun TicketKinds(value: String?, enabled: Boolean, change: (String) -> Un
                 .selectable(active, enabled, Role.RadioButton) { change(type.wire) }
                 .heightIn(min = 36.dp).padding(start = 8.dp, end = 12.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                TravelGlyph(type, size = 20.dp)
+                TravelStamp(type, size = 20.dp)
                 Text(type.label, style = Small, fontWeight = FontWeight.SemiBold, color = if (enabled) Ink else Sepia)
             }
         }

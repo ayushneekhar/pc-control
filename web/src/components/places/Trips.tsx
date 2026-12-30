@@ -17,7 +17,7 @@ import {
   type TripStatus,
 } from '../../types/trips';
 import { imageFiles } from './Cards';
-import { TravelGlyph, TravelStamp, stampTilt } from './TravelStamp';
+import { TravelStamp } from './TravelStamp';
 import { itinerary, stayTicket, ticketCode } from '../../lib/tripsText';
 import { HeartRating, InlineField, Ink, WaxSeal, cssVars, errText, personName, ratingKey } from './ink';
 
@@ -60,10 +60,10 @@ function TripCard({ trip, onOpen }: { trip: Trip; onOpen: (t: Trip) => void }) {
       <button type="button" className="tft-trip-hit" onClick={() => onOpen(trip)} aria-label={`Open ${trip.title}`} />
       <div className="tft-trip-cover">
         {trip.cover_thumb_url ? (
-          <AuthImage src={trip.cover_thumb_url} alt="" loading="lazy" className="tft-trip-cover-img" fallback={<span className="tft-trip-cover-blank"><TravelStamp type="flight" tilt={stampTilt(trip.id)} /></span>} />
+          <AuthImage src={trip.cover_thumb_url} alt="" loading="lazy" className="tft-trip-cover-img" fallback={<span className="tft-trip-cover-blank"><TravelStamp type="flight" /></span>} />
         ) : (
           <span className="tft-trip-cover-blank" aria-hidden>
-            <TravelStamp type="flight" tilt={stampTilt(trip.id)} />
+            <TravelStamp type="flight" />
           </span>
         )}
         <span className={`tft-trip-stamp is-${trip.status}`}>{trip.status_label}</span>
@@ -281,7 +281,7 @@ function TicketForm({
       <div className="tft-ticket-types" role="radiogroup" aria-label="Type">
         {TICKET_TYPES.map((t) => (
           <button key={t.id} type="button" role="radio" aria-checked={f.type === t.id} className={`tft-pill tft-kind-pill is-${t.id} ${f.type === t.id ? 'is-on' : ''}`} onClick={() => set({ type: t.id })}>
-            <TravelGlyph type={t.id} size={18} /> {t.label}
+            <TravelStamp type={t.id} size={18} /> {t.label}
           </button>
         ))}
       </div>
@@ -388,7 +388,7 @@ function TicketRow({
       }}
     >
       <div className="tft-stub-head">
-        <TravelStamp type={ticket.type} tilt={stampTilt(ticket.id)} />
+        <TravelStamp type={ticket.type} />
         <div className="tft-stub-kind">
           <span className="tft-stub-type">{ticket.type_label}</span>
           {when && <span className="tft-stub-when">{when}</span>}
@@ -739,7 +739,7 @@ function TripSheet({
           {booked ? (
             <details className="tft-trip-section tft-trip-stay-fold">
               <summary>
-                <TravelGlyph type="stay" size={18} />
+                <TravelStamp type="stay" size={18} />
                 <span>Stay details are on the booking below</span>
               </summary>
               <div className="tft-trip-grid">

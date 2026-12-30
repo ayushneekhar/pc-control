@@ -1,12 +1,9 @@
 package com.neekhar.pccontrol.feature.places
 
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
@@ -32,9 +29,9 @@ internal fun stampTint(type: TicketType): Color {
     return if (Ink.luminance() > .5f) lerp(base, Color.White, .22f) else base
 }
 
-/** VectorDrawables generated from the web SVGs by android/icons/sync-stamps.py. */
+/** Transparent artwork shared with the web app via android/icons/sync-stamps.py. */
 @Composable
-internal fun TravelGlyph(type: TicketType, modifier: Modifier = Modifier, size: Dp = 22.dp) {
+internal fun TravelStamp(type: TicketType, modifier: Modifier = Modifier, size: Dp = 48.dp) {
     val image = when (type) {
         TicketType.Train -> R.drawable.ic_trip_stamp_train
         TicketType.Flight -> R.drawable.ic_trip_stamp_flight
@@ -45,14 +42,3 @@ internal fun TravelGlyph(type: TicketType, modifier: Modifier = Modifier, size: 
     }
     Image(painterResource(image), null, modifier.size(size))
 }
-
-@Composable
-internal fun TravelStamp(type: TicketType, modifier: Modifier = Modifier, size: Dp = 48.dp, tilt: Float = 0f) {
-    Box(modifier.size(size).rotate(tilt), contentAlignment = Alignment.Center) {
-        Image(painterResource(R.drawable.ic_trip_stamp_paper), null, Modifier.matchParentSize())
-        TravelGlyph(type, size = size * (100f / 120f))
-    }
-}
-
-/** Keep the tilt stable for a given ticket, within two degrees of upright. */
-internal fun stampTilt(id: Long): Float = (kotlin.math.abs(id % 5) - 2).toFloat()

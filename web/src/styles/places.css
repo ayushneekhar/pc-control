@@ -2764,8 +2764,7 @@
 .places-board-root .tft-trip-hit { position: absolute; inset: 0; z-index: 2; border: 0; background: transparent; cursor: pointer; }
 .places-board-root .tft-trip-hit:focus-visible { outline: 2px solid var(--ink); outline-offset: -4px; border-radius: 10px; }
 .places-board-root .tft-trip-cover { position: relative; height: 150px; background: var(--kraft); }
-.places-board-root .tft-trip-cover-img,
-.places-board-root .tft-trip-cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.places-board-root .tft-trip-cover-img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .places-board-root .tft-trip-cover-blank {
   display: grid;
   place-items: center;
@@ -2891,14 +2890,7 @@
 .places-board-root.is-dark .is-bus { --stamp: #90AB86; }
 .places-board-root.is-dark .is-activity { --stamp: #7887A4; }
 .places-board-root.is-dark .is-other { --stamp: #B29A82; }
-.places-board-root .tft-glyph { flex: none; display: block; }
-.places-board-root .tft-travel-stamp {
-  flex: none;
-  display: grid;
-  place-items: center;
-  background-size: contain;
-  background-repeat: no-repeat;
-}
+.places-board-root .tft-travel-stamp { flex: none; display: block; }
 
 /* A ticket printed like a boarding-pass stub: room on every side, the full title, the PNR below a perforation. */
 .places-board-root .tft-stub {

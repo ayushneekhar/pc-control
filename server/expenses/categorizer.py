@@ -314,28 +314,137 @@ def _keyword_guess(texts: Sequence[str], tree: dict[str, list[str]], hour: int |
     return None
 
 
+def _expense_tree(categories: Sequence[dict]) -> dict[str, list[str]]:
+    return {c["name"]: list(c["subcategories"]) for c in categories
+            if not c.get("income") and c["name"] not in EXCLUDED_CATEGORIES}
+
+
 def guess_category(texts: Sequence[str], categories: Sequence[dict], *, item_names: Sequence[str] = (),
-                   hour: int | None = None) -> Optional[Guess]:
+                   items: Sequence[tuple[str, int]] = (), hour: int | None = None) -> Optional[Guess]:
     """Best category for a merchant that no rule matched. `categories` is ExpenseDB.categories_tree().
 
-    Merchant/title keywords -> majority vote of the item names -> Groceries for itemized orders (every order
-    collector is a grocery app) -> a generic category. None only when no expense category is configured."""
-    tree = {c["name"]: list(c["subcategories"]) for c in categories
-            if not c.get("income") and c["name"] not in EXCLUDED_CATEGORIES}
+    Dominant item category by spend (`categorize_items`, e.g. a Blinkit cat-food run -> Cat) -> merchant/title
+    keywords -> Groceries for itemized orders (every order collector is a grocery app) -> a generic category.
+    `items` are (name, amount_paise); bare `item_names` weigh each item equally. None only when no expense
+    category is configured."""
+    tree = _expense_tree(categories)
     if not tree:
         return None
+    pairs = list(items) or [(n, 0) for n in item_names]
+    if pairs:
+        hit = _categorize_items(pairs, tree)
+        if hit:
+            return hit
     hit = _keyword_guess(texts, tree, hour)
     if hit:
         return hit
-    votes: dict[tuple[str, Optional[str]], int] = {}
-    for name in item_names:
-        g = _keyword_guess([name], tree, hour)
-        if g:
-            votes[(g.category, g.subcategory)] = votes.get((g.category, g.subcategory), 0) + 1
-    if votes:
-        (cat, sub), n = max(votes.items(), key=lambda kv: kv[1])
-        if n * 2 > len(item_names):
-            return Guess(cat, sub, GUESS_KEYWORD, "items")
-    if item_names and "Groceries" in tree:
+    if pairs and "Groceries" in tree:
         return Guess("Groceries", None, GUESS_FALLBACK)
     return Guess(next((c for c in _FALLBACKS if c in tree), next(iter(tree))), None, GUESS_FALLBACK)
+
+
+# ---------------------------------------------------------------- multi-category merchants
+# Quick-commerce apps and marketplaces sell everything (Blinkit: groceries one day, cat food the next), and dining
+# aggregators carry a different restaurant in every charge. Confirming one of their orders must never become
+# permanent merchant memory, or "blinkit -> Cat" would override the built-in Groceries rule forever.
+# Matched against the merchant with spaces removed, so glued bank strings ("DISTRICTDININGCYBS") count too.
+MULTI_CATEGORY_MERCHANTS: tuple[str, ...] = (
+    "blinkit", "blink commerce", "grofers", "zepto", "kiranakart", "instamart", "swiggy", "bigbasket", "big basket",
+    "bbnow", "amazon", "flipkart", "jiomart", "dunzo", "district",
+)
+# Their category is stable (always food), but the title is a different restaurant every time.
+NO_LEARN_TITLE_MERCHANTS: tuple[str, ...] = MULTI_CATEGORY_MERCHANTS + (
+    "zomato", "eatclub", "dineout", "eazydiner", "magicpin",
+)
+
+
+def _merchant_in(text: str | None, patterns: Sequence[str]) -> bool:
+    compact = normalize_merchant(text).replace(" ", "") or normalize(text).replace(" ", "")
+    return bool(compact) and any(p.replace(" ", "") in compact for p in patterns)
+
+
+def is_multi_category_merchant(text: str | None) -> bool:
+    return _merchant_in(text, MULTI_CATEGORY_MERCHANTS)
+
+
+def learns_merchant_category(text: str | None) -> bool:
+    """False for quick-commerce / marketplace / dining-aggregator merchants (no learned category rule)."""
+    return not is_multi_category_merchant(text)
+
+
+def learns_merchant_title(text: str | None) -> bool:
+    """False when every order has its own title (a marketplace, or a restaurant booked through District/Zomato)."""
+    return not _merchant_in(text, NO_LEARN_TITLE_MERCHANTS)
+
+
+# ---------------------------------------------------------------- item-level categories (itemized orders)
+# (candidate (category, subcategory) pairs, share of the items' spend needed to win, keywords).
+# Anything unrecognised counts as groceries. Cat wins from half the spend; other categories need the order to be
+# overwhelmingly theirs (a protein tub or a face wash in a normal grocery run stays Groceries).
+CAT_ITEM_SHARE = 0.5
+OTHER_ITEM_SHARE = 0.7
+_ITEM_KEYWORDS: tuple[tuple[tuple[tuple[str, Optional[str]], ...], float, tuple[str, ...]], ...] = (
+    ((("Cat", None), ("Pets", None)), CAT_ITEM_SHARE, (
+        "cat", "cats", "kitten", "kitty", "cat food", "cat treat", "cat treats", "cat litter", "litter", "catnip",
+        "cat shampoo", "whiskas", "sheba", "me o", "meo", "felix", "purepet", "temptations", "drools", "farmina",
+        "royal canin", "kitty yums", "lets bite", "applaws", "orijen", "fancy feast", "scratcher", "cat toy",
+        "pet food", "pet treat", "pet shampoo")),
+    ((("Health", None),), OTHER_ITEM_SHARE, (
+        "tablet", "tablets", "capsule", "capsules", "syrup", "paracetamol", "dolo", "crocin", "calpol", "ors",
+        "electral", "multivitamin", "vitamin", "vitamins", "whey", "protein", "creatine", "band aid", "bandage",
+        "antiseptic", "savlon", "pain relief", "volini", "moov", "iodex", "thermometer", "strepsils", "vicks",
+        "digene", "eno", "pudin hara", "cetirizine", "allegra", "omega 3", "fish oil", "glucon d", "medicine",
+        "pharmacy")),
+    ((("Looksmaxxing", None),), OTHER_ITEM_SHARE, (
+        "face wash", "facewash", "sunscreen", "spf", "moisturiser", "moisturizer", "serum", "beard", "trimmer",
+        "razor", "shaving", "after shave", "aftershave", "hair wax", "hair gel", "pomade", "minoxidil",
+        "derma co", "minimalist", "cetaphil", "cerave", "lip balm", "deodorant", "perfume", "cologne",
+        "face mask", "hair serum", "under eye")),
+)
+_ITEM_COMPILED = tuple((targets, share, tuple(
+    re.compile(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])") for kw in kws)) for targets, share, kws in _ITEM_KEYWORDS)
+GROCERIES = "Groceries"
+
+
+def item_category(name: str | None, tree: dict[str, list[str]] | None = None
+                  ) -> Optional[tuple[str, Optional[str], float]]:
+    """(category, subcategory, winning share) for a recognised non-grocery item, else None (a grocery).
+    With `tree`, categories missing from Cashew are skipped."""
+    n = normalize(name)
+    if not n:
+        return None
+    for targets, share, pats in _ITEM_COMPILED:
+        if any(p.search(n) for p in pats):
+            for cat, sub in targets:
+                if tree is None or cat in tree:
+                    return cat, (sub if tree is None or sub in tree.get(cat, ()) else None), share
+            return None
+    return None
+
+
+def _categorize_items(items: Sequence[tuple[str, int]], tree: dict[str, list[str]]) -> Optional[Guess]:
+    weights = [max(0, int(a or 0)) for _, a in items]
+    if not any(weights):
+        weights = [1] * len(items)  # free or unknown prices: every item counts once
+    total = sum(weights)
+    spend: dict[tuple[str, Optional[str]], int] = {}
+    need: dict[tuple[str, Optional[str]], float] = {}
+    for (name, _), w in zip(items, weights):
+        hit = item_category(name, tree)
+        if hit:
+            key = (hit[0], hit[1])
+            spend[key] = spend.get(key, 0) + w
+            need[key] = hit[2]
+    if not spend or total <= 0:
+        return None
+    (cat, sub), amount = max(spend.items(), key=lambda kv: kv[1])
+    if amount >= need[(cat, sub)] * total:
+        return Guess(cat, sub, GUESS_KEYWORD, "items")
+    return None
+
+
+def categorize_items(items: Sequence[tuple[str, int]], categories: Sequence[dict]) -> Optional[Guess]:
+    """Dominant non-grocery category of an itemized order by spend, e.g. Whiskas + litter -> Cat, or None when
+    the order is a normal grocery run (the caller keeps the merchant's Groceries default)."""
+    tree = _expense_tree(categories)
+    return _categorize_items(items, tree) if tree and items else None

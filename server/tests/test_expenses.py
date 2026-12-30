@@ -585,6 +585,22 @@ class FakeResp(io.BytesIO):
         return False
 
 
+SW_FRIENDS = {"friends": [
+    {"id": 101, "first_name": "Omkar", "last_name": "Patil", "email": "o@example.com"},
+    {"id": 22, "first_name": "Shivam", "last_name": "K"},
+    {"id": 102, "first_name": "Kartik", "last_name": None},
+    {"id": 103, "first_name": "deva", "last_name": "R"},
+]}
+SW_GROUPS = {"groups": [
+    {"id": 0, "name": "Non-group expenses", "members": []},
+    {"id": 98264033, "name": "Luxtay New", "members": [
+        {"id": 11, "first_name": "Ayush", "last_name": "Neekhar"}, {"id": 22, "first_name": "Shivam"},
+        {"id": 33, "first_name": "Vansh"}]},
+    {"id": 555001, "name": "Goa Trip", "members": [
+        {"id": 11, "first_name": "Ayush"}, {"id": 101, "first_name": "Omkar"}, {"id": 102, "first_name": "Kartik"}]},
+]}
+
+
 def fake_splitwise_opener(calls, create_response=None, status=200):
     def opener(req, timeout=None):
         calls.append((req.get_method(), req.full_url, req.data, dict(req.headers)))
@@ -593,6 +609,10 @@ def fake_splitwise_opener(calls, create_response=None, status=200):
         if req.full_url.endswith("/get_group/98264033"):
             body = {"group": {"name": "Luxtay New", "members": [
                 {"id": 11, "first_name": "Ayush"}, {"id": 22, "first_name": "Shivam"}, {"id": 33, "first_name": "Vansh"}]}}
+        elif req.full_url.endswith("/get_friends"):
+            body = SW_FRIENDS
+        elif req.full_url.endswith("/get_groups"):
+            body = SW_GROUPS
         else:
             body = create_response or {"expenses": [{"id": 555}], "errors": {}}
         return FakeResp(json.dumps(body).encode())
@@ -1162,13 +1182,14 @@ def test_confirm_without_category_uses_guess_and_does_not_learn(svc, body):
 
 
 def test_unchanged_guess_is_not_learned_but_a_manual_pick_is(svc):
-    first, second, third = (_new_merchant(svc, f"n{i}", ts=1797856000 + i * 7200) for i in range(3))
+    m = "UPI_SHARMA RESTAURANT"
+    first, second, third = (_new_merchant(svc, f"n{i}", merchant=m, ts=1797856000 + i * 7200) for i in range(3))
     e = [x for x in svc.pending()["expenses"] if x["id"] == first][0]
     code, res = svc.confirm(first, {"category": e["category"], "subcategory": e["subcategory"], "wallet": e["wallet"]})
-    assert code == 200 and res["category_guessed"] and svc.db.learned_rule("DISTRICTDININGCYBS") is None
+    assert code == 200 and res["category_guessed"] and svc.db.learned_rule(m) is None
     code, res = svc.confirm(second, {"category": "Going out", "wallet": e["wallet"]})
     assert code == 200 and not res["category_guessed"]
-    assert svc.db.learned_rule("DISTRICTDININGCYBS").category == "Going out"
+    assert svc.db.learned_rule(m).category == "Going out"
     # an expense already waiting in the queue picks up the new memory
     e = svc.pending()["expenses"][0]
     assert (e["id"], e["category"], e["category_source"]) == (third, "Going out", "memory")
@@ -1809,3 +1830,279 @@ def test_sms_ingest_route_without_patched_service_stays_isolated(exp_server, tmp
     assert svc is not None and "pc-control-test-" in svc.db.path
     assert "pc-control-test-" in C.default_sms_db_path()
     pcapi.EXPENSES = None
+
+
+# ---------------------------------------------------------------- item-level categories + multi-category merchants
+
+def _add_categories(db, *names):
+    with db.tx() as c:
+        for i, n in enumerate(names):
+            c.execute("INSERT INTO cashew_categories(category_pk,name,income,sort) VALUES (?,?,0,?)",
+                      (f"x{n}", n, 100 + i))
+
+
+@pytest.fixture
+def cat_svc(svc):
+    _add_categories(svc.db, "Cat", "Health", "Looksmaxxing")
+    return svc
+
+
+def _order(source, merchant, oid, items, total=None, ts=1797856000):
+    items = [P.ParsedItem(n, a) for n, a in items]
+    return P.ParsedOrder(source=source, merchant=merchant, order_id=oid, occurred_at=ts,
+                         total_paise=total if total is not None else sum(i.amount_paise for i in items), items=items)
+
+
+CAT_RUN = [("Whiskas Adult Ocean Fish Dry Cat Food 1.2 kg", 54000), ("Me-O Tuna Cat Treat 50 g", 9900),
+           ("Purepet Cat Litter 5 kg", 39900)]
+GROCERY_RUN = [("Amul Taaza Milk 1 L", 7400), ("Britannia Bread", 5000), ("Onion 1 kg", 4500)]
+
+
+@pytest.mark.parametrize("name,expected", [
+    ("Whiskas Adult Ocean Fish Dry Cat Food 1.2 kg", "Cat"), ("Sheba Rich Tuna 35 g", "Cat"),
+    ("Me-O Kitten Food", "Cat"), ("MeO Persian 1.1kg", "Cat"), ("Felix Pouch", "Cat"), ("Temptations Mix", "Cat"),
+    ("Drools Focus Kitten", "Cat"), ("Farmina N&D", "Cat"), ("Royal Canin Indoor", "Cat"),
+    ("Bentonite Clumping Litter 10 kg", "Cat"), ("Catnip Toy", "Cat"),
+    ("Dolo 650 Tablet", "Health"), ("MuscleBlaze Whey Protein 1 kg", "Health"),
+    ("The Derma Co Sunscreen SPF 50", "Looksmaxxing"), ("Gillette Mach3 Razor", "Looksmaxxing"),
+    ("Amul Taaza Milk 1 L", None), ("KitKat 4 Finger", None), ("Catch Garam Masala", None), ("Onion 1 kg", None),
+])
+def test_item_category_keywords(name, expected):
+    hit = CAT.item_category(name)
+    assert (hit[0] if hit else None) == expected
+
+
+def test_categorize_items_dominant_spend():
+    tree = TREE
+    assert CAT.categorize_items(CAT_RUN, tree) == CAT.Guess("Cat", None, "keyword", "items")
+    assert CAT.categorize_items(GROCERY_RUN, tree) is None
+    # Cat >= 50% of the subtotal wins, below it the order stays Groceries
+    assert CAT.categorize_items([("Whiskas 1.2 kg", 50000), ("Milk", 50000)], tree).category == "Cat"
+    assert CAT.categorize_items([("Whiskas 1.2 kg", 49900), ("Milk", 50100)], tree) is None
+    # other categories only when the order is overwhelmingly theirs
+    assert CAT.categorize_items([("Whey Protein", 70000), ("Milk", 30000)], tree).category == "Health"
+    assert CAT.categorize_items([("Whey Protein", 60000), ("Milk", 40000)], tree) is None
+    assert CAT.categorize_items([("Beard Oil", 80000), ("Bread", 5000)], tree).category == "Looksmaxxing"
+    # free items: every item counts once; no Cat category configured: never invented
+    assert CAT.categorize_items([("Sheba sample", 0), ("Felix sample", 0), ("Milk", 0)], tree).category == "Cat"
+    no_cat = [c for c in TREE if c["name"] not in ("Cat",)]
+    assert CAT.categorize_items(CAT_RUN, no_cat) is None
+    assert CAT.categorize_items([], tree) is None
+
+
+@pytest.mark.parametrize("merchant,multi,title", [
+    ("Blinkit", True, False), ("UPI_BLINKIT", True, False), ("BLINK COMMERCE PVT LTD", True, False),
+    ("Amazon Now", True, False), ("AMAZON PAY IN GROCERY", True, False), ("Zepto", True, False),
+    ("Swiggy Instamart", True, False), ("BigBasket", True, False), ("Flipkart", True, False),
+    ("DISTRICTDININGCYBS", True, False), ("Zomato", False, False), ("UPI_CHAI SUTTA BAR", False, True),
+    ("UPI_SHARMA RESTAURANT", False, True), ("", False, True),
+])
+def test_multi_category_merchant_guards(merchant, multi, title):
+    assert CAT.is_multi_category_merchant(merchant) is multi
+    assert CAT.learns_merchant_category(merchant) is (not multi)
+    assert CAT.learns_merchant_title(merchant) is title
+
+
+@pytest.mark.parametrize("source,merchant", [("blinkit", "Blinkit"), ("amazon_now", "Amazon Now")])
+def test_itemized_cat_order_categorized_by_items_and_never_learned(cat_svc, source, merchant):
+    svc = cat_svc
+    cat_id = svc.ingest_order(_order(source, merchant, "o-cat", CAT_RUN))["id"]
+    e = [x for x in svc.pending()["expenses"] if x["id"] == cat_id][0]
+    assert (e["category"], e["category_source"], e["title"]) == ("Cat", "keyword", "Cat")
+    code, res = svc.confirm(cat_id, {"category": "Cat", "wallet": "Bank", "members": ["ayush"]})
+    assert code == 200 and res["category"] == "Cat" and res["title"] == "Cat"
+    assert not [r for r in svc.db.rules() if r.source == "learned"]
+    # the next plain grocery run from the same app is still Groceries
+    g_id = svc.ingest_order(_order(source, merchant, "o-groc", GROCERY_RUN, ts=1797866000))["id"]
+    e = [x for x in svc.pending()["expenses"] if x["id"] == g_id][0]
+    assert (e["category"], e["title"]) == ("Groceries", "Groceries")
+    # even an explicit manual pick on a multi-category merchant is not merchant memory
+    code, _ = svc.confirm(g_id, {"category": "Health", "wallet": "Bank", "title": "Protein"})
+    assert code == 200 and not [r for r in svc.db.rules() if r.source == "learned"]
+    assert svc.db.learned_rule(merchant) is None
+
+
+def test_mixed_itemized_order_picks_dominant_category(cat_svc):
+    svc = cat_svc
+    mostly_cat = svc.ingest_order(_order("blinkit", "Blinkit", "m1", [("Whiskas 1.2 kg", 60000), ("Milk", 40000)]))
+    mostly_food = svc.ingest_order(_order("blinkit", "Blinkit", "m2", [("Whiskas 1.2 kg", 30000), ("Atta 5 kg", 70000)],
+                                          ts=1797866000))
+    by_id = {e["id"]: e for e in svc.pending()["expenses"]}
+    assert by_id[mostly_cat["id"]]["category"] == "Cat"
+    assert by_id[mostly_food["id"]]["category"] == "Groceries"
+
+
+def test_poisoned_learned_rules_for_multi_category_merchants_are_ignored(cat_svc):
+    svc = cat_svc
+    svc.db.learn_merchant_rule("blinkit", "Cat", None, "Bank", "Cat food")
+    svc.db.learn_merchant_rule("DISTRICTDININGCYBS", "Going out", None, "Bank", "Bob's Bar (1/7 share)")
+    svc.db.learn_merchant_rule("zomato", "Dining", None, "Bank", "Truffles")
+    g = svc.ingest_order(_order("blinkit", "Blinkit", "p1", GROCERY_RUN))["id"]
+    e = [x for x in svc.pending()["expenses"] if x["id"] == g][0]
+    assert (e["category"], e["title"]) == ("Groceries", "Groceries")
+    d = _new_merchant(svc, "d1")
+    z = svc.ingest_alert(P.ParsedAlert("sms_bank_alerts", "HSBC", 45000, "4167", "ZOMATO", 1797860000, "z1"))["id"]
+    by_id = {x["id"]: x for x in svc.pending()["expenses"]}
+    assert by_id[d]["title"] != "Bob's Bar (1/7 share)" and by_id[d]["category_source"] == "keyword"
+    assert by_id[z]["title"] == "Zomato" and (by_id[z]["category"], by_id[z]["category_source"]) == ("Dining", "memory")
+
+
+def test_dining_aggregators_learn_no_title(cat_svc):
+    svc = cat_svc
+    d = _new_merchant(svc, "d1")
+    code, _ = svc.confirm(d, {"category": "Going out", "wallet": "CC: 4167 Live+", "title": "Bob's Bar (1/7 share)"})
+    assert code == 200 and svc.db.learned_rule("DISTRICTDININGCYBS") is None
+    z = svc.ingest_alert(P.ParsedAlert("sms_bank_alerts", "HSBC", 45000, "4167", "ZOMATO", 1797860000, "z1"))["id"]
+    code, _ = svc.confirm(z, {"category": "Dining", "wallet": "CC: 4167 Live+", "title": "Truffles"})
+    rule = svc.db.learned_rule("ZOMATO")
+    assert code == 200 and (rule.category, rule.title, rule.wallet) == ("Dining", None, "CC: 4167 Live+")
+    again = svc.ingest_alert(P.ParsedAlert("sms_bank_alerts", "HSBC", 30000, "4167", "ZOMATO", 1797890000, "z2"))
+    e = [x for x in svc.pending()["expenses"] if x["id"] == again["id"]][0]
+    assert e["title"] == "Zomato" and e["category"] == "Dining"
+
+
+# ---------------------------------------------------------------- flexible splits (any Splitwise friend)
+
+def test_participant_order_and_custom_split():
+    assert S.participant_order(["vansh", "sw:101"], ["SW:102", "ayush"]) == ["ayush", "vansh", "sw:101", "sw:102"]
+    for bad in (["bob"], ["sw:0"], ["sw:abc"], ["sw:"]):
+        with pytest.raises(ValueError):
+            S.participant_order(bad)
+    with pytest.raises(ValueError):
+        S.participant_order([f"sw:{i}" for i in range(1, 40)])
+    order = ["ayush", "sw:101", "sw:102", "sw:103"]
+    r = S.split_expense([(160000, order)], 160001, order=order)
+    assert r["shares"] == {"ayush": 40001, "sw:101": 40000, "sw:102": 40000, "sw:103": 40000}
+    c = S.split_custom({"ayush": 40000, "sw:101": 120000}, 160000, order=order)
+    assert c["shares"] == {"ayush": 40000, "sw:101": 120000, "sw:102": 0, "sw:103": 0}
+    assert c["involved"] == ["ayush", "sw:101"] and c["net_total"] == 160000
+    assert S.split_custom({"ayush": 100, "sw:101": 50}, 200, order=order, refund=50)["net_total"] == 150
+    for bad in ({"ayush": 1000}, {"ayush": 160000, "sw:999": 0}, {"ayush": -1, "sw:101": 160001},
+                {"ayush": 80000.0, "sw:101": 80000}, {"ayush": True, "sw:101": 159999}):
+        with pytest.raises(ValueError):
+            S.split_custom(bad, 160000, order=order)
+
+
+def test_splitwise_payload_friends_outside_a_group():
+    shares = {"ayush": 40000, "sw:101": 40000, "sw:102": 40000, "shivam": 40000}
+    p = SW.build_expense_payload(0, "District · Bob's Bar", "d", 1797000000, 160000, shares, MEMBER_IDS)
+    assert p["group_id"] == 0 and p["cost"] == "1600.00"
+    assert [p[f"users__{i}__user_id"] for i in range(4)] == [11, 101, 102, 22]
+    assert p["users__0__paid_share"] == "1600.00" and p["users__1__paid_share"] == "0.00"
+    assert all(p[f"users__{i}__owed_share"] == "400.00" for i in range(4))
+    with pytest.raises(ValueError):  # Shivam twice (by name and by Splitwise id)
+        SW.build_expense_payload(0, "x", "", 0, 1000, {"ayush": 500, "shivam": 250, "sw:22": 250}, MEMBER_IDS)
+    with pytest.raises(ValueError):
+        SW.build_expense_payload(-1, "x", "", 0, 1000, {"ayush": 500, "sw:101": 500}, MEMBER_IDS)
+    with pytest.raises(ValueError):
+        SW.build_expense_payload(0, "x", "", 0, 1000, {"ayush": 1000, "sw:101": 0}, MEMBER_IDS)
+
+
+def test_splitwise_people_lists_flat_groups_and_friends():
+    calls = []
+    cli = SW.SplitwiseClient(config_loader=lambda: {"api_key": "k", "group_id": 98264033},
+                             opener=fake_splitwise_opener(calls))
+    p = cli.people()
+    assert p["self"] == {"key": "ayush", "id": 11}
+    assert p["default_group"]["id"] == 98264033 and p["default_group"]["name"] == "Luxtay New"
+    assert [m["key"] for m in p["default_group"]["members"]] == ["ayush", "shivam", "vansh"]
+    assert [g["id"] for g in p["groups"]] == [555001]
+    assert [m["key"] for m in p["groups"][0]["members"]] == ["ayush", "sw:101", "sw:102"]
+    assert [(f["key"], f["name"]) for f in p["friends"]] == [
+        ("sw:103", "deva R"), ("sw:102", "Kartik"), ("sw:101", "Omkar Patil"), ("shivam", "Shivam K")]
+    assert set(p["friends"][0]) == {"key", "id", "first_name", "last_name", "name"}  # no emails
+    n = len(calls)
+    cli.people()
+    assert len(calls) == n  # cached
+    cli.people(force=True)
+    assert len(calls) > n
+
+
+def _district(svc, amount=160000):
+    return svc.ingest_alert(P.ParsedAlert("sms_bank_alerts", "HSBC", amount, "4167", "DISTRICTDININGCYBS",
+                                          1797856000, "dd1"))["id"]
+
+
+def _posted(svc):
+    return [json.loads(c[2]) for c in svc.sw_calls if c[1].endswith("/create_expense")]
+
+
+def test_simple_expense_split_n_ways_with_friends(svc):
+    eid = _district(svc)
+    body = {"category": "Going out", "wallet": "CC: 4167 Live+", "title": "Bob's Bar",
+            "members": ["ayush", "sw:101", "sw:102", "sw:103"], "post_to_splitwise": True,
+            "names": {"sw:101": "Omkar", "sw:102": "Kartik", "sw:103": "Deva", "sw:999": "ignored"}}
+    code, res = svc.confirm(eid, body)
+    assert code == 200, res
+    assert res["shares"] == {"ayush": 40000, "shivam": 0, "vansh": 0, "sw:101": 40000, "sw:102": 40000,
+                             "sw:103": 40000}
+    assert res["ayush_share_paise"] == 40000 and res["group_id"] == 0 and res["splitwise"]["posted"]
+    q = urllib.parse.parse_qs(urllib.parse.urlsplit(res["cashew_url"]).query)
+    assert q["amount"] == ["-400.00"]
+    payload, = _posted(svc)
+    assert payload["group_id"] == 0 and [payload[f"users__{i}__user_id"] for i in range(4)] == [11, 101, 102, 103]
+    assert "Ayush ₹400 · Omkar ₹400 · Kartik ₹400 · Deva ₹400" in payload["details"]
+    assert res["names"]["sw:101"] == "Omkar" and "sw:999" not in res["names"]
+    assert svc.db.learned_rule("DISTRICTDININGCYBS") is None
+
+
+def test_simple_expense_custom_shares_and_no_splitwise(svc):
+    eid = _district(svc)
+    code, res = svc.confirm(eid, {"category": "Going out", "wallet": "Bank", "post_to_splitwise": False,
+                                  "shares": {"ayush": 22857, "sw:101": 137143}})
+    assert code == 200 and res["ayush_share_paise"] == 22857 and not res["splitwise"]["posted"]
+    assert not _posted(svc)
+    q = urllib.parse.parse_qs(urllib.parse.urlsplit(res["cashew_url"]).query)
+    assert q["amount"] == ["-228.57"]
+    eid2 = svc.ingest_alert(P.ParsedAlert("sms_bank_alerts", "HSBC", 90000, "4167", "UPI_SHARMA RESTAURANT",
+                                          1797866000, "dd2"))["id"]
+    assert svc.confirm(eid2, {"shares": {"ayush": 1000, "sw:101": 1000}})[0] == 400  # must add up
+    assert svc.confirm(eid2, {"shares": [1, 2]})[0] == 400
+    assert svc.confirm(eid2, {"members": ["ayush", "bob"]})[0] == 400
+    assert svc.confirm(eid2, {"members": ["ayush", "sw:101"], "group_id": "x"})[0] == 400
+    code, res = svc.confirm(eid2, {"shares": {"ayush": 30000, "shivam": 30000, "vansh": 30000},
+                                   "post_to_splitwise": True})
+    assert code == 200 and res["group_id"] == 98264033  # only flatmates -> Luxtay New
+    assert _posted(svc)[-1]["group_id"] == 98264033
+
+
+def test_itemized_with_a_friend_and_explicit_group(svc):
+    eid = svc.ingest_order(amazon_order())["id"]
+    items = svc.pending()["expenses"][0]["items"]
+    first = items[0]
+    assign = [{"id": first["id"], "members": ["ayush", "sw:101"]}]
+    code, res = svc.confirm(eid, {"items": assign, "participants": ["ayush", "shivam", "vansh", "sw:101"],
+                                  "group_id": 555001, "post_to_splitwise": True, "names": {"sw:101": "Omkar"}})
+    assert code == 200, res
+    assert res["participants"] == ["ayush", "shivam", "vansh", "sw:101"] and res["shares"]["sw:101"] > 0
+    assert sum(res["shares"].values()) == 94500
+    payload, = _posted(svc)
+    assert payload["group_id"] == 555001 and 101 in [v for k, v in payload.items() if k.endswith("__user_id")]
+    assert "(Ayush+Omkar)" in payload["details"] and "(Ayush+Shivam+Vansh)" in payload["details"]
+    # one-off friend splits are not item memory; flat-only items still are
+    assert svc.db.item_rule(CAT.item_key(first["name"])) is None
+    assert svc.db.item_rule(CAT.item_key(items[1]["name"]))["rule"] == "shared_3"
+
+
+def test_http_splitwise_people_route(exp_server):
+    req = exp_server["req"]
+    code, res = req("GET", "/pc/api/expenses/splitwise/people")
+    assert code == 200 and res["default_group"]["name"] == "Luxtay New"
+    assert [f["name"] for f in res["friends"]][:1] == ["deva R"] and res["self_member"] == "ayush"
+    assert req("GET", "/pc/api/expenses/splitwise/people?refresh=1")[0] == 200
+    member = {"Authorization": f"Bearer {exp_server['member_token']}"}
+    assert req("GET", "/pc/api/expenses/splitwise/people", headers=member)[0] == 403
+    exp_server["service"].splitwise = SW.SplitwiseClient(config_loader=lambda: {})
+    assert req("GET", "/pc/api/expenses/splitwise/people")[1]["code"] == "NEEDS_CONFIG"
+
+
+def test_quick_n_way_split_with_guests_logs_only_my_share(svc):
+    eid = _district(svc, 160000)
+    body = {"category": "Going out", "wallet": "Bank", "members": ["ayush", "guest:1", "guest:2", "guest:3"],
+            "participants": ["ayush", "guest:1", "guest:2", "guest:3"]}
+    assert svc.confirm(eid, {**body, "post_to_splitwise": True})[0] == 400  # guests can't be posted
+    code, res = svc.confirm(eid, body)
+    assert code == 200 and res["ayush_share_paise"] == 40000 and not res["splitwise"]["posted"]
+    assert res["names"]["guest:2"] == "Guest 2" and not _posted(svc)
+    with pytest.raises(ValueError):
+        S.participant_order(["guest:0"])

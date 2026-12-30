@@ -75,9 +75,12 @@ GET  /pc/api/sms                      query synced SMS (?q=&sender=&days=30&incl
 GET  /pc/api/sms/status               total count, latest received_at_ms, active OTP count
 GET  /pc/api/expenses/pending         pending grocery/bank expenses (items + learned splits) + collector health + sync state
 GET  /pc/api/expenses/meta            Cashew categories/subcategories/wallets + Luxtay New Splitwise members
+GET  /pc/api/expenses/splitwise/people  (?refresh=1) Luxtay New + other Splitwise groups + all friends, keyed
+                                      "ayush"/"shivam"/"vansh" or "sw:<user id>" for splits with anyone
 POST /pc/api/expenses/sync            {sources?: [...], browser?: true} start an on-demand collector sync (202)
 POST /pc/api/expenses/<id>/confirm    {items:[{id,members}]|members, category, subcategory, wallet, title?,
-                                      post_to_splitwise}: split, post to Splitwise, learn rules, return Cashew App Links.
+                                      post_to_splitwise, participants?, shares?: {key: paise}, group_id? (0 = friends,
+                                      no group), names?}: split, post to Splitwise, learn rules, return Cashew App Links.
                                       Without a category: merchant memory, else a keyword guess (not learned)
 POST /pc/api/expenses/<id>/ignore     drop a pending expense
 GET  /pc/app.apk                      LEGACY (pre-1.2 builds' updater): serves the last laptop-hosted APK. Releases now
@@ -12922,6 +12925,9 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(200, _expenses_service().pending())
             if path == "/api/expenses/meta":
                 return self.send_json(200, _expenses_service().meta())
+            if path == "/api/expenses/splitwise/people":
+                refresh = (qs.get("refresh") or ["0"])[0] in ("1", "true")
+                return self.send_json(*_expenses_service().splitwise_people(force=refresh))
             if path == "/api/apex/status": return self.send_json(*APEX_SYNC.status())
             if path == "/api/apex/ops":
                 status_filter = (qs.get("status") or ["pending"])[0]

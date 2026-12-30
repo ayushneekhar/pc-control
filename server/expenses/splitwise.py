@@ -21,7 +21,7 @@ from typing import Callable, Optional, Sequence
 
 from .money import fmt_rupees
 from .parsers import AuthExpired, CollectorError, NeedsConfig
-from .split import MEMBERS
+from .split import FRIEND_PREFIX, MEMBERS, SELF, friend_key
 
 API_BASE = "https://secure.splitwise.com/api/v3.0"
 DEFAULT_GROUP_ID = 98264033
@@ -29,6 +29,7 @@ DEFAULT_GROUP_NAME = "Luxtay New"
 DEFAULT_CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".config", "pc-control", "splitwise.json")
 MAX_DETAILS = 2000
 MEMBER_CACHE_TTL = 3600
+PEOPLE_CACHE_TTL = 3600
 
 
 def config_path() -> str:
@@ -83,14 +84,30 @@ def map_members(group_members: Sequence[dict], keys: Sequence[str] = MEMBERS) ->
     return out
 
 
+def user_id_for(key: str, member_ids: dict[str, int]) -> int:
+    """Splitwise user id for a split member key: the flat's names via `member_ids`, friends via "sw:<id>"."""
+    if key in member_ids and member_ids[key]:
+        return int(member_ids[key])
+    if key.startswith(FRIEND_PREFIX) and key[len(FRIEND_PREFIX):].isdigit():
+        return int(key[len(FRIEND_PREFIX):])
+    raise ValueError(f"no Splitwise user id for {key}")  # includes "guest:<n>" (not on Splitwise)
+
+
 def build_expense_payload(group_id: int, description: str, details: str, occurred_at: int, net_paise: int,
-                          shares: dict[str, int], member_ids: dict[str, int], payer: str = "ayush") -> dict:
-    """Flattened create_expense body with exact unequal shares. Raises ValueError if a member id is missing."""
+                          shares: dict[str, int], member_ids: dict[str, int], payer: str = SELF) -> dict:
+    """Flattened create_expense body with exact unequal shares, for any members.
+
+    `group_id` 0 is a non-group expense between friends (standard Splitwise API). The payer comes first, then
+    everyone who owes something, in `shares` order. Raises ValueError if a member id is missing or repeated."""
     if net_paise <= 0:
         raise ValueError("Splitwise expense cost must be positive")
     if sum(shares.values()) != net_paise:
         raise ValueError("shares do not sum to the expense cost")
-    involved = [m for m in MEMBERS if shares.get(m, 0) > 0 or m == payer]
+    if isinstance(group_id, bool) or not isinstance(group_id, int) or group_id < 0:
+        raise ValueError("group_id must be a Splitwise group id, or 0 for friends outside a group")
+    involved = [payer] + [m for m in shares if m != payer and shares.get(m, 0) > 0]
+    if len(involved) < 2:
+        raise ValueError("nobody else owes anything")
     payload: dict = {
         "cost": fmt_rupees(net_paise),
         "description": description[:120],
@@ -99,10 +116,13 @@ def build_expense_payload(group_id: int, description: str, details: str, occurre
         "currency_code": "INR",
         "group_id": int(group_id),
     }
+    seen: set[int] = set()
     for i, m in enumerate(involved):
-        if m not in member_ids:
-            raise ValueError(f"no Splitwise user id for {m}")
-        payload[f"users__{i}__user_id"] = member_ids[m]
+        uid = user_id_for(m, member_ids)
+        if uid in seen:
+            raise ValueError(f"{m} is in the split twice")
+        seen.add(uid)
+        payload[f"users__{i}__user_id"] = uid
         payload[f"users__{i}__paid_share"] = fmt_rupees(net_paise if m == payer else 0)
         payload[f"users__{i}__owed_share"] = fmt_rupees(shares.get(m, 0))
     return payload
@@ -118,6 +138,7 @@ class SplitwiseClient:
         self._timeout = timeout
         self._lock = threading.Lock()
         self._members_cache: tuple[float, dict] | None = None
+        self._people_cache: tuple[float, dict] | None = None
 
     @property
     def config(self) -> dict:
@@ -141,7 +162,7 @@ class SplitwiseClient:
         return int(self.config.get("group_id") or DEFAULT_GROUP_ID)
 
     def _request(self, method: str, path: str, body: dict | None = None) -> dict:
-        if not re.fullmatch(r"(get_current_user|get_group/\d{1,12}|create_expense)", path):
+        if not re.fullmatch(r"(get_current_user|get_group/\d{1,12}|get_groups|get_friends|create_expense)", path):
             raise CollectorError(f"Splitwise path not allowed: {path}")
         key = str(self.config.get("api_key") or "").strip()
         if not key:
@@ -187,6 +208,56 @@ class SplitwiseClient:
         }
         with self._lock:
             self._members_cache = (time.time(), out)
+        return out
+
+    def people(self, force: bool = False) -> dict:
+        """Everyone Ayush can split with. -> {"self", "default_group", "groups", "friends"}; every person is
+        {key, id, first_name, last_name, name} where key is the flat's member name or "sw:<id>"."""
+        with self._lock:
+            if not force and self._people_cache and time.time() - self._people_cache[0] < PEOPLE_CACHE_TTL:
+                return self._people_cache[1]
+        flat = self.group_members(force=force)
+        ids = flat["ids"]
+        by_id = {int(v): k for k, v in ids.items() if v}
+
+        def person(raw: dict) -> Optional[dict]:
+            try:
+                uid = int(raw.get("id") or 0)
+            except (TypeError, ValueError):
+                return None
+            if uid <= 0:
+                return None
+            first = str(raw.get("first_name") or "").strip()[:60]
+            last = str(raw.get("last_name") or "").strip()[:60]
+            return {"key": by_id.get(uid) or friend_key(uid), "id": uid, "first_name": first, "last_name": last,
+                    "name": f"{first} {last}".strip() or f"User {uid}"}
+
+        friends = [p for p in (person(f) for f in self._request("GET", "get_friends").get("friends") or []) if p]
+        friends.sort(key=lambda p: p["name"].lower())
+        default, groups = None, []
+        for g in self._request("GET", "get_groups").get("groups") or []:
+            try:
+                gid = int(g.get("id") or 0)
+            except (TypeError, ValueError):
+                continue
+            if gid <= 0:  # 0 is Splitwise's "Non-group expenses" bucket
+                continue
+            entry = {"id": gid, "name": str(g.get("name") or f"Group {gid}")[:80],
+                     "members": [p for p in (person(m) for m in g.get("members") or []) if p]}
+            if gid == flat["group_id"]:
+                default = entry
+            else:
+                groups.append(entry)
+        if default is None:
+            default = {"id": flat["group_id"], "name": flat["group_name"],
+                       "members": [{"key": m["key"], "id": m["id"], "first_name": m["name"].split(" ")[0],
+                                    "last_name": " ".join(m["name"].split(" ")[1:]), "name": m["name"]}
+                                   for m in flat["members"] if m["id"]]}
+        default["name"] = flat["group_name"]
+        out = {"self": {"key": SELF, "id": ids.get(SELF)}, "default_group": default, "groups": groups,
+               "friends": friends}
+        with self._lock:
+            self._people_cache = (time.time(), out)
         return out
 
     def create_expense(self, payload: dict) -> dict:

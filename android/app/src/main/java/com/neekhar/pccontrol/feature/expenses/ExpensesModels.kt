@@ -112,6 +112,40 @@ data class ExpensesMetaResponse(
     val splitwise: SplitwiseMeta = SplitwiseMeta(),
 )
 
+/** One person from `GET /pc/api/expenses/splitwise/people`. [key] is "ayush"/"shivam"/"vansh" or "sw:<id>". */
+@Serializable
+data class SplitwisePerson(
+    val key: String = "",
+    val id: Long = 0L,
+    @SerialName("first_name") val firstName: String = "",
+    @SerialName("last_name") val lastName: String = "",
+    val name: String = "",
+) {
+    val shortName: String get() = firstName.ifBlank { name.substringBefore(' ') }.ifBlank { key }
+}
+
+@Serializable
+data class SplitwiseGroup(
+    val id: Long = 0L,
+    val name: String = "",
+    val members: List<SplitwisePerson> = emptyList(),
+)
+
+@Serializable
+data class SplitwiseSelf(
+    val key: String = "ayush",
+    val id: Long? = null,
+)
+
+@Serializable
+data class SplitwisePeopleResponse(
+    @SerialName("self") val me: SplitwiseSelf = SplitwiseSelf(),
+    @SerialName("default_group") val defaultGroup: SplitwiseGroup = SplitwiseGroup(),
+    val groups: List<SplitwiseGroup> = emptyList(),
+    val friends: List<SplitwisePerson> = emptyList(),
+    val ts: Long = 0L,
+)
+
 @Serializable
 data class ConfirmItemAssignment(
     val id: Long,
@@ -128,6 +162,14 @@ data class ConfirmExpenseRequest(
     val wallet: String? = null,
     val title: String? = null,
     @SerialName("post_to_splitwise") val postToSplitwise: Boolean = false,
+    /** Everyone in the split, Ayush first; null keeps the server default (the flat). */
+    val participants: List<String>? = null,
+    /** Explicit per-person paise for a custom split; must add up to the net total. */
+    val shares: Map<String, Long>? = null,
+    /** Splitwise group to post into; 0 = friends outside a group; null lets the server pick. */
+    @SerialName("group_id") val groupId: Long? = null,
+    /** Display names for the Splitwise details text ("sw:101" -> "Omkar"). */
+    val names: Map<String, String>? = null,
 )
 
 @Serializable

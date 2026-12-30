@@ -1,6 +1,7 @@
 """ExpenseService: ingest, dedupe/merge, health + notifications, background poller, confirm flow."""
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import json
 import os
@@ -13,8 +14,9 @@ from typing import Callable, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from . import cashew, collectors as C, parsers as P, split as S
-from .categorizer import (GUESS_MEMORY, Guess, categorize, guess_category, item_key, normalize_merchant,
-                          wallet_for_card)
+from .categorizer import (GUESS_MEMORY, Guess, categorize, categorize_items, guess_category, item_key,
+                          is_multi_category_merchant, learns_merchant_category, learns_merchant_title,
+                          normalize_merchant, wallet_for_card)
 from .clients import GmailClient, HeliumClient, WacliClient
 from .db import ExpenseDB
 from .money import fmt_display, fmt_rupees
@@ -421,8 +423,21 @@ class ExpenseService:
             self._wake.clear()
 
     # ------------------------------------------------------------ ingest
+    def _rules(self):
+        """Merchant rules, minus learned memory that must not apply: a learned category for a multi-category
+        merchant (an old "blinkit -> Cat" confirmation) or a per-order title ("Bob's Bar" via District)."""
+        out = []
+        for r in self.db.rules():
+            if r.source == "learned":
+                if not learns_merchant_category(r.pattern):
+                    continue
+                if r.title and not learns_merchant_title(r.pattern):
+                    r = dataclasses.replace(r, title=None)
+            out.append(r)
+        return out
+
     def _categorize(self, texts: list[str], card: str | None, payment_label: str | None):
-        rules = self.db.rules()
+        rules = self._rules()
         wallets = self.db.wallet_names()
         res = categorize(texts, rules, card_last4=card, payment_label=payment_label, wallets=wallets)
         if res.wallet_reason == "default" and res.title:
@@ -585,37 +600,49 @@ class ExpenseService:
         return {"id": cur.lastrowid, "status": "merged" if merged_into else "pending", "created": True,
                 "merged_into": merged_into, "deferred_source": grocery if not merged_into else None}
 
-    def suggest_category(self, row, tree: list[dict] | None = None, item_names: Sequence[str] | None = None
-                         ) -> Optional[Guess]:
-        """Category to prefill / log with: the rule matched at ingest, else a rule learned since, else a guess.
-        Guesses are never written to the row or to merchant memory, so they stay distinguishable."""
+    def suggest_category(self, row, tree: list[dict] | None = None,
+                         items: Sequence[tuple[str, int]] | None = None) -> Optional[Guess]:
+        """Category to prefill / log with: for an itemized order from a multi-category app, the dominant item
+        category by spend (cat food -> Cat); else the rule matched at ingest, a rule learned since, or a guess.
+        Guesses are never written to the row or to merchant memory, so they stay distinguishable.
+        `items` are (name, amount_paise); omitted -> read from the DB."""
         tree = self.db.categories_tree() if tree is None else tree
         subs = {c["name"]: c["subcategories"] for c in tree}
+        merchant = row["merchant_raw"] or row["merchant"]
+        if items is None:
+            items = [(r["name"], r["amount_paise"]) for r in self.db.query(
+                "SELECT name,amount_paise FROM expense_items WHERE expense_id=? ORDER BY position", (row["id"],))]
+        if items and (row["kind"] == "itemized" or is_multi_category_merchant(merchant)):
+            by_items = categorize_items(items, tree)
+            if by_items:
+                return by_items
         remembered = row if row["category"] else None
-        if remembered is None:
-            rule = self.db.learned_rule(row["merchant_raw"] or row["merchant"])
+        if remembered is None and learns_merchant_category(merchant):
+            rule = self.db.learned_rule(merchant)
             remembered = {"category": rule.category, "subcategory": rule.subcategory} if rule else None
         # Skip memory that points at a category since removed from Cashew: logging with it would be rejected.
         if remembered and (not subs or remembered["category"] in subs):
             sub = remembered["subcategory"]
             return Guess(remembered["category"], sub if sub in subs.get(remembered["category"], [sub]) else None,
                          GUESS_MEMORY)
-        if item_names is None:
-            item_names = [r["name"] for r in self.db.query(
-                "SELECT name FROM expense_items WHERE expense_id=? ORDER BY position", (row["id"],))]
         hour = dt.datetime.fromtimestamp(row["occurred_at"], IST).hour if row["occurred_at"] else None
         return guess_category([row["merchant_raw"], row["merchant"], row["title"]],
-                              tree, item_names=item_names, hour=hour)
+                              tree, items=items, hour=hour)
 
     # ------------------------------------------------------------ read models
     def _items(self, eid: int) -> list[dict]:
         out = []
         for r in self.db.query("SELECT * FROM expense_items WHERE expense_id=? ORDER BY position", (eid,)):
-            ms = S.normalize_members(json.loads(r["members_json"] or "[]") or S.MEMBERS)
+            raw = json.loads(r["members_json"] or "[]") or S.MEMBERS
+            try:
+                order = S.participant_order(S.MEMBERS, raw)
+                ms = S.normalize_members(raw, order)
+            except ValueError:
+                order, ms = list(S.MEMBERS), list(S.MEMBERS)
             learned = self.db.item_rule(r["item_key"]) is not None
             out.append({"id": r["id"], "name": r["name"], "quantity": r["quantity"], "unit_label": r["unit_label"],
                         "amount_paise": r["amount_paise"], "mrp_paise": r["mrp_paise"], "members": ms,
-                        "rule": S.rule_for_members(ms), "learned": learned})
+                        "rule": S.rule_for_members(ms, order), "learned": learned})
         return out
 
     def expense_payload(self, row, tree: list[dict] | None = None) -> dict:
@@ -624,11 +651,12 @@ class ExpenseService:
         split_items = [(i["amount_paise"], i["members"]) for i in items] or [(row["total_paise"], [S.SELF])]
         preview = S.split_expense(split_items, row["total_paise"], cashback=row["cashback_paise"],
                                   refund=row["refund_paise"])
-        guess = self.suggest_category(row, tree, [i["name"] for i in items])
+        guess = self.suggest_category(row, tree, [(i["name"], i["amount_paise"]) for i in items])
         return {
             "id": row["id"], "kind": row["kind"], "source": row["source"],
             "source_label": C.LABELS.get(row["source"], row["source"]),
-            "merchant": row["merchant"], "order_ref": row["order_ref"], "title": row["title"],
+            "merchant": row["merchant"], "order_ref": row["order_ref"],
+            "title": _title_for(row, guess.category if guess else None),
             "occurred_at": row["occurred_at"], "total_paise": row["total_paise"],
             "cashback_paise": row["cashback_paise"], "refund_paise": row["refund_paise"],
             "net_paise": preview["net_total"], "items_subtotal_paise": sum(i["amount_paise"] for i in items),
@@ -663,6 +691,20 @@ class ExpenseService:
                            for m in g["members"]]
         return {"categories": self.db.categories_tree(), "wallets": self.db.wallet_names(),
                 "members": members, "self_member": S.SELF, "splitwise": sw}
+
+    def splitwise_people(self, force: bool = False) -> tuple[int, dict]:
+        """GET /pc/api/expenses/splitwise/people: the flat's group, other Splitwise groups and all friends."""
+        if not self.splitwise.configured():
+            return 409, {"error": "Splitwise is not configured", "code": "NEEDS_CONFIG",
+                         "message": health_message("splitwise", "needs_config", None)}
+        try:
+            people = self.splitwise.people(force=force)
+        except P.CollectorError as e:
+            self._set_health("splitwise", e.status, str(e))
+            return 502, {"error": str(e), "code": e.status.upper(), "message": health_message("splitwise", e.status,
+                                                                                            str(e))}
+        self._set_health("splitwise", "ok")
+        return 200, {**people, "self_member": S.SELF, "ts": int(self.now())}
 
     # ------------------------------------------------------------ actions
     def ignore(self, eid: int) -> tuple[int, dict]:
@@ -714,7 +756,7 @@ class ExpenseService:
         guessed = suggested is not None and suggested.source != GUESS_MEMORY and \
             (category, subcategory) == (suggested.category, suggested.subcategory)
         wallet = str(body.get("wallet") or row["wallet"] or "").strip()
-        title = str(body.get("title") or row["title"] or "").strip()[:120] or row["merchant"]
+        title = str(body.get("title") or _title_for(row, category) or "").strip()[:120] or row["merchant"]
         tree = {c["name"]: c["subcategories"] for c in self.db.categories_tree()}
         if not category or category not in tree:
             return 400, {"error": "category must be one of the Cashew categories"}
@@ -723,36 +765,59 @@ class ExpenseService:
         if wallet not in self.db.wallet_names():
             return 400, {"error": "wallet must be one of the Cashew accounts"}
 
-        # --- assignments
+        # --- assignments. Participants default to the flat (Ayush/Shivam/Vansh); any Splitwise friend joins as
+        # "sw:<id>". Simple expenses split equally between `members` (÷N) or by explicit `shares` (paise).
         items = self._items(row["id"]) if row["kind"] == "itemized" else []
         bulk = bool(items) and not body.get("items") and bool(body.get("members"))
+        custom = body.get("shares")
         try:
+            if custom is not None and not isinstance(custom, dict):
+                raise ValueError("shares must be an object of member -> paise")
+            raw_items = body.get("items") or []
+            if not isinstance(raw_items, list) or not all(isinstance(a, dict) for a in raw_items):
+                raise ValueError("items[] entries must be objects")
+            participants = body.get("participants")
+            if participants is not None and not isinstance(participants, list):
+                raise ValueError("participants must be a list of member keys")
+            members_in = body.get("members")
+            if members_in is not None and not isinstance(members_in, list):
+                raise ValueError("members must be a list of member keys")
+            order = S.participant_order(participants if participants else S.MEMBERS, members_in,
+                                        *(a.get("members") or () for a in raw_items), (custom or {}).keys())
             if bulk:  # one assignment for the whole order (the notification's Log button: all self)
-                members = S.normalize_members(body["members"])
+                members = S.normalize_members(members_in, order)
                 for it in items:
                     it["members"] = members
-                split_items = [(it["amount_paise"], it["members"]) for it in items]
             elif items:
-                overrides = {}
-                for a in body.get("items") or []:
-                    if not isinstance(a, dict):
-                        raise ValueError("items[] entries must be objects")
-                    overrides[int(a.get("id"))] = S.normalize_members(a.get("members"))
+                overrides = {int(a.get("id")): S.normalize_members(a.get("members"), order) for a in raw_items}
                 for it in items:
                     if it["id"] in overrides:
                         it["members"] = overrides[it["id"]]
-                split_items = [(it["amount_paise"], it["members"]) for it in items]
+            split_items = [(it["amount_paise"], it["members"]) for it in items] or \
+                [(row["total_paise"], S.normalize_members(members_in or [S.SELF], order))]
+            if custom is not None:
+                res = S.split_custom(custom, row["total_paise"], cashback=row["cashback_paise"],
+                                     refund=row["refund_paise"], order=order, items=split_items)
             else:
-                members = S.normalize_members(body.get("members") or [S.SELF])
-                split_items = [(row["total_paise"], members)]
+                res = S.split_expense(split_items, row["total_paise"], cashback=row["cashback_paise"],
+                                      refund=row["refund_paise"], order=order)
+            group_id = body.get("group_id")
+            if group_id is not None and (isinstance(group_id, bool) or not isinstance(group_id, int)
+                                         or not 0 <= group_id < 10 ** 12):
+                raise ValueError("group_id must be a Splitwise group id, or 0 for friends outside a group")
         except (TypeError, ValueError) as e:
             return 400, {"error": str(e)}
-        res = S.split_expense(split_items, row["total_paise"], cashback=row["cashback_paise"],
-                              refund=row["refund_paise"])
         shares = res["shares"]
+        names = _member_names(body.get("names"), order)
         others_owe = any(v > 0 for k, v in shares.items() if k != S.SELF)
         post = bool(body.get("post_to_splitwise")) and others_owe
-        details = build_details(row, items, res)
+        involved = {k for k, v in shares.items() if v > 0}
+        if post and any(S.is_guest(k) for k in involved):
+            return 400, {"error": "guests are not on Splitwise",
+                         "message": "Pick Splitwise friends for everyone, or turn off Post to Splitwise"}
+        if group_id is None:  # the flat's group when only flatmates owe, otherwise a plain friends expense
+            group_id = self.splitwise.group_id if involved <= set(S.MEMBERS) else 0
+        details = build_details(row, items, res, names, custom=custom is not None)
 
         # --- Splitwise (before marking confirmed, so a failure can be retried)
         sw_id = row["splitwise_expense_id"]
@@ -762,7 +827,7 @@ class ExpenseService:
                              "message": health_message("splitwise", "needs_config", None)}
             try:
                 g = self.splitwise.group_members()
-                payload = build_expense_payload(g["group_id"], f"{row['merchant']} · {title}", details,
+                payload = build_expense_payload(group_id, f"{row['merchant']} · {title}", details,
                                                 row["occurred_at"], res["net_total"], shares, g["ids"])
                 exp = self.splitwise.create_expense(payload)
                 sw_id = str(exp.get("id") or "")
@@ -777,12 +842,19 @@ class ExpenseService:
                           (sw_id, int(self.now()), row["id"]))
 
         # --- learn
-        if not bulk:  # a whole-order assignment says nothing about the individual items
+        # A whole-order assignment or explicit ₹ shares say nothing about the individual items, and a split with
+        # someone outside the flat is a one-off (the next order defaults to the flat again).
+        if not bulk and custom is None:
             for it in items:
-                self.db.learn_item_rule(item_key(it["name"]), it["name"], S.rule_for_members(it["members"]),
-                                        it["members"])
-        if not guessed:
-            self.db.learn_merchant_rule(row["merchant_raw"] or row["merchant"], category, subcategory, wallet, title)
+                if set(it["members"]) <= set(S.MEMBERS):
+                    self.db.learn_item_rule(item_key(it["name"]), it["name"], S.rule_for_members(it["members"]),
+                                            it["members"])
+        merchant_key = row["merchant_raw"] or row["merchant"]
+        # Quick-commerce / marketplace / dining-aggregator merchants never get merchant memory: one cat-food order
+        # must not turn every Blinkit order into Cat, and one District bill must not title the next "Bob's Bar".
+        if not guessed and learns_merchant_category(merchant_key):
+            self.db.learn_merchant_rule(merchant_key, category, subcategory, wallet,
+                                        title if learns_merchant_title(merchant_key) else None)
 
         # --- Cashew App Links (Ayush's net share only)
         mine = shares.get(S.SELF, 0)
@@ -799,9 +871,11 @@ class ExpenseService:
                 "ayush_share_paise=?,confirm_json=?,cashew_url=?,cashew_edit_url=?,confirmed_at=?,updated_at=? "
                 "WHERE id=?",
                 (category, subcategory, wallet, title, mine,
-                 json.dumps({"shares": shares, "post_to_splitwise": post}), links["add"], links["edit"], now, now,
-                 row["id"]))
+                 json.dumps({"shares": shares, "post_to_splitwise": post, "group_id": group_id,
+                             "participants": order, "names": names, "custom_shares": custom is not None}),
+                 links["add"], links["edit"], now, now, row["id"]))
         return 200, {"ok": True, "id": row["id"], "shares": shares, "ayush_share_paise": mine,
+                     "participants": order, "names": names, "group_id": group_id,
                      "net_paise": res["net_total"], "cashew_url": links["add"], "cashew_edit_url": links["edit"],
                      "merchant": row["merchant"], "title": title, "category": category, "subcategory": subcategory,
                      "category_guessed": guessed,
@@ -819,15 +893,53 @@ def _clean_title(raw: str) -> str:
     return s.title()[:80] if s.isupper() or s.islower() else s[:80]
 
 
-def build_details(row, items: list[dict], res: dict) -> str:
+def _member_names(raw, order: Sequence[str]) -> dict[str, str]:
+    """Display names for the details text: client-supplied names (display only), else the flat's names."""
+    names = {m: m.title() for m in S.MEMBERS}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            key = str(k or "").strip().lower()
+            label = re.sub(r"\s+", " ", str(v or "")).strip()[:40]
+            if key in order and label:
+                names[key] = label
+    def fallback(m: str) -> str:
+        if m.startswith(S.FRIEND_PREFIX):
+            return f"Friend {m[len(S.FRIEND_PREFIX):]}"
+        if S.is_guest(m):
+            return f"Guest {m[len(S.GUEST_PREFIX):]}"
+        return m
+
+    return {m: names.get(m) or fallback(m) for m in order}
+
+
+def _title_for(row, category: str | None) -> str:
+    """A grocery app's order titled by the built-in "Groceries" rule takes its real category's name when the
+    items say otherwise (a cat-food run is "Cat", not "Groceries")."""
+    title = row["title"]
+    if row["kind"] == "itemized" and title == "Groceries" and category and category != "Groceries":
+        return category
+    return title
+
+
+def build_details(row, items: list[dict], res: dict, names: dict[str, str] | None = None,
+                  custom: bool = False) -> str:
     """Itemized breakdown shared by the Splitwise `details` and the Cashew `notes`."""
-    tag = {S.RULE_SHARED: "÷3", S.RULE_SELF: "me"}
+    shares = res["shares"]
+    order = list(shares)
+    names = names or _member_names(None, order)
     lines = [f"{row['merchant']}" + (f" · {row['order_ref']}" if row["order_ref"] else "")]
     for it in items:
-        rule = S.rule_for_members(it["members"])
-        who = tag.get(rule) or "+".join(m.title() for m in it["members"])
+        rule = S.rule_for_members(it["members"], order)
+        if custom:
+            who = ""
+        elif rule == S.RULE_SHARED:
+            who = f"÷{len(order)}"
+        elif rule == S.RULE_SELF:
+            who = "me"
+        else:
+            who = "+".join(names.get(m, m) for m in it["members"])
         qty = f" ×{it['quantity']}" if int(it["quantity"] or 1) > 1 else ""
-        lines.append(f"{it['name'][:60]}{qty} {fmt_display(it['amount_paise'])} ({who})")
+        lines.append(f"{it['name'][:60]}{qty} {fmt_display(it['amount_paise'])}" + (f" ({who})" if who else ""))
     for fee in json.loads(row["fees_json"] or "[]"):
         lines.append(f"{fee['label']} {fmt_display(fee['amount_paise'])}")
     if row["cashback_paise"]:
@@ -835,5 +947,5 @@ def build_details(row, items: list[dict], res: dict) -> str:
     if row["refund_paise"]:
         lines.append(f"Refund -{fmt_display(row['refund_paise'])}")
     lines.append(f"Paid {fmt_display(res['paid_total'])} · Net {fmt_display(res['net_total'])}")
-    lines.append(" · ".join(f"{m.title()} {fmt_display(v)}" for m, v in res["shares"].items() if v))
+    lines.append(" · ".join(f"{names.get(m, m)} {fmt_display(v)}" for m, v in shares.items() if v))
     return "\n".join(lines)

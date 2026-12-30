@@ -1,0 +1,28 @@
+.chat-history {
+  max-width: 800px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.chat-history > header { margin-bottom: 12px; }
+.chat-message { padding: 6px 16px 16px; overflow-wrap: anywhere; }
+.chat-message > header { min-height: 44px; gap: 10px; font-weight: 500; }
+.chat-self { color: var(--accent); }
+.chat-message .chat-delete { width: 44px; padding: 0; margin-right: -8px; }
+.chat-message .chat-delete:hover { color: var(--bad); }
+.chat-body { white-space: pre-wrap; font-size: 15px; line-height: 1.55; }
+.chat-message blockquote {
+  margin: 0 0 10px;
+  padding-left: 12px;
+  border-left: 2px solid var(--text-faint);
+  color: var(--text-dim);
+}
+.chat-file, .chat-confirm { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
+.chat-file { color: var(--text-dim); font-size: 13px; }
+.chat-confirm { flex-wrap: wrap; border-top: 1px solid var(--hairline); padding-top: 12px; }
+
+@media (max-width: 480px) {
+  .chat-confirm > span { flex-basis: 100%; }
+}

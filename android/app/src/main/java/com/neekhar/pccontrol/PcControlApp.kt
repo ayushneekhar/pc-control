@@ -152,12 +152,12 @@ class AppContainer(
     )
 
     // Feature repositories
-    val chatRepository: ChatRepository = ChatRepository(apiClient, cache)
+    val chatRepository: ChatRepository = ChatRepository(apiClient, cache, cacheDir = appContext.cacheDir)
     private val memberChatRepositories = ConcurrentHashMap<String, ChatRepository>()
 
     /** A member's own chat. The history cached on this device never mixes with the admin's. */
     fun memberChatRepository(userId: String): ChatRepository =
-        memberChatRepositories.getOrPut(userId) { ChatRepository(apiClient, cache, cacheScope = userId) }
+        memberChatRepositories.getOrPut(userId) { ChatRepository(apiClient, cache, cacheScope = userId, cacheDir = appContext.cacheDir) }
 
     val browserHandoffRepository: BrowserHandoffRepository = BrowserHandoffRepository(apiClient)
     val jobsRepository: JobsRepository = JobsRepository(apiClient, appContext.cacheDir)

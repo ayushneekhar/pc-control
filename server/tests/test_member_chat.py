@@ -424,6 +424,15 @@ class HttpTests(MemberChatBase):
         self.assertEqual(self.req("POST", "/api/chat/new", {}, self.amrita)[0], 200)
         self.assertEqual(len(self.admin.store.get_messages(limit=50)[0]), before)
 
+    def test_delete_only_affects_own_history(self):
+        self.admin.store.append({"id": "mine", "role": "user"})
+        self.member.store.append({"id": "hers", "role": "assistant"})
+        self.assertEqual(self.req("DELETE", "/api/chat/messages/mine", headers=self.amrita)[0], 404)
+        self.assertEqual(self.req("DELETE", "/api/chat/messages/hers", headers=self.amrita)[0], 200)
+        self.assertIsNotNone(self.admin.store.get_by_id("mine"))
+        self.assertIsNone(self.member.store.get_by_id("hers"))
+        self.assertEqual(self.admin.store.deletion_sync()["deleted_ids"], [])
+
     def test_sse_streams_are_isolated(self):
         def both():
             self.admin._emit("message", {"message": {"text": "ayush-live"}})

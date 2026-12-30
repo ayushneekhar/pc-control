@@ -984,8 +984,7 @@ class ChatInteractiveMixin:
                     matched_active_job["stopped"] = True
                     matched_active_job["t3_queued_run_id"] = None
                 if matched_user_id:
-                    self.store.delete_message(matched_user_id)
-                    self.store.remove_pending_assistant_for(matched_user_id)
+                    self.store.delete_message(matched_user_id, include_pending=True, remove_uploads=self._remove_uploads)
                 self.run_coordinator.wake_thread(tid)
                 with self._lock:
                     queued_ids = self._queued_message_ids_locked()
@@ -1004,7 +1003,7 @@ class ChatInteractiveMixin:
             del_uid, queued_ids, sr_val = emit_cancel_state
             now_ts = int(self.clock())
             if del_uid:
-                self._emit("message_deleted", {"id": del_uid, "ts": now_ts})
+                self._emit_deletion(del_uid)
             self._emit(
                 "state",
                 {

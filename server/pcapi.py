@@ -13435,6 +13435,9 @@ class H(BaseHTTPRequestHandler):
                     except scheduler_mod.ScheduleError as e:
                         return self.send_json(e.status, {"error": e.message})
         if method == "DELETE":
+            chat_message = re.fullmatch(r"/api/chat/messages/([A-Za-z0-9_-]+)", path)
+            if chat_message:
+                return self.send_json(*_request_chat_manager().handle_delete_message(chat_message.group(1)))
             places_res = _places_service().route("DELETE", path, None, qs)
             if places_res is not None:
                 return self.send_json(*places_res)

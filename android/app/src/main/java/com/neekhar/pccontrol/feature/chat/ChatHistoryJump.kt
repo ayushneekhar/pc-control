@@ -19,8 +19,8 @@ internal suspend fun loadHistoryUntilMessage(
         val oldest = state.messages.firstOrNull { !it.optimistic } ?: return false
         val loadedIds = state.messages.mapTo(HashSet(state.messages.size)) { it.id }
         val res = fetch(oldest.id)
-        if (res.messages.none { it.id !in loadedIds }) return false
         onLoaded(res)
+        if (res.messages.none { it.id !in loadedIds && it.id !in current().deletedIds }) return false
         if (!res.hasMore) return current().listItems.any { it.id == targetId }
     }
 }

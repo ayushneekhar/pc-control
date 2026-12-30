@@ -36,6 +36,7 @@ import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
 import java.io.IOException
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
@@ -67,6 +68,7 @@ class ChatRepository(
     private val clockMs: () -> Long = System::currentTimeMillis,
     /** Member id whose chat this is, or empty for the admin chat. Keeps the on-device history apart. */
     cacheScope: String = "",
+    private val cacheDir: File? = null,
 ) {
     private val cacheKeySuffix = if (cacheScope.isEmpty()) "" else ":member:$cacheScope"
     private val chatStateCacheKey = CHAT_STATE_CACHE_KEY + cacheKeySuffix
@@ -144,13 +146,43 @@ class ChatRepository(
         localCache?.get<ChatCacheState>(chatStateCacheKey)
     }
 
+    // Called on IO for HTTP, live events and push hydration. Keep tombstones with the
+    // per-account cache so a delayed write or notification cannot restore a deleted message.
+    private fun applyDeletions(ids: Set<String>, attachmentIds: Set<String>) {
+        if (ids.isEmpty() && attachmentIds.isEmpty()) return
+        synchronized(cacheLock) {
+            val cached = loadCachedChatState() ?: ChatCacheState()
+            if (!cached.deletedIds.containsAll(ids)) {
+                val deleted = cached.deletedIds + ids
+                localCache?.put(chatStateCacheKey, cached.copy(
+                    messages = ChatLogic.withoutDeleted(cached.messages, deleted),
+                    deletedIds = deleted,
+                ))
+            }
+            // The server checks references across all pages, including unloaded messages.
+            cacheDir?.let { root ->
+                for (id in attachmentIds) {
+                    if (!UPLOAD_ID.matches(id) || id in purgedUploads) continue
+                    val folder = File(File(root, ChatFileFormat.CACHE_DIR), id)
+                    if (!folder.exists() || folder.deleteRecursively()) purgedUploads.add(id)
+                }
+            }
+        }
+    }
+
+    private val purgedUploads = mutableSetOf<String>()
+
     fun saveCachedChatState(messages: List<ChatMessage>, engine: String, hasMore: Boolean) {
         val cache = localCache ?: return
         val clean = messages.filterNot { it.optimistic || it.isStreaming }.takeLast(MAX_CACHED_MESSAGES)
         synchronized(cacheLock) {
+            val deleted = loadCachedChatState()?.deletedIds.orEmpty()
             cache.put(
                 chatStateCacheKey,
-                ChatCacheState(messages = clean, engine = engine, hasMore = hasMore),
+                ChatCacheState(
+                    messages = ChatLogic.withoutDeleted(clean, deleted),
+                    engine = engine, hasMore = hasMore, deletedIds = deleted,
+                ),
             )
         }
     }
@@ -215,7 +247,9 @@ class ChatRepository(
             val fallbackTs = maxOf(nowMs / 1000.0, maxExistingTs + 0.001)
             val candidate = payload.toSeedMessage(fallbackCreatedAtSec = fallbackTs) ?: return@synchronized null
 
-            val merged = ChatLogic.upsertPushSeedMessage(existingMessages, candidate)
+            val deleted = cached?.deletedIds.orEmpty()
+            val safeSeed = ChatLogic.withoutDeleted(listOf(candidate), deleted).firstOrNull() ?: return@synchronized null
+            val merged = ChatLogic.upsertPushSeedMessage(existingMessages, safeSeed)
             val nextEngine = if (candidate.isAssistant) {
                 ChatEngines.normalize(candidate.engine)
             } else {
@@ -225,7 +259,7 @@ class ChatRepository(
             val clean = merged.filterNot { it.optimistic || it.isStreaming }.takeLast(MAX_CACHED_MESSAGES)
             localCache?.put(
                 chatStateCacheKey,
-                ChatCacheState(messages = clean, engine = nextEngine, hasMore = nextHasMore),
+                ChatCacheState(messages = clean, engine = nextEngine, hasMore = nextHasMore, deletedIds = deleted),
             )
 
             val prev = latestBackgroundSnapshot
@@ -242,7 +276,7 @@ class ChatRepository(
                 pendingInputs = prev?.pendingInputs,
                 syncedAtMs = nowMs,
             )
-            candidate
+            safeSeed
         } ?: return null
         _backgroundSyncEvents.tryEmit(
             ChatBackgroundSyncEvent.PushSeed(
@@ -349,6 +383,7 @@ class ChatRepository(
     ): ChatBackgroundSyncEvent.AuthoritativeSync {
         val nowMs = clockMs()
         synchronized(cacheLock) {
+            applyDeletions(response.deletedIds, response.deletedAttachmentIds)
             val cached = localCache?.get<ChatCacheState>(chatStateCacheKey)
             val currentMessages = cached?.messages.orEmpty()
             val merged = if (response.delta && response.afterFound == true) {
@@ -366,7 +401,8 @@ class ChatRepository(
             localCache?.put(
                 chatStateCacheKey,
                 ChatCacheState(
-                    messages = cleaned,
+                    messages = ChatLogic.withoutDeleted(cleaned, cached?.deletedIds.orEmpty()),
+                    deletedIds = cached?.deletedIds.orEmpty(),
                     engine = nextEngine,
                     hasMore = nextHasMore,
                 ),
@@ -527,7 +563,11 @@ class ChatRepository(
             timeoutMs = timeoutMs,
             firstTailscaleTimeoutMs = firstTailscaleTimeoutMs,
         )
-        return json.decodeFromString(text)
+        val response = json.decodeFromString<ChatMessagesResponse>(text)
+        if (response.deletedIds.isNotEmpty() || response.deletedAttachmentIds.isNotEmpty()) {
+            withContext(Dispatchers.IO) { applyDeletions(response.deletedIds, response.deletedAttachmentIds) }
+        }
+        return response
     }
 
     suspend fun searchMessages(query: String, limit: Int = 100): ChatSearchResponse {
@@ -564,10 +604,23 @@ class ChatRepository(
         return json.decodeFromString(raw)
     }
 
-    suspend fun deleteQueuedMessage(messageId: String): ChatDeleteQueuedResponse {
-        val req = ChatDeleteQueuedRequest(id = messageId)
+    suspend fun deleteMessage(messageId: String) {
+        val encoded = URLEncoder.encode(messageId, StandardCharsets.UTF_8.name())
+        val raw = executeRequest("DELETE", "/pc/api/chat/messages/$encoded")
+        recordDeletion(messageId, raw)
+    }
+
+    suspend fun deleteQueuedMessage(messageId: String, keepAttachments: Boolean = false): ChatDeleteResponse {
+        val req = ChatDeleteQueuedRequest(id = messageId, keepAttachments = keepAttachments)
         val raw = executeRequest("POST", "/pc/api/chat/queued/delete", json.encodeToString(req))
-        return json.decodeFromString(raw)
+        return recordDeletion(messageId, raw)
+    }
+
+    private suspend fun recordDeletion(messageId: String, raw: String): ChatDeleteResponse {
+        val result = json.decodeFromString<ChatDeleteResponse>(raw)
+        if (!result.deleted || result.id != messageId) throw IOException("Message was not deleted")
+        withContext(Dispatchers.IO) { applyDeletions(setOf(messageId), result.deletedAttachmentIds) }
+        return result
     }
 
     fun parseSteerErrorBody(rawBody: String?): ChatSteerErrorBody? {
@@ -1058,6 +1111,7 @@ class ChatRepository(
                                 parsed.lastEventId?.let { lastEventIdRef.set(it) }
                                 for (ev in parsed.events) {
                                     if (ev is ChatSseEvent.Snapshot) {
+                                        applyDeletions(ev.deletedIds, ev.deletedAttachmentIds)
                                         if (ev.lastEventId != null) {
                                             lastEventIdRef.set(ev.lastEventId.toString())
                                         }
@@ -1067,6 +1121,9 @@ class ChatRepository(
                                     if (!connectedEmitted) {
                                         connectedEmitted = true
                                         send(ChatEventStreamItem.ConnectionChanged(true))
+                                    }
+                                    if (ev is ChatSseEvent.MessageDeleted) {
+                                        applyDeletions(setOf(ev.id), ev.deletedAttachmentIds)
                                     }
                                     send(ChatEventStreamItem.Event(ev))
                                 }
@@ -1109,6 +1166,7 @@ class ChatRepository(
     }.flowOn(Dispatchers.IO)
 
     companion object {
+        private val UPLOAD_ID = Regex("[0-9a-f]{16}")
         private const val CHAT_STATE_CACHE_KEY = "chat:state"
         private const val PENDING_INPUTS_CACHE_KEY = "chat:pending_inputs"
         private const val AGENT_SETTINGS_CACHE_KEY = "agent:settings"

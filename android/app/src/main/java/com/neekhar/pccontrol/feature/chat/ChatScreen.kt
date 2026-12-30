@@ -131,6 +131,7 @@ import com.neekhar.pccontrol.core.ui.LocalPcWindowInfo
 import com.neekhar.pccontrol.core.ui.PcAnimatedVisibility
 import com.neekhar.pccontrol.core.ui.PcBannerVisibility
 import com.neekhar.pccontrol.core.ui.PcBottomSheet
+import com.neekhar.pccontrol.core.ui.PcButtonVariant
 import com.neekhar.pccontrol.core.ui.PcConfirmDialog
 import com.neekhar.pccontrol.core.ui.PcContextDropdownMenu
 import com.neekhar.pccontrol.core.ui.PcContextMenuItem
@@ -247,6 +248,7 @@ fun ChatScreen(
     var showNewChatDialog by remember { mutableStateOf(false) }
     var showMinimap by remember { mutableStateOf(false) }
     var peekTarget by remember { mutableStateOf<T3ThreadPeekTarget?>(null) }
+    var deleteTargetId by remember { mutableStateOf<String?>(null) }
     var actionSheetMsg by remember { mutableStateOf<ChatMessage?>(null) }
     var selectTextMsg by remember { mutableStateOf<ChatMessage?>(null) }
     var contextMenuMsgId by remember { mutableStateOf<String?>(null) }
@@ -949,8 +951,7 @@ fun ChatScreen(
                                 if (isQueued && !item.queued) item.copy(queued = true) else item,
                                 state.running,
                             )
-                            val canOpenActions = !item.isSystem && !item.isPending && !item.isStreaming &&
-                                (item.isUser || item.isError || item.text.isNotBlank() || !item.attachments.isNullOrEmpty() || !item.jobAttachments.isNullOrEmpty())
+                            val canOpenActions = item.canOpenActions
                             val itemPreviewUrl = remember(item.role, item.status, item.text) {
                                 if (!item.isSystem && !item.isPending && !item.isStreaming && !item.isError) {
                                     ChatMarkdownCache.previewUrl(item.text)
@@ -1061,7 +1062,6 @@ fun ChatScreen(
 
                                 if (contextMenuMsgId == item.id) {
                                     val copyText = remember(item) { (item.text.ifBlank { item.error.orEmpty() }).trim() }
-                                    val isTargetQueued = !item.optimistic && (item.queued || item.id in state.queuedIds)
                                     val metaLabel = remember(item) {
                                         when {
                                             item.isUser -> "You"
@@ -1096,17 +1096,6 @@ fun ChatScreen(
                                                     viewModel.startEditMessage(item)
                                                 },
                                             )
-                                            if (isTargetQueued) {
-                                                PcContextMenuItem(
-                                                    label = "Delete queued",
-                                                    icon = Icons.Rounded.DeleteOutline,
-                                                    danger = true,
-                                                    onClick = {
-                                                        contextMenuMsgId = null
-                                                        viewModel.deleteQueuedMessage(item)
-                                                    },
-                                                )
-                                            }
                                             PcContextMenuItem(
                                                 label = "Resend",
                                                 icon = Icons.Rounded.Refresh,
@@ -1145,6 +1134,17 @@ fun ChatScreen(
                                                 onClick = {
                                                     contextMenuMsgId = null
                                                     copyToClipboard(copyText)
+                                                },
+                                            )
+                                        }
+                                        if (item.canDelete) {
+                                            PcContextMenuItem(
+                                                label = "Delete",
+                                                icon = Icons.Rounded.DeleteOutline,
+                                                danger = true,
+                                                onClick = {
+                                                    contextMenuMsgId = null
+                                                    deleteTargetId = item.id
                                                 },
                                             )
                                         }
@@ -1712,8 +1712,24 @@ fun ChatScreen(
         )
     }
 
+    deleteTargetId?.let { id ->
+        state.messages.firstOrNull { it.id == id && it.canDelete }?.let { target ->
+            PcConfirmDialog(
+                title = "Delete message?",
+                message = "This removes the message from chat history and deletes files used only here.",
+                confirmLabel = "Delete",
+                confirmVariant = PcButtonVariant.Danger,
+                onConfirm = {
+                    deleteTargetId = null
+                    viewModel.deleteMessage(target)
+                },
+                onDismiss = { deleteTargetId = null },
+            )
+        }
+    }
+
     // Message Long-Press Actions Sheet
-    actionSheetMsg?.let { target ->
+    actionSheetMsg?.takeUnless { it.id in state.deletedIds }?.let { target ->
         val preview = remember(target) { ChatLogic.formatMessagePreview(target) }
         val timeStr = remember(target.createdAt) { ChatLogic.formatChatTime(target.createdAt) }
         val metaLabel = remember(target) {
@@ -1795,18 +1811,6 @@ fun ChatScreen(
                             viewModel.startEditMessage(target)
                         },
                     )
-                    if (isTargetQueued) {
-                        MessageActionRow(
-                            icon = Icons.Rounded.DeleteOutline,
-                            iconTint = colors.bad,
-                            title = "Delete",
-                            subtitle = "Remove this queued message",
-                            onClick = {
-                                actionSheetMsg = null
-                                viewModel.deleteQueuedMessage(target)
-                            },
-                        )
-                    }
                     MessageActionRow(
                         icon = Icons.Rounded.Refresh,
                         iconTint = colors.textDim,
@@ -1856,12 +1860,24 @@ fun ChatScreen(
                         },
                     )
                 }
+                if (target.canDelete) {
+                    MessageActionRow(
+                        icon = Icons.Rounded.DeleteOutline,
+                        iconTint = colors.bad,
+                        title = "Delete",
+                        subtitle = "Remove from chat history",
+                        onClick = {
+                            actionSheetMsg = null
+                            deleteTargetId = target.id
+                        },
+                    )
+                }
             }
         }
     }
 
     // Partial text selection dialog (with Select-to-Quote citation chips)
-    selectTextMsg?.let { target ->
+    selectTextMsg?.takeUnless { it.id in state.deletedIds }?.let { target ->
         MessageSelectTextDialog(
             msg = target,
             onCopyAll = { txt -> copyToClipboard(txt) },

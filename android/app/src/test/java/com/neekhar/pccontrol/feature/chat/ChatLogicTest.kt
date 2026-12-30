@@ -701,10 +701,44 @@ class ChatLogicTest {
     }
 
     @Test
+    fun deletionClearsRepliesAndSearchAndSurvivesStaleHistory() {
+        val user = ChatMessage(id = "u", role = ChatRoles.USER, text = "quoted")
+        val assistant = ChatMessage(id = "a", role = ChatRoles.ASSISTANT, replyTo = JsonPrimitive("u"))
+        val ref = ChatReplyRef(id = "u", role = ChatRoles.USER, text = "quoted")
+        val quote = user.copy(id = "q", text = "reply", replyTo = ref.toJsonObject())
+        assertTrue(user.canDelete && assistant.canDelete)
+        assertFalse(user.copy(optimistic = true).canDelete)
+        assertFalse(assistant.copy(status = ChatStatuses.STREAMING).canDelete)
+        val initial = ChatUiState(
+            messages = listOf(user, assistant, quote),
+            replyTo = ref,
+            searchHits = listOf(ChatSearchHit("u", 0.0)),
+            activeSearchHitIndex = 0,
+        )
+        val live = ChatReducer.onSseEvent(initial, ChatSseEvent.MessageDeleted("u", 10L, eventId = 5L))
+        val snapshot = ChatLogic.parseChatSseBlocks(
+            "event: snapshot\ndata: {\"deleted_ids\":[\"u\"]}\n\n",
+        ).events.single()
+        assertEquals(live.messages, ChatReducer.onSseEvent(initial, snapshot).messages)
+        assertNull(live.replyTo)
+        assertTrue(live.searchHits.isEmpty())
+        assertEquals(-1, live.activeSearchHitIndex)
+        assertTrue(live.messages.all { it.replyTo == null && it.replyDeleted })
+        val stale = ChatReducer.onMessagesLoaded(live, ChatMessagesResponse(messages = listOf(user), lastEventId = 4L))
+        assertEquals(listOf("a", "q"), stale.messages.map { it.id })
+        val delta = ChatMessagesResponse(delta = true, afterFound = true, deletedIds = setOf("a"))
+        val synced = ChatReducer.onMessagesLoaded(stale, delta)
+        assertEquals(listOf("q"), synced.messages.map { it.id })
+        assertEquals(synced.messages, ChatReducer.onOlderMessagesLoaded(synced, initial.messages, false).messages)
+        assertEquals(synced, ChatReducer.onPushSeed(synced, assistant, false))
+        assertNull(ChatLogic.findPrecedingUserMessage(listOf(quote, live.messages.first()), 1))
+    }
+
+    @Test
     fun parseChatSseBlocks_handlesMessageDeletedAndStateEvents() {
         val raw = listOf(
             "event: message_deleted",
-            """data: {"id":"u2","ts":123}""",
+            """data: {"id":"u2","ts":123,"deleted_attachment_ids":["0123456789abcdef"]}""",
             "",
             "event: state",
             """data: {"running":true,"engine":"claude","queued_ids":[],"ts":124}""",
@@ -715,6 +749,7 @@ class ChatLogicTest {
         assertEquals(2, parsed.events.size)
         val del = parsed.events[0] as ChatSseEvent.MessageDeleted
         assertEquals("u2", del.id)
+        assertEquals(setOf("0123456789abcdef"), del.deletedAttachmentIds)
         val st = parsed.events[1] as ChatSseEvent.State
         assertTrue(st.running)
         assertEquals(emptyList<String>(), st.queuedIds)

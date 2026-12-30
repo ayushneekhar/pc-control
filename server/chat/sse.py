@@ -107,6 +107,12 @@ class ChatSseMixin:
         with self._lock:
             self._event_seq += 1
             seq = self._event_seq
+            if event == "message_deleted":
+                # Earlier events may contain the message or a quoted copy. Force clients
+                # behind this boundary to recover from history instead of replaying it.
+                self._event_ring.clear()
+                self._frame_cache.clear()
+                self._delta_frame_cache.clear()
             if not is_delta:
                 self._event_ring.append((seq, event, payload))
             subs = list(self._subscribers)
@@ -687,6 +693,7 @@ class ChatSseMixin:
     def snapshot_state(self) -> dict[str, Any]:
         cur_engine = self._current_engine()
         state = self._compute_live_busy_state(cur_engine, emit_on_change=False)
+        state.update(self.store.deletion_sync())
         state["server_id"] = self._boot_id
         state["ts"] = int(self.clock())
         return state

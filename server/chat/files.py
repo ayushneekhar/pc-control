@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import mimetypes
 import os
 import stat
@@ -72,6 +73,32 @@ class ChatFilesMixin:
         except OSError:
             return None
         return None
+
+    def _remove_uploads(self, ids: set[str]) -> None:
+        # Only unlink entries under our own upload root, never a path supplied by a message.
+        with self._upload_index_lock:
+            for aid in ids:
+                self._upload_index.pop(aid, None)
+        with self._video_meta_lock:
+            for aid in ids:
+                self._video_meta_cache.pop(aid, None)
+        try:
+            paths = [entry.path for entry in os.scandir(self.uploads_dir)
+                     if entry.name.partition("_")[0] in ids and "_" in entry.name]
+        except FileNotFoundError:
+            return
+        except OSError:
+            logging.exception("Cannot enumerate chat uploads for deletion")
+            return
+        if not os.path.islink(self._video_meta_dir):
+            paths.extend(path for aid in ids for path in self._video_meta_paths(aid))
+        for path in paths:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                logging.exception("Cannot remove chat upload %s", path)
 
     def _save_uploaded_bytes(
         self,

@@ -123,6 +123,29 @@ class ChatHistoryStoreTests(unittest.TestCase):
         self.assertIsNotNone(found)
         self.assertEqual(found[0]["id"], "u1")
 
+    def test_atomic_delete_failure_preserves_disk_memory_and_uploads(self):
+        store = chat_mod.ChatHistoryStore(self.path)
+        msg = store.append({"id": "u", "role": "user", "attachments": [{"id": "0123456789abcdef"}]})
+        store.append({"id": "a", "role": "assistant", "reply_to": "u"})
+        remove = mock.Mock()
+        with mock.patch("os.replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            store.delete_message("u", remove_uploads=remove)
+        remove.assert_not_called()
+        self.assertEqual(store.get_by_id("u"), msg)
+        self.assertEqual(store.get_by_id("a")["reply_to"], "u")
+        self.assertEqual(chat_mod.ChatHistoryStore(self.path).get_by_id("u"), msg)
+        self.assertEqual(store.deletion_sync()["deleted_ids"], [])
+
+    def test_deletions_survive_compaction_and_late_reply(self):
+        store = chat_mod.ChatHistoryStore(self.path, max_lines=12, keep_messages=10)
+        store.append_memory({"id": "u", "role": "user"})
+        store.delete_message("u")
+        for i in range(20):
+            store.append({"id": str(i), "role": "assistant", "reply_to": "u"})
+        reloaded = chat_mod.ChatHistoryStore(self.path)
+        self.assertEqual(reloaded.deletion_sync()["deleted_ids"], ["u"])
+        self.assertNotIn("reply_to", reloaded.get_by_id("19"))
+
     def test_pagination_and_compaction(self):
         store = chat_mod.ChatHistoryStore(self.path, max_lines=20, keep_messages=12)
         for i in range(25):
@@ -801,6 +824,75 @@ class ChatHttpAndScopeIsolationTests(unittest.TestCase):
                 return e.code, json.loads(raw)
             except ValueError:
                 return e.code, {"raw": raw}
+
+    def test_delete_message_auth_roles_replies_indexes_reload_and_delta(self):
+        store = self.chat_mgr.store
+        store.append({"id": "u", "role": "user", "client_id": "c", "text": "original secret"})
+        store.update("u", text="edited secret")
+        store.append({"id": "a", "role": "assistant", "reply_to": "u", "text": "answer"})
+        store.append({"id": "later", "role": "user", "reply_to": {"id": "u", "text": "edited secret"}})
+        self.assertEqual(store.search("secret")[1], 1)
+        headers = {"X-Forwarded-For": "203.0.113.10"}
+        base = "/pc/api/chat/messages"
+        self.assertEqual(self._req("DELETE", base + "/u", headers=headers)[0], 403)
+        self.assertIsNotNone(store.get_by_id("u"))
+        headers["Authorization"] = f"Bearer {self.secret}"
+        self.assertEqual(self._req("DELETE", base + "/unknown", headers=headers)[0], 404)
+        self.chat_mgr._emit("message", {"message": store.get_by_id("u")})
+        events = self.chat_mgr.subscribe()
+        code, payload = self._req("DELETE", base + "/u", headers=headers)
+        self.assertEqual(code, 200)
+        self.assertTrue(payload["deleted"])
+        event, data = events.get(timeout=1)
+        self.assertEqual((event, data["id"]), ("message_deleted", "u"))
+        self.assertEqual(self.chat_mgr.snapshot_state()["deleted_ids"], ["u"])
+        replay_queue, replay, gap, _ = self.chat_mgr.subscribe_with_replay(0)
+        self.chat_mgr.unsubscribe(replay_queue)
+        self.assertTrue(gap)
+        self.assertEqual(replay, [])
+        self.assertIsNone(store.find_by_client_id("c"))
+        self.assertEqual(store.search("secret")[1], 0)
+        self.assertNotIn("secret", Path(self.hist_file).read_text())
+        for mid in ("later", "a"):
+            self.assertNotIn("reply_to", store.get_by_id(mid))
+        code, delta = self._req("GET", base + "?after=later", headers=headers)
+        self.assertEqual((code, delta["messages"], delta["deleted_ids"]), (200, [], ["u"]))
+        self.assertEqual(self._req("DELETE", base + "/a", headers=headers)[0], 200)
+        self.assertEqual(self._req("DELETE", base + "/a", headers=headers)[0], 404)
+        self.chat_mgr.store = chat_mod.ChatHistoryStore(self.hist_file)
+        code, page = self._req("GET", base + "?after=a", headers=headers)
+        self.assertEqual([m["id"] for m in page["messages"]], ["later"])
+        self.assertFalse(page["after_found"])
+        self.assertCountEqual(page["deleted_ids"], ["u", "a"])
+
+    def test_delete_removes_only_exclusive_uploads_and_video_sidecars(self):
+        mgr = self.chat_mgr
+        headers = {"Tailscale-User-Login": "ayush@example.com"}
+        base = "/pc/api/chat/messages"
+        def upload(name):
+            return mgr.handle_upload_binary(b"contents", name=name, mime_type="text/plain")[1]
+        shared, private = upload("shared.txt"), upload("private.txt")
+        outside = Path(self.tmp.name, "keep.txt")
+        outside.write_text("keep")
+        private["path"] = str(outside)
+        sidecars = [Path(path) for path in mgr._video_meta_paths(private["id"])]
+        sidecars[0].parent.mkdir()
+        for path in sidecars:
+            path.write_text("data")
+        mgr.store.append({"id": "u", "role": "user", "attachments": [shared, private]})
+        mgr.store.append({"id": "a", "role": "assistant", "attachments": [shared]})
+        code, data = self._req("DELETE", base + "/u", headers=headers)
+        self.assertEqual((code, data["deleted_attachment_ids"]), (200, [private["id"]]))
+        self.assertIsNone(mgr.resolve_file_for_serving(private["id"]))
+        self.assertTrue(outside.exists())
+        self.assertFalse(any(path.exists() for path in sidecars))
+        self.assertIsNotNone(mgr.resolve_file_for_serving(shared["id"]))
+        self.assertEqual(self._req("DELETE", base + "/a", headers=headers)[0], 200)
+        self.assertIsNone(mgr.resolve_file_for_serving(shared["id"]))
+        mgr.store = chat_mod.ChatHistoryStore(self.hist_file)
+        _, page = self._req("GET", base, headers=headers)
+        self.assertEqual(page["messages"], [])
+        self.assertCountEqual(page["deleted_attachment_ids"], [private["id"], shared["id"]])
 
     def test_chat_token_allows_only_chat_endpoints(self):
         # Simulate Cloudflare Tunnel traffic: X-Forwarded-For present, NO Tailscale-User-Login.
@@ -2679,13 +2771,18 @@ class QueuedMessageDeleteTests(unittest.TestCase):
         self.assertEqual(c1, 202)
         self.assertTrue(first_started.wait(timeout=3.0))
 
-        c2, r2 = mgr.handle_send({"text": "queued-second"})
+        _, upload = mgr.handle_upload_binary(b"keep", name="keep.txt", mime_type="text/plain")
+        _, edit = mgr.handle_send({"text": "replace", "attachments": [upload]})
+        edit_id = edit["user_message"]["id"]
+        self.assertEqual(mgr.handle_delete_queued({"id": edit_id, "keep_attachments": True})[0], 200)
+        c2, r2 = mgr.handle_send({"text": "queued-second", "attachments": [upload]})
         self.assertEqual(c2, 202)
         queued_id = r2["user_message"]["id"]
         self.assertTrue(r2["user_message"].get("queued"))
 
         # Delete the locally queued message before the first turn finishes
-        cd, rd = mgr.handle_delete_queued({"id": queued_id})
+        cd, rd = mgr.handle_delete_message(queued_id)
+        self.assertIsNone(mgr.resolve_file_for_serving(upload["id"]))
         self.assertEqual(cd, 200, rd)
         self.assertTrue(rd["ok"])
         self.assertTrue(rd["deleted"])

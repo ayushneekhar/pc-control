@@ -1,13 +1,15 @@
-"""Persistent append-only JSONL chat history store with in-memory indexes and search cache."""
+"""Persistent JSONL chat history store with in-memory indexes and search cache."""
 
 from __future__ import annotations
 
 import json
 import os
 import threading
+from collections.abc import Callable
 from typing import Any
 
 from .constants import (
+    _ATT_ID_RE,
     CHAT_HISTORY_FILE,
     DEFAULT_KEEP_MESSAGES,
     DEFAULT_LIMIT,
@@ -43,6 +45,7 @@ class ChatHistoryStore:
         self._pending_ids: set[str] = set()
         self._max_ts: float = 0.0
         self._search_cache: dict[str, tuple[tuple[str, str], ...]] = {}
+        self._deletions: dict[str, list[str]] = {}
         self._rev = 0
         self._line_count = 0
         self._file_size = 0
@@ -111,11 +114,18 @@ class ChatHistoryStore:
                         continue
                     if not isinstance(rec, dict):
                         continue
+                    if isinstance(rec.get("_deletions"), dict):
+                        self._deletions = {
+                            key: [a for a in ids if isinstance(a, str) and _ATT_ID_RE.fullmatch(a)]
+                            for key, ids in rec["_deletions"].items() if isinstance(ids, list)
+                        }
+                        continue
                     mid = rec.get("id")
                     if not isinstance(mid, str) or not mid:
                         continue
                     if rec.get("_deleted"):
                         by_id.pop(mid, None)
+                        self._deletions[mid] = []
                         continue
                     repositioned = bool(rec.pop("_repositioned", False))
                     if mid not in by_id:
@@ -129,7 +139,7 @@ class ChatHistoryStore:
         except OSError:
             return
 
-        self._messages = list(by_id.values())
+        self._messages = [self._without_deleted_reply(m, self._deletions) for m in by_id.values()]
         self._line_count = line_count
         try:
             self._file_size = os.path.getsize(self.path)
@@ -185,12 +195,22 @@ class ChatHistoryStore:
         self._file_size = size
         if self._line_count <= self.max_lines and size <= self.max_bytes:
             return
-        kept = self._messages[-self.keep_messages :]
+        self._rewrite_locked(self._messages[-self.keep_messages :], self._deletions)
+
+    def _rewrite_locked(self, kept: list[dict[str, Any]], deletions: dict[str, list[str]]) -> None:
+        # The ID-only sync record and messages commit together, even when deleting the last row.
+        if not self._parent_ensured:
+            os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+            self._parent_ensured = True
         tmp = f"{self.path}.{os.getpid()}.{threading.get_ident()}.tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         written_bytes = 0
         try:
             with os.fdopen(fd, "wb") as f:
+                if deletions:
+                    raw = (json.dumps({"_deletions": deletions}, separators=(",", ":")) + "\n").encode()
+                    f.write(raw)
+                    written_bytes += len(raw)
                 for m in kept:
                     raw = (json.dumps(m, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8", errors="replace")
                     f.write(raw)
@@ -205,9 +225,19 @@ class ChatHistoryStore:
                 pass
             raise
         self._messages = kept
+        self._deletions = deletions
         self._rebuild_indexes_locked()
-        self._line_count = len(kept)
+        self._line_count = len(kept) + bool(deletions)
         self._file_size = written_bytes
+
+    @staticmethod
+    def _without_deleted_reply(rec: dict[str, Any], deleted: dict[str, list[str]]) -> dict[str, Any]:
+        ref = rec.get("reply_to")
+        target = ref.get("id") if isinstance(ref, dict) else ref
+        if isinstance(target, str) and target in deleted:
+            rec = dict(rec, reply_deleted=True)
+            rec.pop("reply_to")
+        return rec
 
     def _append_memory_locked(self, rec: dict[str, Any]) -> None:
         mid = rec["id"]
@@ -233,6 +263,7 @@ class ChatHistoryStore:
         """Append message to in-memory state immediately without blocking on disk I/O."""
         rec = dict(message)
         with self._lock:
+            rec = self._without_deleted_reply(rec, self._deletions)
             self._append_memory_locked(rec)
             return dict(rec)
 
@@ -251,6 +282,7 @@ class ChatHistoryStore:
     def append(self, message: dict[str, Any]) -> dict[str, Any]:
         rec = dict(message)
         with self._lock:
+            rec = self._without_deleted_reply(rec, self._deletions)
             self._append_memory_locked(rec)
             self._append_raw_locked(rec)
             return dict(rec)
@@ -547,31 +579,44 @@ class ChatHistoryStore:
         with self._lock:
             return bool(self._pending_ids)
 
-    def _delete_at_index_locked(self, idx: int) -> dict[str, Any]:
-        removed = self._messages.pop(idx)
-        mid = str(removed["id"])
-        self._by_id.pop(mid, None)
-        self._index_by_id.pop(mid, None)
-        self._pending_ids.discard(mid)
-        self._search_cache.pop(mid, None)
-        for i in range(idx, len(self._messages)):
-            self._index_by_id[self._messages[i]["id"]] = i
-        cid = removed.get("client_id")
-        if isinstance(cid, str) and cid and self._by_client_id.get(cid) == mid:
-            self._by_client_id.pop(cid, None)
-        rt = removed.get("reply_to")
-        if removed.get("role") == "assistant" and isinstance(rt, str) and self._assistant_by_reply_to.get(rt) == mid:
-            self._assistant_by_reply_to.pop(rt, None)
-            for m in reversed(self._messages):
-                if m.get("role") == "assistant" and m.get("reply_to") == rt:
-                    self._assistant_by_reply_to[rt] = str(m["id"])
+    def deleted_attachments(self, msg_id: str) -> list[str]:
+        with self._lock:
+            return list(self._deletions.get(msg_id, []))
+
+    def deletion_sync(self) -> dict[str, list[str]]:
+        with self._lock:
+            return {
+                "deleted_ids": list(self._deletions),
+                "deleted_attachment_ids": [aid for ids in self._deletions.values() for aid in ids],
+            }
+
+    @staticmethod
+    def _attachment_ids(msg: dict[str, Any]) -> set[str]:
+        return {
+            a["id"] for a in msg.get("attachments") or []
+            if isinstance(a, dict) and isinstance(a.get("id"), str) and _ATT_ID_RE.fullmatch(a["id"])
+        }
+
+    def _delete_locked(
+        self, ids: set[str], remove_uploads: Callable[[set[str]], None] | None = None,
+    ) -> None:
+        kept = [m for m in self._messages if m["id"] not in ids]
+        deleted = self._deletions.copy()
+        deleted.update({mid: [] for mid in ids})
+        orphaned: set[str] = set()
+        if remove_uploads:
+            for mid in ids:
+                orphaned.update(self._attachment_ids(self._by_id[mid]))
+            for m in kept:
+                if not orphaned:
                     break
-        raw_ts = removed.get("created_at")
-        if isinstance(raw_ts, (int, float)) and float(raw_ts) >= self._max_ts:
-            self._recompute_max_ts_locked()
-        self._rev += 1
-        self._append_raw_locked({"id": mid, "_deleted": True})
-        return removed
+                orphaned.difference_update(self._attachment_ids(m))
+            for mid in ids:
+                deleted[mid] = sorted(orphaned & self._attachment_ids(self._by_id[mid]))
+        self._rewrite_locked([self._without_deleted_reply(m, deleted) for m in kept], deleted)
+        # Keep writers excluded through unlink. Never remove files if the atomic replace failed.
+        if orphaned and remove_uploads:
+            remove_uploads(orphaned)
 
     def remove_pending_assistant_for(self, user_id: str) -> str | None:
         """Remove a paired pending assistant placeholder for a steered user message, if any."""
@@ -589,19 +634,24 @@ class ChatHistoryStore:
                         target_idx = cand_idx
             if target_idx is None:
                 return None
-            removed = self._delete_at_index_locked(target_idx)
-            return str(removed["id"])
+            mid = self._messages[target_idx]["id"]
+            self._delete_locked({mid})
+            return mid
 
-    def delete_message(self, msg_id: str) -> dict[str, Any] | None:
-        """Delete a message by id from memory and persist a tombstone record."""
-        if not msg_id:
-            return None
+    def delete_message(
+        self, msg_id: str, *, remove_uploads: Callable[[set[str]], None] | None = None,
+        include_pending: bool = False,
+    ) -> dict[str, Any] | None:
+        """Erase all versions of a message, optionally including a cancelled queue placeholder."""
         with self._lock:
-            idx = self._index_by_id.get(msg_id)
-            if idx is None or idx >= len(self._messages) or self._messages[idx].get("id") != msg_id:
-                idx = next((i for i, m in enumerate(self._messages) if m.get("id") == msg_id), None)
-            if idx is None:
+            removed = self._by_id.get(msg_id)
+            if removed is None:
                 return None
-            removed = self._delete_at_index_locked(idx)
+            ids = {msg_id}
+            if include_pending:
+                ids.update(
+                    pid for pid in self._pending_ids
+                    if self._by_id[pid].get("role") == "assistant" and self._by_id[pid].get("reply_to") == msg_id
+                )
+            self._delete_locked(ids, remove_uploads)
             return dict(removed)
-

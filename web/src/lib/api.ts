@@ -1,3 +1,4 @@
+import type { ChatPageData } from './chatHistory';
 import type {
   AuthLoginResponse,
   DriveStatusResponse,
@@ -298,6 +299,16 @@ export function connectSse(
 // ---------------------------------------------------------------- Endpoint Wrappers
 
 export const api = {
+  chatMessages: (cursor: { before?: string; after?: string }, signal?: AbortSignal) => {
+    const query = new URLSearchParams({ limit: '50', compact: '1', ...cursor });
+    return apiFetchJson<ChatPageData>(`/pc/api/chat/messages?${query}`, { signal });
+  },
+
+  deleteChatMessage: (id: string) =>
+    apiFetchJson<{ id: string; deleted: boolean }>(`/pc/api/chat/messages/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
   whoami: (suppressAuthEvent = false, signal?: AbortSignal) =>
     apiFetchJson<WhoAmIResponse>('/pc/api/whoami', {
       suppressAuthEvent,

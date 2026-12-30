@@ -289,6 +289,63 @@ class ChatPushHydrationTest {
     // ---------------------------------------------------------------- End-to-end repository + ViewModel
 
     @Test
+    fun deleteAndRemoteSyncPurgeCacheAndExclusiveFilesAcrossColdStart() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val root = tempFolder.newFolder("delete-cache")
+            val history = root.resolve("history")
+            val privateId = "0123456789abcdef"
+            val sharedId = "fedcba9876543210"
+            val privateFile = root.resolve(ChatFileFormat.cacheRelativePath(privateId, "private.txt"))
+            val sharedFile = root.resolve(ChatFileFormat.cacheRelativePath(sharedId, "shared.txt"))
+            for (file in listOf(privateFile, sharedFile)) {
+                file.parentFile!!.mkdirs()
+                file.writeText("contents")
+            }
+            val prefs = AppPrefs(
+                dataStore = FakePreferencesDataStore(
+                    initial = preferencesOf(stringPreferencesKey("server_url") to "https://host.ts.net"),
+                ),
+                scope = scope,
+            )
+            val http = OkHttpClient.Builder().addInterceptor { chain ->
+                val request = chain.request()
+                when (request.method) {
+                    "DELETE" -> {
+                        assertEquals("/pc/api/chat/messages/u", request.url.encodedPath)
+                        jsonResponse(chain, """{"id":"u","deleted":true,"deleted_attachment_ids":["$privateId"]}""")
+                    }
+                    else -> jsonResponse(chain, """{"delta":true,"after_found":true,"messages":[],
+                        "deleted_ids":["u","a"],"deleted_attachment_ids":["$sharedId","../history"]}""")
+                }
+            }.build()
+            val api = PcApiClient(prefs = prefs, okHttpClient = http, getRetryBackoffMs = 0L)
+            fun repository() = ChatRepository(api, LocalCache(history, api.json), cacheDir = root)
+            val repo = repository()
+            val shared = ChatAttachment(sharedId, "shared.txt")
+            val user = ChatMessage("u", ChatRoles.USER, attachments = listOf(shared, ChatAttachment(privateId, "private.txt")))
+            val assistant = ChatMessage("a", ChatRoles.ASSISTANT, attachments = listOf(shared))
+            val messages = listOf(user, assistant)
+            repo.saveCachedChatState(messages, ChatEngines.CLAUDE, false)
+            repo.deleteMessage("u")
+            assertFalse(privateFile.parentFile!!.exists())
+            assertTrue(sharedFile.exists())
+            // A debounced save that started before the DELETE must not undo it.
+            repo.saveCachedChatState(messages, ChatEngines.CLAUDE, false)
+            assertEquals(listOf(assistant), repository().loadCachedChatState()!!.messages)
+            val delta = repo.fetchMessages(after = "a")
+            assertTrue(repo.loadCachedChatState()!!.messages.isEmpty())
+            assertFalse(sharedFile.parentFile!!.exists())
+            repo.applyAuthoritativeBackgroundSync(delta.copy(messages = messages))
+            val cold = repository().loadCachedChatState()!!
+            assertTrue(cold.messages.isEmpty())
+            assertEquals(setOf("u", "a"), cold.deletedIds)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun fcmSeedAndBackgroundSync_updatesWarmViewModelAndPersistsForColdStart() = runBlocking {
         val prefsScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val cacheDir = tempFolder.newFolder("chat-push-cache")

@@ -324,8 +324,7 @@ fun ChatMessageItem(
     val attachments = msg.attachments.orEmpty()
     val jobAttachments = msg.jobAttachments.orEmpty()
     val hasText = msg.text.isNotBlank()
-    val canOpenActions = !msg.isPending && !msg.isStreaming &&
-        (msg.isUser || msg.isError || hasText || attachments.isNotEmpty() || jobAttachments.isNotEmpty())
+    val canOpenActions = msg.canOpenActions
     val canSwipeReply = remember(msg) { !msg.isStreaming && ChatLogic.isReplyableMessage(msg) }
 
     val triggerLongPress: (() -> Unit)? = remember(canOpenActions, msg, onLongPress) {

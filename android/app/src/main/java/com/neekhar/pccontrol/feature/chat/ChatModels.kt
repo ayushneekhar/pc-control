@@ -232,7 +232,10 @@ data class ChatMessage(
     val queued: Boolean = false,
     val steered: Boolean = false,
     @SerialName("push_seeded") val pushSeeded: Boolean = false,
+    @SerialName("reply_deleted") val replyDeleted: Boolean = false,
 ) {
+    val canOpenActions: Boolean get() = (isUser || isAssistant) && !isStreaming && !isPending
+    val canDelete: Boolean get() = canOpenActions && !optimistic && id.isNotBlank()
     val isUser: Boolean get() = role == ChatRoles.USER
     val isAssistant: Boolean get() = role == ChatRoles.ASSISTANT
     val isSystem: Boolean get() = role == ChatRoles.SYSTEM
@@ -312,6 +315,8 @@ data class ChatMessagesResponse(
     @SerialName("last_event_id") val lastEventId: Long? = null,
     val ts: Long = 0L,
     @SerialName("server_id") val serverId: String? = null,
+    @SerialName("deleted_ids") val deletedIds: Set<String> = emptySet(),
+    @SerialName("deleted_attachment_ids") val deletedAttachmentIds: Set<String> = emptySet(),
 )
 
 @Serializable
@@ -358,13 +363,15 @@ data class ChatSteerErrorBody(
 @Serializable
 data class ChatDeleteQueuedRequest(
     val id: String,
+    @SerialName("keep_attachments") val keepAttachments: Boolean = false,
 )
 
 @Serializable
-data class ChatDeleteQueuedResponse(
+data class ChatDeleteResponse(
     val ok: Boolean = true,
     val id: String = "",
     val deleted: Boolean = false,
+    @SerialName("deleted_attachment_ids") val deletedAttachmentIds: Set<String> = emptySet(),
     @SerialName("queued_ids") val queuedIds: List<String> = emptyList(),
     val running: Boolean = false,
 )
@@ -405,6 +412,8 @@ sealed interface ChatSseEvent {
         /** `null` when the server predates remote browser handoffs (keep current state). */
         val browserHandoffs: List<BrowserHandoffSession>? = null,
         val serverId: String? = null,
+        val deletedIds: Set<String> = emptySet(),
+        val deletedAttachmentIds: Set<String> = emptySet(),
     ) : ChatSseEvent
 
     /** `browser_handoff`: live remote browser handoff created/updated/completed/cancelled/expired. */
@@ -467,6 +476,7 @@ sealed interface ChatSseEvent {
         val id: String,
         val ts: Long,
         val eventId: Long? = null,
+        val deletedAttachmentIds: Set<String> = emptySet(),
     ) : ChatSseEvent
 
     data class State(
@@ -504,6 +514,7 @@ data class ChatCacheState(
     val messages: List<ChatMessage> = emptyList(),
     val engine: String = ChatEngines.CLAUDE,
     @SerialName("has_more") val hasMore: Boolean = false,
+    val deletedIds: Set<String> = emptySet(),
 )
 
 /**

@@ -203,6 +203,7 @@ class ChatViewModel(
         val initialDivider = computeNewDividerAnchor(initialMessages, repository.loadLastSeenMessageId())
         return ChatUiState(
             messages = initialMessages,
+            deletedIds = cached?.deletedIds.orEmpty(),
             queuedIds = if (initialRunning) bgSnap?.queuedIds.orEmpty() else emptySet(),
             engine = initialEngine,
             hasMore = cached?.hasMore ?: false,
@@ -645,15 +646,15 @@ class ChatViewModel(
                 } else {
                     loaded
                 }
+                _uiState.value = next
+                schedulePersistChatState(next.messages, next.engine, next.hasMore)
+                updatePollingLoop()
+                updatePendingQueuePollingLoop()
                 if (dividerAnchor != null) {
                     pendingVisitLastSeenId = null
                 } else {
                     latestSettledMessageId(next.messages)?.let { repository.saveLastSeenMessageIdAsync(it) }
                 }
-                _uiState.value = next
-                schedulePersistChatState(next.messages, next.engine, next.hasMore)
-                updatePollingLoop()
-                updatePendingQueuePollingLoop()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -679,7 +680,7 @@ class ChatViewModel(
             try {
                 val res = repository.fetchMessages(before = oldest.id, limit = 50)
                 _uiState.update { cur ->
-                    ChatReducer.onOlderMessagesLoaded(cur, res.messages, res.hasMore)
+                    ChatReducer.onOlderMessagesLoaded(cur, res.messages, res.hasMore, res.deletedIds)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -946,7 +947,7 @@ class ChatViewModel(
                 try {
                     if (!replaceQueuedMessageId.isNullOrBlank()) {
                         try {
-                            val delRes = repository.deleteQueuedMessage(replaceQueuedMessageId)
+                            val delRes = repository.deleteQueuedMessage(replaceQueuedMessageId, keepAttachments = true)
                             _uiState.update { cur ->
                                 ChatReducer.onMessageDeleted(
                                     state = cur,
@@ -1018,7 +1019,23 @@ class ChatViewModel(
         }
     }
 
-    // ---------------------------------------------------------------- Queued message deletion
+    // ---------------------------------------------------------------- Message deletion
+
+    fun deleteMessage(msg: ChatMessage) {
+        if (!msg.canDelete) return
+        viewModelScope.launch {
+            try {
+                repository.deleteMessage(msg.id)
+                _uiState.update { ChatReducer.onMessageDeleted(it, msg.id) }
+                updatePollingLoop()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _events.tryEmit(ChatUiEvent.ShowToast(e.message ?: "Could not delete message"))
+                refreshMessages(silent = true, preferDelta = true)
+            }
+        }
+    }
 
     fun deleteQueuedMessage(msg: ChatMessage) {
         if (msg.id.isBlank() || msg.optimistic) return
@@ -1244,12 +1261,11 @@ class ChatViewModel(
                     val res = repository.searchMessages(trimmed, limit = 100)
                     if (_uiState.value.searchQuery.trim() != trimmed) return@launch
                     lastServerSearchQuery = trimmed
-                    lastServerSearchMatches = res.matches
-
                     val latestState = _uiState.value
+                    lastServerSearchMatches = res.matches.filterNot { it.id in latestState.deletedIds }
                     val loadedIds = latestState.messages.mapTo(HashSet(latestState.messages.size)) { it.id }
                     val freshLocal = ChatLogic.findLocalSearchHits(latestState.messages, trimmed)
-                    val merged = ChatLogic.mergeSearchHits(freshLocal, res.matches, loadedIds)
+                    val merged = ChatLogic.mergeSearchHits(freshLocal, lastServerSearchMatches, loadedIds)
                     val prevActiveId = latestState.activeSearchMessageId
                     val preservedIdx = if (prevActiveId != null) {
                         merged.indexOfFirst { it.messageId == prevActiveId }
@@ -1334,7 +1350,7 @@ class ChatViewModel(
             repository.fetchMessages(before = beforeId, limit = 200, includeId = targetId)
         },
         onLoaded = { res ->
-            _uiState.update { cur -> ChatReducer.onOlderMessagesLoaded(cur, res.messages, res.hasMore) }
+            _uiState.update { cur -> ChatReducer.onOlderMessagesLoaded(cur, res.messages, res.hasMore, res.deletedIds) }
         },
     )
 

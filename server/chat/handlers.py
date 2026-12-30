@@ -71,6 +71,7 @@ class ChatHandlersMixin:
             pub_messages = [_public_message(m) for m in messages]
         payload: dict[str, Any] = {
             "messages": pub_messages,
+            **self.store.deletion_sync(),
             "engine": cur_engine,
             "running": live["running"],
             "busy_kind": live["busy_kind"],
@@ -522,6 +523,8 @@ class ChatHandlersMixin:
                         "running": self._in_flight > 0 or self.store.has_pending(),
                     }
 
+            if any(not os.path.isfile(a["path"]) for a in resolved_atts):
+                return 400, {"error": "attachment no longer available"}
             engine = self._current_engine()
             now = self._monotonic_now()
             user_id = self._new_id()
@@ -963,7 +966,30 @@ class ChatHandlersMixin:
             "running": still_running,
         }
 
-    def delete_queued(self, msg_id: str) -> tuple[int, dict[str, Any]]:
+    def _emit_deletion(self, msg_id: str) -> list[str]:
+        attachments = self.store.deleted_attachments(msg_id)
+        self._emit("message_deleted", {
+            "id": msg_id, "deleted_attachment_ids": attachments, "ts": int(self.clock()),
+        })
+        return attachments
+
+    def handle_delete_message(self, msg_id: str) -> tuple[int, dict[str, Any]]:
+        denied = self._check_chat_rbac()
+        if denied is not None:
+            return denied
+        msg = self.store.get_by_id(msg_id)
+        if msg is None or msg.get("role") not in ("user", "assistant"):
+            return 404, {"error": "message not found"}
+        with self._lock:
+            queued = msg_id in self._queued_message_ids_locked()
+            if not queued and self.store.delete_message(msg_id, remove_uploads=self._remove_uploads) is None:
+                return 404, {"error": "message not found"}
+        if queued:
+            return self.delete_queued(msg_id)
+        attachments = self._emit_deletion(msg_id)
+        return 200, {"ok": True, "id": msg_id, "deleted": True, "deleted_attachment_ids": attachments}
+
+    def delete_queued(self, msg_id: str, *, keep_attachments: bool = False) -> tuple[int, dict[str, Any]]:
         """Delete a queued user message (either from the local queue or a T3-queued active run)."""
         if not isinstance(msg_id, str) or not msg_id.strip():
             return 400, {"error": "id is required"}
@@ -1009,13 +1035,14 @@ class ChatHandlersMixin:
                 return 409, {"error": "Message is not queued"}
 
         if mode == "local_deleted":
-            self.store.delete_message(msg_id)
-            self.store.remove_pending_assistant_for(msg_id)
+            self.store.delete_message(
+                msg_id, include_pending=True, remove_uploads=None if keep_attachments else self._remove_uploads,
+            )
             with self._lock:
                 queued_ids = self._queued_message_ids_locked()
                 still_running = self._in_flight > 0 or bool(self._queue) or self.store.has_pending()
             now_ts = int(self.clock())
-            self._emit("message_deleted", {"id": msg_id, "ts": now_ts})
+            attachments = self._emit_deletion(msg_id)
             self._emit(
                 "state",
                 {
@@ -1029,6 +1056,7 @@ class ChatHandlersMixin:
                 "ok": True,
                 "id": msg_id,
                 "deleted": True,
+                "deleted_attachment_ids": attachments,
                 "queued_ids": queued_ids,
                 "running": still_running,
             }
@@ -1086,8 +1114,9 @@ class ChatHandlersMixin:
                 active_job["cancelled"] = True
                 active_job["stopped"] = True
                 active_job["t3_queued_run_id"] = None
-            self.store.delete_message(msg_id)
-            self.store.remove_pending_assistant_for(msg_id)
+            self.store.delete_message(
+                msg_id, include_pending=True, remove_uploads=None if keep_attachments else self._remove_uploads,
+            )
             self.run_coordinator.wake_thread(t3_thread_id)
             with self._lock:
                 queued_ids = self._queued_message_ids_locked()
@@ -1099,7 +1128,7 @@ class ChatHandlersMixin:
             cancel_op_ev.set()
 
         now_ts = int(self.clock())
-        self._emit("message_deleted", {"id": msg_id, "ts": now_ts})
+        attachments = self._emit_deletion(msg_id)
         self._emit(
             "state",
             {
@@ -1113,6 +1142,7 @@ class ChatHandlersMixin:
             "ok": True,
             "id": msg_id,
             "deleted": True,
+            "deleted_attachment_ids": attachments,
             "queued_ids": queued_ids,
             "running": still_running,
         }
@@ -1123,7 +1153,7 @@ class ChatHandlersMixin:
             raw_id = body.get("message_id")
         if not isinstance(raw_id, str) or not raw_id.strip():
             return 400, {"error": "id is required"}
-        return self.delete_queued(raw_id.strip())
+        return self.delete_queued(raw_id.strip(), keep_attachments=body.get("keep_attachments") is True)
 
     def handle_push(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         raw_text = body.get("text")

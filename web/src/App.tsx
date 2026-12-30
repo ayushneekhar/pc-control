@@ -6,6 +6,7 @@ import {
   HardDrive,
   KeyRound,
   LogOut,
+  MessageSquare,
   Play,
   Tv,
   X,
@@ -35,6 +36,7 @@ const RemotePage = lazy(() => import('./pages/RemotePage').then((m) => ({ defaul
 const DiscoverPage = lazy(() => import('./pages/DiscoverPage').then((m) => ({ default: m.DiscoverPage })));
 const SpacePage = lazy(() => import('./pages/SpacePage').then((m) => ({ default: m.SpacePage })));
 const ItemDetailModal = lazy(() => import('./components/ItemDetailModal').then((m) => ({ default: m.ItemDetailModal })));
+const ChatPage = lazy(() => import('./pages/ChatPage'));
 const JobsPage = lazy(() => import('./pages/JobsPage'));
 const PlacesPage = lazy(() => import('./pages/PlacesPage'));
 
@@ -65,7 +67,7 @@ class LoadBoundary extends React.Component<React.PropsWithChildren<{ onDismiss?:
   }
 }
 
-type AppTab = 'watch' | 'remote' | 'discover' | 'space' | 'jobs' | 'places';
+type AppTab = 'watch' | 'remote' | 'discover' | 'space' | 'jobs' | 'places' | 'chat';
 
 const BASE_PATH = '/pc/watch';
 
@@ -89,6 +91,7 @@ function tabFromPath(pathname: string): AppTab {
   // /places, /pc/places, /pc/watch/places, plus /places/{id} detail deep links.
   if (isPlacesPath(pathname)) return 'places';
   const clean = pathname.replace(/\/+$/, '');
+  if (clean === '/pc/watch/chat') return 'chat';
   if (clean.endsWith('/remote')) return 'remote';
   if (clean.endsWith('/discover')) return 'discover';
   if (clean.endsWith('/space')) return 'space';
@@ -125,6 +128,7 @@ const NAV_ITEMS: { id: AppTab; label: string; icon: LucideIcon }[] = [
   { id: 'discover', label: 'Discover', icon: Compass },
   { id: 'space', label: 'Space', icon: HardDrive },
   { id: 'jobs', label: 'Jobs', icon: Briefcase },
+  { id: 'chat', label: 'Chat', icon: MessageSquare },
   { id: 'places', label: 'Scrapbook', icon: BookHeart },
 ];
 
@@ -316,7 +320,10 @@ function Dashboard({ tab, whoami, isAdmin, canSpace, navigateTab, handleSignOut,
   onSignIn: () => void;
 }) {
   useEffect(() => clearAuthImageCache, []);
-  const navItems = NAV_ITEMS.filter((item) => item.id !== 'space' || canSpace);
+  const canChat = whoami?.capabilities?.chat ?? isAdmin;
+  const navItems = NAV_ITEMS.filter((item) =>
+    (item.id !== 'space' || canSpace) && (item.id !== 'chat' || canChat),
+  );
   const [detailTarget, setDetailTarget] = useState<DetailTarget | null>(null);
   const [playerTarget, setPlayerTarget] = useState<WebPlayerTarget | null>(null);
   const [latestStopSnapshot, setLatestStopSnapshot] = useState<WebPlaybackStopSnapshot | null>(null);
@@ -357,7 +364,7 @@ function Dashboard({ tab, whoami, isAdmin, canSpace, navigateTab, handleSignOut,
             <span className={`dot ${projector.isProjectorOn ? 'dot-ok' : 'dot-faint'}`} />
             <span className="truncate">{projector.projectorName}</span>
           </div>
-          <div className="sidebar-brand-title">{tab === 'jobs' ? 'Jobs' : tab === 'places' ? 'Scrapbook' : 'Watch'}</div>
+          <div className="sidebar-brand-title">{tab === 'chat' ? 'Chat' : tab === 'jobs' ? 'Jobs' : tab === 'places' ? 'Scrapbook' : 'Watch'}</div>
         </div>
 
         <nav className="sidebar-nav">
@@ -470,6 +477,7 @@ function Dashboard({ tab, whoami, isAdmin, canSpace, navigateTab, handleSignOut,
                 onOpenDetail={setDetailTarget}
               />
             )}
+            {tab === 'chat' && canChat && <ChatPage active={pageActive} onNotify={notify} />}
             {tab === 'jobs' && <JobsPage onNotify={notify} whoami={whoami} />}
             {tab === 'places' && <PlacesPage onNotify={notify} whoami={whoami} isAdmin={isAdmin} />}
           </Suspense>

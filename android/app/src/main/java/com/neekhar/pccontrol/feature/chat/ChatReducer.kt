@@ -67,6 +67,7 @@ data class ChatUiState(
     val handoffActionBusyIds: Set<String> = emptySet(),
     val lastSseEventId: Long? = null,
     val sseServerId: String? = null,
+    val deletedIds: Set<String> = emptySet(),
 ) {
     val activeSearchMessageId: String?
         get() = searchHits.getOrNull(activeSearchHitIndex)?.messageId
@@ -307,12 +308,13 @@ object ChatReducer {
         seed: ChatMessage,
         running: Boolean?,
     ): ChatUiState {
+        if (seed.id in state.deletedIds) return state
         val base = if (running == false) {
             stripStaleStreaming(state.messages, keepId = seed.id)
         } else {
             state.messages
         }
-        val nextMessages = ChatLogic.upsertPushSeedMessage(base, seed)
+        val nextMessages = ChatLogic.withoutDeleted(ChatLogic.upsertPushSeedMessage(base, seed), state.deletedIds)
         val nextEngine = if (seed.isAssistant) ChatEngines.normalize(seed.engine) else state.engine
         val nextRunning = running ?: state.running
         return state.copy(
@@ -327,6 +329,27 @@ object ChatReducer {
             queuedIds = deriveQueuedIds(nextMessages, nextRunning),
             loadingInitial = false,
             error = null,
+        )
+    }
+
+    private fun ChatUiState.withoutDeleted(ids: Set<String>): ChatUiState {
+        val all = if (ids.isEmpty()) deletedIds else deletedIds + ids
+        if (all.isEmpty()) return this
+        val hits = searchHits.filterNot { it.messageId in all }
+        val clearEdit = editingQueuedMessageId?.let { it in all } == true ||
+            editingState?.messageId?.let { it in all } == true
+        return copy(
+            deletedIds = all,
+            messages = ChatLogic.withoutDeleted(messages, all),
+            queuedIds = queuedIds - all,
+            replyTo = replyTo?.takeUnless { it.id in all },
+            quotedCitations = quotedCitations.filterNot { it.messageId in all },
+            editingState = if (clearEdit) null else editingState,
+            editingQueuedMessageId = if (clearEdit) null else editingQueuedMessageId,
+            newDividerAfterMessageId = newDividerAfterMessageId?.takeUnless { it in all },
+            searchHits = hits,
+            activeSearchHitIndex = hits.indexOfFirst { it.messageId == activeSearchMessageId }
+                .takeIf { it >= 0 } ?: activeSearchHitIndex.coerceAtMost(hits.lastIndex),
         )
     }
 
@@ -368,7 +391,7 @@ object ChatReducer {
                 loadingInitial = false,
                 error = null,
                 sseServerId = state.sseServerId ?: response.serverId?.takeIf { it.isNotBlank() },
-            )
+            ).withoutDeleted(response.deletedIds)
         }
 
         val preserveInFlightSend = state.sendingCount > 0 && !response.running
@@ -441,18 +464,19 @@ object ChatReducer {
             error = null,
             lastSseEventId = nextEventId,
             sseServerId = nextServerId,
-        )
+        ).withoutDeleted(response.deletedIds)
     }
 
     fun onOlderMessagesLoaded(
         state: ChatUiState,
         older: List<ChatMessage>,
         hasMore: Boolean,
+        deletedIds: Set<String> = emptySet(),
     ): ChatUiState = state.copy(
         messages = ChatLogic.prependOlderMessages(older, state.messages),
         hasMore = hasMore,
         loadingOlder = false,
-    )
+    ).withoutDeleted(deletedIds)
 
     fun onAttachJob(
         state: ChatUiState,
@@ -530,7 +554,7 @@ object ChatReducer {
         val withoutOpt = state.messages.filterNot { it.id == optUserId }
         val nonOptimistic = withoutOpt.filterNot { it.optimistic }
         val nextMessages = ChatLogic.preserveOptimisticSteers(
-            ChatLogic.mergeChatMessages(withoutOpt, nonOptimistic + confirmed),
+            ChatLogic.mergeChatMessages(withoutOpt, nonOptimistic + ChatLogic.withoutDeleted(confirmed, state.deletedIds)),
             optimisticSteeredIds,
         )
         val nextSendingCount = (state.sendingCount - 1).coerceAtLeast(0)
@@ -695,26 +719,22 @@ object ChatReducer {
         serverRunning: Boolean? = null,
     ): ChatUiState {
         val nextRunning = serverRunning ?: state.running
-        val filtered = state.messages.filterNot { it.id == deletedId }
         val nextQueuedIds = serverQueuedIds?.toSet() ?: (state.queuedIds - deletedId)
         val reconciled = if (serverQueuedIds != null) {
             ChatLogic.reconcileQueuedMessages(
-                current = filtered,
+                current = state.messages,
                 queuedIds = serverQueuedIds,
                 running = nextRunning,
             )
         } else {
-            filtered
+            state.messages
         }
-        val clearEdit = state.editingQueuedMessageId == deletedId || state.editingState?.messageId == deletedId
         return state.copy(
             messages = reconciled,
             queuedIds = if (nextRunning) nextQueuedIds else emptySet(),
             running = nextRunning,
             activeProgress = if (nextRunning) state.activeProgress else null,
-            editingState = if (clearEdit) null else state.editingState,
-            editingQueuedMessageId = if (clearEdit) null else state.editingQueuedMessageId,
-        )
+        ).withoutDeleted(setOf(deletedId))
     }
 
     fun onSseEvent(
@@ -770,7 +790,7 @@ object ChatReducer {
                 handoffEventId = event.lastEventId,
                 lastSseEventId = event.lastEventId,
                 sseServerId = event.serverId ?: state.sseServerId,
-            )
+            ).withoutDeleted(event.deletedIds)
         }
 
         is ChatSseEvent.BrowserHandoff -> {
@@ -814,10 +834,13 @@ object ChatReducer {
                 state.messages
             }
             val nextMessages = ChatLogic.preserveOptimisticSteers(
-                ChatLogic.upsertChatMessage(cleanedCurrent, event.message, event.removedMessageId),
+                ChatLogic.withoutDeleted(
+                    ChatLogic.upsertChatMessage(cleanedCurrent, event.message, event.removedMessageId),
+                    state.deletedIds,
+                ),
                 optimisticSteeredIds,
             )
-            val shouldIncrementUnread = !isNearBottom &&
+            val shouldIncrementUnread = event.message.id !in state.deletedIds && !isNearBottom &&
                 !hadCompletedMessage &&
                 event.message.role == ChatRoles.ASSISTANT &&
                 event.message.status == ChatStatuses.DONE
@@ -842,7 +865,7 @@ object ChatReducer {
             val existingIdx = state.messages.indexOfLast { it.id == event.id }
             val existing = if (existingIdx >= 0) state.messages[existingIdx] else null
             // Never overwrite an already-completed message with a late delta.
-            if (existing != null && !existing.isStreaming && existing.status == ChatStatuses.DONE) {
+            if (event.id in state.deletedIds || (existing != null && !existing.isStreaming && existing.status == ChatStatuses.DONE)) {
                 if (nextEvId == state.lastSseEventId) state else state.copy(lastSseEventId = nextEvId)
             } else {
                 val createdAt = when {

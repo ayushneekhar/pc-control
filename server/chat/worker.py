@@ -934,7 +934,7 @@ class ChatWorkerMixin:
                         msg_rec["progress"] = final_progress
                     if final_html_renders:
                         msg_rec["htmlRenders"] = final_html_renders
-                    self.store.append_memory(msg_rec)
+                    msg_rec = self.store.append_memory(msg_rec)
                     push_preview = reply or _attachment_summary(reply_attachments) or "(no response)"
                     job["_post_persist"] = (msg_rec, label, push_preview, False, True)
         except Exception as exc:
@@ -958,7 +958,7 @@ class ChatWorkerMixin:
                     msg_rec["reply_to"] = user_id
                 if final_progress is not None:
                     msg_rec["progress"] = final_progress
-                self.store.append_memory(msg_rec)
+                msg_rec = self.store.append_memory(msg_rec)
                 job["_post_persist"] = (msg_rec, f"{label} · Error", err, True, True)
         finally:
             job_finished.set()

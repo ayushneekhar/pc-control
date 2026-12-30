@@ -353,6 +353,20 @@ object ChatLogic {
         return merged
     }
 
+    /** Also clear embedded quotes, even if the deleted target was outside the loaded page. */
+    fun withoutDeleted(messages: List<ChatMessage>, ids: Set<String>): List<ChatMessage> {
+        if (ids.isEmpty()) return messages
+        return messages.mapNotNull { message ->
+            when {
+                message.id in ids -> null
+                message.replyTo == null -> message
+                (message.replyToLegacyId() ?: message.replyRef()?.id)?.let { it in ids } == true ->
+                    message.copy(replyTo = null, replyDeleted = true)
+                else -> message
+            }
+        }
+    }
+
     /** Prepend older paginated messages without duplicating existing IDs. */
     fun prependOlderMessages(
         older: List<ChatMessage>,
@@ -616,6 +630,9 @@ object ChatLogic {
         return incoming.copy(steps = mergedSteps)
     }
 
+    private fun JsonObject.idSet(key: String): Set<String> =
+        (this[key] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }?.toSet().orEmpty()
+
     /** Parse complete SSE event blocks from a raw text buffer for `/pc/api/chat/events`. */
     fun parseChatSseBlocks(buf: String, json: Json = chatJson): ChatSseParseResult {
         val events = mutableListOf<ChatSseEvent>()
@@ -723,6 +740,8 @@ object ChatLogic {
                             queuedRuns = queuedRuns,
                             browserHandoffs = browserHandoffs,
                             serverId = serverId,
+                            deletedIds = obj.idSet("deleted_ids"),
+                            deletedAttachmentIds = obj.idSet("deleted_attachment_ids"),
                         )
                     )
                 }
@@ -877,7 +896,8 @@ object ChatLogic {
                     val id = (obj["id"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
                     if (id.isNotEmpty()) {
                         val ts = (obj["ts"] as? JsonPrimitive)?.longOrNull ?: 0L
-                        events.add(ChatSseEvent.MessageDeleted(id = id, ts = ts, eventId = blockEventId))
+                        val attachments = obj.idSet("deleted_attachment_ids")
+                        events.add(ChatSseEvent.MessageDeleted(id, ts, blockEventId, attachments))
                     }
                 }
 
@@ -2292,6 +2312,7 @@ object ChatLogic {
     fun findPrecedingUserMessage(messages: List<ChatMessage>, index: Int): ChatMessage? {
         if (index <= 0 || index >= messages.size) return null
         val target = messages[index]
+        if (target.replyDeleted) return null
         val replyTo = target.replyToLegacyId()
         if (!replyTo.isNullOrEmpty()) {
             for (i in index - 1 downTo 0) {

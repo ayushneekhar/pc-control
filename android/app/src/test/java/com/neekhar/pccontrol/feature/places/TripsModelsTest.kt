@@ -141,7 +141,8 @@ class TripsModelsTest {
         val base = trip(1).copy(tickets = listOf(train, stay))
         assertNull(base.stayTicket)
         assertEquals(stay, base.copy(stayName = "Sea Breeze Homestay").stayTicket)
-        assertEquals(stay, base.copy(stayConfirmation = "hm-4x2", tickets = listOf(train, stay.copy(confirmation = "HM4X2"))).stayTicket)
+        val confirmedStay = stay.copy(confirmation = "HM4X2")
+        assertEquals(confirmedStay, base.copy(stayConfirmation = "hm-4x2", tickets = listOf(train, confirmedStay)).stayTicket)
         assertNull(base.copy(stayName = "Taj Gateway").stayTicket)
         // Only stay tickets count, even when a train happens to share the code.
         assertNull(base.copy(stayConfirmation = "1013750283").stayTicket)

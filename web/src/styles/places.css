@@ -2892,25 +2892,12 @@
 .places-board-root.is-dark .is-activity { --stamp: #7887A4; }
 .places-board-root.is-dark .is-other { --stamp: #B29A82; }
 .places-board-root .tft-glyph { flex: none; display: block; }
-/* A postage stamp: a pale wash of its colour, a perforated edge punched in paper, and a dashed frame. */
-.places-board-root .tft-stamp {
-  position: relative;
+.places-board-root .tft-travel-stamp {
   flex: none;
   display: grid;
   place-items: center;
-  width: var(--stamp-size, 44px);
-  height: var(--stamp-size, 44px);
-  background: color-mix(in srgb, var(--stamp) 16%, var(--card));
-  outline: 3px dotted var(--card);
-  outline-offset: -1.5px;
-}
-.places-board-root .tft-stamp::after {
-  content: '';
-  position: absolute;
-  inset: 4px;
-  border: 1px dashed color-mix(in srgb, var(--stamp) 55%, transparent);
-  border-radius: 2px;
-  pointer-events: none;
+  background-size: contain;
+  background-repeat: no-repeat;
 }
 
 /* A ticket printed like a boarding-pass stub: room on every side, the full title, the PNR below a perforation. */

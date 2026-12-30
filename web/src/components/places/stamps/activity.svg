@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" stroke-linejoin="round" stroke-linecap="round">
+  <!-- Blue hour -->
+  <path fill="#9cafd0" d="M0 0H100V100H0Z"/>
+  <path fill="#c5d3e2" d="M0 41L46 37L100 39V100H0Z"/>
+  <path fill="#7087ac" d="M0 44L12 52L62 62L87 41L100 48V100H0Z"/>
+  <path fill="#495c85" d="M0 63L19 60Q61 70 100 54V100H0Z"/>
+  <path fill="#334368" d="M0 88L100 70V83L0 99Z"/>
+  <path fill="#ffe5a1" d="M19 10Q20 21 29 22Q20 24 18 34Q17 25 8 23Q17 21 19 10ZM77 4Q77 10 83 11Q77 12 76 18Q75 12 70 11Q76 10 77 4Z"/>
+  <path fill="#fff9de" d="M35 7L36 11L40 12L36 13L35 17L34 13L30 12L34 11ZM57 16a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0M89 21a2 2 0 1 0 4 0a2 2 0 1 0 -4 0"/>
+  <!-- Woven strap -->
+  <path fill="none" stroke="#283459" stroke-width="5" d="M20 49C-4 41 19 72 5 83M83 37C97 30 86 65 101 65"/>
+  <path fill="none" stroke="#e9a758" stroke-width="2" d="M20 49C-4 41 19 72 5 83M83 37C97 30 86 65 101 65"/>
+  <g transform="rotate(-11 50 53)">
+    <!-- Brushed metal body -->
+    <path fill="#f6d08e" stroke="#233353" stroke-width="2.5" d="M22 37V30H33V37ZM68 35V28H80V35Z"/>
+    <path fill="#fff5d9" stroke="#223253" stroke-width="2.6" d="M16 41Q16 35 22 35L38 35L43 26Q44 24 47 24H59Q62 24 63 27L67 34H80Q86 34 86 40L86 73Q86 79 80 79L22 79Q16 79 16 73Z"/>
+    <path fill="#a2b5c9" d="M18 42L41 40L46 31H61L66 39L84 38V74Q84 78 79 78H23Q18 78 18 74Z"/>
+    <path fill="#34476d" d="M17 46H85V72H17Z"/>
+    <path fill="#213152" d="M20 48H31L27 70H20ZM63 46H85V72H59ZM47 28H59L60 34H46Z"/>
+    <path fill="#ed995c" d="M23 39H31V43H23ZM73 49H81V54H73Z"/>
+    <path fill="none" stroke="#fdf4dc" stroke-width="1.6" d="M21 75H37M72 75H81M46 37H60"/>
+    <path fill="none" stroke="#788eac" stroke-width="1.4" d="M23 51V66M26 51L25 62M71 40H79M75 65H81M75 68H81"/>
+    <path fill="none" stroke="#9c673f" stroke-width="1.2" d="M71 30V33M74 30V33M77 30V33M25 32V34M28 32V34M31 32V34"/>
+    <!-- Lens barrel, brass trim and coated glass -->
+    <path fill="#1b2b4f" d="M31 57a22 22 0 1 0 44 0a22 22 0 1 0 -44 0"/>
+    <path fill="#f6c27a" d="M33 56a19 19 0 1 0 38 0a19 19 0 1 0 -38 0"/>
+    <path fill="#fff4d4" d="M33 56C33 37 58 29 69 48Q47 30 33 56Z"/>
+    <path fill="#385682" stroke="#202f53" stroke-width="4" d="M37 56a15 15 0 1 0 30 0a15 15 0 1 0 -30 0"/>
+    <path fill="#172944" d="M43 56a9 9 0 1 0 18 0a9 9 0 1 0 -18 0"/>
+    <path fill="#81b0c9" d="M40 57Q40 44 53 44Q44 49 40 57ZM47 67Q59 65 64 54Q63 70 47 67Z"/>
+    <path fill="#fff9df" d="M44 52a3.6 3.6 0 1 0 7.2 0a3.6 3.6 0 1 0 -7.2 0M53 59a1.6 1.6 0 1 0 3.2 0a1.6 1.6 0 1 0 -3.2 0"/>
+  </g>
+  <path fill="#ffe7a8" d="M86 72Q87 81 95 82Q87 83 85 92Q84 83 77 82Q85 81 86 72Z"/>
+  <path fill="none" stroke="#96a7c9" stroke-width="1.5" d="M10 94L45 88M53 87L64 85"/>
+  <path fill="none" stroke="#ffefd3" stroke-width="1.2" d="M42 40Q53 34 62 40M35 62Q36 66 41 69M70 54Q71 57 70 60M89 35L95 30M91 39L96 37"/>
+  <path fill="none" stroke="#4b392e" stroke-opacity="0.22" stroke-width="1.8" d="M1 1H99V99H1Z"/>
+</svg>

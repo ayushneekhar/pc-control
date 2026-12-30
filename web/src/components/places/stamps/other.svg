@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" stroke-linejoin="round" stroke-linecap="round">
+  <!-- Airmail paper and cancellation -->
+  <path fill="#f3ceb0" d="M0 0H100V100H0Z"/>
+  <path fill="#eab290" d="M0 74L100 32V100H0Z"/>
+  <path fill="#d79570" d="M0 84L100 59L100 100H0Z"/>
+  <path fill="none" stroke="#c28464" stroke-width="1.5" d="M0 33C9 24 15 39 30 29S49 32 60 27M0 39C9 30 15 45 30 35S49 38 60 33M0 45C9 36 15 51 30 41S49 44 60 39M8 18a13 13 0 1 0 26 0a13 13 0 1 0 -26 0M11 18a10 10 0 1 0 20 0a10 10 0 1 0 -20 0"/>
+  <path fill="#b67050" d="M21 10L23 16L29 17L24 20L25 26L21 22L16 25L18 19L13 16L19 16Z"/>
+  <path fill="#ae6246" d="M17 78L42 44L77 32L92 54Q93 57 91 61L68 96Q66 99 63 100H46Z"/>
+  <g transform="rotate(32 49 55)">
+    <!-- Burnished leather, turned edge and saddle stitches -->
+    <path fill="#87432e" stroke="#733924" stroke-width="2.6" d="M24 35L40 17Q42 15 45 15H54Q57 15 59 17L75 35V86Q75 92 69 92H30Q24 92 24 86Z"/>
+    <path fill="#c15a34" d="M25 36L41 18Q43 16 46 16H53Q56 16 58 18L73 35V84Q73 89 68 89H30Q25 89 25 84Z"/>
+    <path fill="#dc7946" d="M25 36L41 18Q43 16 46 16H53Q56 16 58 18L66 28Q44 39 25 76Z"/>
+    <path fill="none" stroke="#f9bf81" stroke-width="1.5" d="M29 38V41M29 46V49M29 54V57M29 62V65M29 70V73M29 78V81M32 85H35M40 85H43M48 85H51M56 85H59M64 85H67M69 81V78M69 73V70M69 65V62M69 57V54M69 49V46M69 41V38M66 33L64 31M61 28L59 26M32 33L34 31M37 28L39 26"/>
+    <!-- Brass eyelet -->
+    <path fill="#f8bc56" stroke="#7a3b25" stroke-width="2" d="M41 29a8 8 0 1 0 16 0a8 8 0 1 0 -16 0"/>
+    <path fill="#653322" d="M45 29a4 4 0 1 0 8 0a4 4 0 1 0 -8 0"/>
+    <path fill="none" stroke="#fff0b2" stroke-width="1.8" d="M44 28Q45 24 49 24M51 34L53 33"/>
+    <!-- Paper insert -->
+    <path fill="#ffedc8" stroke="#883e28" stroke-width="2" d="M33 42H65V79H33Z"/>
+    <path fill="#ffc064" d="M39 52a5 5 0 1 0 10 0a5 5 0 1 0 -10 0"/>
+    <path fill="#de8652" d="M36 59L42 54L46 58L55 48L62 56V62H36Z"/>
+    <path fill="#97462c" d="M36 61L46 55L53 59L62 53V63H36Z"/>
+    <path fill="none" stroke="#b06849" stroke-width="1.8" d="M38 68H60M38 73H52"/>
+    <path fill="#e0b490" d="M55 78L64 69V78Z"/>
+  </g>
+  <!-- Waxed cord -->
+  <path fill="none" stroke="#723d2d" stroke-width="5" d="M63 33C62 18 79 2 89 9C99 17 83 28 67 29"/>
+  <path fill="none" stroke="#ffce8d" stroke-width="1.8" d="M63 32C62 18 79 2 89 9C99 17 83 28 67 29"/>
+  <path fill="none" stroke="#81442d" stroke-width="2.5" d="M63 21L72 28M66 19L75 26"/>
+  <path fill="none" stroke="#ffebbd" stroke-width="1.4" d="M39 34L53 31M25 57L34 43M70 43L74 51M67 16Q70 12 75 10"/>
+  <path fill="none" stroke="#af6346" stroke-width="1.2" d="M80 93L94 71M87 88L95 76M90 89L96 80M10 58L17 51M9 63L14 58"/>
+  <path fill="none" stroke="#4b392e" stroke-opacity="0.22" stroke-width="1.8" d="M1 1H99V99H1Z"/>
+</svg>

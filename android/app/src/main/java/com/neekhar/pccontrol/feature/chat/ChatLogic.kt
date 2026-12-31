@@ -4,6 +4,7 @@ import androidx.compose.runtime.Immutable
 import com.neekhar.pccontrol.core.platform.MarkdownStripper
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -633,6 +634,34 @@ object ChatLogic {
     private fun JsonObject.idSet(key: String): Set<String> =
         (this[key] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }?.toSet().orEmpty()
 
+    private fun JsonElement?.stringList(): List<String>? =
+        (this as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }
+
+    private fun JsonObject.reactionMap(key: String): Map<String, List<String>> =
+        (this[key] as? JsonObject)?.entries?.mapNotNull { (id, v) -> v.stringList()?.let { id to it } }?.toMap().orEmpty()
+
+    /** Apply authoritative reaction lists by message ID; unknown IDs and unchanged lists are skipped. */
+    fun withReactions(messages: List<ChatMessage>, reactions: Map<String, List<String>>): List<ChatMessage> {
+        if (reactions.isEmpty()) return messages
+        var changed = false
+        val out = messages.map { m ->
+            val next = reactions[m.id]
+            if (next != null && next != m.reactions) {
+                changed = true
+                m.copy(reactions = next)
+            } else {
+                m
+            }
+        }
+        return if (changed) out else messages
+    }
+
+    /** Quick reactions offered on long-press, in display order. */
+    val QUICK_REACTIONS: List<String> = listOf("\u2764\uFE0F", "\uD83D\uDE02", "\uD83D\uDC4D", "\uD83D\uDD25", "\uD83D\uDE2D", "\uD83D\uDE4F")
+
+    fun toggledReactions(current: List<String>, emoji: String): List<String> =
+        if (emoji in current) current - emoji else current + emoji
+
     /** Parse complete SSE event blocks from a raw text buffer for `/pc/api/chat/events`. */
     fun parseChatSseBlocks(buf: String, json: Json = chatJson): ChatSseParseResult {
         val events = mutableListOf<ChatSseEvent>()
@@ -742,6 +771,7 @@ object ChatLogic {
                             serverId = serverId,
                             deletedIds = obj.idSet("deleted_ids"),
                             deletedAttachmentIds = obj.idSet("deleted_attachment_ids"),
+                            messageReactions = obj.reactionMap("message_reactions"),
                         )
                     )
                 }
@@ -898,6 +928,15 @@ object ChatLogic {
                         val ts = (obj["ts"] as? JsonPrimitive)?.longOrNull ?: 0L
                         val attachments = obj.idSet("deleted_attachment_ids")
                         events.add(ChatSseEvent.MessageDeleted(id, ts, blockEventId, attachments))
+                    }
+                }
+
+                "message_reaction" -> {
+                    val id = (obj["id"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                    val reactions = obj["reactions"].stringList()
+                    if (id.isNotEmpty() && reactions != null) {
+                        val ts = (obj["ts"] as? JsonPrimitive)?.longOrNull ?: 0L
+                        events.add(ChatSseEvent.MessageReaction(id, reactions, ts, blockEventId))
                     }
                 }
 

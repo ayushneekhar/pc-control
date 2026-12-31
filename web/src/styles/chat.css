@@ -26,3 +26,67 @@
 @media (max-width: 480px) {
   .chat-confirm > span { flex-basis: 100%; }
 }
+
+/* Reactions: a quiet trigger in the header, a compact bar over the card, pills on the bottom corner. */
+.chat-message { position: relative; }
+.chat-message.has-reactions { margin-bottom: 12px; }
+.chat-message .chat-react-trigger { width: 44px; padding: 0; margin-right: -8px; opacity: 0; transition: opacity 120ms ease; }
+.chat-message:hover .chat-react-trigger,
+.chat-message:focus-within .chat-react-trigger,
+.chat-message .chat-react-trigger[aria-expanded='true'] { opacity: 1; }
+@media (hover: none) {
+  .chat-message .chat-react-trigger { opacity: 1; color: var(--text-faint); }
+}
+.chat-reaction-bar {
+  position: absolute;
+  top: 46px;
+  right: 12px;
+  z-index: 5;
+  display: flex;
+  gap: 2px;
+  padding: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-raised);
+  border: 1px solid var(--hairline);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  animation: chat-reaction-in 140ms ease-out;
+}
+.chat-reaction-bar button {
+  width: 40px;
+  height: 40px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  font-size: 22px;
+  line-height: 1;
+  cursor: pointer;
+  transition: transform 120ms ease, background-color 120ms ease;
+}
+.chat-reaction-bar button:hover { background: var(--hairline); transform: scale(1.12); }
+.chat-reaction-bar button:active { transform: scale(0.92); }
+.chat-reaction-bar button[aria-pressed='true'] { background: var(--accent-soft); }
+.chat-reactions {
+  position: absolute;
+  bottom: -12px;
+  left: 14px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 26px;
+  padding: 0 8px;
+  border: 2px solid var(--bg);
+  border-radius: var(--radius-pill);
+  background: var(--surface-raised);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+.chat-message.is-user .chat-reactions { left: auto; right: 14px; }
+@keyframes chat-reaction-in {
+  from { opacity: 0; transform: translateY(4px) scale(0.96); }
+  to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-reaction-bar { animation: none; }
+  .chat-reaction-bar button, .chat-message .chat-react-trigger { transition: none; }
+}

@@ -1225,6 +1225,8 @@ def is_member_allowed_request(method: str, stripped_path: str) -> bool:
     #    local-only push/wake/watch routes stay admin-only.
     if m == "DELETE" and re.fullmatch(r"/api/chat/messages/[A-Za-z0-9_-]+", p):
         return True
+    if m == "POST" and re.fullmatch(r"/api/chat/messages/[A-Za-z0-9_-]+/reaction", p):
+        return True
     if m == "GET" and p in MEMBER_CHAT_GET_PATHS:
         return True
     if m == "POST" and p in MEMBER_CHAT_POST_PATHS:

@@ -16,6 +16,8 @@ from .constants import (
     DEFAULT_MAX_BYTES,
     DEFAULT_MAX_LINES,
     MAX_LIMIT,
+    MAX_REACTIONS_PER_MSG,
+    REACTION_SYNC_LIMIT,
 )
 
 # ---------------------------------------------------------------- persistent JSONL store
@@ -46,6 +48,9 @@ class ChatHistoryStore:
         self._max_ts: float = 0.0
         self._search_cache: dict[str, tuple[tuple[str, str], ...]] = {}
         self._deletions: dict[str, list[str]] = {}
+        # Messages whose reactions were ever set (in touch order), so delta syncs can carry
+        # reaction changes on messages older than the client's cursor.
+        self._reacted: dict[str, None] = {}
         self._rev = 0
         self._line_count = 0
         self._file_size = 0
@@ -58,6 +63,7 @@ class ChatHistoryStore:
         by_client_id: dict[str, str] = {}
         assistant_by_reply_to: dict[str, str] = {}
         pending_ids: set[str] = set()
+        reacted: dict[str, None] = {}
         max_ts = 0.0
         for idx, m in enumerate(self._messages):
             mid = m["id"]
@@ -72,12 +78,17 @@ class ChatHistoryStore:
                 assistant_by_reply_to[rt] = mid
             if m.get("status") == "pending":
                 pending_ids.add(mid)
+            if "reactions" in m and mid not in self._reacted:
+                reacted[mid] = None
             raw_ts = m.get("created_at")
             if isinstance(raw_ts, (int, float)):
                 f_ts = float(raw_ts)
                 if f_ts > max_ts:
                     max_ts = f_ts
+        # Untouched reacted messages keep timeline order; ones touched this run stay most recent.
+        reacted.update((mid, None) for mid in self._reacted if mid in by_id)
         self._by_id = by_id
+        self._reacted = reacted
         self._index_by_id = index_by_id
         self._by_client_id = by_client_id
         self._assistant_by_reply_to = assistant_by_reply_to
@@ -589,6 +600,46 @@ class ChatHistoryStore:
                 "deleted_ids": list(self._deletions),
                 "deleted_attachment_ids": [aid for ids in self._deletions.values() for aid in ids],
             }
+
+    def set_reaction(self, msg_id: str, emoji: str, active: bool | None = None) -> tuple[list[str], bool] | None:
+        """Add, remove or toggle (`active=None`) one emoji. Returns (reactions, changed), or None if unknown."""
+        with self._lock:
+            existing = self._by_id.get(msg_id)
+            if existing is None:
+                return None
+            raw = existing.get("reactions")
+            current = [r for r in raw if isinstance(r, str)] if isinstance(raw, list) else []
+            want = (emoji not in current) if active is None else active
+            if want == (emoji in current):
+                return current, False
+            if want:
+                # A full list drops the oldest reaction so the newest choice always lands.
+                nxt = (current + [emoji])[-MAX_REACTIONS_PER_MSG:]
+            else:
+                nxt = [r for r in current if r != emoji]
+            had_key = "reactions" in existing
+            existing["reactions"] = nxt
+            try:
+                self._append_raw_locked(dict(existing))
+            except OSError:
+                # Keep memory matching disk so a failed save never shows as a synced reaction.
+                if had_key:
+                    existing["reactions"] = raw
+                else:
+                    existing.pop("reactions", None)
+                raise
+            self._reacted.pop(msg_id, None)
+            self._reacted[msg_id] = None
+            self._rev += 1
+            return list(nxt), True
+
+    def reaction_sync(self) -> dict[str, dict[str, list[str]]]:
+        """Latest reactions of recently reacted messages, including cleared ones, for cursor-based syncs."""
+        with self._lock:
+            ids = [mid for mid in self._reacted if mid in self._by_id][-REACTION_SYNC_LIMIT:]
+            return {"message_reactions": {
+                mid: [r for r in self._by_id[mid].get("reactions") or [] if isinstance(r, str)] for mid in ids
+            }}
 
     @staticmethod
     def _attachment_ids(msg: dict[str, Any]) -> set[str]:

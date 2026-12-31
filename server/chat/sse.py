@@ -694,6 +694,7 @@ class ChatSseMixin:
         cur_engine = self._current_engine()
         state = self._compute_live_busy_state(cur_engine, emit_on_change=False)
         state.update(self.store.deletion_sync())
+        state.update(self.store.reaction_sync())
         state["server_id"] = self._boot_id
         state["ts"] = int(self.clock())
         return state

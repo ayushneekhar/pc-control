@@ -401,7 +401,10 @@ class ChatRepository(
             localCache?.put(
                 chatStateCacheKey,
                 ChatCacheState(
-                    messages = ChatLogic.withoutDeleted(cleaned, cached?.deletedIds.orEmpty()),
+                    messages = ChatLogic.withReactions(
+                        ChatLogic.withoutDeleted(cleaned, cached?.deletedIds.orEmpty()),
+                        response.messageReactions,
+                    ),
                     deletedIds = cached?.deletedIds.orEmpty(),
                     engine = nextEngine,
                     hasMore = nextHasMore,
@@ -608,6 +611,14 @@ class ChatRepository(
         val encoded = URLEncoder.encode(messageId, StandardCharsets.UTF_8.name())
         val raw = executeRequest("DELETE", "/pc/api/chat/messages/$encoded")
         recordDeletion(messageId, raw)
+    }
+
+    /** Set one emoji on or off. Visual only: the server never starts an agent turn for it. */
+    suspend fun setReaction(messageId: String, emoji: String, active: Boolean): ChatReactionResponse {
+        val encoded = URLEncoder.encode(messageId, StandardCharsets.UTF_8.name())
+        val body = json.encodeToString(ChatReactionRequest(emoji = emoji, active = active))
+        val raw = executeRequest("POST", "/pc/api/chat/messages/$encoded/reaction", body)
+        return json.decodeFromString(raw)
     }
 
     suspend fun deleteQueuedMessage(messageId: String, keepAttachments: Boolean = false): ChatDeleteResponse {

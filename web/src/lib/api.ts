@@ -309,6 +309,12 @@ export const api = {
       method: 'DELETE',
     }),
 
+  reactToChatMessage: (id: string, emoji: string, active: boolean) =>
+    apiFetchJson<{ id: string; reactions: string[]; changed: boolean }>(
+      `/pc/api/chat/messages/${encodeURIComponent(id)}/reaction`,
+      { method: 'POST', body: { emoji, active } },
+    ),
+
   whoami: (suppressAuthEvent = false, signal?: AbortSignal) =>
     apiFetchJson<WhoAmIResponse>('/pc/api/whoami', {
       suppressAuthEvent,

@@ -146,6 +146,49 @@ class ChatHistoryStoreTests(unittest.TestCase):
         self.assertEqual(reloaded.deletion_sync()["deleted_ids"], ["u"])
         self.assertNotIn("reply_to", reloaded.get_by_id("19"))
 
+    def test_reactions_add_toggle_multiple_and_persist(self):
+        store = chat_mod.ChatHistoryStore(self.path)
+        store.append({"id": "u", "role": "user", "text": "hi"})
+        store.append({"id": "a", "role": "assistant", "text": "hello"})
+        self.assertEqual(store.set_reaction("u", "\u2764\ufe0f"), (["\u2764\ufe0f"], True))
+        self.assertEqual(store.set_reaction("u", "\U0001f525"), (["\u2764\ufe0f", "\U0001f525"], True))
+        self.assertEqual(store.set_reaction("u", "\U0001f525", True), (["\u2764\ufe0f", "\U0001f525"], False))
+        self.assertEqual(store.set_reaction("u", "\u2764\ufe0f"), (["\U0001f525"], True))
+        self.assertEqual(store.set_reaction("a", "\U0001f44d", False), ([], False))
+        self.assertIsNone(store.set_reaction("missing", "\U0001f44d"))
+        self.assertEqual(store.set_reaction("a", "\U0001f44d", True), (["\U0001f44d"], True))
+        self.assertEqual(store.set_reaction("a", "\U0001f44d"), ([], True))
+        reloaded = chat_mod.ChatHistoryStore(self.path)
+        self.assertEqual(reloaded.get_by_id("u")["reactions"], ["\U0001f525"])
+        self.assertEqual(reloaded.get_by_id("u")["text"], "hi")
+        self.assertEqual(reloaded.get_by_id("a")["reactions"], [])
+        self.assertEqual(
+            reloaded.reaction_sync(), {"message_reactions": {"u": ["\U0001f525"], "a": []}},
+        )
+
+    def test_reactions_survive_compaction_cap_and_deletion(self):
+        store = chat_mod.ChatHistoryStore(self.path, max_lines=12, keep_messages=10)
+        store.append({"id": "keep", "role": "user"})
+        for i in range(chat_mod.MAX_REACTIONS_PER_MSG + 1):
+            store.set_reaction("keep", chr(0x1F600 + i))
+        reactions = store.get_by_id("keep")["reactions"]
+        self.assertEqual(len(reactions), chat_mod.MAX_REACTIONS_PER_MSG)
+        self.assertEqual(reactions[-1], chr(0x1F600 + chat_mod.MAX_REACTIONS_PER_MSG))
+        for i in range(5):
+            store.append({"id": str(i), "role": "assistant"})
+        self.assertEqual(chat_mod.ChatHistoryStore(self.path).get_by_id("keep")["reactions"], reactions)
+        store.set_reaction("3", "\U0001f64f")
+        store.delete_message("3")
+        self.assertEqual(list(store.reaction_sync()["message_reactions"]), ["keep"])
+
+    def test_reaction_write_failure_leaves_message_unchanged(self):
+        store = chat_mod.ChatHistoryStore(self.path)
+        store.append({"id": "u", "role": "user"})
+        with mock.patch("os.write", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            store.set_reaction("u", "\U0001f602")
+        self.assertNotIn("reactions", store.get_by_id("u"))
+        self.assertEqual(store.reaction_sync(), {"message_reactions": {}})
+
     def test_pagination_and_compaction(self):
         store = chat_mod.ChatHistoryStore(self.path, max_lines=20, keep_messages=12)
         for i in range(25):
@@ -864,6 +907,58 @@ class ChatHttpAndScopeIsolationTests(unittest.TestCase):
         self.assertEqual([m["id"] for m in page["messages"]], ["later"])
         self.assertFalse(page["after_found"])
         self.assertCountEqual(page["deleted_ids"], ["u", "a"])
+
+    def test_reaction_endpoint_auth_validation_sse_history_and_no_agent_wake(self):
+        mgr = self.chat_mgr
+        store = mgr.store
+        store.append({"id": "u", "role": "user", "text": "hi", "created_at": 1})
+        store.append({"id": "a", "role": "assistant", "reply_to": "u", "text": "yo", "created_at": 2})
+        store.append({"id": "p", "role": "assistant", "status": "pending", "created_at": 3})
+        base = "/pc/api/chat/messages"
+        heart, fire = "\u2764\ufe0f", "\U0001f525"
+        headers = {"X-Forwarded-For": "203.0.113.10"}
+        self.assertEqual(self._req("POST", base + "/u/reaction", {"emoji": heart}, headers=headers)[0], 403)
+        headers["Authorization"] = f"Bearer {self.secret}"
+        for bad in ({}, {"emoji": "x"}, {"emoji": " "}, {"emoji": heart * 9}, {"emoji": heart, "active": "yes"}):
+            self.assertEqual(self._req("POST", base + "/u/reaction", bad, headers=headers)[0], 400, bad)
+        self.assertEqual(self._req("POST", base + "/nope/reaction", {"emoji": heart}, headers=headers)[0], 404)
+        self.assertEqual(self._req("POST", base + "/p/reaction", {"emoji": heart}, headers=headers)[0], 409)
+
+        events = mgr.subscribe()
+        code, out = self._req("POST", base + "/a/reaction", {"emoji": heart}, headers=headers)
+        self.assertEqual((code, out["reactions"], out["changed"]), (200, [heart], True))
+        self.assertEqual(events.get(timeout=1), ("message_reaction", {"id": "a", "reactions": [heart], "ts": mock.ANY}))
+        code, out = self._req("POST", base + "/a/reaction", {"emoji": fire, "active": True}, headers=headers)
+        self.assertEqual(out["reactions"], [heart, fire])
+        self.assertEqual(events.get(timeout=1)[1]["reactions"], [heart, fire])
+        # Re-sending a desired state is idempotent and stays silent.
+        code, out = self._req("POST", base + "/a/reaction", {"emoji": fire, "active": True}, headers=headers)
+        self.assertEqual((code, out["changed"]), (200, False))
+        self.assertTrue(events.empty())
+        code, out = self._req("POST", base + "/a/reaction", {"emoji": heart}, headers=headers)
+        self.assertEqual(out["reactions"], [fire])
+        self.assertEqual(events.get(timeout=1)[1]["reactions"], [fire])
+        mgr.unsubscribe(events)
+
+        # Replaying from an older cursor delivers the event to clients that reconnect.
+        replay_queue, replay, gap, _ = mgr.subscribe_with_replay(0)
+        mgr.unsubscribe(replay_queue)
+        self.assertFalse(gap)
+        self.assertEqual([p["reactions"] for _, e, p in replay if e == "message_reaction"], [[heart], [heart, fire], [fire]])
+
+        self.assertEqual(self.adapter.calls, [])
+        self.assertFalse(mgr._queue)
+        self.assertEqual(mgr._in_flight, 0)
+
+        code, page = self._req("GET", base, headers=headers)
+        by_id = {m["id"]: m for m in page["messages"]}
+        self.assertEqual(by_id["a"]["reactions"], [fire])
+        self.assertNotIn("reactions", by_id["u"])
+        code, delta = self._req("GET", base + "?after=p", headers=headers)
+        self.assertEqual((delta["messages"], delta["message_reactions"]), ([], {"a": [fire]}))
+        self.assertEqual(mgr.snapshot_state()["message_reactions"], {"a": [fire]})
+        mgr.store = chat_mod.ChatHistoryStore(self.hist_file)
+        self.assertEqual(self._req("GET", base, headers=headers)[1]["message_reactions"], {"a": [fire]})
 
     def test_delete_removes_only_exclusive_uploads_and_video_sidecars(self):
         mgr = self.chat_mgr

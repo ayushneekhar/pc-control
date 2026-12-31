@@ -1077,6 +1077,17 @@ fun ChatScreen(
                                         headerTitle = if (timeStr.isNotEmpty()) "$metaLabel · $timeStr" else metaLabel,
                                         headerSubtitle = ChatLogic.formatMessagePreview(item).takeIf { it.isNotBlank() },
                                     ) {
+                                        if (item.canReact) {
+                                            ChatReactionBar(
+                                                active = item.reactions,
+                                                onPick = { emoji ->
+                                                    contextMenuMsgId = null
+                                                    viewModel.toggleReaction(item, emoji)
+                                                },
+                                                trackColor = colors.surface,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                            )
+                                        }
                                         PcContextMenuItem(
                                             label = "Reply",
                                             icon = Icons.Rounded.Reply,
@@ -1780,6 +1791,18 @@ fun ChatScreen(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                }
+
+                val liveTarget = state.messages.firstOrNull { it.id == target.id } ?: target
+                if (liveTarget.canReact) {
+                    ChatReactionBar(
+                        active = liveTarget.reactions,
+                        onPick = { emoji ->
+                            actionSheetMsg = null
+                            viewModel.toggleReaction(liveTarget, emoji)
+                        },
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
                 }
 
                 Spacer(Modifier.height(4.dp))

@@ -68,6 +68,8 @@ data class ChatUiState(
     val lastSseEventId: Long? = null,
     val sseServerId: String? = null,
     val deletedIds: Set<String> = emptySet(),
+    /** Reactions tapped locally and not yet confirmed; shown over any server copy until they settle. */
+    val pendingReactions: Map<String, List<String>> = emptyMap(),
 ) {
     val activeSearchMessageId: String?
         get() = searchHits.getOrNull(activeSearchHitIndex)?.messageId
@@ -353,6 +355,19 @@ object ChatReducer {
         )
     }
 
+    /** Apply server reaction lists, then any local picks still in flight on top. */
+    private fun ChatUiState.withReactionSync(server: Map<String, List<String>> = emptyMap()): ChatUiState {
+        val all = if (pendingReactions.isEmpty()) server else server + pendingReactions
+        val next = ChatLogic.withReactions(messages, all)
+        return if (next === messages) this else copy(messages = next)
+    }
+
+    fun onReactionToggled(state: ChatUiState, messageId: String, reactions: List<String>): ChatUiState =
+        state.copy(pendingReactions = state.pendingReactions + (messageId to reactions)).withReactionSync()
+
+    fun onReactionSettled(state: ChatUiState, messageId: String, reactions: List<String>): ChatUiState =
+        state.copy(pendingReactions = state.pendingReactions - messageId).withReactionSync(mapOf(messageId to reactions))
+
     fun onMessagesLoaded(
         state: ChatUiState,
         response: ChatMessagesResponse,
@@ -391,7 +406,7 @@ object ChatReducer {
                 loadingInitial = false,
                 error = null,
                 sseServerId = state.sseServerId ?: response.serverId?.takeIf { it.isNotBlank() },
-            ).withoutDeleted(response.deletedIds)
+            ).withoutDeleted(response.deletedIds).withReactionSync()
         }
 
         val preserveInFlightSend = state.sendingCount > 0 && !response.running
@@ -464,7 +479,7 @@ object ChatReducer {
             error = null,
             lastSseEventId = nextEventId,
             sseServerId = nextServerId,
-        ).withoutDeleted(response.deletedIds)
+        ).withoutDeleted(response.deletedIds).withReactionSync(response.messageReactions)
     }
 
     fun onOlderMessagesLoaded(
@@ -472,11 +487,12 @@ object ChatReducer {
         older: List<ChatMessage>,
         hasMore: Boolean,
         deletedIds: Set<String> = emptySet(),
+        messageReactions: Map<String, List<String>> = emptyMap(),
     ): ChatUiState = state.copy(
         messages = ChatLogic.prependOlderMessages(older, state.messages),
         hasMore = hasMore,
         loadingOlder = false,
-    ).withoutDeleted(deletedIds)
+    ).withoutDeleted(deletedIds).withReactionSync(messageReactions)
 
     fun onAttachJob(
         state: ChatUiState,
@@ -790,7 +806,7 @@ object ChatReducer {
                 handoffEventId = event.lastEventId,
                 lastSseEventId = event.lastEventId,
                 sseServerId = event.serverId ?: state.sseServerId,
-            ).withoutDeleted(event.deletedIds)
+            ).withoutDeleted(event.deletedIds).withReactionSync(event.messageReactions)
         }
 
         is ChatSseEvent.BrowserHandoff -> {
@@ -856,7 +872,13 @@ object ChatReducer {
                 queuedIds = deriveQueuedIds(nextMessages, event.running),
                 unreadCount = if (shouldIncrementUnread) state.unreadCount + 1 else state.unreadCount,
                 lastSseEventId = advanceEventId(state.lastSseEventId, event.eventId),
-            )
+            ).withReactionSync()
+        }
+
+        is ChatSseEvent.MessageReaction -> {
+            // Our own taps settle from the HTTP reply, so an echo never undoes a newer local pick.
+            val server = if (event.id in state.pendingReactions) emptyMap() else mapOf(event.id to event.reactions)
+            state.copy(lastSseEventId = advanceEventId(state.lastSseEventId, event.eventId)).withReactionSync(server)
         }
 
         is ChatSseEvent.Delta -> {

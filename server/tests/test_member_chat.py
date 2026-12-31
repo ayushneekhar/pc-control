@@ -433,6 +433,15 @@ class HttpTests(MemberChatBase):
         self.assertIsNone(self.member.store.get_by_id("hers"))
         self.assertEqual(self.admin.store.deletion_sync()["deleted_ids"], [])
 
+    def test_reactions_only_affect_own_history(self):
+        self.admin.store.append({"id": "mine", "role": "user"})
+        self.member.store.append({"id": "hers", "role": "assistant"})
+        body = {"emoji": "\u2764\ufe0f"}
+        self.assertEqual(self.req("POST", "/api/chat/messages/mine/reaction", body, self.amrita)[0], 404)
+        code, out = self.req("POST", "/api/chat/messages/hers/reaction", body, self.amrita)
+        self.assertEqual((code, out["reactions"]), (200, ["\u2764\ufe0f"]))
+        self.assertNotIn("reactions", self.admin.store.get_by_id("mine"))
+
     def test_sse_streams_are_isolated(self):
         def both():
             self.admin._emit("message", {"message": {"text": "ayush-live"}})

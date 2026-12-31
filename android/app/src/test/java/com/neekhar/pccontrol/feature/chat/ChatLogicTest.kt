@@ -1,5 +1,7 @@
 package com.neekhar.pccontrol.feature.chat
 
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -732,6 +734,56 @@ class ChatLogicTest {
         assertEquals(synced.messages, ChatReducer.onOlderMessagesLoaded(synced, initial.messages, false).messages)
         assertEquals(synced, ChatReducer.onPushSeed(synced, assistant, false))
         assertNull(ChatLogic.findPrecedingUserMessage(listOf(quote, live.messages.first()), 1))
+    }
+
+    @Test
+    fun reactionsParseSyncAndKeepLocalPicksUntilSettled() {
+        val heart = ChatLogic.QUICK_REACTIONS[0]
+        val fire = ChatLogic.QUICK_REACTIONS[3]
+        assertEquals(6, ChatLogic.QUICK_REACTIONS.size)
+        assertEquals(listOf(heart), ChatLogic.toggledReactions(emptyList(), heart))
+        assertEquals(listOf(fire), ChatLogic.toggledReactions(listOf(heart, fire), heart))
+
+        val user = ChatMessage(id = "u", role = ChatRoles.USER, text = "hi")
+        val assistant = ChatMessage(id = "a", role = ChatRoles.ASSISTANT, text = "yo")
+        assertTrue(user.canReact && assistant.canReact)
+        assertFalse(user.copy(optimistic = true).canReact)
+        assertFalse(assistant.copy(status = ChatStatuses.PENDING).canReact)
+        val decoded = Json { ignoreUnknownKeys = true }.decodeFromString<ChatMessagesResponse>(
+            """{"messages":[{"id":"a","role":"assistant","reactions":["$fire"]}],"message_reactions":{"u":["$heart"]}}""",
+        )
+        assertEquals(listOf(fire), decoded.messages.single().reactions)
+        assertEquals(mapOf("u" to listOf(heart)), decoded.messageReactions)
+
+        val parsed = ChatLogic.parseChatSseBlocks(
+            "id: 7\nevent: message_reaction\ndata: {\"id\":\"a\",\"reactions\":[\"$heart\"],\"ts\":5}\n\n" +
+                "event: snapshot\ndata: {\"message_reactions\":{\"u\":[\"$fire\"],\"bad\":3}}\n\n",
+        ).events
+        val live = parsed[0] as ChatSseEvent.MessageReaction
+        assertEquals(ChatSseEvent.MessageReaction("a", listOf(heart), 5L, 7L), live)
+        assertEquals(mapOf("u" to listOf(fire)), (parsed[1] as ChatSseEvent.Snapshot).messageReactions)
+
+        val initial = ChatUiState(messages = listOf(user, assistant))
+        val fromEvent = ChatReducer.onSseEvent(initial, live)
+        assertEquals(listOf(heart), fromEvent.messages.first { it.id == "a" }.reactions)
+        assertEquals(7L, fromEvent.lastSseEventId)
+
+        // A local tap shows at once and survives older server copies until its reply settles it.
+        val tapped = ChatReducer.onReactionToggled(fromEvent, "a", listOf(heart, fire))
+        assertEquals(listOf(heart, fire), tapped.messages.first { it.id == "a" }.reactions)
+        val echoed = ChatReducer.onSseEvent(tapped, live.copy(eventId = 8L))
+        assertEquals(listOf(heart, fire), echoed.messages.first { it.id == "a" }.reactions)
+        val polled = ChatReducer.onMessagesLoaded(
+            echoed,
+            ChatMessagesResponse(messages = listOf(user, assistant), messageReactions = mapOf("u" to listOf(fire))),
+        )
+        assertEquals(listOf(heart, fire), polled.messages.first { it.id == "a" }.reactions)
+        assertEquals(listOf(fire), polled.messages.first { it.id == "u" }.reactions)
+        val settled = ChatReducer.onReactionSettled(polled, "a", listOf(fire))
+        assertTrue(settled.pendingReactions.isEmpty())
+        assertEquals(listOf(fire), settled.messages.first { it.id == "a" }.reactions)
+        val older = ChatReducer.onOlderMessagesLoaded(settled, emptyList(), false, messageReactions = mapOf("a" to emptyList()))
+        assertTrue(older.messages.first { it.id == "a" }.reactions.isEmpty())
     }
 
     @Test

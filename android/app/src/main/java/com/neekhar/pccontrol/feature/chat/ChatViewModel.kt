@@ -29,6 +29,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -565,6 +566,7 @@ class ChatViewModel(
             is ChatSseEvent.Message,
             is ChatSseEvent.Snapshot,
             is ChatSseEvent.MessageDeleted,
+            is ChatSseEvent.MessageReaction,
             is ChatSseEvent.State,
             -> schedulePersistChatState(state.messages, state.engine, state.hasMore)
 
@@ -680,7 +682,7 @@ class ChatViewModel(
             try {
                 val res = repository.fetchMessages(before = oldest.id, limit = 50)
                 _uiState.update { cur ->
-                    ChatReducer.onOlderMessagesLoaded(cur, res.messages, res.hasMore, res.deletedIds)
+                    ChatReducer.onOlderMessagesLoaded(cur, res.messages, res.hasMore, res.deletedIds, res.messageReactions)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -1037,6 +1039,39 @@ class ChatViewModel(
         }
     }
 
+    // ---------------------------------------------------------------- Reactions (visual only, never wake the agent)
+
+    /** Latest tap number per message; only the newest reply may settle a message's reactions. */
+    private val reactionOps = HashMap<String, Int>()
+
+    fun toggleReaction(msg: ChatMessage, emoji: String) {
+        if (!msg.canReact) return
+        val cur = _uiState.value
+        val base = cur.pendingReactions[msg.id]
+            ?: cur.messages.firstOrNull { it.id == msg.id }?.reactions
+            ?: return
+        val next = ChatLogic.toggledReactions(base, emoji)
+        val op = (reactionOps[msg.id] ?: 0) + 1
+        reactionOps[msg.id] = op
+        _uiState.update { ChatReducer.onReactionToggled(it, msg.id, next) }
+        viewModelScope.launch {
+            val settled = try {
+                repository.setReaction(msg.id, emoji, active = emoji in next).reactions
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (reactionOps[msg.id] == op) {
+                    _events.tryEmit(ChatUiEvent.ShowToast(e.message ?: "Could not save reaction"))
+                }
+                base
+            }
+            if (reactionOps[msg.id] != op) return@launch
+            reactionOps.remove(msg.id)
+            val updated = _uiState.updateAndGet { ChatReducer.onReactionSettled(it, msg.id, settled) }
+            schedulePersistChatState(updated.messages, updated.engine, updated.hasMore)
+        }
+    }
+
     fun deleteQueuedMessage(msg: ChatMessage) {
         if (msg.id.isBlank() || msg.optimistic) return
         viewModelScope.launch {
@@ -1350,7 +1385,7 @@ class ChatViewModel(
             repository.fetchMessages(before = beforeId, limit = 200, includeId = targetId)
         },
         onLoaded = { res ->
-            _uiState.update { cur -> ChatReducer.onOlderMessagesLoaded(cur, res.messages, res.hasMore, res.deletedIds) }
+            _uiState.update { cur -> ChatReducer.onOlderMessagesLoaded(cur, res.messages, res.hasMore, res.deletedIds, res.messageReactions) }
         },
     )
 

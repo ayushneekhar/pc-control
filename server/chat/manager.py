@@ -102,6 +102,8 @@ class ChatManager(
         self.progress_min_interval = max(0.0, float(progress_min_interval))
         self._lock = threading.Lock()
         self._delivery_lock = threading.Lock()
+        # Orders each reaction write with its event, so clients never apply an older list last.
+        self._reaction_lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._fresh_next: dict[str, bool] = {"claude": False, "gemini": False, "kiro": False, "codex": False}
         self._in_flight = 0

@@ -8,6 +8,7 @@ import os
 import sys
 import threading
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ from .constants import (
     MAX_ATTACHMENTS_PER_MSG,
     MAX_CLIENT_ID_LEN,
     MAX_JOB_ATTACHMENTS_PER_MSG,
+    MAX_REACTION_LEN,
     MAX_TEXT_LEN,
     PREWARM_COOLDOWN_S,
     VALID_CHANNELS,
@@ -38,6 +40,18 @@ from .media import (
     _sanitize_mime,
 )
 from .state import _xml_attr, format_wake_block
+
+_REACTION_BAD_CATEGORIES = frozenset({"Cc", "Cs", "Co", "Cn", "Zs", "Zl", "Zp"})
+
+
+def _valid_reaction(raw: Any) -> str | None:
+    """A short emoji: no ASCII, whitespace or control characters (ZWJ and variation selectors pass)."""
+    if not isinstance(raw, str) or not raw or len(raw) > MAX_REACTION_LEN:
+        return None
+    if any(ord(c) < 0x80 or unicodedata.category(c) in _REACTION_BAD_CATEGORIES for c in raw):
+        return None
+    return raw
+
 
 class ChatHandlersMixin:
     """Mixin for chat HTTP endpoints (send, steer, messages, search, wake, new, stop)."""
@@ -72,6 +86,7 @@ class ChatHandlersMixin:
         payload: dict[str, Any] = {
             "messages": pub_messages,
             **self.store.deletion_sync(),
+            **self.store.reaction_sync(),
             "engine": cur_engine,
             "running": live["running"],
             "busy_kind": live["busy_kind"],
@@ -988,6 +1003,34 @@ class ChatHandlersMixin:
             return self.delete_queued(msg_id)
         attachments = self._emit_deletion(msg_id)
         return 200, {"ok": True, "id": msg_id, "deleted": True, "deleted_attachment_ids": attachments}
+
+    def handle_message_reaction(self, msg_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Add, remove or toggle one emoji reaction. Visual only: never queues or wakes an agent turn."""
+        denied = self._check_chat_rbac()
+        if denied is not None:
+            return denied
+        emoji = _valid_reaction(body.get("emoji"))
+        if emoji is None:
+            return 400, {"error": "emoji must be a single emoji"}
+        active = body.get("active")
+        if active is not None and not isinstance(active, bool):
+            return 400, {"error": "active must be a boolean"}
+        with self._reaction_lock:
+            msg = self.store.get_by_id(msg_id)
+            if msg is None or msg.get("role") not in ("user", "assistant"):
+                return 404, {"error": "message not found"}
+            if msg.get("status") in ("pending", "streaming"):
+                return 409, {"error": "message is still in progress"}
+            try:
+                result = self.store.set_reaction(msg_id, emoji, active)
+            except OSError:
+                return 500, {"error": "could not save reaction"}
+            if result is None:
+                return 404, {"error": "message not found"}
+            reactions, changed = result
+            if changed:
+                self._emit("message_reaction", {"id": msg_id, "reactions": reactions, "ts": int(self.clock())})
+        return 200, {"ok": True, "id": msg_id, "reactions": reactions, "changed": changed}
 
     def delete_queued(self, msg_id: str, *, keep_attachments: bool = False) -> tuple[int, dict[str, Any]]:
         """Delete a queued user message (either from the local queue or a T3-queued active run)."""

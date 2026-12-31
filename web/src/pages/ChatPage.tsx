@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
-import { Paperclip, Trash2 } from 'lucide-react';
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { Paperclip, SmilePlus, Trash2 } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
-import { emptyHistory, mergeHistory, removeMessage } from '../lib/chatHistory';
+import {
+  emptyHistory, mergeHistory, QUICK_REACTIONS, reactionsAfterToggle, removeMessage, withReactions,
+} from '../lib/chatHistory';
 import '../styles/chat.css';
 
 const timestamp = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
@@ -13,8 +15,27 @@ export default function ChatPage({ active, onNotify }: { active: boolean; onNoti
   const [older, setOlder] = useState(false);
   const [confirmId, setConfirmId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [reactingId, setReactingId] = useState<string | null>(null);
+  // Reactions sent but not yet confirmed, kept over polls so the pills never flicker back.
+  const pendingReactions = useRef(new Map<string, string[]>());
+  const reactionOps = useRef(new Map<string, number>());
+  const pressTimer = useRef<number>();
   const newest = useRef<string>();
   newest.current = history.messages[0]?.id;
+
+  useEffect(() => {
+    if (!reactingId) return;
+    const away = (e: PointerEvent) => {
+      if (!(e.target as Element | null)?.closest?.('.chat-reaction-bar')) setReactingId(null);
+    };
+    const escape = (e: KeyboardEvent) => { if (e.key === 'Escape') setReactingId(null); };
+    document.addEventListener('pointerdown', away);
+    document.addEventListener('keydown', escape);
+    return () => {
+      document.removeEventListener('pointerdown', away);
+      document.removeEventListener('keydown', escape);
+    };
+  }, [reactingId]);
 
   useEffect(() => {
     if (!active) return;
@@ -25,7 +46,7 @@ export default function ChatPage({ active, onNotify }: { active: boolean; onNoti
         const after = newest.current;
         const page = await api.chatMessages(after ? { after } : {}, controller.signal);
         if (controller.signal.aborted) return;
-        setHistory((current) => mergeHistory(current, page));
+        setHistory((current) => withReactions(mergeHistory(current, page), pendingReactions.current));
         setError('');
         setLoaded(true);
       } catch (err) {
@@ -47,7 +68,7 @@ export default function ChatPage({ active, onNotify }: { active: boolean; onNoti
     setOlder(true);
     try {
       const page = await api.chatMessages({ before });
-      setHistory((current) => mergeHistory(current, page));
+      setHistory((current) => withReactions(mergeHistory(current, page), pendingReactions.current));
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Could not load older messages');
     } finally {
@@ -73,6 +94,40 @@ export default function ChatPage({ active, onNotify }: { active: boolean; onNoti
     }
   }
 
+  async function toggleReaction(id: string, emoji: string) {
+    setReactingId(null);
+    const message = history.messages.find((m) => m.id === id);
+    if (!message) return;
+    const before = pendingReactions.current.get(id) ?? message.reactions ?? [];
+    const next = reactionsAfterToggle(before, emoji);
+    const op = (reactionOps.current.get(id) ?? 0) + 1;
+    reactionOps.current.set(id, op);
+    pendingReactions.current.set(id, next);
+    setHistory((current) => withReactions(current, pendingReactions.current));
+    let settled: string[] | undefined;
+    try {
+      settled = (await api.reactToChatMessage(id, emoji, next.includes(emoji))).reactions;
+    } catch (err) {
+      if (reactionOps.current.get(id) === op) settled = message.reactions ?? [];
+      onNotify(err instanceof Error ? err.message : 'Could not save reaction');
+    }
+    // Only the latest tap for a message settles it; older replies would undo a newer choice.
+    if (reactionOps.current.get(id) !== op || !settled) return;
+    pendingReactions.current.delete(id);
+    reactionOps.current.delete(id);
+    setHistory((current) => withReactions(current, new Map([[id, settled]])));
+  }
+
+  function startPress(e: ReactPointerEvent, id: string) {
+    if (e.pointerType !== 'touch') return;
+    window.clearTimeout(pressTimer.current);
+    pressTimer.current = window.setTimeout(() => setReactingId(id), 450);
+  }
+
+  function cancelPress() {
+    window.clearTimeout(pressTimer.current);
+  }
+
   return (
     <section className="chat-history" aria-labelledby="chat-title">
       <header>
@@ -86,14 +141,28 @@ export default function ChatPage({ active, onNotify }: { active: boolean; onNoti
         if (message.role === 'system') return <div className="section-label" key={message.id}>{message.text}</div>;
         const user = message.role === 'user';
         const confirming = confirmId === message.id;
+        const settled = message.status !== 'pending' && message.status !== 'streaming';
+        const reactions = message.reactions ?? [];
         return (
-          <article className="card chat-message" key={message.id}>
+          <article
+            className={`card chat-message${reactions.length ? ' has-reactions' : ''}${user ? ' is-user' : ''}`}
+            key={message.id}
+            onPointerDown={settled ? (e) => startPress(e, message.id) : undefined}
+            onPointerUp={cancelPress} onPointerMove={cancelPress} onPointerCancel={cancelPress}
+          >
             <header className="row">
               <span className={user ? 'chat-self' : ''}>{user ? 'You' : 'Assistant'}</span>
               <span className="grow text-dim fs-12">
                 {message.created_at ? timestamp.format(message.created_at * 1000) : null}{message.queued && ' · Queued'}
               </span>
-              {!confirming && message.status !== 'pending' && message.status !== 'streaming' && (
+              {settled && (
+                <button className="btn btn-ghost chat-react-trigger" aria-label="React to message"
+                  aria-expanded={reactingId === message.id}
+                  onClick={() => setReactingId(reactingId === message.id ? null : message.id)}>
+                  <SmilePlus size={17} />
+                </button>
+              )}
+              {!confirming && settled && (
                 <button className="btn btn-ghost chat-delete" aria-label={user ? 'Delete your message' : 'Delete assistant message'}
                   disabled={deleting} onClick={() => setConfirmId(message.id)}>
                   <Trash2 size={17} />
@@ -109,6 +178,20 @@ export default function ChatPage({ active, onNotify }: { active: boolean; onNoti
             {message.job_attachments?.map((job, i) => (
               <div className="chat-file" key={i}>{job.title} · {job.company}</div>
             ))}
+            {reactingId === message.id && (
+              <div className="chat-reaction-bar" role="toolbar" aria-label="Reactions">
+                {QUICK_REACTIONS.map((emoji) => (
+                  <button key={emoji} aria-pressed={reactions.includes(emoji)} aria-label={`React ${emoji}`}
+                    onClick={() => void toggleReaction(message.id, emoji)}>{emoji}</button>
+                ))}
+              </div>
+            )}
+            {reactions.length > 0 && (
+              <button className="chat-reactions" aria-label={`Reactions: ${reactions.join(' ')}. Change reaction`}
+                onClick={() => settled && setReactingId(message.id)}>
+                {reactions.map((emoji) => <span key={emoji}>{emoji}</span>)}
+              </button>
+            )}
             {confirming && (
               <div className="chat-confirm" role="group" aria-label="Confirm deletion">
                 <span className="grow">Delete this message and its unshared files?</span>

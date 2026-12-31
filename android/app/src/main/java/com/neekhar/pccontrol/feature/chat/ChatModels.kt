@@ -233,7 +233,10 @@ data class ChatMessage(
     val steered: Boolean = false,
     @SerialName("push_seeded") val pushSeeded: Boolean = false,
     @SerialName("reply_deleted") val replyDeleted: Boolean = false,
+    /** Emoji reactions, oldest first. Visual only: reacting never starts an agent turn. */
+    val reactions: List<String> = emptyList(),
 ) {
+    val canReact: Boolean get() = canOpenActions && !optimistic && id.isNotBlank()
     val canOpenActions: Boolean get() = (isUser || isAssistant) && !isStreaming && !isPending
     val canDelete: Boolean get() = canOpenActions && !optimistic && id.isNotBlank()
     val isUser: Boolean get() = role == ChatRoles.USER
@@ -317,6 +320,8 @@ data class ChatMessagesResponse(
     @SerialName("server_id") val serverId: String? = null,
     @SerialName("deleted_ids") val deletedIds: Set<String> = emptySet(),
     @SerialName("deleted_attachment_ids") val deletedAttachmentIds: Set<String> = emptySet(),
+    /** Latest reactions of recently reacted messages, also ones older than a delta's cursor. */
+    @SerialName("message_reactions") val messageReactions: Map<String, List<String>> = emptyMap(),
 )
 
 @Serializable
@@ -367,6 +372,20 @@ data class ChatDeleteQueuedRequest(
 )
 
 @Serializable
+data class ChatReactionRequest(
+    val emoji: String,
+    val active: Boolean,
+)
+
+@Serializable
+data class ChatReactionResponse(
+    val ok: Boolean = true,
+    val id: String = "",
+    val reactions: List<String> = emptyList(),
+    val changed: Boolean = false,
+)
+
+@Serializable
 data class ChatDeleteResponse(
     val ok: Boolean = true,
     val id: String = "",
@@ -414,6 +433,7 @@ sealed interface ChatSseEvent {
         val serverId: String? = null,
         val deletedIds: Set<String> = emptySet(),
         val deletedAttachmentIds: Set<String> = emptySet(),
+        val messageReactions: Map<String, List<String>> = emptyMap(),
     ) : ChatSseEvent
 
     /** `browser_handoff`: live remote browser handoff created/updated/completed/cancelled/expired. */
@@ -477,6 +497,14 @@ sealed interface ChatSseEvent {
         val ts: Long,
         val eventId: Long? = null,
         val deletedAttachmentIds: Set<String> = emptySet(),
+    ) : ChatSseEvent
+
+    /** `message_reaction`: the full reaction list of one message after a change. */
+    data class MessageReaction(
+        val id: String,
+        val reactions: List<String>,
+        val ts: Long,
+        val eventId: Long? = null,
     ) : ChatSseEvent
 
     data class State(

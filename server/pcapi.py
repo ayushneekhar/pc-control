@@ -13349,6 +13349,9 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(*_request_chat_manager().handle_steer(b))
             if path == "/api/chat/queued/delete":
                 return self.send_json(*_request_chat_manager().handle_delete_queued(b))
+            chat_reaction = re.fullmatch(r"/api/chat/messages/([A-Za-z0-9_-]+)/reaction", path)
+            if chat_reaction:
+                return self.send_json(*_request_chat_manager().handle_message_reaction(chat_reaction.group(1), b))
             if path == "/api/chat/push":
                 return self.send_json(*_chat_manager().handle_push(b))
             if path == "/api/chat/wake":

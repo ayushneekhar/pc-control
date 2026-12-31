@@ -498,6 +498,16 @@ fun ChatMessageItem(
                     }
                 }
 
+                if (msg.reactions.isNotEmpty()) {
+                    ChatReactionPill(
+                        reactions = msg.reactions,
+                        onClick = triggerLongPress,
+                        modifier = Modifier
+                            .overlapAbove(8.dp)
+                            .padding(end = 10.dp),
+                    )
+                }
+
                 if (isQueued) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -840,6 +850,13 @@ fun ChatMessageItem(
                     }
                 }
             }
+        }
+
+        if (msg.reactions.isNotEmpty()) {
+            ChatReactionPill(
+                reactions = msg.reactions,
+                onClick = triggerLongPress,
+            )
         }
     }
 }

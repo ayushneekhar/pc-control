@@ -1004,8 +1004,32 @@ class ChatHandlersMixin:
         attachments = self._emit_deletion(msg_id)
         return 200, {"ok": True, "id": msg_id, "deleted": True, "deleted_attachment_ids": attachments}
 
+    def _notify_reaction(self, msg: dict[str, Any], emoji: str) -> None:
+        """Tell the agent how its reply landed, as a wake turn: no user bubble, never blocks the caller."""
+        snippet = _clip(msg.get("text") or msg.get("error") or "(attachment)", 120)
+        text = (
+            f'[Reaction] User reacted {emoji} to your message: "{snippet}"\n'
+            "This is context only. Reply only if it is useful; a short acknowledgement or nothing is fine."
+        )
+        # One wake per message and emoji, so toggling the same reaction never spams the thread.
+        body = {"text": text, "wake_id": f"reaction:{msg['id']}:{emoji}"}
+
+        def send() -> None:
+            try:
+                code, out = self.handle_wake(body)
+                if code >= 400:
+                    print(f"chat reaction notify failed: {code} {out}", file=sys.stderr, flush=True)
+            except Exception as exc:
+                print(f"chat reaction notify error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+
+        threading.Thread(target=send, name="chat-reaction-notify", daemon=True).start()
+
     def handle_message_reaction(self, msg_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        """Add, remove or toggle one emoji reaction. Visual only: never queues or wakes an agent turn."""
+        """Add, remove or toggle one emoji reaction.
+
+        Adding one to an assistant reply tells the agent in the background; removing one and
+        reacting to your own messages stay silent.
+        """
         denied = self._check_chat_rbac()
         if denied is not None:
             return denied
@@ -1030,6 +1054,8 @@ class ChatHandlersMixin:
             reactions, changed = result
             if changed:
                 self._emit("message_reaction", {"id": msg_id, "reactions": reactions, "ts": int(self.clock())})
+        if changed and emoji in reactions and msg.get("role") == "assistant":
+            self._notify_reaction(msg, emoji)
         return 200, {"ok": True, "id": msg_id, "reactions": reactions, "changed": changed}
 
     def delete_queued(self, msg_id: str, *, keep_attachments: bool = False) -> tuple[int, dict[str, Any]]:

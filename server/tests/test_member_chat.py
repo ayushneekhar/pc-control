@@ -437,9 +437,14 @@ class HttpTests(MemberChatBase):
         self.admin.store.append({"id": "mine", "role": "user"})
         self.member.store.append({"id": "hers", "role": "assistant"})
         body = {"emoji": "\u2764\ufe0f"}
-        self.assertEqual(self.req("POST", "/api/chat/messages/mine/reaction", body, self.amrita)[0], 404)
-        code, out = self.req("POST", "/api/chat/messages/hers/reaction", body, self.amrita)
-        self.assertEqual((code, out["reactions"]), (200, ["\u2764\ufe0f"]))
+        noticed = threading.Event()
+        with mock.patch.object(self.admin, "handle_wake") as admin_wake, \
+                mock.patch.object(self.member, "handle_wake", side_effect=lambda b: noticed.set() or (202, {})):
+            self.assertEqual(self.req("POST", "/api/chat/messages/mine/reaction", body, self.amrita)[0], 404)
+            code, out = self.req("POST", "/api/chat/messages/hers/reaction", body, self.amrita)
+            self.assertEqual((code, out["reactions"]), (200, ["\u2764\ufe0f"]))
+            self.assertTrue(noticed.wait(2))
+        admin_wake.assert_not_called()
         self.assertNotIn("reactions", self.admin.store.get_by_id("mine"))
 
     def test_sse_streams_are_isolated(self):

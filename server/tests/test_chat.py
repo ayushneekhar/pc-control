@@ -908,8 +908,12 @@ class ChatHttpAndScopeIsolationTests(unittest.TestCase):
         self.assertFalse(page["after_found"])
         self.assertCountEqual(page["deleted_ids"], ["u", "a"])
 
-    def test_reaction_endpoint_auth_validation_sse_history_and_no_agent_wake(self):
+    def test_reaction_endpoint_auth_validation_sse_history_and_agent_notice(self):
         mgr = self.chat_mgr
+        wakes = queue.Queue()
+        wake = mock.patch.object(mgr, "handle_wake", side_effect=lambda body: wakes.put(body) or (202, {}))
+        wake.start()
+        self.addCleanup(wake.stop)
         store = mgr.store
         store.append({"id": "u", "role": "user", "text": "hi", "created_at": 1})
         store.append({"id": "a", "role": "assistant", "reply_to": "u", "text": "yo", "created_at": 2})
@@ -925,6 +929,9 @@ class ChatHttpAndScopeIsolationTests(unittest.TestCase):
         self.assertEqual(self._req("POST", base + "/p/reaction", {"emoji": heart}, headers=headers)[0], 409)
 
         events = mgr.subscribe()
+        code, out = self._req("POST", base + "/u/reaction", {"emoji": heart}, headers=headers)
+        self.assertEqual(out["reactions"], [heart])
+        self.assertEqual(events.get(timeout=1)[1]["id"], "u")
         code, out = self._req("POST", base + "/a/reaction", {"emoji": heart}, headers=headers)
         self.assertEqual((code, out["reactions"], out["changed"]), (200, [heart], True))
         self.assertEqual(events.get(timeout=1), ("message_reaction", {"id": "a", "reactions": [heart], "ts": mock.ANY}))
@@ -944,21 +951,45 @@ class ChatHttpAndScopeIsolationTests(unittest.TestCase):
         replay_queue, replay, gap, _ = mgr.subscribe_with_replay(0)
         mgr.unsubscribe(replay_queue)
         self.assertFalse(gap)
-        self.assertEqual([p["reactions"] for _, e, p in replay if e == "message_reaction"], [[heart], [heart, fire], [fire]])
+        self.assertEqual(
+            [p["reactions"] for _, e, p in replay if e == "message_reaction"], [[heart], [heart], [heart, fire], [fire]],
+        )
 
+        # Only additions on assistant replies reach the agent: not removals, repeats or own messages.
+        notices = [wakes.get(timeout=2), wakes.get(timeout=2)]
+        self.assertEqual([n["wake_id"] for n in notices], [f"reaction:a:{heart}", f"reaction:a:{fire}"])
+        self.assertTrue(notices[0]["text"].startswith(f'[Reaction] User reacted {heart} to your message: "yo"'))
+        time.sleep(0.2)
+        self.assertTrue(wakes.empty())
         self.assertEqual(self.adapter.calls, [])
-        self.assertFalse(mgr._queue)
-        self.assertEqual(mgr._in_flight, 0)
 
         code, page = self._req("GET", base, headers=headers)
         by_id = {m["id"]: m for m in page["messages"]}
-        self.assertEqual(by_id["a"]["reactions"], [fire])
-        self.assertNotIn("reactions", by_id["u"])
+        self.assertEqual((by_id["a"]["reactions"], by_id["u"]["reactions"]), ([fire], [heart]))
         code, delta = self._req("GET", base + "?after=p", headers=headers)
-        self.assertEqual((delta["messages"], delta["message_reactions"]), ([], {"a": [fire]}))
-        self.assertEqual(mgr.snapshot_state()["message_reactions"], {"a": [fire]})
+        self.assertEqual((delta["messages"], delta["message_reactions"]), ([], {"u": [heart], "a": [fire]}))
+        self.assertEqual(mgr.snapshot_state()["message_reactions"], {"u": [heart], "a": [fire]})
         mgr.store = chat_mod.ChatHistoryStore(self.hist_file)
-        self.assertEqual(self._req("GET", base, headers=headers)[1]["message_reactions"], {"a": [fire]})
+        self.assertEqual(self._req("GET", base, headers=headers)[1]["message_reactions"], {"u": [heart], "a": [fire]})
+
+    def test_reaction_notice_reaches_agent_without_a_user_bubble_and_returns_first(self):
+        mgr = self.chat_mgr
+        mgr.store.append({"id": "a", "role": "assistant", "text": "Disk is " + "very " * 60 + "full", "created_at": 1})
+        self.adapter.delay = 5.0
+        self.adapter.release.clear()
+        headers = {"Authorization": f"Bearer {self.secret}"}
+        started = time.monotonic()
+        code, out = self._req("POST", "/pc/api/chat/messages/a/reaction", {"emoji": "\U0001f525"}, headers=headers)
+        self.assertEqual((code, out["reactions"]), (200, ["\U0001f525"]))
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertTrue(self.adapter.started.wait(timeout=3))
+        self.adapter.release.set()
+        self.assertTrue(mgr.wait_idle(5.0))
+        sent = self.adapter.calls[0][0]
+        self.assertTrue(sent.startswith('[Reaction] User reacted \U0001f525 to your message: "Disk is very'))
+        self.assertLess(len(sent.splitlines()[0]), 200)
+        messages, _ = mgr.store.get_messages(limit=50)
+        self.assertEqual([m["role"] for m in messages if m["role"] == "user"], [])
 
     def test_delete_removes_only_exclusive_uploads_and_video_sidecars(self):
         mgr = self.chat_mgr

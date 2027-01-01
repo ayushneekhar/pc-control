@@ -265,6 +265,7 @@ def _is_html_render_tool_name(name: str) -> bool:
         or n.endswith("_html_render")
         or n.endswith(":html_render")
         or n.endswith("/html_render")
+        or n.endswith(".html_render")
     )
 
 

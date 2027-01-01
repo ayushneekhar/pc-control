@@ -101,6 +101,28 @@ class HtmlRenderAndStepParsingTests(unittest.TestCase):
         self.assertEqual(got4["height"], 340)
         self.assertIn("wrapped", got4["html"])
 
+        # Dotted MCP tool name (actual T3 Code format: "t3-code.html_render")
+        item_dotted = {
+            "type": "dynamic_tool",
+            "itemId": "item-dotted-1",
+            "text": json.dumps(
+                {
+                    "toolName": "t3-code.html_render",
+                    "input": {
+                        "title": "Dotted Chart",
+                        "html": "<div>dotted</div>",
+                        "height": 365,
+                    },
+                }
+            ),
+        }
+        got5 = chat_mod.extract_html_render_from_activity_item(item_dotted)
+        self.assertIsNotNone(got5)
+        self.assertEqual(got5["id"], "item-dotted-1")
+        self.assertEqual(got5["title"], "Dotted Chart")
+        self.assertEqual(got5["height"], 365)
+        self.assertIn("dotted", got5["html"])
+
         # Non-html_render tool returns None
         self.assertIsNone(
             chat_mod.extract_html_render_from_activity_item(

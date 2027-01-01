@@ -8,12 +8,17 @@ import com.neekhar.pccontrol.core.storage.AppPrefsSnapshot
 import com.neekhar.pccontrol.core.storage.LocalCache
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import java.net.URLEncoder
 
 /**
@@ -28,6 +33,7 @@ class AuthSessionManager(
     private val prefs: AppPrefs,
     private val cache: LocalCache,
     private val appScope: CoroutineScope,
+    private val unauthorizedConfirmDelayMs: Long = UNAUTHORIZED_CONFIRM_DELAY_MS,
 ) {
     private val _session = MutableStateFlow(hydrateFromSnapshot(prefs.current.value))
     val session: StateFlow<AuthSessionState> = _session.asStateFlow()
@@ -54,68 +60,110 @@ class AuthSessionManager(
             _session.value = hydrated
         }
 
-        val res = api.getJson<AuthWhoAmIResponse>(
+        val res = fetchWhoAmI()
+        return when (res) {
+            is ApiResult.Success -> applyWhoAmISuccess(snap, res.data)
+            is ApiResult.Error -> handleWhoAmIError(snap, hydrated, res)
+        }
+    }
+
+    private suspend fun fetchWhoAmI(): ApiResult<AuthWhoAmIResponse> =
+        api.getJson(
             pathOrUrl = "/pc/api/whoami",
             timeoutMs = 8_000L,
             firstTailscaleTimeoutMs = 2_000L,
         )
-        return when (res) {
-            is ApiResult.Success -> {
-                val state = stateFromWhoAmI(res.data)
-                if (snap.userToken.isNotBlank() || state.isMember) {
-                    val capsJson = runCatching {
-                        api.json.encodeToString(state.capabilities)
-                    }.getOrDefault("")
-                    prefs.updateUserIdentity(
-                        role = state.role,
-                        username = state.username,
-                        displayName = state.displayName,
-                        jobProfile = state.jobProfile,
-                        jellyfinUser = state.jellyfinUser,
-                        capabilitiesJson = capsJson,
-                    )
-                }
-                _session.value = state
-                state
+
+    private suspend fun applyWhoAmISuccess(
+        snap: AppPrefsSnapshot,
+        whoAmI: AuthWhoAmIResponse,
+    ): AuthSessionState {
+        val state = stateFromWhoAmI(whoAmI)
+        if (snap.userToken.isNotBlank() || state.isMember) {
+            val capsJson = runCatching {
+                api.json.encodeToString(state.capabilities)
+            }.getOrDefault("")
+            prefs.updateUserIdentity(
+                role = state.role,
+                username = state.username,
+                displayName = state.displayName,
+                jobProfile = state.jobProfile,
+                jellyfinUser = state.jellyfinUser,
+                capabilitiesJson = capsJson,
+            )
+        }
+        _session.value = state
+        return state
+    }
+
+    private suspend fun handleWhoAmIError(
+        snap: AppPrefsSnapshot,
+        hydrated: AuthSessionState,
+        res: ApiResult.Error,
+    ): AuthSessionState {
+        if (snap.userToken.isNotBlank()) {
+            // Never clear a saved user session on 403, network/proxy errors, or non-pc-api 401s.
+            if (!isGenuineSessionInvalidation(res, api.json)) {
+                _session.value = hydrated
+                return hydrated
             }
-            is ApiResult.Error -> {
-                when {
-                    res.statusCode == 401 || res.statusCode == 403 -> {
-                        if (snap.userToken.isNotBlank()) {
-                            prefs.clearUserSession()
-                            withContext(Dispatchers.IO) { cache.clear() }
-                            val unauth = AuthSessionState(
-                                status = AuthStatus.UNAUTHENTICATED,
-                                notice = "Your session expired or was signed out. Please sign in again.",
-                            )
-                            _session.value = unauth
-                            unauth
-                        } else if (snap.apiToken.isBlank()) {
-                            val unauth = AuthSessionState(status = AuthStatus.UNAUTHENTICATED)
-                            _session.value = unauth
-                            unauth
-                        } else {
-                            // Legacy admin token rejected (or CF Access rejected): let user re-auth or open Connection Settings
-                            val unauth = AuthSessionState(
-                                status = AuthStatus.UNAUTHENTICATED,
-                                notice = res.message.ifBlank { "Authentication required" },
-                            )
-                            _session.value = unauth
-                            unauth
-                        }
-                    }
-                    // Network / offline error: keep hydrated authenticated state if we have stored credentials
-                    hydrated.status == AuthStatus.AUTHENTICATED -> {
+            // Genuine pc-api 401: confirm with a one-time retry so a single transient blip
+            // can never destructively wipe the user's saved session token.
+            if (unauthorizedConfirmDelayMs > 0L) {
+                delay(unauthorizedConfirmDelayMs)
+            }
+            val latestSnap = prefs.current.value
+            if (latestSnap.userToken != snap.userToken) {
+                return _session.value
+            }
+            return when (val confirmRes = fetchWhoAmI()) {
+                is ApiResult.Success -> applyWhoAmISuccess(latestSnap, confirmRes.data)
+                is ApiResult.Error -> {
+                    if (isGenuineSessionInvalidation(confirmRes, api.json) &&
+                        prefs.current.value.userToken == snap.userToken
+                    ) {
+                        prefs.clearUserSession()
+                        withContext(Dispatchers.IO) { cache.clear() }
+                        val unauth = AuthSessionState(
+                            status = AuthStatus.UNAUTHENTICATED,
+                            notice = "Your session expired or was signed out. Please sign in again.",
+                        )
+                        _session.value = unauth
+                        unauth
+                    } else {
                         _session.value = hydrated
                         hydrated
                     }
-                    else -> {
-                        // Fresh install with no saved credentials and Tailscale unreachable -> show Sign In / Invite
-                        val unauth = AuthSessionState(status = AuthStatus.UNAUTHENTICATED)
-                        _session.value = unauth
-                        unauth
-                    }
                 }
+            }
+        }
+
+        return when {
+            res.statusCode == 401 || res.statusCode == 403 -> {
+                if (snap.apiToken.isBlank()) {
+                    val unauth = AuthSessionState(status = AuthStatus.UNAUTHENTICATED)
+                    _session.value = unauth
+                    unauth
+                } else {
+                    // Legacy admin token rejected (or CF Access rejected): let user re-auth or open Connection Settings
+                    val unauth = AuthSessionState(
+                        status = AuthStatus.UNAUTHENTICATED,
+                        notice = res.message.ifBlank { "Authentication required" },
+                    )
+                    _session.value = unauth
+                    unauth
+                }
+            }
+            // Network / offline error: keep hydrated authenticated state if we have stored credentials
+            hydrated.status == AuthStatus.AUTHENTICATED -> {
+                _session.value = hydrated
+                hydrated
+            }
+            else -> {
+                // Fresh install with no saved credentials and Tailscale unreachable -> show Sign In / Invite
+                val unauth = AuthSessionState(status = AuthStatus.UNAUTHENTICATED)
+                _session.value = unauth
+                unauth
             }
         }
     }
@@ -496,5 +544,39 @@ class AuthSessionManager(
             }.getOrNull()?.let { return it }
         }
         return AuthCapabilities.defaultForRole(role)
+    }
+
+    companion object {
+        const val UNAUTHORIZED_CONFIRM_DELAY_MS = 600L
+
+        private val SESSION_INVALIDATION_PHRASES = listOf(
+            "invalid or expired session token",
+            "session expired or invalid",
+            "unauthorized",
+        )
+
+        /**
+         * Returns true ONLY when [error] is a genuine `pc-api` HTTP 401 JSON response indicating
+         * that the saved `pcc_u_...` session token is invalid, expired, or revoked.
+         *
+         * Rejects `403` (Cloudflare Access / WAF / Tailscale / proxy), non-JSON / HTML / empty
+         * `401` bodies (captive portals, reverse proxies), and unrelated JSON errors.
+         */
+        internal fun isGenuineSessionInvalidation(
+            error: ApiResult.Error,
+            json: Json = PcApiClient.DefaultJson,
+        ): Boolean {
+            if (error.statusCode != 401) return false
+            val raw = error.rawBody?.trim().orEmpty()
+            if (raw.isEmpty() || !raw.startsWith("{")) return false
+            val candidate = runCatching {
+                val obj = json.parseToJsonElement(raw) as? JsonObject ?: return false
+                val jsonError = runCatching { obj["error"]?.jsonPrimitive?.contentOrNull?.trim() }.getOrNull().orEmpty()
+                val jsonMessage = runCatching { obj["message"]?.jsonPrimitive?.contentOrNull?.trim() }.getOrNull().orEmpty()
+                jsonError.ifEmpty { jsonMessage }.lowercase()
+            }.getOrDefault("")
+            if (candidate.isEmpty()) return false
+            return SESSION_INVALIDATION_PHRASES.any { phrase -> candidate.contains(phrase) }
+        }
     }
 }

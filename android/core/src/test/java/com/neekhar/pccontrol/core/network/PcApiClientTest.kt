@@ -36,6 +36,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.io.IOException
+import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -704,5 +705,86 @@ class PcApiClientTest {
             scope.cancel()
             tmpCacheDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun tailscaleLinkSignature_distinguishesTailscaleFromNonTailscaleVpns() {
+        // Tailscale MagicDNS
+        assertTrue(
+            ApiTransportManager.hasTailscaleLinkSignature(
+                dnsHosts = listOf("100.100.100.100"),
+                linkAddresses = emptyList(),
+            ),
+        )
+        // Tailscale CGNAT IPv4 (100.64.0.0/10) even without MagicDNS
+        assertTrue(
+            ApiTransportManager.hasTailscaleLinkSignature(
+                dnsHosts = listOf("1.1.1.1"),
+                linkAddresses = listOf(InetAddress.getByName("100.101.20.5")),
+            ),
+        )
+        assertTrue(ApiTransportManager.isTailscaleAddress(InetAddress.getByName("100.64.0.1")))
+        assertTrue(ApiTransportManager.isTailscaleAddress(InetAddress.getByName("100.127.255.254")))
+        // Tailscale IPv6 ULA (fd7a:115c:a1e0::/48)
+        assertTrue(ApiTransportManager.isTailscaleAddress(InetAddress.getByName("fd7a:115c:a1e0::1234")))
+        // Tailscale search domain
+        assertTrue(
+            ApiTransportManager.hasTailscaleLinkSignature(
+                dnsHosts = emptyList(),
+                linkAddresses = emptyList(),
+                domains = "tail65e4a4.ts.net",
+            ),
+        )
+
+        // Non-Tailscale VPNs (AdGuard, Cloudflare WARP, ProtonVPN, boundaries outside 100.64.0.0/10)
+        assertFalse(
+            ApiTransportManager.hasTailscaleLinkSignature(
+                dnsHosts = listOf("94.140.14.14"),
+                linkAddresses = listOf(InetAddress.getByName("172.18.0.1")),
+                domains = "adguard.local",
+            ),
+        )
+        assertFalse(
+            ApiTransportManager.hasTailscaleLinkSignature(
+                dnsHosts = listOf("1.1.1.1"),
+                linkAddresses = listOf(InetAddress.getByName("172.16.0.2")),
+            ),
+        )
+        assertFalse(
+            ApiTransportManager.hasTailscaleLinkSignature(
+                dnsHosts = listOf("10.2.0.1"),
+                linkAddresses = listOf(InetAddress.getByName("10.2.0.2")),
+            ),
+        )
+        assertFalse(ApiTransportManager.isTailscaleAddress(InetAddress.getByName("100.63.255.255")))
+        assertFalse(ApiTransportManager.isTailscaleAddress(InetAddress.getByName("100.128.0.1")))
+    }
+
+    @Test
+    fun initialTransport_prefersCloudflareForMemberSessionsEvenWhenVpnActive() {
+        val memberSnap = com.neekhar.pccontrol.core.storage.AppPrefsSnapshot(
+            serverUrl = "https://host.ts.net",
+            apiUrl = "https://api.neekhar.dev",
+            userToken = "pcc_u_amrita",
+            userRole = "member",
+        )
+        assertEquals(
+            ApiTransport.CLOUDFLARE,
+            ApiTransportManager.initialTransport(memberSnap, vpnActive = true),
+        )
+
+        val adminSnap = com.neekhar.pccontrol.core.storage.AppPrefsSnapshot(
+            serverUrl = "https://host.ts.net",
+            apiUrl = "https://api.neekhar.dev",
+            apiToken = "admin-token",
+        )
+        assertEquals(
+            ApiTransport.TAILSCALE,
+            ApiTransportManager.initialTransport(adminSnap, vpnActive = true),
+        )
+        assertEquals(
+            ApiTransport.CLOUDFLARE,
+            ApiTransportManager.initialTransport(adminSnap, vpnActive = false),
+        )
     }
 }

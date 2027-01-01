@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.net.InetAddress
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -107,7 +108,7 @@ class ApiTransportManager(
 
         scope.launch {
             prefs.snapshots
-                .map { ConfigKey(it.serverUrl, it.apiUrl, it.isPublicApiConfigured) }
+                .map { ConfigKey(it.serverUrl, it.apiUrl, it.isPublicApiConfigured, it.isMemberSession) }
                 .distinctUntilChanged()
                 .collect { key ->
                     onConfigChanged(key)
@@ -137,20 +138,34 @@ class ApiTransportManager(
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
                 val handle = runCatching { network.networkHandle }.getOrNull()
                 val hasVpn = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-                // Fast-path: ignore noisy RSSI/bandwidth updates when VPN state & handle haven't changed
-                if (lastVpnActive == hasVpn && (handle == null || handle == lastNetworkHandle)) {
+                // Fast-path: ignore noisy RSSI/bandwidth updates on non-VPN networks when not on Tailscale
+                if (!hasVpn && lastVpnActive == false && (handle == null || handle == lastNetworkHandle)) {
                     return
                 }
-                scheduleDebouncedNetworkEvent(networkHandle = handle, directVpnHint = if (hasVpn) true else null)
+                val tailscaleActive = if (hasVpn) isVpnActive() else false
+                if (lastVpnActive == tailscaleActive && (handle == null || handle == lastNetworkHandle)) {
+                    return
+                }
+                scheduleDebouncedNetworkEvent(networkHandle = handle, directVpnHint = null)
             }
 
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
                 val handle = runCatching { network.networkHandle }.getOrNull()
-                val hasMagicDns = linkProperties.dnsServers.any { it.hostAddress == TAILSCALE_MAGIC_DNS }
-                if (hasMagicDns && lastVpnActive == true && (handle == null || handle == lastNetworkHandle)) {
+                val isTailscaleLink = hasTailscaleLinkSignature(
+                    dnsHosts = linkProperties.dnsServers.mapNotNull { it.hostAddress },
+                    linkAddresses = linkProperties.linkAddresses.mapNotNull { it.address },
+                    domains = linkProperties.domains,
+                )
+                if (isTailscaleLink && lastVpnActive == true && (handle == null || handle == lastNetworkHandle)) {
                     return
                 }
-                scheduleDebouncedNetworkEvent(networkHandle = handle, directVpnHint = if (hasMagicDns) true else null)
+                if (!isTailscaleLink && lastVpnActive == false && (handle == null || handle == lastNetworkHandle)) {
+                    return
+                }
+                scheduleDebouncedNetworkEvent(
+                    networkHandle = handle,
+                    directVpnHint = if (isTailscaleLink) true else null,
+                )
             }
         }
         networkCallback = cb
@@ -272,9 +287,16 @@ class ApiTransportManager(
         val vpn = isVpnActive()
         lastVpnActive = vpn
         if (vpn && key.serverUrl.isNotBlank()) {
-            // Optimistic Tailscale-first when VPN is already active to avoid Cloudflare SSE churn.
-            // Any connection error immediately flips back to Cloudflare via reportTailscaleFailure().
-            _activeTransport.value = ApiTransport.TAILSCALE
+            if (key.isMemberSession) {
+                // Member sessions start on Cloudflare apiUrl and only promote to Tailscale
+                // after the authenticated /pc/api/info probe succeeds.
+                _activeTransport.value = ApiTransport.CLOUDFLARE
+            } else {
+                // Optimistic Tailscale-first for admin when Tailscale VPN is already active to
+                // avoid Cloudflare SSE churn. Any connection error immediately flips back to
+                // Cloudflare via reportTailscaleFailure().
+                _activeTransport.value = ApiTransport.TAILSCALE
+            }
             launchTailscaleProbe(key.serverUrl)
         } else {
             _activeTransport.value = ApiTransport.CLOUDFLARE
@@ -416,6 +438,7 @@ class ApiTransportManager(
         val serverUrl: String,
         val apiUrl: String,
         val publicApiConfigured: Boolean,
+        val isMemberSession: Boolean,
     )
 
     companion object {
@@ -429,15 +452,56 @@ class ApiTransportManager(
             snapshot: AppPrefsSnapshot,
             vpnActive: Boolean = false,
         ): ApiTransport =
-            if (!snapshot.isPublicApiConfigured || (vpnActive && snapshot.serverUrl.isNotBlank())) {
+            if (!snapshot.isPublicApiConfigured ||
+                (!snapshot.isMemberSession && vpnActive && snapshot.serverUrl.isNotBlank())
+            ) {
                 ApiTransport.TAILSCALE
             } else {
                 ApiTransport.CLOUDFLARE
             }
 
         /**
+         * Returns true if [address] belongs to Tailscale's CGNAT IPv4 range (`100.64.0.0/10`)
+         * or Tailscale's IPv6 ULA prefix (`fd7a:115c:a1e0::/48`).
+         */
+        internal fun isTailscaleAddress(address: InetAddress?): Boolean {
+            if (address == null) return false
+            val bytes = address.address ?: return false
+            if (bytes.size == 4) {
+                val first = bytes[0].toInt() and 0xFF
+                val second = bytes[1].toInt() and 0xFF
+                return first == 100 && (second and 0xC0) == 64
+            }
+            if (bytes.size == 16) {
+                return (bytes[0].toInt() and 0xFF) == 0xFD &&
+                    (bytes[1].toInt() and 0xFF) == 0x7A &&
+                    (bytes[2].toInt() and 0xFF) == 0x11 &&
+                    (bytes[3].toInt() and 0xFF) == 0x5C &&
+                    (bytes[4].toInt() and 0xFF) == 0xA1 &&
+                    (bytes[5].toInt() and 0xFF) == 0xE0
+            }
+            return false
+        }
+
+        /**
+         * Returns true if a network's DNS servers, link addresses, or search domains match a
+         * Tailscale interface rather than an unrelated VPN (AdGuard, WARP, ProtonVPN, etc.).
+         */
+        internal fun hasTailscaleLinkSignature(
+            dnsHosts: Iterable<String>,
+            linkAddresses: Iterable<InetAddress>,
+            domains: String? = null,
+        ): Boolean {
+            if (dnsHosts.any { it == TAILSCALE_MAGIC_DNS }) return true
+            if (linkAddresses.any { isTailscaleAddress(it) }) return true
+            if (domains?.lowercase()?.contains(".ts.net") == true) return true
+            return false
+        }
+
+        /**
          * Synchronously inspects active Android networks for Tailscale VPN presence
-         * (`TRANSPORT_VPN` or Tailscale MagicDNS `100.100.100.100`).
+         * (MagicDNS `100.100.100.100`, CGNAT `100.64.0.0/10` / `fd7a:115c:a1e0::/48` interface
+         * address, or `.ts.net` search domain). Ignores non-Tailscale VPNs.
          */
         fun detectTailscaleVpnActive(cm: ConnectivityManager?): Boolean {
             if (cm == null) return false
@@ -449,12 +513,10 @@ class ApiTransportManager(
                 }
             }
             for (net in networks) {
-                val caps = runCatching { cm.getNetworkCapabilities(net) }.getOrNull()
-                if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) {
-                    return true
-                }
-                val lp = runCatching { cm.getLinkProperties(net) }.getOrNull()
-                if (lp?.dnsServers?.any { it.hostAddress == TAILSCALE_MAGIC_DNS } == true) {
+                val lp = runCatching { cm.getLinkProperties(net) }.getOrNull() ?: continue
+                val dnsHosts = lp.dnsServers.mapNotNull { it.hostAddress }
+                val addrs = lp.linkAddresses.mapNotNull { it.address }
+                if (hasTailscaleLinkSignature(dnsHosts, addrs, lp.domains)) {
                     return true
                 }
             }

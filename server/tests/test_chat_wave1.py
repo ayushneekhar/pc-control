@@ -75,6 +75,32 @@ class HtmlRenderAndStepParsingTests(unittest.TestCase):
         finally:
             os.unlink(tmp_path)
 
+        # Deferred tool_call wrapper invoking html_render (used by Antigravity)
+        item_wrapped = {
+            "type": "dynamic_tool",
+            "itemId": "item-wrapped-1",
+            "title": "t3-code.tool_call",
+            "text": json.dumps(
+                {
+                    "toolName": "t3-code.tool_call",
+                    "input": {
+                        "name": "html_render",
+                        "arguments": {
+                            "title": "Wrapped Chart",
+                            "html": "<div>wrapped</div>",
+                            "height": 340,
+                        },
+                    },
+                }
+            ),
+        }
+        got4 = chat_mod.extract_html_render_from_activity_item(item_wrapped)
+        self.assertIsNotNone(got4)
+        self.assertEqual(got4["id"], "item-wrapped-1")
+        self.assertEqual(got4["title"], "Wrapped Chart")
+        self.assertEqual(got4["height"], 340)
+        self.assertIn("wrapped", got4["html"])
+
         # Non-html_render tool returns None
         self.assertIsNone(
             chat_mod.extract_html_render_from_activity_item(

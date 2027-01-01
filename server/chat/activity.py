@@ -327,6 +327,12 @@ def extract_html_render_from_activity_item(
             cand = item.get("input") or item.get("arguments")
             if isinstance(cand, dict):
                 payload = cand
+        elif direct_name.lower().endswith("tool_call"):
+            outer_in = item.get("input") or item.get("arguments")
+            if isinstance(outer_in, dict) and _is_html_render_tool_name(str(outer_in.get("name") or "")):
+                inner_args = outer_in.get("arguments")
+                if isinstance(inner_args, dict):
+                    payload = inner_args
         if payload is None and text.startswith("{") and (
             "html" in text or "HTML" in text or "Html" in text or "html_render" in title_raw.lower()
         ):
@@ -339,6 +345,14 @@ def extract_html_render_from_activity_item(
                         cand = parsed.get("arguments") if isinstance(parsed.get("arguments"), dict) else None
                     if cand is not None:
                         payload = cand
+                elif tname.lower().endswith("tool_call"):
+                    outer_in = parsed.get("input")
+                    if not isinstance(outer_in, dict):
+                        outer_in = parsed.get("arguments") if isinstance(parsed.get("arguments"), dict) else None
+                    if isinstance(outer_in, dict) and _is_html_render_tool_name(str(outer_in.get("name") or "")):
+                        inner_args = outer_in.get("arguments")
+                        if isinstance(inner_args, dict):
+                            payload = inner_args
                 elif isinstance(parsed.get("html"), str) and (
                     "html_render" in title_raw.lower() or item_type in ("html_render", "mcp_tool_call", "dynamic_tool")
                 ):

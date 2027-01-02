@@ -13035,6 +13035,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(200, AGENT_SETTINGS.get())
             if path == "/api/chat/link-preview":
                 return self.send_json(*link_preview_mod.handle_link_preview((qs.get("url") or [""])[0]))
+            if path == "/api/chat/threads":
+                return self.send_json(*_request_chat_manager().handle_get_threads(qs))
             if path == "/api/chat/t3-thread":
                 return self.send_json(*_request_chat_manager().handle_t3_thread_peek(qs))
             if path == "/api/chat/pending-requests":
@@ -13372,6 +13374,10 @@ class H(BaseHTTPRequestHandler):
                 return self.send_json(*_chat_manager().handle_watch_thread(b))
             if path == "/api/chat/new":
                 return self.send_json(*_request_chat_manager().handle_new(b))
+            if path in ("/api/chat/threads/stop", "/api/chat/threads/unwatch"):
+                return self.send_json(*_request_chat_manager().handle_thread_action(b, unwatch=path.endswith("/unwatch")))
+            if path == "/api/chat/threads/clear-recent":
+                return self.send_json(*_request_chat_manager().handle_clear_recent())
             if path == "/api/chat/stop":
                 return self.send_json(*_request_chat_manager().handle_stop(b))
             if path == "/api/chat/prewarm":

@@ -213,6 +213,7 @@ class ChatViewModel(
             busyReason = if (initialRunning) bgSnap?.busyReason else null,
             busySince = if (initialRunning) bgSnap?.busySince else null,
             backgroundTasks = initialBgTasks,
+            lastSeenRecentTs = repository.lastSeenRecentTs(),
             activeProgress = if (initialRunning) bgSnap?.activeProgress else null,
             loadingInitial = cached == null,
             agentSettings = cachedSettings,
@@ -572,6 +573,7 @@ class ChatViewModel(
 
             is ChatSseEvent.Progress,
             is ChatSseEvent.Delta,
+            is ChatSseEvent.Threads,
             is ChatSseEvent.PendingInputs,
             is ChatSseEvent.Queue,
             is ChatSseEvent.BrowserHandoff,
@@ -1621,6 +1623,54 @@ class ChatViewModel(
     }
 
     // ---------------------------------------------------------------- Live T3 Thread Status & Peek
+
+    fun markRecentThreadsSeen() {
+        val state = _uiState.value
+        val newest = state.threads.mapNotNull { it.settledAt }.maxOrNull() ?: return
+        if (newest <= state.lastSeenRecentTs) return
+        _uiState.update { it.copy(lastSeenRecentTs = newest) }
+        repository.saveSeenRecent(newest)
+    }
+
+    fun focusThreadInput(thread: ChatBackgroundThread): Boolean {
+        val request = _uiState.value.pendingRequests.firstOrNull {
+            it.threadId == thread.threadId && (thread.needsInputId == null ||
+                it.key.equals(thread.needsInputId, ignoreCase = true) || it.requestId == thread.needsInputId)
+        } ?: return false
+        _uiState.update { ChatReducer.reopenPendingRequest(it, request.key).copy(focusedRequestKey = request.key) }
+        return true
+    }
+
+    private fun updateThreads(action: suspend () -> ChatSseEvent.Threads) {
+        if (isMember) return
+        val serverId = _uiState.value.sseServerId
+        viewModelScope.launch {
+            try {
+                val response = action()
+                _uiState.update {
+                    if (it.sseServerId == serverId) ChatReducer.onSseEvent(it, response) else it
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _events.tryEmit(ChatUiEvent.ShowToast(e.message ?: "Could not update background threads"))
+            }
+        }
+    }
+
+    fun refreshBackgroundThreads() = updateThreads { repository.fetchBackgroundThreads() }
+
+    fun clearRecentThreads() = updateThreads { repository.clearRecentThreads() }
+
+    fun stopBackgroundThread(threadId: String) = updateThreads {
+        repository.stopBackgroundThread(threadId)
+        repository.fetchBackgroundThreads()
+    }
+
+    fun unwatchBackgroundThread(threadId: String) = updateThreads {
+        repository.unwatchBackgroundThread(threadId)
+        repository.fetchBackgroundThreads()
+    }
 
     fun requestT3ThreadPeek(threadId: String, force: Boolean = false) {
         val key = threadId.trim()

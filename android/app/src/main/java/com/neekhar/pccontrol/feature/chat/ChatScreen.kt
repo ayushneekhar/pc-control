@@ -246,6 +246,8 @@ fun ChatScreen(
     var showModelPicker by remember { mutableStateOf(false) }
     var showJobPicker by remember { mutableStateOf(false) }
     var showNewChatDialog by remember { mutableStateOf(false) }
+    var showBackgroundThreads by remember { mutableStateOf(false) }
+    val threadsPill = if (isMember) null else rememberThreadsPill(state.threads, state.lastSeenRecentTs)
     var showMinimap by remember { mutableStateOf(false) }
     var peekTarget by remember { mutableStateOf<T3ThreadPeekTarget?>(null) }
     var deleteTargetId by remember { mutableStateOf<String?>(null) }
@@ -1210,6 +1212,8 @@ fun ChatScreen(
                             .fillMaxWidth(),
                     )
                 } else {
+                    val headerEnd = 96.dp + (if (turnCount >= 2) 60.dp else 0.dp) +
+                        (if (threadsPill != null) 54.dp else 0.dp)
                     val errMsg = state.error?.takeIf { it.isNotBlank() }
                     val rawOffline = errMsg == null && !state.sseConnected && !state.loadingInitial
                     var showOfflinePill by remember { mutableStateOf(false) }
@@ -1229,7 +1233,7 @@ fun ChatScreen(
                         label = "chatTopStatusPill",
                         modifier = Modifier
                             .align(Alignment.Center)
-                            .padding(start = 12.dp, end = 92.dp),
+                            .padding(start = 12.dp, end = headerEnd),
                     ) {
                         if (errMsg != null) {
                             Row(
@@ -1305,7 +1309,7 @@ fun ChatScreen(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier
                                 .align(Alignment.CenterStart)
-                                .padding(end = if (turnCount >= 2) 156.dp else 96.dp)
+                                .padding(end = headerEnd)
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(colors.surface)
                                 .padding(horizontal = 12.dp, vertical = 6.dp),
@@ -1318,6 +1322,12 @@ fun ChatScreen(
                         horizontalArrangement = Arrangement.spacedBy(2.dp),
                         modifier = Modifier.align(Alignment.CenterEnd),
                     ) {
+                        if (threadsPill != null) {
+                            BackgroundThreadsPill(threadsPill) {
+                                keyboard?.hide()
+                                showBackgroundThreads = true
+                            }
+                        }
                         if (turnCount >= 2) {
                             TimelineMinimapPill(
                                 turnCount = turnCount,
@@ -1955,6 +1965,24 @@ fun ChatScreen(
                 onDismiss = { showMinimap = false },
             )
         }
+    }
+
+    if (showBackgroundThreads && !isMember) {
+        BackgroundThreadsSheet(
+            state = state,
+            viewModel = viewModel,
+            onDismiss = { showBackgroundThreads = false },
+            onInput = {
+                showBackgroundThreads = false
+                // Pending cards live in the fixed composer, just below the last chat item.
+                scope.launch { scrollToAbsoluteBottom(animated = true, manual = true) }
+            },
+            onFullPeek = {
+                showBackgroundThreads = false
+                onItemPeekT3Thread(it)
+            },
+            onOpen = openUrl,
+        )
     }
 
     // Live T3 Coding Thread Peek bottom sheet

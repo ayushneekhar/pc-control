@@ -202,7 +202,7 @@ class ChatExternalMixin:
                                 "thread.run_settled",
                                 {"threadId": tid, "status": status},
                                 claimed,
-                                _already_consumed=True,
+                                _already_consumed=True, _activity=res,
                             )
                 except Exception as exc:
                     print(
@@ -1283,6 +1283,7 @@ class ChatExternalMixin:
         meta: dict[str, Any],
         *,
         _already_consumed: bool = False,
+        _activity: dict[str, Any] | None = None,
     ) -> None:
         watcher = self._event_watcher
         expected_wid = meta.get("_watch_id")
@@ -1297,6 +1298,7 @@ class ChatExternalMixin:
 
         status = str(data.get("status") or data.get("outcome") or "").strip()
         norm_status = status.lower()
+        res = _activity or {}
 
         if (
             event_name == "thread.run_settled"
@@ -1337,6 +1339,8 @@ class ChatExternalMixin:
                 return
             meta = claimed
 
+        if event_name == "thread.run_settled":
+            self._record_watched_settlement(thread_id, norm_status, meta, res)
         notify_interrupted = bool(meta.get("notify_interrupted", False))
         if event_name == "thread.run_settled" and norm_status == "interrupted" and not notify_interrupted:
             # Silently cleaned up: interrupted threads do not wake chat unless explicitly opted in.
@@ -1467,15 +1471,11 @@ class ChatExternalMixin:
             claimed = watcher.consume_external_watch(tid, expected_watch_id=watch_id)
             notified = False
             if claimed is not None:
-                if not (status == "interrupted" and not notify_interrupted):
-                    self._on_watched_thread_event(
-                        tid,
-                        "thread.run_settled",
-                        {"threadId": tid, "status": status},
-                        claimed,
-                        _already_consumed=True,
-                    )
-                    notified = True
+                self._on_watched_thread_event(
+                    tid, "thread.run_settled", {"threadId": tid, "status": status}, claimed,
+                    _already_consumed=True, _activity=res,
+                )
+                notified = status != "interrupted" or notify_interrupted
             return 200, {
                 "ok": True,
                 "thread_id": tid,
@@ -1487,6 +1487,7 @@ class ChatExternalMixin:
                 "notified": notified,
             }
 
+        self._pending_poll_wake.set()
         return 200, {
             "ok": True,
             "thread_id": tid,

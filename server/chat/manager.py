@@ -36,10 +36,12 @@ from .sse import ChatSseMixin
 from .state import active_engine
 from .store import ChatHistoryStore
 from .watcher import T3RunEventWatcher
+from .threads import ChatThreadsMixin
 from .worker import ChatWorkerMixin
 
 class ChatManager(
     ChatSseMixin,
+    ChatThreadsMixin,
     ChatFilesMixin,
     ChatExternalMixin,
     ChatInteractiveMixin,
@@ -162,6 +164,7 @@ class ChatManager(
         for adapter in (self.gemini_adapter, self.claude_adapter, self.kiro_adapter, self.codex_adapter):
             if isinstance(adapter, T3ThreadAdapter):
                 adapter.captains = self.captains
+        self._init_threads()
         self._pending_lock = threading.Lock()
         self._pending_inputs: list[dict[str, Any]] = []
         self._pending_inputs_tid: str | None = None

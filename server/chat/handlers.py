@@ -86,6 +86,7 @@ class ChatHandlersMixin:
         payload: dict[str, Any] = {
             "messages": pub_messages,
             **self.captains.state(cur_engine),
+            **self._live_threads(live),
             **self.store.deletion_sync(),
             **self.store.reaction_sync(),
             "engine": cur_engine,

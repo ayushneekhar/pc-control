@@ -207,8 +207,7 @@ class CaptainMode:
         return result
 
 
-def family_inputs(native, tid, rows):
-    """Fetch detail only for the Captain and its own workers with pending cards."""
+def family_workers(tid, rows):
     owned = {tid}
     # A family may include forks and their descendants. Follow only subagent links.
     while True:
@@ -218,6 +217,12 @@ def family_inputs(native, tid, rows):
             break
         owned.update(children)
 
+    return [r for r in rows if r["id"] != tid and r["id"] in owned]
+
+
+def family_inputs(native, tid, rows):
+    """Fetch detail only for the Captain and its own workers with pending cards."""
+    owned = {tid, *(r["id"] for r in family_workers(tid, rows))}
     inputs = []
     for row in rows:
         target = row["id"]

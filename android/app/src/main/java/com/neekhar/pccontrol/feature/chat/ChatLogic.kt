@@ -145,7 +145,23 @@ data class MinimalTextDiff(
     val replacement: String,
 )
 
+data class BackgroundThreadsPillState(val count: Int, val needsInput: Boolean)
+
 object ChatLogic {
+    const val RECENT_PILL_SECONDS = 30 * 60
+
+    fun backgroundThreadsPill(
+        threads: List<ChatBackgroundThread>,
+        lastSeenRecentTs: Double,
+        nowSec: Double,
+    ): BackgroundThreadsPillState? {
+        val active = threads.count { it.active }
+        if (active > 0) return BackgroundThreadsPillState(active, threads.any { it.state == "needs_input" })
+        val newest = threads.mapNotNull { it.settledAt }.maxOrNull() ?: return null
+        if (newest <= lastSeenRecentTs || nowSec - newest >= RECENT_PILL_SECONDS) return null
+        return BackgroundThreadsPillState(0, false)
+    }
+
 
     private val chatJson = Json {
         ignoreUnknownKeys = true
@@ -770,6 +786,10 @@ object ChatLogic {
                             captainStatus = captainStatus,
                             busySince = busySince,
                             backgroundTasks = backgroundTasks,
+                            threads = (obj["threads"] as? JsonArray)?.mapNotNull {
+                                runCatching { json.decodeFromJsonElement<ChatBackgroundThread>(it) }.getOrNull()
+                            }.orEmpty(),
+                            threadsRev = (obj["threads_rev"] as? JsonPrimitive)?.longOrNull ?: 0L,
                             pendingInputs = pendingInputs,
                             queuedRuns = queuedRuns,
                             browserHandoffs = browserHandoffs,
@@ -801,6 +821,11 @@ object ChatLogic {
                             eventId = blockEventId,
                         ),
                     )
+                }
+
+                "threads" -> {
+                    val update = runCatching { json.decodeFromJsonElement<ChatSseEvent.Threads>(obj) }.getOrNull()
+                    if (update != null) events.add(update.copy(eventId = blockEventId))
                 }
 
                 "pending_inputs" -> {

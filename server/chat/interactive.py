@@ -278,7 +278,7 @@ class ChatInteractiveMixin:
                 with self._pending_lock:
                     has_inputs = bool(self._pending_inputs)
                 running = self.is_running()
-                if self.captains.enabled or woke or has_inputs or running:
+                if self.captains.enabled or woke or has_inputs or running or self._tracking_threads():
                     self.scan_pending_inputs(force=True)
                     with self._pending_lock:
                         has_inputs = bool(self._pending_inputs)
@@ -293,9 +293,9 @@ class ChatInteractiveMixin:
                 running = False
             if self._pending_poll_stop.is_set():
                 return
-            if self.captains.enabled:
+            if self.captains.enabled or self._tracking_threads():
                 # MCP milestones carry neither turn items nor thread.tags-updated.
-                # Refresh the compact family only during work or while chat is open.
+                # Refresh worker activity only during work or while chat is open.
                 with self._lock:
                     watching = bool(self._subscribers or self._seq_subscribers)
                 if watching or running or has_inputs:
@@ -439,7 +439,9 @@ class ChatInteractiveMixin:
                 out.append(entry)
         return out
 
-    def scan_pending_inputs(self, engine: str | None = None, *, force: bool = False) -> dict[str, Any]:
+    def scan_pending_inputs(
+        self, engine: str | None = None, *, force: bool = False, require_fresh: bool = False,
+    ) -> dict[str, Any]:
         """Discover pending T3 questions and secret prompts for the active chat thread and its child agents."""
         if self.captains.enabled and engine in (None, self._current_engine()):
             current = self._current_engine()
@@ -462,6 +464,8 @@ class ChatInteractiveMixin:
                 }
         inputs: list[dict[str, Any]] = []
         bg_tasks: list[dict[str, Any]] = []
+        rows = []
+        scan_ok = True
         if tid and self.captains.active(tid):
             native = self.native_client_factory()
             try:
@@ -476,6 +480,9 @@ class ChatInteractiveMixin:
                 bg_tasks = _extract_pending_background_tasks(parent.get("pendingBackgroundTasks") or [])
                 inputs = family_inputs(native, tid, rows)
             except Exception as exc:
+                if require_fresh:
+                    raise
+                scan_ok = False
                 # Retain open cards across a transient reconnect.
                 print(f"chat captain scan failed: {type(exc).__name__}", file=sys.stderr, flush=True)
                 with self._pending_lock:
@@ -531,6 +538,8 @@ class ChatInteractiveMixin:
                     "ts": int(self.clock()),
                 },
             )
+        if scan_ok and eng == self._current_engine():
+            self._refresh_threads(client, tid, rows, bg_tasks, inputs)
         for item in fresh:
             self._push_pending_input(item)
         return {

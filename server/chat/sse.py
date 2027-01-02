@@ -31,7 +31,7 @@ class ChatSseMixin:
         with self._lock:
             self._subscribers.add(q)
         self._wake_external_tailer()
-        if self.captains.enabled:
+        if self.captains.enabled or self._tracking_threads():
             self._pending_poll_wake.set()
         return q
 
@@ -71,7 +71,7 @@ class ChatSseMixin:
                             replay = [item for item in self._event_ring if item[0] > last_event_id]
             self._seq_subscribers.add(q)
         self._wake_external_tailer()
-        if self.captains.enabled:
+        if self.captains.enabled or self._tracking_threads():
             self._pending_poll_wake.set()
         return q, replay, replay_gap, current_seq
 
@@ -700,6 +700,7 @@ class ChatSseMixin:
         cur_engine = self._current_engine()
         state = self._compute_live_busy_state(cur_engine, emit_on_change=False)
         state.update(self.captains.state(cur_engine))
+        state.update(self._live_threads(state))
         state.update(self.store.deletion_sync())
         state.update(self.store.reaction_sync())
         state["server_id"] = self._boot_id

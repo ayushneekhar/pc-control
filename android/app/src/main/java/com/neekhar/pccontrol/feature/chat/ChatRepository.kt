@@ -73,6 +73,7 @@ class ChatRepository(
     private val cacheKeySuffix = if (cacheScope.isEmpty()) "" else ":member:$cacheScope"
     private val chatStateCacheKey = CHAT_STATE_CACHE_KEY + cacheKeySuffix
     private val pendingInputsCacheKey = PENDING_INPUTS_CACHE_KEY + cacheKeySuffix
+    private val seenRecentKey = "chat:threads_seen" + cacheKeySuffix
     private val lastSeenMsgIdCacheKey = LAST_SEEN_MSG_ID_CACHE_KEY + cacheKeySuffix
 
     private val json: Json get() = apiClient.json
@@ -849,6 +850,26 @@ class ChatRepository(
     }
 
     // ---------------------------------------------------------------- Wave 2: Pending requests, T3 queue, usage & image download
+
+    fun lastSeenRecentTs(): Double = localCache?.get<Double>(seenRecentKey) ?: 0.0
+
+    fun saveSeenRecent(ts: Double) {
+        localCache?.put(seenRecentKey, ts)
+    }
+
+    suspend fun fetchBackgroundThreads(): ChatSseEvent.Threads =
+        json.decodeFromString(executeRequest("GET", "/pc/api/chat/threads?force=1"))
+
+    suspend fun stopBackgroundThread(threadId: String) {
+        executeRequest("POST", "/pc/api/chat/threads/stop", json.encodeToString(mapOf("thread_id" to threadId)))
+    }
+
+    suspend fun unwatchBackgroundThread(threadId: String) {
+        executeRequest("POST", "/pc/api/chat/threads/unwatch", json.encodeToString(mapOf("thread_id" to threadId)))
+    }
+
+    suspend fun clearRecentThreads(): ChatSseEvent.Threads =
+        json.decodeFromString(executeRequest("POST", "/pc/api/chat/threads/clear-recent"))
 
     /** Native T3 question + secret cards for the active thread and its background agents. */
     suspend fun fetchPendingInputs(

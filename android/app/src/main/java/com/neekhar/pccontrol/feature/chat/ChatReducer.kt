@@ -17,6 +17,11 @@ data class ChatUiState(
     val captainStatus: String? = null,
     val busySince: Double? = null,
     val backgroundTasks: List<ChatBackgroundTask> = emptyList(),
+    val threads: List<ChatBackgroundThread> = emptyList(),
+    val threadsRev: Long = 0,
+    val threadsUpdatedAt: Long = 0,
+    val lastSeenRecentTs: Double = 0.0,
+    val focusedRequestKey: String? = null,
     val activeProgress: ChatProgress? = null,
     val sseConnected: Boolean = false,
     val loadingInitial: Boolean = true,
@@ -149,7 +154,8 @@ data class ChatUiState(
      * secrets never travel as chat messages, so there is no text-heuristic secret card.
      */
     val visiblePendingInputs: List<PendingUserRequest> by lazy(LazyThreadSafetyMode.NONE) {
-        PendingInputParser.visible(pendingRequests, dismissedRequestIds)
+        val visible = PendingInputParser.visible(pendingRequests, dismissedRequestIds)
+        if (focusedRequestKey == null) visible else visible.sortedByDescending { it.key == focusedRequestKey }
     }
 
     val visibleSecretRequest: PendingUserRequest?
@@ -481,7 +487,8 @@ object ChatReducer {
             error = null,
             lastSseEventId = nextEventId,
             sseServerId = nextServerId,
-        ).withoutDeleted(response.deletedIds).withReactionSync(response.messageReactions)
+        ).withThreads(response.threads, response.threadsRev, response.ts, restart = !sameBoot)
+            .withoutDeleted(response.deletedIds).withReactionSync(response.messageReactions)
     }
 
     fun onOlderMessagesLoaded(
@@ -755,6 +762,17 @@ object ChatReducer {
         ).withoutDeleted(setOf(deletedId))
     }
 
+    private fun ChatUiState.withThreads(
+        rows: List<ChatBackgroundThread>,
+        revision: Long,
+        ts: Long,
+        restart: Boolean = false,
+    ): ChatUiState = when {
+        restart || revision > threadsRev -> copy(threads = rows, threadsRev = revision, threadsUpdatedAt = ts)
+        revision == threadsRev && ts > threadsUpdatedAt -> copy(threadsUpdatedAt = ts)
+        else -> this
+    }
+
     fun onSseEvent(
         state: ChatUiState,
         event: ChatSseEvent,
@@ -809,7 +827,16 @@ object ChatReducer {
                 handoffEventId = event.lastEventId,
                 lastSseEventId = event.lastEventId,
                 sseServerId = event.serverId ?: state.sseServerId,
+            ).withThreads(
+                event.threads, event.threadsRev, event.ts,
+                restart = event.serverId != null && state.sseServerId != null && event.serverId != state.sseServerId,
             ).withoutDeleted(event.deletedIds).withReactionSync(event.messageReactions)
+        }
+
+        is ChatSseEvent.Threads -> {
+            val updated = state.withThreads(event.threads, event.threadsRev, event.ts)
+            val nextId = advanceEventId(state.lastSseEventId, event.eventId)
+            if (nextId == updated.lastSseEventId) updated else updated.copy(lastSseEventId = nextId)
         }
 
         is ChatSseEvent.BrowserHandoff -> {
@@ -1044,6 +1071,7 @@ object ChatReducer {
             pendingRequests = inputs,
             backgroundTasks = nextBg,
             dismissedRequestIds = nextDismissed,
+            focusedRequestKey = state.focusedRequestKey?.takeIf { it in activeKeys },
         )
     }
 

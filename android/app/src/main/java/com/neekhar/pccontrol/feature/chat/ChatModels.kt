@@ -299,6 +299,29 @@ data class ChatBackgroundTask(
     @SerialName("latest_step") val latestStep: String? = null,
 )
 
+@Immutable
+@Serializable
+data class ChatBackgroundThread(
+    @SerialName("thread_id") val threadId: String,
+    val title: String,
+    val state: String,
+    val source: String,
+    @SerialName("task_id") val taskId: String? = null,
+    val project: String? = null,
+    val provider: String? = null,
+    val model: String? = null,
+    @SerialName("latest_step") val latestStep: String? = null,
+    @SerialName("needs_input_id") val needsInputId: String? = null,
+    @SerialName("started_at") val startedAt: Double? = null,
+    @SerialName("settled_at") val settledAt: Double? = null,
+    @SerialName("updated_at") val updatedAt: Double? = null,
+    val link: String? = null,
+    @SerialName("can_stop") val canStop: Boolean = false,
+    @SerialName("can_unwatch") val canUnwatch: Boolean = false,
+) {
+    val active: Boolean get() = state == "running" || state == "needs_input"
+}
+
 @Serializable
 data class ChatMessagesResponse(
     val messages: List<ChatMessage> = emptyList(),
@@ -308,6 +331,8 @@ data class ChatMessagesResponse(
     @SerialName("busy_reason") val busyReason: String? = null,
     @SerialName("busy_since") val busySince: Double? = null,
     @SerialName("background_tasks") val backgroundTasks: List<ChatBackgroundTask> = emptyList(),
+    val threads: List<ChatBackgroundThread> = emptyList(),
+    @SerialName("threads_rev") val threadsRev: Long = 0,
     @SerialName("browser_handoffs") val browserHandoffs: List<BrowserHandoffSession>? = null,
     val progress: ChatProgress? = null,
     val streaming: ChatMessage? = null,
@@ -437,6 +462,16 @@ sealed interface ChatSseEvent {
         val deletedAttachmentIds: Set<String> = emptySet(),
         val messageReactions: Map<String, List<String>> = emptyMap(),
         val captainStatus: String? = null,
+        val threads: List<ChatBackgroundThread> = emptyList(),
+        val threadsRev: Long = 0,
+    ) : ChatSseEvent
+
+    @Serializable
+    data class Threads(
+        val threads: List<ChatBackgroundThread>,
+        @SerialName("threads_rev") val threadsRev: Long,
+        val ts: Long = 0,
+        val eventId: Long? = null,
     ) : ChatSseEvent
 
     /** `browser_handoff`: live remote browser handoff created/updated/completed/cancelled/expired. */

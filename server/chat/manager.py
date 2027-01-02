@@ -14,7 +14,8 @@ from typing import Any, Callable
 from t3client import get_shared_client
 from t3rpc import get_shared_native_client
 
-from .adapter import T3ClaudeAdapter, T3CodexAdapter, T3GeminiAdapter, T3KiroAdapter
+from .adapter import T3ThreadAdapter, T3ClaudeAdapter, T3CodexAdapter, T3GeminiAdapter, T3KiroAdapter
+from .captain import CaptainError, CaptainMode
 from .constants import (
     CHAT_DELIVERY_STATE_FILE,
     CHAT_UPLOADS_DIR,
@@ -157,6 +158,10 @@ class ChatManager(
         self._reconcile_needed = False
         # Pending T3 input cards (questions / secret requests) for the active thread + child agents.
         self.native_client_factory: Callable[[], Any] = native_client_factory or get_shared_native_client
+        self.captains = CaptainMode(os.path.splitext(resolved_delivery_path)[0] + ".captains.json", self.native_client_factory)
+        for adapter in (self.gemini_adapter, self.claude_adapter, self.kiro_adapter, self.codex_adapter):
+            if isinstance(adapter, T3ThreadAdapter):
+                adapter.captains = self.captains
         self._pending_lock = threading.Lock()
         self._pending_inputs: list[dict[str, Any]] = []
         self._pending_inputs_tid: str | None = None
@@ -177,6 +182,24 @@ class ChatManager(
         if watch_t3_events:
             self.start_event_watcher()
             self.drain_pending_wakes()
+
+    def set_captains(self, enabled: bool) -> None:
+        engine = self._current_engine()
+        if self.is_running(include_t3=False):
+            raise CaptainError("Wait for the current chat turn to finish before switching modes.")
+        self.captains.configure(engine, self._adapter_for(engine), enabled)
+        with self._lock:
+            self._t3_busy_cache.clear()
+            self._ext_progress.clear()
+            self._ext_stream.clear()
+            self._ext_tail_state.clear()
+        with self._pending_lock:
+            self._pending_checked_at = 0.0
+        if self._event_watcher:
+            self._event_watcher.refresh_threads()
+        self._pending_poll_wake.set()
+        self._wake_external_tailer()
+        self.emit_state_change(engine)
 
     def _adapter_for(self, engine: str) -> Any:
         if engine == "gemini":

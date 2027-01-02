@@ -16,6 +16,7 @@ from .activity import (
     _is_not_running_steer_error,
     _is_thread_missing_error,
 )
+from .captain import dispatch, family_inputs, visible_item
 from .constants import MAX_TEXT_LEN, VALID_ENGINES
 from .media import _clip, _prepend_job_context, _public_message
 from .pending import (
@@ -79,6 +80,7 @@ class ChatInteractiveMixin:
         if not raw_tid or len(raw_tid) > 400:
             return 400, {"error": "threadId is required"}
 
+        captain = self.captains.active(raw_tid)
         client, _, _ = self._resolve_t3_context(thread_id=raw_tid)
         if not hasattr(client, "call_tool"):
             return 503, {"error": "T3 client unavailable"}
@@ -87,7 +89,7 @@ class ChatInteractiveMixin:
                 "t3_thread_read",
                 {
                     "threadId": raw_tid,
-                    "view": "messages",
+                    "view": "activity" if captain else "messages",
                     "limit": 12,
                     "maxCharsPerItem": 4000,
                 },
@@ -113,6 +115,10 @@ class ChatInteractiveMixin:
         for idx, item in enumerate(raw_items):
             if not isinstance(item, dict):
                 continue
+            if captain:
+                item = visible_item(item)
+                if item is None:
+                    continue
             itype = str(item.get("type") or "").strip().lower()
             if itype not in ("user_message", "assistant_message"):
                 continue
@@ -256,7 +262,7 @@ class ChatInteractiveMixin:
             pass
 
     def _pending_input_loop(self) -> None:
-        """Event-driven pending-input scanner: sleeps indefinitely when idle (0 idle wakeups/day!).
+        """Event-driven pending-input scanner, also tracking native Captain status while chat is open.
 
         Wakes immediately on `_pending_poll_wake` (from SEP-3415 `thread.needs_input` /
         `thread.input_resolved` / `thread.run_settled` / send / answer). Only keeps a slow
@@ -272,7 +278,7 @@ class ChatInteractiveMixin:
                 with self._pending_lock:
                     has_inputs = bool(self._pending_inputs)
                 running = self.is_running()
-                if woke or has_inputs or running:
+                if self.captains.enabled or woke or has_inputs or running:
                     self.scan_pending_inputs(force=True)
                     with self._pending_lock:
                         has_inputs = bool(self._pending_inputs)
@@ -287,6 +293,14 @@ class ChatInteractiveMixin:
                 running = False
             if self._pending_poll_stop.is_set():
                 return
+            if self.captains.enabled:
+                # MCP milestones carry neither turn items nor thread.tags-updated.
+                # Refresh the compact family only during work or while chat is open.
+                with self._lock:
+                    watching = bool(self._subscribers or self._seq_subscribers)
+                if watching or running or has_inputs:
+                    self._pending_poll_wake.wait(2.0)
+                    continue
             if has_inputs or running:
                 # While active/pending, use a slow safety reconcile (main updates come via SEP-3415 events).
                 self._pending_poll_wake.wait(interval)
@@ -427,6 +441,11 @@ class ChatInteractiveMixin:
 
     def scan_pending_inputs(self, engine: str | None = None, *, force: bool = False) -> dict[str, Any]:
         """Discover pending T3 questions and secret prompts for the active chat thread and its child agents."""
+        if self.captains.enabled and engine in (None, self._current_engine()):
+            current = self._current_engine()
+            self.captains.configure(current, self._adapter_for(current), True, ensure=True)
+            if self._event_watcher:
+                self._event_watcher.refresh_threads()
         client, tid, eng = self._resolve_t3_context(engine=engine)
         now = time.monotonic()
         with self._pending_lock:
@@ -443,7 +462,27 @@ class ChatInteractiveMixin:
                 }
         inputs: list[dict[str, Any]] = []
         bg_tasks: list[dict[str, Any]] = []
-        if tid and hasattr(client, "call_tool"):
+        if tid and self.captains.active(tid):
+            native = self.native_client_factory()
+            try:
+                rows = native.call_rpc("orchestration.getThreadFamily", {"threadId": tid})["threads"]
+                parent = next(row for row in rows if row["id"] == tid)
+                status = (parent.get("captain") or {}).get("status")
+                if self.captains.set_status(tid, status):
+                    self.emit_state_change(eng)
+                if parent.get("activeRunId") and not self.is_running(include_t3=False):
+                    self._probe_t3_thread_busy(eng, force=True, emit_on_change=True)
+                    self._wake_external_tailer()
+                bg_tasks = _extract_pending_background_tasks(parent.get("pendingBackgroundTasks") or [])
+                inputs = family_inputs(native, tid, rows)
+            except Exception as exc:
+                # Retain open cards across a transient reconnect.
+                print(f"chat captain scan failed: {type(exc).__name__}", file=sys.stderr, flush=True)
+                with self._pending_lock:
+                    if self._pending_inputs_tid == tid:
+                        inputs = list(self._pending_inputs)
+                        bg_tasks = list(self._pending_bg_tasks)
+        elif tid and hasattr(client, "call_tool"):
             read = self._read_thread_activity(client, tid)
             if read is not None:
                 read = self._drop_orphaned_background_tasks(client, tid, read)
@@ -510,7 +549,8 @@ class ChatInteractiveMixin:
             body = item.get("reason") or "Open PC Control to enter it securely."
         else:
             qs = item.get("questions") or [{}]
-            title = f"Agent asked a question{who}"
+            title = (f"Approval needed{who}" if item.get("nativeRequest") == "approval_request"
+                     else f"Agent asked a question{who}")
             body = str(qs[0].get("question") or "Open PC Control to answer.")
         extra: dict[str, str] = {
             "chat_event": "pending_input",
@@ -580,12 +620,22 @@ class ChatInteractiveMixin:
                     clean[str(k)] = list(v)
                 else:
                     return 400, {"error": "each answer must be a string or a list of strings"}
-            client, _, _ = self._resolve_t3_context(thread_id=thread_id)
             try:
-                client.call_tool(
-                    "t3_pending_request",
-                    {"action": "respond", "threadId": thread_id, "requestId": request_id, "answers": clean},
-                )
+                if entry.get("nativeRequest"):
+                    if entry["nativeRequest"] == "approval_request":
+                        if set(clean) != {"decision"} or clean["decision"] not in ("accept", "decline"):
+                            return 400, {"error": "Choose Approve once or Deny"}
+                        fields = {"decision": clean["decision"]}
+                    else:
+                        fields = {"answers": clean}
+                    dispatch(self.native_client_factory(), thread_id, "runtime-request.respond",
+                             requestId=request_id, **fields)
+                else:
+                    client, _, _ = self._resolve_t3_context(thread_id=thread_id)
+                    client.call_tool(
+                        "t3_pending_request",
+                        {"action": "respond", "threadId": thread_id, "requestId": request_id, "answers": clean},
+                    )
             except Exception as exc:
                 return 502, {"error": _clip(str(exc) or "Failed to answer the question", 240)}
             result = {"ok": True, "kind": "question", "threadId": thread_id, "requestId": request_id}

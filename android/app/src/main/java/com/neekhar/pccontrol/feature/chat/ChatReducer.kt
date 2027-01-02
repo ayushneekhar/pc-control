@@ -14,6 +14,7 @@ data class ChatUiState(
     val running: Boolean = false,
     val busyKind: String? = null,
     val busyReason: String? = null,
+    val captainStatus: String? = null,
     val busySince: Double? = null,
     val backgroundTasks: List<ChatBackgroundTask> = emptyList(),
     val activeProgress: ChatProgress? = null,
@@ -459,6 +460,7 @@ object ChatReducer {
             queuedIds = if (preserveInFlightSend) state.queuedIds else deriveQueuedIds(merged, effectiveRunning),
             engine = ChatEngines.normalize(response.engine),
             running = effectiveRunning,
+            captainStatus = response.userStatusUpdate?.takeIf { response.t3CaptainsEnabled && it.isNotBlank() },
             busyKind = if (preserveInFlightSend) state.busyKind else if (effectiveRunning) response.busyKind else null,
             busyReason = if (preserveInFlightSend) state.busyReason else if (effectiveRunning) response.busyReason else null,
             busySince = if (preserveInFlightSend) {
@@ -790,6 +792,7 @@ object ChatReducer {
                 running = event.running,
                 busyKind = if (event.running) event.busyKind else null,
                 busyReason = if (event.running) event.busyReason else null,
+                captainStatus = event.captainStatus,
                 busySince = resolveNextBusySince(
                     running = event.running,
                     incomingBusySince = event.busySince,
@@ -1005,6 +1008,7 @@ object ChatReducer {
                 running = event.running,
                 busyKind = if (event.running) event.busyKind else null,
                 busyReason = if (event.running) event.busyReason else null,
+                captainStatus = event.captainStatus,
                 busySince = resolveNextBusySince(
                     running = event.running,
                     incomingBusySince = event.busySince,

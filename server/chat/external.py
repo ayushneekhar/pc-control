@@ -465,6 +465,12 @@ class ChatExternalMixin:
                 if self.run_coordinator.is_run_owned(thread_id, active_run_id):
                     return False
 
+                if self.captains.active(thread_id):
+                    item = adapter.visible_item(thread_id, item)
+                    if item is None:
+                        continue
+                    item_type = item["type"]
+                    is_finalized_asst = item_type == "assistant_message"
                 if item_type == "user_message":
                     with self._delivery_lock:
                         self._ingest_direct_t3_user_item(
@@ -1241,7 +1247,7 @@ class ChatExternalMixin:
                     html_renders=seg_renders or None,
                     origin=target_origin,
                     channel=target_channel,
-                    push=is_last_bubble,
+                    push=is_last_bubble or self.captains.active(tid),
                     msg_id=reuse_id,
                     created_at=reuse_ts,
                 )

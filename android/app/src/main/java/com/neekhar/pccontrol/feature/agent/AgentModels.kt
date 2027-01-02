@@ -118,6 +118,7 @@ data class AgentSettings(
     val kiro: KiroSettings = KiroSettings(),
     val codex: CodexSettings = CodexSettings(),
     @SerialName("usage_alerts") val usageAlerts: UsageAlertsConfig? = null,
+    @SerialName("t3_captains_enabled") val t3CaptainsEnabled: Boolean = false,
 )
 
 @Serializable
@@ -165,6 +166,7 @@ data class AgentSettingsPatch(
     val kiro: KiroPatch? = null,
     val codex: CodexPatch? = null,
     @SerialName("usage_alerts") val usageAlerts: UsageAlertsPatch? = null,
+    @SerialName("t3_captains_enabled") val t3CaptainsEnabled: Boolean? = null,
 )
 
 @Serializable

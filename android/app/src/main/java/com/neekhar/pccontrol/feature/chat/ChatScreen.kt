@@ -1296,6 +1296,22 @@ fun ChatScreen(
                         }
                     }
 
+                    if (errMsg == null && !showOfflinePill && state.captainStatus != null) {
+                        Text(
+                            text = state.captainStatus.orEmpty(),
+                            color = colors.textDim,
+                            style = type.caption,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .align(Alignment.CenterStart)
+                                .padding(end = if (turnCount >= 2) 156.dp else 96.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(colors.surface)
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                        )
+                    }
+
                     // Floating Turn-Jump Minimap + Search + New chat buttons cleanly seated inside the top-right scrim
                     Row(
                         verticalAlignment = Alignment.CenterVertically,

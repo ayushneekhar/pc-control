@@ -295,10 +295,21 @@ class T3NativeClient:
         if self._last_issue_attempt and now - self._last_issue_attempt < _ISSUE_MIN_GAP_S:
             raise T3RpcAuthError("T3 session issue rate-limited; retry shortly")
         self._last_issue_attempt = now
+        record = self._issue_session(T3_RPC_SCOPES, T3_RPC_SESSION_TTL, T3_RPC_SESSION_LABEL)
+        os.makedirs(os.path.dirname(self.session_file), mode=0o700, exist_ok=True)
+        tmp = f"{self.session_file}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(record, fh)
+        os.replace(tmp, self.session_file)
+        self._token = record["token"]
+        self._expires_at = _parse_iso_epoch(record.get("expiresAt"))
+
+    def _issue_session(self, scopes, ttl, label):
         cmd = [self.cli_path, "auth", "session", "issue"]
-        for scope in T3_RPC_SCOPES:
+        for scope in scopes:
             cmd += ["--scope", scope]
-        cmd += ["--ttl", T3_RPC_SESSION_TTL, "--label", T3_RPC_SESSION_LABEL, "--json"]
+        cmd += ["--ttl", ttl, "--label", label, "--json"]
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
         except (OSError, subprocess.SubprocessError) as exc:
@@ -314,21 +325,13 @@ class T3NativeClient:
         tok = data.get("token") if isinstance(data, dict) else None
         if not isinstance(tok, str) or not tok.strip():
             raise T3RpcAuthError("T3 CLI returned no session token")
-        record = {
+        return {
             "token": tok.strip(),
             "sessionId": data.get("sessionId"),
             "expiresAt": data.get("expiresAt"),
             "scopes": data.get("scopes"),
             "issuedAt": int(time.time()),
         }
-        os.makedirs(os.path.dirname(self.session_file), mode=0o700, exist_ok=True)
-        tmp = f"{self.session_file}.tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(record, fh)
-        os.replace(tmp, self.session_file)
-        self._token = record["token"]
-        self._expires_at = _parse_iso_epoch(record.get("expiresAt"))
 
     def _get_token(self, *, force_new: bool = False) -> str:
         with self._lock:
@@ -389,7 +392,8 @@ class T3NativeClient:
 
     # ---------------------------------------------------------------- WS RPC
 
-    def call_rpc(self, tag: str, payload: dict[str, Any], *, timeout: float | None = None) -> Any:
+    def call_rpc(self, tag: str, payload: dict[str, Any], *, timeout: float | None = None,
+                 token: str | None = None) -> Any:
         """Send one Effect RPC request on `/ws` and return the success value.
 
         Raises `T3RpcError` with the typed failure `reason` (never the payload) on failure.
@@ -450,7 +454,13 @@ class T3NativeClient:
             finally:
                 ws.close()
 
-        return self._with_auth_retry(_do)
+        return _do(token) if token else self._with_auth_retry(_do)
+
+    def enable_captains(self) -> None:
+        # Only this one-time machine preference requires settings:write.
+        # Never persist that permission in the ordinary chat session.
+        session = self._issue_session(("settings:write",), "5m", "PC Control (enable Captains)")
+        self.call_rpc("server.updateSettings", {"patch": {"captainsEnabled": True}}, token=session["token"])
 
     def answer_secret_request(self, thread_id: str, turn_item_id: str, answer: dict[str, Any]) -> dict[str, Any]:
         """`secrets.answerRequest` with `{type:"save",secret}`, `{type:"save",values}` or `{type:"decline"}`.

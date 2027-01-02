@@ -31,6 +31,8 @@ class ChatSseMixin:
         with self._lock:
             self._subscribers.add(q)
         self._wake_external_tailer()
+        if self.captains.enabled:
+            self._pending_poll_wake.set()
         return q
 
     def subscribe_with_replay(
@@ -69,6 +71,8 @@ class ChatSseMixin:
                             replay = [item for item in self._event_ring if item[0] > last_event_id]
             self._seq_subscribers.add(q)
         self._wake_external_tailer()
+        if self.captains.enabled:
+            self._pending_poll_wake.set()
         return q, replay, replay_gap, current_seq
 
     def unsubscribe(self, q: Any) -> None:
@@ -103,6 +107,8 @@ class ChatSseMixin:
         return frame
 
     def _emit(self, event: str, payload: dict[str, Any]) -> None:
+        if event == "state":
+            payload = {**payload, **self.captains.state(payload.get("engine") or self._current_engine())}
         is_delta = event == "delta"
         with self._lock:
             self._event_seq += 1
@@ -368,7 +374,7 @@ class ChatSseMixin:
                         "work_state": "",
                         "busy_since": None,
                     }
-                elif info.get("background_tasks"):
+                elif info.get("background_tasks") and not self.captains.active(tid):
                     info = {**info, "background_tasks": self._enrich_background_tasks(client, info["background_tasks"])}
                 info = self._resolve_waiting_info(eng, tid, info)
             except Exception:
@@ -693,6 +699,7 @@ class ChatSseMixin:
     def snapshot_state(self) -> dict[str, Any]:
         cur_engine = self._current_engine()
         state = self._compute_live_busy_state(cur_engine, emit_on_change=False)
+        state.update(self.captains.state(cur_engine))
         state.update(self.store.deletion_sync())
         state.update(self.store.reaction_sync())
         state["server_id"] = self._boot_id

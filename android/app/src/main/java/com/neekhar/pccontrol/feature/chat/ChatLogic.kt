@@ -718,6 +718,10 @@ object ChatLogic {
 
             val blockEventId = blockId?.toLongOrNull()
 
+            val captainStatus = if ((obj["t3_captains_enabled"] as? JsonPrimitive)?.booleanOrNull == true) {
+                (obj["user_status_update"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+            } else null
+
             when (eventName) {
                 "snapshot" -> {
                     val engine = ChatEngines.normalize((obj["engine"] as? JsonPrimitive)?.contentOrNull)
@@ -763,6 +767,7 @@ object ChatLogic {
                             replayGap = replayGap,
                             busyKind = busyKind,
                             busyReason = busyReason,
+                            captainStatus = captainStatus,
                             busySince = busySince,
                             backgroundTasks = backgroundTasks,
                             pendingInputs = pendingInputs,
@@ -970,6 +975,7 @@ object ChatLogic {
                             ts = ts,
                             busyKind = busyKind,
                             busyReason = busyReason,
+                            captainStatus = captainStatus,
                             busySince = busySince,
                             backgroundTasks = backgroundTasks,
                             eventId = blockEventId,

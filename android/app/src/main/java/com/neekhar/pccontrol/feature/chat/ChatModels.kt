@@ -322,6 +322,8 @@ data class ChatMessagesResponse(
     @SerialName("deleted_attachment_ids") val deletedAttachmentIds: Set<String> = emptySet(),
     /** Latest reactions of recently reacted messages, also ones older than a delta's cursor. */
     @SerialName("message_reactions") val messageReactions: Map<String, List<String>> = emptyMap(),
+    @SerialName("t3_captains_enabled") val t3CaptainsEnabled: Boolean = false,
+    @SerialName("user_status_update") val userStatusUpdate: String? = null,
 )
 
 @Serializable
@@ -434,6 +436,7 @@ sealed interface ChatSseEvent {
         val deletedIds: Set<String> = emptySet(),
         val deletedAttachmentIds: Set<String> = emptySet(),
         val messageReactions: Map<String, List<String>> = emptyMap(),
+        val captainStatus: String? = null,
     ) : ChatSseEvent
 
     /** `browser_handoff`: live remote browser handoff created/updated/completed/cancelled/expired. */
@@ -517,6 +520,7 @@ sealed interface ChatSseEvent {
         val busySince: Double? = null,
         val backgroundTasks: List<ChatBackgroundTask> = emptyList(),
         val eventId: Long? = null,
+        val captainStatus: String? = null,
     ) : ChatSseEvent
 }
 

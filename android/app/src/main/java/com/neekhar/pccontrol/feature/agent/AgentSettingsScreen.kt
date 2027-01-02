@@ -463,6 +463,30 @@ fun AgentSettingsScreen(
                     }
                 }
 
+                val captainsContent: @Composable () -> Unit = {
+                    val enabled = state.settings?.t3CaptainsEnabled == true
+                    val canChange = state.settings != null && !state.saving && !state.isSwitching
+                    val setMode: (Boolean) -> Unit = { value ->
+                        viewModel.updateSettings(AgentSettingsPatch(t3CaptainsEnabled = value))
+                    }
+                    PcListCard {
+                        PcListRow(
+                            icon = Icons.Rounded.Workspaces,
+                            title = "T3 Captains",
+                            subtitle = if (enabled) {
+                                "Native T3 Code Captains · Turn off for Custom Wake (t3-watch)"
+                            } else {
+                                "Custom Wake (t3-watch) · Turn on for native T3 Code Captains"
+                            },
+                            trailingContent = {
+                                PcSwitch(checked = enabled, enabled = canChange, onCheckedChange = setMode)
+                            },
+                            onClick = if (canChange) ({ setMode(!enabled) }) else null,
+                            showDivider = false,
+                        )
+                    }
+                }
+
                 val busySendModeContent: @Composable () -> Unit = {
                     val busyModeOptions = remember {
                         listOf(
@@ -641,6 +665,7 @@ fun AgentSettingsScreen(
                                 right = {
                                     activeProviderContent()
                                     otherProvidersContent()
+                                    captainsContent()
                                     busySendModeContent()
                                     alertsSectionContent()
                                     convoResetContent()
@@ -651,6 +676,7 @@ fun AgentSettingsScreen(
                         item(key = "usage_section") { usageSectionContent() }
                         item(key = "section_active_provider") { activeProviderContent() }
                         item(key = "section_other_providers") { otherProvidersContent() }
+                        item(key = "section_captains") { captainsContent() }
                         item(key = "section_busy_send_mode") { busySendModeContent() }
                         item(key = "section_alerts") { alertsSectionContent() }
                         item(key = "section_convo") { convoResetContent() }

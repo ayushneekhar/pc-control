@@ -20,6 +20,7 @@ from .activity import (
     extract_html_render_from_activity_item,
     parse_t3_activity_step,
 )
+from .captain import CaptainMode, visible_item
 from .constants import (
     _MAX_CONTINUATION_RUNS,
     _RUN_ORDINAL_RE,
@@ -94,6 +95,7 @@ class T3ThreadAdapter:
 
     _WAIT_RETRY_DELAY = 0.4
     _EMPTY_REPLY_RETRIES = 3
+    captains: CaptainMode | None = None
     engine_key: str = "gemini"
     engine_label: str = "Agent"
     thread_title: str = "PC Agent (App)"
@@ -319,6 +321,14 @@ class T3ThreadAdapter:
             raise RuntimeError("Could not resolve or create T3 project for PC Agent")
         return str(pid)
 
+    def is_captain(self, tid: str) -> bool:
+        return self.captains is not None and self.captains.active(tid)
+
+    def visible_item(self, tid: str, item: dict) -> dict | None:
+        if not self.is_captain(tid):
+            return item
+        return visible_item(item, lambda: self._read_full_item_text(tid, item))
+
     def _read_full_item_text(self, thread_id: str, item: dict[str, Any]) -> str:
         text = str(item.get("text") or "")
         item_id = item.get("itemId")
@@ -331,7 +341,7 @@ class T3ThreadAdapter:
                 "t3_thread_read",
                 {
                     "threadId": thread_id,
-                    "view": "messages",
+                    "view": "activity" if item.get("type") == "dynamic_tool" else "messages",
                     "itemId": str(item_id),
                     "textOffset": next_offset,
                     "maxCharsPerItem": 20000,
@@ -374,7 +384,7 @@ class T3ThreadAdapter:
         for _ in range(20):
             args: dict[str, Any] = {
                 "threadId": thread_id,
-                "view": "messages",
+                "view": "activity" if self.is_captain(thread_id) else "messages",
                 "limit": page_limit,
                 "maxCharsPerItem": 20000,
             }
@@ -389,10 +399,13 @@ class T3ThreadAdapter:
             for item in items:
                 if not isinstance(item, dict):
                     continue
-                all_items.append(item)
                 pos = item.get("position")
                 if isinstance(pos, int) and (max_position is None or pos > max_position):
                     max_position = pos
+                item = self.visible_item(thread_id, item)
+                if item is None:
+                    continue
+                all_items.append(item)
                 item_type = item.get("type")
                 item_run_id = item.get("runId")
                 if strict_run_id and run_id:
@@ -478,7 +491,7 @@ class T3ThreadAdapter:
             thread_id, run_id, after_pos, allow_fallback_latest=allow_fallback_latest
         )
         for _ in range(self._EMPTY_REPLY_RETRIES):
-            if res.assistant_items or (is_stopped is not None and is_stopped()):
+            if self.is_captain(thread_id) or res.assistant_items or (is_stopped is not None and is_stopped()):
                 break
             if self.retry_delay > 0:
                 time.sleep(self.retry_delay)
@@ -702,6 +715,12 @@ class T3ThreadAdapter:
                 elif prev_latest_run_id and item_run_id == prev_latest_run_id:
                     continue
 
+                if self.is_captain(thread_id):
+                    item = self.visible_item(thread_id, item)
+                    if item is None:
+                        continue
+                    item_type = item["type"]
+                    is_finalized_asst = item_type == "assistant_message"
                 if item_type == "assistant_message":
                     all_mids = _t3_item_all_message_ids(item)
                     primary_mid = _t3_item_message_id(item)
@@ -979,7 +998,7 @@ class T3ThreadAdapter:
         empty_res: list[tuple[dict[str, Any] | None, list[dict[str, Any]]]] = [
             (None, []) for _ in range(bucket_count)
         ]
-        if not thread_id or not run_id:
+        if not thread_id or not run_id or self.is_captain(thread_id):
             return empty_res
         items: list[dict[str, Any]] = []
         cursor = after_pos
@@ -1218,6 +1237,8 @@ class T3ThreadAdapter:
         if not steer_text.strip():
             raise RuntimeError("Cannot steer with empty message")
 
+        if self.is_captain(tid):
+            return self.captains.send_user(tid, steer_text, [], steer=True)
         res = self.client.call_tool(
             "t3_thread_send",
             {
@@ -1903,6 +1924,8 @@ class T3ThreadAdapter:
         wait_pending_queue_op: Callable[[], None] | None = None,
         has_pending_input: Callable[[], bool] | None = None,
     ) -> str:
+        if self.captains and self.captains.enabled:
+            self.captains.configure(self.engine_key, self, True, ensure=True)
         state = self._read_thread_state()
         thread_id = state.get("thread_id") if isinstance(state.get("thread_id"), str) else None
         needs_bootstrap = bool(state.get("needs_bootstrap"))
@@ -2015,7 +2038,9 @@ class T3ThreadAdapter:
                     self._sync_model_selection(thread_id, state)
 
                     apply_boot = fresh or needs_bootstrap
-                    if t3_attachments and not apply_boot:
+                    if self.is_captain(thread_id) and user_id:
+                        sent = self.captains.send_user(thread_id, effective_text, t3_attachments, fresh=fresh)
+                    elif t3_attachments and not apply_boot:
                         att_args: dict[str, Any] = {
                             "threadId": thread_id,
                             "attachments": t3_attachments,
@@ -2098,7 +2123,7 @@ class T3ThreadAdapter:
                             on_unsolicited_runs(thread_id, pre)
                     _notify_t3_state(run_id, queued_run_id, active_run_id, is_t3_queued)
                 except RuntimeError as exc:
-                    if _is_thread_missing_error(exc):
+                    if _is_thread_missing_error(exc) and not self.is_captain(thread_id):
                         if coordinator is not None and session is not None:
                             coordinator.end_send(session)
                             session = None
@@ -2516,10 +2541,12 @@ class T3ThreadAdapter:
             if cur_run_id and thread_id:
                 self._set_last_known_run_id(thread_id, cur_run_id)
 
+            if self.is_captain(thread_id) and not chain_texts:
+                return ""
             if on_assistant_message is not None:
                 undelivered = [it for it in pending_bubble_items if not _is_item_already_delivered(it)]
                 if not undelivered:
-                    return "" if delivered_midturn_any[0] else "(no response)"
+                    return "" if delivered_midturn_any[0] or self.is_captain(thread_id) else "(no response)"
                 if len(undelivered) > 1:
                     _flush_items_midturn(undelivered[:-1], push_fcm=False)
                 final_it = undelivered[-1]

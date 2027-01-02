@@ -2950,6 +2950,8 @@ class AgentManager:
         state = self._build_state(engine)
         if CHAT is not None:
             try:
+                if getattr(CHAT, "captains", None) and CHAT.captains.enabled:
+                    CHAT._pending_poll_wake.set()
                 if hasattr(CHAT, "emit_state_change"):
                     CHAT.emit_state_change(engine=engine)
                 else:
@@ -4149,6 +4151,7 @@ class AgentSettingsManager:
                 "service_tiers": list(CODEX_SERVICE_TIERS),
             },
             "usage_alerts": self.get_usage_alerts(),
+            "t3_captains_enabled": bool(getattr(CHAT, "captains", None) and CHAT.captains.enabled),
         }
 
     def update(self, body):
@@ -4159,8 +4162,11 @@ class AgentSettingsManager:
         k_upd = body.get("kiro")
         x_upd = body.get("codex")
         u_upd = body.get("usage_alerts")
-        if c_upd is None and g_upd is None and k_upd is None and x_upd is None and u_upd is None:
-            return 400, {"error": "provide 'claude', 'gemini', 'kiro', 'codex', and/or 'usage_alerts' settings"}
+        toggle = "t3_captains_enabled" in body
+        if toggle and not isinstance(body["t3_captains_enabled"], bool):
+            return 400, {"error": "t3_captains_enabled must be boolean"}
+        if not toggle and all(x is None for x in (c_upd, g_upd, k_upd, x_upd, u_upd)):
+            return 400, {"error": "provide 'claude', 'gemini', 'kiro', 'codex', 't3_captains_enabled' and/or 'usage_alerts' settings"}
 
         if c_upd is not None:
             if not isinstance(c_upd, dict):
@@ -4247,6 +4253,12 @@ class AgentSettingsManager:
                     v = u_upd[field]
                     if isinstance(v, bool) or not isinstance(v, (int, float)) or not (1 <= v <= 95):
                         return 400, {"error": f"usage_alerts.{field} must be between 1 and 95"}
+
+        if toggle:
+            try:
+                _chat_manager().set_captains(body["t3_captains_enabled"])
+            except chat_mod.CaptainError as exc:
+                return 409, {"error": str(exc)}
 
         with self.lock:
             if c_upd is not None:

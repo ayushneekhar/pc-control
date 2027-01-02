@@ -168,6 +168,8 @@ class ChatWorkerMixin:
                             running=still_running,
                         )
                 self._wake_external_tailer()
+                if self.captains.enabled:
+                    self._pending_poll_wake.set()
 
     @staticmethod
     def _callable_accepts_param(fn: Any, param_name: str) -> bool:

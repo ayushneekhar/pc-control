@@ -85,6 +85,7 @@ class ChatHandlersMixin:
             pub_messages = [_public_message(m) for m in messages]
         payload: dict[str, Any] = {
             "messages": pub_messages,
+            **self.captains.state(cur_engine),
             **self.store.deletion_sync(),
             **self.store.reaction_sync(),
             "engine": cur_engine,
@@ -1295,6 +1296,8 @@ class ChatHandlersMixin:
             wake_block, wake_instruction = format_wake_block(body, channel=channel)
             prompt = f"{wake_block}\n{wake_instruction}"
             wake_is_thread_watch = bool(wake_thread_id or body.get("event"))
+        if self.captains.enabled and (wake_is_thread_watch or label.startswith("t3-watch-")):
+            return 200, {"ok": True, "skipped": "native_captain"}
         if len(prompt) > MAX_TEXT_LEN:
             prompt = prompt[:MAX_TEXT_LEN]
 
@@ -1467,6 +1470,8 @@ class ChatHandlersMixin:
                 if isinstance(rot, dict) and isinstance(rot.get("thread_id"), str) and rot["thread_id"]:
                     rotated_tid = rot["thread_id"]
                     self.delivery_store.record_consumed(rotated_tid, max_position=-1)
+                    if self.captains.enabled:
+                        self._pending_poll_wake.set()
                     if self._event_watcher is not None:
                         self._event_watcher.refresh_threads()
             except Exception as exc:

@@ -272,6 +272,7 @@ class SchedulerApiTests(unittest.TestCase):
         self.wakes: list[dict] = []
         self.scheduler = sched_mod.AgentScheduler(
             state_file=self.state_file,
+            clock=_FakeClock(datetime.datetime(2026, 12, 16, 7, 0, tzinfo=IST)),
             wake_fn=lambda payload: self.wakes.append(payload),
         )
         self.addCleanup(self.scheduler.stop)
